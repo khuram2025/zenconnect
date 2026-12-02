@@ -1,0 +1,27 @@
+{
+  "name": "@zenconnect/ivr-studio",
+  "version": "0.1.0",
+  "description": "ZenConnect IVR studio: versioned flow format, validator, simulator, prompt-to-flow generator and visual builder",
+  "scripts": {
+    "build": "tsc -p .",
+    "start": "node dist/src/main.js",
+    "test": "tsc -p . && node --test \"dist/test/**/*.test.js\"",
+    "typecheck": "tsc -p . --noEmit"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "nats": "^2.29.3",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "ajv": "^8.20.0",
+    "typescript": "^7.0.2"
+  },
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  }
+}

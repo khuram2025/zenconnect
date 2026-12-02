@@ -1,0 +1,906 @@
+{
+  "schema_version": "zenconnect.ivr/v1",
+  "name": "IVR: Greet in English and Arabic, verify the caller",
+  "description": "Greet in English and Arabic, verify the caller by account number and date of birth, let them check balance or report a lost card, send VIP customers straight to the premium queue, and after hours offer a callback.",
+  "languages": [
+    "en",
+    "ar"
+  ],
+  "default_language": "en",
+  "start": "answer",
+  "emergency": {
+    "pack": "default",
+    "numbers": [
+      "112",
+      "911",
+      "999"
+    ],
+    "destination": "112"
+  },
+  "schedules": {
+    "business_hours": {
+      "timezone": "Asia/Dubai",
+      "weekly": [
+        {
+          "days": [
+            "sun",
+            "mon",
+            "tue",
+            "wed",
+            "thu"
+          ],
+          "open": "08:00",
+          "close": "17:00"
+        }
+      ]
+    }
+  },
+  "variables": {
+    "account_number": {
+      "description": "Account number entered by the caller"
+    },
+    "customer": {
+      "description": "CRM record: verified, tier, name"
+    }
+  },
+  "nodes": [
+    {
+      "id": "answer",
+      "type": "answer",
+      "next": "hours_check"
+    },
+    {
+      "id": "hours_check",
+      "type": "condition",
+      "label": "Open now?",
+      "branches": [
+        {
+          "when": {
+            "schedule": "business_hours",
+            "is": "open"
+          },
+          "next": "language_menu"
+        }
+      ],
+      "else": "closed_language_menu"
+    },
+    {
+      "id": "language_menu",
+      "type": "collect_dtmf",
+      "label": "Language",
+      "mode": "menu",
+      "prompt": {
+        "say": {
+          "en": "For English, press 1. للعربية، اضغط 2.",
+          "ar": "For English, press 1. للعربية، اضغط 2."
+        }
+      },
+      "min_digits": 1,
+      "max_digits": 1,
+      "timeout_ms": 5000,
+      "max_attempts": 2,
+      "on_failure": "welcome",
+      "options": {
+        "1": {
+          "next": "welcome",
+          "set": {
+            "language": "en"
+          }
+        },
+        "2": {
+          "next": "welcome",
+          "set": {
+            "language": "ar"
+          }
+        }
+      }
+    },
+    {
+      "id": "welcome",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "Thank you for calling.",
+          "ar": "شكراً لاتصالكم."
+        }
+      },
+      "next": "collect_account"
+    },
+    {
+      "id": "collect_account",
+      "type": "collect_dtmf",
+      "label": "Account number",
+      "mode": "input",
+      "prompt": {
+        "say": {
+          "en": "Please enter your account number, then press the hash key.",
+          "ar": "يرجى إدخال رقم حسابك ثم الضغط على علامة المربع."
+        }
+      },
+      "retry_prompt": {
+        "say": {
+          "en": "Sorry, I didn't get that.",
+          "ar": "عذراً، لم أتمكن من فهم ذلك."
+        }
+      },
+      "min_digits": 6,
+      "max_digits": 16,
+      "timeout_ms": 8000,
+      "terminator": "#",
+      "max_attempts": 3,
+      "save_as": "account_number",
+      "next": "collect_dob",
+      "on_failure": "verify_failed"
+    },
+    {
+      "id": "collect_dob",
+      "type": "collect_dtmf",
+      "label": "Date of birth",
+      "mode": "input",
+      "prompt": {
+        "say": {
+          "en": "Please enter your date of birth as eight digits: day, month and year.",
+          "ar": "يرجى إدخال تاريخ ميلادك في ثمانية أرقام: اليوم والشهر والسنة."
+        }
+      },
+      "retry_prompt": {
+        "say": {
+          "en": "Sorry, I didn't get that.",
+          "ar": "عذراً، لم أتمكن من فهم ذلك."
+        }
+      },
+      "min_digits": 8,
+      "max_digits": 8,
+      "timeout_ms": 8000,
+      "max_attempts": 3,
+      "save_as": "date_of_birth",
+      "pattern": "^(0[1-9]|[12][0-9]|3[01])(0[1-9]|1[0-2])(19|20)[0-9]{2}$",
+      "next": "verify_caller",
+      "on_failure": "verify_failed"
+    },
+    {
+      "id": "verify_caller",
+      "type": "http_tool",
+      "label": "Verify caller",
+      "method": "POST",
+      "url": "https://crm.example.invalid/api/verify",
+      "body": {
+        "account_number": "{{account_number}}",
+        "date_of_birth": "{{date_of_birth}}"
+      },
+      "timeout_ms": 3000,
+      "save_as": "customer",
+      "next": "verify_check",
+      "on_error": "tech_error"
+    },
+    {
+      "id": "verify_check",
+      "type": "condition",
+      "label": "Verified?",
+      "branches": [
+        {
+          "when": {
+            "var": "customer.verified",
+            "op": "eq",
+            "value": true
+          },
+          "next": "vip_check"
+        }
+      ],
+      "else": "verify_failed"
+    },
+    {
+      "id": "vip_check",
+      "type": "condition",
+      "label": "VIP customer?",
+      "branches": [
+        {
+          "when": {
+            "var": "customer.tier",
+            "op": "eq",
+            "value": "vip"
+          },
+          "next": "vip_greeting"
+        }
+      ],
+      "else": "main_menu"
+    },
+    {
+      "id": "main_menu",
+      "type": "collect_dtmf",
+      "label": "Main menu",
+      "mode": "menu",
+      "prompt": {
+        "say": {
+          "en": "For your balance, press 1. For a lost or stolen card, press 2. To speak to someone, press 0.",
+          "ar": "للاستعلام عن الرصيد، اضغط 1. للإبلاغ عن بطاقة مفقودة أو مسروقة، اضغط 2. للتحدث مع أحد الموظفين، اضغط 0."
+        }
+      },
+      "retry_prompt": {
+        "say": {
+          "en": "Sorry, I didn't get that.",
+          "ar": "عذراً، لم أتمكن من فهم ذلك."
+        }
+      },
+      "min_digits": 1,
+      "max_digits": 1,
+      "timeout_ms": 5000,
+      "max_attempts": 3,
+      "on_failure": "route_general",
+      "options": {
+        "0": {
+          "next": "route_general"
+        },
+        "1": {
+          "next": "agent_balance"
+        },
+        "2": {
+          "next": "agent_lost_card"
+        }
+      }
+    },
+    {
+      "id": "busy",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "All our agents are busy right now. Please try again later. Goodbye.",
+          "ar": "جميع موظفينا مشغولون حالياً. يرجى المحاولة لاحقاً. مع السلامة."
+        }
+      },
+      "next": "hangup_busy"
+    },
+    {
+      "id": "hangup_busy",
+      "type": "hangup",
+      "reason": "agents_busy"
+    },
+    {
+      "id": "goodbye",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "Thank you for calling. Goodbye.",
+          "ar": "شكراً لاتصالك. مع السلامة."
+        }
+      },
+      "next": "hangup_done"
+    },
+    {
+      "id": "hangup_done",
+      "type": "hangup",
+      "reason": "completed"
+    },
+    {
+      "id": "route_general",
+      "type": "route",
+      "label": "Any agent",
+      "target": {
+        "kind": "queue",
+        "queue": "general"
+      },
+      "timeout_s": 300,
+      "on_failure": "busy"
+    },
+    {
+      "id": "tech_error",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "Sorry, we are having a technical problem. Let me connect you to an agent.",
+          "ar": "عذراً، نواجه مشكلة تقنية. سأحولك إلى أحد الموظفين."
+        }
+      },
+      "next": "route_general"
+    },
+    {
+      "id": "route_balance",
+      "type": "route",
+      "label": "your balance queue",
+      "target": {
+        "kind": "queue",
+        "queue": "balance"
+      },
+      "timeout_s": 300,
+      "on_failure": "busy"
+    },
+    {
+      "id": "agent_balance",
+      "type": "ai_agent",
+      "label": "AI: your balance",
+      "agent": "balance_agent",
+      "instructions": "Help the caller with your balance. The caller is already verified; their account details are in {{customer}}. If you cannot finish the task, or the caller asks for a person, end with the \"escalate\" outcome.",
+      "language": "caller",
+      "max_turns": 20,
+      "timeout_s": 300,
+      "inputs": [
+        "customer"
+      ],
+      "outcomes": {
+        "resolved": "goodbye",
+        "escalate": "route_balance"
+      },
+      "on_error": "route_balance"
+    },
+    {
+      "id": "route_lost_card",
+      "type": "route",
+      "label": "a lost or stolen card queue",
+      "target": {
+        "kind": "queue",
+        "queue": "lost_card"
+      },
+      "timeout_s": 300,
+      "on_failure": "busy"
+    },
+    {
+      "id": "agent_lost_card",
+      "type": "ai_agent",
+      "label": "AI: a lost or stolen card",
+      "agent": "lost_card_agent",
+      "instructions": "Help the caller with a lost or stolen card. The caller is already verified; their account details are in {{customer}}. If you cannot finish the task, or the caller asks for a person, end with the \"escalate\" outcome.",
+      "language": "caller",
+      "max_turns": 20,
+      "timeout_s": 300,
+      "inputs": [
+        "customer"
+      ],
+      "outcomes": {
+        "resolved": "goodbye",
+        "escalate": "route_lost_card"
+      },
+      "on_error": "route_lost_card"
+    },
+    {
+      "id": "route_vip",
+      "type": "route",
+      "label": "VIP queue",
+      "target": {
+        "kind": "queue",
+        "queue": "premium"
+      },
+      "timeout_s": 300,
+      "priority": 9,
+      "on_failure": "main_menu"
+    },
+    {
+      "id": "vip_greeting",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "Welcome back. Connecting you to your priority team.",
+          "ar": "أهلاً بعودتك. سنحولك إلى فريق الأولوية."
+        }
+      },
+      "next": "route_vip"
+    },
+    {
+      "id": "verify_failed",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "We could not verify your details. Let me connect you to an agent.",
+          "ar": "لم نتمكن من التحقق من بياناتك. سأحولك إلى أحد الموظفين."
+        }
+      },
+      "next": "route_general"
+    },
+    {
+      "id": "closed_bye",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "Please call again during opening hours. Goodbye.",
+          "ar": "يرجى الاتصال خلال ساعات العمل. مع السلامة."
+        }
+      },
+      "next": "hangup_closed"
+    },
+    {
+      "id": "callback_done",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "Thank you. We will call you back on the next working day. Goodbye.",
+          "ar": "شكراً لك. سنعاود الاتصال بك في يوم العمل التالي. مع السلامة."
+        }
+      },
+      "next": "hangup_callback"
+    },
+    {
+      "id": "hangup_callback",
+      "type": "hangup",
+      "reason": "callback_requested"
+    },
+    {
+      "id": "request_callback",
+      "type": "http_tool",
+      "label": "Request callback",
+      "method": "POST",
+      "url": "https://crm.example.invalid/api/callbacks",
+      "body": {
+        "phone": "{{caller_number}}",
+        "language": "{{language}}"
+      },
+      "timeout_ms": 3000,
+      "next": "callback_done",
+      "on_error": "closed_bye"
+    },
+    {
+      "id": "callback_offer",
+      "type": "collect_dtmf",
+      "label": "Offer callback",
+      "mode": "menu",
+      "prompt": {
+        "say": {
+          "en": "To ask us to call you back, press 1.",
+          "ar": "لطلب معاودة الاتصال بك، اضغط 1."
+        }
+      },
+      "min_digits": 1,
+      "max_digits": 1,
+      "timeout_ms": 5000,
+      "max_attempts": 2,
+      "on_failure": "closed_bye",
+      "options": {
+        "1": {
+          "next": "request_callback"
+        }
+      }
+    },
+    {
+      "id": "closed",
+      "type": "play",
+      "label": "Closed message",
+      "prompt": {
+        "say": {
+          "en": "Our offices are now closed. Our opening hours are Sunday to Thursday, 08:00 to 17:00.",
+          "ar": "مكاتبنا مغلقة حالياً. ساعات العمل من الأحد إلى الخميس، من 08:00 إلى 17:00."
+        }
+      },
+      "next": "callback_offer"
+    },
+    {
+      "id": "hangup_closed",
+      "type": "hangup",
+      "reason": "closed"
+    },
+    {
+      "id": "closed_language_menu",
+      "type": "collect_dtmf",
+      "label": "Language (closed)",
+      "mode": "menu",
+      "prompt": {
+        "say": {
+          "en": "For English, press 1. للعربية، اضغط 2.",
+          "ar": "For English, press 1. للعربية، اضغط 2."
+        }
+      },
+      "min_digits": 1,
+      "max_digits": 1,
+      "timeout_ms": 5000,
+      "max_attempts": 2,
+      "on_failure": "closed",
+      "options": {
+        "1": {
+          "next": "closed",
+          "set": {
+            "language": "en"
+          }
+        },
+        "2": {
+          "next": "closed",
+          "set": {
+            "language": "ar"
+          }
+        }
+      }
+    }
+  ],
+  "meta": {
+    "generated_by": "mock-rules-v1",
+    "prompt": "Greet in English and Arabic, verify the caller by account number and date of birth, let them check balance or report a lost card, send VIP customers straight to the premium queue, and after hours offer a callback."
+  },
+  "tests": [
+    {
+      "name": "Menu 1: your balance",
+      "scenario": {
+        "now": "2026-12-06T04:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          },
+          {
+            "dtmf": "12345678#"
+          },
+          {
+            "dtmf": "15061985"
+          },
+          {
+            "http_status": 200,
+            "body": {
+              "verified": true,
+              "tier": "standard"
+            }
+          },
+          {
+            "dtmf": "1"
+          },
+          {
+            "agent_outcome": "resolved"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "hangup",
+        "end_node": "hangup_done",
+        "visits": [
+          "agent_balance"
+        ]
+      }
+    },
+    {
+      "name": "AI your balance hands over to a person",
+      "scenario": {
+        "now": "2026-12-06T04:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          },
+          {
+            "dtmf": "12345678#"
+          },
+          {
+            "dtmf": "15061985"
+          },
+          {
+            "http_status": 200,
+            "body": {
+              "verified": true,
+              "tier": "standard"
+            }
+          },
+          {
+            "dtmf": "1"
+          },
+          {
+            "agent_outcome": "escalate"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "routed",
+        "target": "queue:balance"
+      }
+    },
+    {
+      "name": "Menu 2: a lost or stolen card",
+      "scenario": {
+        "now": "2026-12-06T04:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          },
+          {
+            "dtmf": "12345678#"
+          },
+          {
+            "dtmf": "15061985"
+          },
+          {
+            "http_status": 200,
+            "body": {
+              "verified": true,
+              "tier": "standard"
+            }
+          },
+          {
+            "dtmf": "2"
+          },
+          {
+            "agent_outcome": "resolved"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "hangup",
+        "end_node": "hangup_done",
+        "visits": [
+          "agent_lost_card"
+        ]
+      }
+    },
+    {
+      "name": "AI a lost or stolen card hands over to a person",
+      "scenario": {
+        "now": "2026-12-06T04:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          },
+          {
+            "dtmf": "12345678#"
+          },
+          {
+            "dtmf": "15061985"
+          },
+          {
+            "http_status": 200,
+            "body": {
+              "verified": true,
+              "tier": "standard"
+            }
+          },
+          {
+            "dtmf": "2"
+          },
+          {
+            "agent_outcome": "escalate"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "routed",
+        "target": "queue:lost_card"
+      }
+    },
+    {
+      "name": "Caller says nothing at the menu and reaches an agent",
+      "scenario": {
+        "now": "2026-12-06T04:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          },
+          {
+            "dtmf": "12345678#"
+          },
+          {
+            "dtmf": "15061985"
+          },
+          {
+            "http_status": 200,
+            "body": {
+              "verified": true,
+              "tier": "standard"
+            }
+          },
+          {
+            "no_input": true
+          },
+          {
+            "no_input": true
+          },
+          {
+            "no_input": true
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "routed",
+        "target": "queue:general"
+      }
+    },
+    {
+      "name": "Press 0 for a person",
+      "scenario": {
+        "now": "2026-12-06T04:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          },
+          {
+            "dtmf": "12345678#"
+          },
+          {
+            "dtmf": "15061985"
+          },
+          {
+            "http_status": 200,
+            "body": {
+              "verified": true,
+              "tier": "standard"
+            }
+          },
+          {
+            "dtmf": "0"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "routed",
+        "target": "queue:general"
+      }
+    },
+    {
+      "name": "ar caller uses the menu",
+      "scenario": {
+        "now": "2026-12-06T04:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "2"
+          },
+          {
+            "dtmf": "12345678#"
+          },
+          {
+            "dtmf": "15061985"
+          },
+          {
+            "http_status": 200,
+            "body": {
+              "verified": true,
+              "tier": "standard"
+            }
+          },
+          {
+            "dtmf": "1"
+          },
+          {
+            "agent_outcome": "resolved"
+          }
+        ]
+      },
+      "expect": {
+        "visits": [
+          "main_menu"
+        ],
+        "outcome": "hangup"
+      }
+    },
+    {
+      "name": "VIP caller goes to the priority queue",
+      "scenario": {
+        "now": "2026-12-06T04:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          },
+          {
+            "dtmf": "12345678#"
+          },
+          {
+            "dtmf": "15061985"
+          },
+          {
+            "http_status": 200,
+            "body": {
+              "verified": true,
+              "tier": "vip"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "routed",
+        "target": "queue:premium"
+      }
+    },
+    {
+      "name": "Caller fails verification",
+      "scenario": {
+        "now": "2026-12-06T04:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          },
+          {
+            "dtmf": "12345678#"
+          },
+          {
+            "dtmf": "15061985"
+          },
+          {
+            "http_status": 200,
+            "body": {
+              "verified": false,
+              "tier": "standard"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "routed",
+        "target": "queue:general",
+        "visits": [
+          "verify_failed"
+        ]
+      }
+    },
+    {
+      "name": "CRM is down during verification",
+      "scenario": {
+        "now": "2026-12-06T04:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          },
+          {
+            "dtmf": "12345678#"
+          },
+          {
+            "dtmf": "15061985"
+          },
+          {
+            "http_error": "timeout"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "routed",
+        "visits": [
+          "tech_error"
+        ]
+      }
+    },
+    {
+      "name": "After hours: caller asks for a callback",
+      "scenario": {
+        "now": "2026-12-06T19:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          },
+          {
+            "dtmf": "1"
+          },
+          {
+            "http_status": 201
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "hangup",
+        "end_node": "hangup_callback"
+      }
+    },
+    {
+      "name": "After hours: caller hangs up",
+      "scenario": {
+        "now": "2026-12-06T19:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          },
+          {
+            "no_input": true
+          },
+          {
+            "no_input": true
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "hangup",
+        "end_node": "hangup_closed"
+      }
+    },
+    {
+      "name": "Emergency number bypasses the IVR",
+      "scenario": {
+        "now": "2026-12-06T04:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "112"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "emergency"
+      }
+    }
+  ]
+}

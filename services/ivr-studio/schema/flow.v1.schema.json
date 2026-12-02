@@ -1,0 +1,1010 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zenconnect.dev/schemas/ivr/flow.v1.schema.json",
+  "title": "ZenConnect IVR flow v1",
+  "description": "Shape of a flow definition. The validator (src/validator) adds the graph checks a schema cannot express: dead ends, loops, emergency bypass, PCI masking and translations.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "name",
+    "languages",
+    "default_language",
+    "start",
+    "emergency",
+    "nodes"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "zenconnect.ivr/v1"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "description": {
+      "type": "string"
+    },
+    "languages": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$"
+      }
+    },
+    "default_language": {
+      "type": "string"
+    },
+    "start": {
+      "$ref": "#/$defs/node_ref"
+    },
+    "emergency": {
+      "type": "object",
+      "required": [
+        "pack",
+        "numbers",
+        "destination"
+      ],
+      "properties": {
+        "pack": {
+          "type": "string",
+          "minLength": 1
+        },
+        "numbers": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9*#]{1,32}$"
+          }
+        },
+        "destination": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "schedules": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "timezone",
+          "weekly"
+        ],
+        "properties": {
+          "timezone": {
+            "type": "string"
+          },
+          "weekly": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "days",
+                "open",
+                "close"
+              ],
+              "properties": {
+                "days": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "enum": [
+                      "mon",
+                      "tue",
+                      "wed",
+                      "thu",
+                      "fri",
+                      "sat",
+                      "sun"
+                    ]
+                  }
+                },
+                "open": {
+                  "type": "string",
+                  "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+                },
+                "close": {
+                  "type": "string",
+                  "pattern": "^(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)$"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "closed_dates": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "variables": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,63}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "sensitive": {
+            "type": "boolean"
+          },
+          "default": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 500,
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/answer"
+          },
+          {
+            "$ref": "#/$defs/play"
+          },
+          {
+            "$ref": "#/$defs/collect_dtmf"
+          },
+          {
+            "$ref": "#/$defs/condition_node"
+          },
+          {
+            "$ref": "#/$defs/route"
+          },
+          {
+            "$ref": "#/$defs/ai_agent"
+          },
+          {
+            "$ref": "#/$defs/http_tool"
+          },
+          {
+            "$ref": "#/$defs/transfer"
+          },
+          {
+            "$ref": "#/$defs/hangup"
+          }
+        ]
+      }
+    },
+    "tests": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "scenario",
+          "expect"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "scenario": {
+            "type": "object",
+            "required": [
+              "events"
+            ],
+            "properties": {
+              "caller_number": {
+                "type": "string"
+              },
+              "now": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "language": {
+                "type": "string"
+              },
+              "vars": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "events": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/sim_event"
+                }
+              }
+            },
+            "additionalProperties": false
+          },
+          "expect": {
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "enum": [
+                  "hangup",
+                  "routed",
+                  "transferred",
+                  "emergency",
+                  "step_limit",
+                  "error"
+                ]
+              },
+              "end_node": {
+                "type": "string"
+              },
+              "visits": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "meta": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "ui": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ]
+    },
+    "node_ref": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+    },
+    "prompt": {
+      "type": "object",
+      "description": "What the caller hears, per language. Needs text or audio for every flow language.",
+      "properties": {
+        "say": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "audio": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "say"
+          ]
+        },
+        {
+          "required": [
+            "audio"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "var",
+            "op"
+          ],
+          "properties": {
+            "var": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "eq",
+                "neq",
+                "in",
+                "exists",
+                "not_exists",
+                "gt",
+                "lt",
+                "matches"
+              ]
+            },
+            "value": {}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "schedule",
+            "is"
+          ],
+          "properties": {
+            "schedule": {
+              "type": "string"
+            },
+            "is": {
+              "enum": [
+                "open",
+                "closed"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "all"
+          ],
+          "properties": {
+            "all": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/condition"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "any"
+          ],
+          "properties": {
+            "any": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/condition"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "not"
+          ],
+          "properties": {
+            "not": {
+              "$ref": "#/$defs/condition"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "answer": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "next"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "type": {
+          "const": "answer"
+        },
+        "label": {
+          "type": "string"
+        },
+        "ui": {
+          "$ref": "#/$defs/ui"
+        },
+        "next": {
+          "$ref": "#/$defs/node_ref"
+        }
+      },
+      "additionalProperties": false
+    },
+    "play": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "prompt",
+        "next"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "type": {
+          "const": "play"
+        },
+        "label": {
+          "type": "string"
+        },
+        "ui": {
+          "$ref": "#/$defs/ui"
+        },
+        "prompt": {
+          "$ref": "#/$defs/prompt"
+        },
+        "next": {
+          "$ref": "#/$defs/node_ref"
+        }
+      },
+      "additionalProperties": false
+    },
+    "collect_dtmf": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "mode",
+        "prompt",
+        "min_digits",
+        "max_digits",
+        "timeout_ms",
+        "max_attempts",
+        "on_failure"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "type": {
+          "const": "collect_dtmf"
+        },
+        "label": {
+          "type": "string"
+        },
+        "ui": {
+          "$ref": "#/$defs/ui"
+        },
+        "mode": {
+          "enum": [
+            "menu",
+            "input"
+          ]
+        },
+        "prompt": {
+          "$ref": "#/$defs/prompt"
+        },
+        "retry_prompt": {
+          "$ref": "#/$defs/prompt"
+        },
+        "min_digits": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "max_digits": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 30000
+        },
+        "terminator": {
+          "enum": [
+            "#",
+            "*"
+          ]
+        },
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "on_failure": {
+          "$ref": "#/$defs/node_ref"
+        },
+        "options": {
+          "type": "object",
+          "maxProperties": 12,
+          "propertyNames": {
+            "pattern": "^[0-9*#]{1,32}$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "next"
+            ],
+            "properties": {
+              "next": {
+                "$ref": "#/$defs/node_ref"
+              },
+              "set": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "save_as": {
+          "type": "string",
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,63}$"
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "next": {
+          "$ref": "#/$defs/node_ref"
+        },
+        "sensitive": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "condition_node": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "branches",
+        "else"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "type": {
+          "const": "condition"
+        },
+        "label": {
+          "type": "string"
+        },
+        "ui": {
+          "$ref": "#/$defs/ui"
+        },
+        "branches": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "required": [
+              "when",
+              "next"
+            ],
+            "properties": {
+              "when": {
+                "$ref": "#/$defs/condition"
+              },
+              "next": {
+                "$ref": "#/$defs/node_ref"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "else": {
+          "$ref": "#/$defs/node_ref"
+        }
+      },
+      "additionalProperties": false
+    },
+    "route": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "target",
+        "timeout_s",
+        "on_failure"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "type": {
+          "const": "route"
+        },
+        "label": {
+          "type": "string"
+        },
+        "ui": {
+          "$ref": "#/$defs/ui"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "queue"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "queue"
+                },
+                "queue": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "extension"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "extension"
+                },
+                "extension": {
+                  "type": "string",
+                  "pattern": "^[0-9]{2,8}$"
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "timeout_s": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 3600
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "on_failure": {
+          "$ref": "#/$defs/node_ref"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ai_agent": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "agent",
+        "max_turns",
+        "timeout_s",
+        "outcomes",
+        "on_error"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "type": {
+          "const": "ai_agent"
+        },
+        "label": {
+          "type": "string"
+        },
+        "ui": {
+          "$ref": "#/$defs/ui"
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1
+        },
+        "instructions": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "language": {
+          "type": "string"
+        },
+        "max_turns": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "timeout_s": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 1800
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,63}$"
+          }
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,63}$"
+          }
+        },
+        "outcomes": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,63}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/node_ref"
+          }
+        },
+        "on_error": {
+          "$ref": "#/$defs/node_ref"
+        }
+      },
+      "additionalProperties": false
+    },
+    "http_tool": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "method",
+        "url",
+        "timeout_ms",
+        "next",
+        "on_error"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "type": {
+          "const": "http_tool"
+        },
+        "label": {
+          "type": "string"
+        },
+        "ui": {
+          "$ref": "#/$defs/ui"
+        },
+        "method": {
+          "enum": [
+            "GET",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE"
+          ]
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^https?://"
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "body": {},
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 10000
+        },
+        "save_as": {
+          "type": "string",
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,63}$"
+        },
+        "next": {
+          "$ref": "#/$defs/node_ref"
+        },
+        "on_error": {
+          "$ref": "#/$defs/node_ref"
+        }
+      },
+      "additionalProperties": false
+    },
+    "transfer": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "to",
+        "timeout_s",
+        "on_failure"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "type": {
+          "const": "transfer"
+        },
+        "label": {
+          "type": "string"
+        },
+        "ui": {
+          "$ref": "#/$defs/ui"
+        },
+        "to": {
+          "type": "string",
+          "pattern": "^(\\+?[0-9]{2,15}|sips?:\\S+)$"
+        },
+        "timeout_s": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 300
+        },
+        "on_failure": {
+          "$ref": "#/$defs/node_ref"
+        }
+      },
+      "additionalProperties": false
+    },
+    "hangup": {
+      "type": "object",
+      "required": [
+        "id",
+        "type"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+        },
+        "type": {
+          "const": "hangup"
+        },
+        "label": {
+          "type": "string"
+        },
+        "ui": {
+          "$ref": "#/$defs/ui"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "sim_event": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "dtmf"
+          ],
+          "properties": {
+            "dtmf": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "no_input"
+          ],
+          "properties": {
+            "no_input": {
+              "const": true
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "agent_outcome"
+          ],
+          "properties": {
+            "agent_outcome": {
+              "type": "string"
+            },
+            "set": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "agent_error"
+          ],
+          "properties": {
+            "agent_error": {
+              "const": true
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "http_status"
+          ],
+          "properties": {
+            "http_status": {
+              "type": "integer"
+            },
+            "body": {}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "http_error"
+          ],
+          "properties": {
+            "http_error": {
+              "enum": [
+                "timeout",
+                "connection"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "route_result"
+          ],
+          "properties": {
+            "route_result": {
+              "enum": [
+                "answered",
+                "failed"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

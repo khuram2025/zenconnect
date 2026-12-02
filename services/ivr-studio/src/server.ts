@@ -1,0 +1,414 @@
+// HTTP API (ADR 0003 section 4): /api/v1/tenants/{tenant_id}/ivr/..., JSON
+// snake_case, RFC 9457 problem+json errors. Also serves the visual builder
+// at /studio/ and the flow JSON Schema.
+
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { extname, join, normalize, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { authorize, AuthError, ROLE, verifyJwt, type JwksSource, type Principal } from "./auth/jwt.js";
+import type { EventPublisher } from "./events/index.js";
+import { diffFlows } from "./flow/diff.js";
+import type { Flow, SimScenario } from "./flow/types.js";
+import { generateFlow, GatewayError, MAX_PROMPT_CHARS, type FlowGenerator, type GenerateContext } from "./generator/index.js";
+import { runTests, simulate } from "./simulator/index.js";
+import { ConflictError, type FlowStore } from "./store/types.js";
+import { validateFlow, type ValidationContext } from "./validator/index.js";
+
+export interface AppDeps {
+  store: FlowStore;
+  events: EventPublisher;
+  generator: FlowGenerator;
+  fallbackGenerator?: FlowGenerator;
+  jwks?: JwksSource;
+  /** Accept requests without a token as tenant_admin of the path tenant. Never in production. */
+  devInsecureAuth?: boolean;
+  log?: (msg: string, fields?: Record<string, unknown>) => void;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_BODY = 1024 * 1024;
+const here = fileURLToPath(new URL(".", import.meta.url));
+// Works from src/ (tsx) and dist/src/ (compiled).
+const ROOT = resolve(here, here.includes("/dist/") ? "../.." : "..");
+const WEB_DIR = join(ROOT, "web");
+const SCHEMA_FILE = join(ROOT, "schema", "flow.v1.schema.json");
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly extra: Record<string, unknown> = {},
+  ) {
+    super(message);
+  }
+}
+
+interface Ctx {
+  req: IncomingMessage;
+  res: ServerResponse;
+  url: URL;
+  tenant: string;
+  params: string[];
+  principal: Principal;
+  correlationId: string;
+  body: () => Promise<Record<string, unknown>>;
+}
+
+type Handler = (c: Ctx) => Promise<unknown>;
+interface Route {
+  method: string;
+  re: RegExp;
+  roles: readonly string[];
+  handler: Handler;
+}
+
+export function createApp(deps: AppDeps): Server {
+  const log = deps.log ?? ((m, f) => console.log(JSON.stringify({ level: "info", msg: m, ...f })));
+  const routes: Route[] = [];
+  const on = (method: string, path: string, roles: readonly string[], handler: Handler) =>
+    routes.push({ method, re: new RegExp(`^/api/v1/tenants/([^/]+)/ivr${path.replace(/:\w+/g, "([^/]+)")}$`), roles, handler });
+
+  // ---------- stateless tools ----------
+  on("POST", "/validate", ROLE.author, async (c) => {
+    const b = await c.body();
+    return validateFlow(b.flow, ctxOf(b.context));
+  });
+
+  on("POST", "/simulate", ROLE.author, async (c) => {
+    const b = await c.body();
+    const v = validateFlow(b.flow);
+    if (!v.ok) throw new HttpError(422, "flow_invalid", "Fix the validation errors before simulating.", { validation: v });
+    const scenario = b.scenario as SimScenario | undefined;
+    if (!scenario || typeof scenario !== "object" || !Array.isArray(scenario.events))
+      throw new HttpError(400, "bad_request", "scenario.events must be a list.");
+    return simulate(b.flow as Flow, scenario);
+  });
+
+  on("POST", "/test", ROLE.author, async (c) => {
+    const b = await c.body();
+    const v = validateFlow(b.flow);
+    if (!v.ok) throw new HttpError(422, "flow_invalid", "Fix the validation errors before running tests.", { validation: v });
+    return runTests(b.flow as Flow);
+  });
+
+  on("POST", "/diff", ROLE.author, async (c) => {
+    const b = await c.body();
+    for (const k of ["from", "to"]) if (!Array.isArray((b[k] as Flow | undefined)?.nodes)) throw new HttpError(400, "bad_request", `${k} must be a flow.`);
+    return diffFlows(b.from as Flow, b.to as Flow);
+  });
+
+  on("POST", "/generate", ROLE.author, async (c) => {
+    const b = await c.body();
+    if (typeof b.prompt !== "string" || !b.prompt.trim()) throw new HttpError(400, "bad_request", "prompt is required.");
+    if (b.prompt.length > MAX_PROMPT_CHARS) throw new HttpError(400, "prompt_too_long", `prompt is limited to ${MAX_PROMPT_CHARS} characters.`);
+    const languages = Array.isArray(b.languages) ? b.languages.filter((x): x is string => typeof x === "string").slice(0, 6) : undefined;
+    try {
+      return await generateFlow(
+        deps.generator,
+        { prompt: b.prompt, languages, tenant_id: c.tenant, correlation_id: c.correlationId, context: genCtxOf(b.context) },
+        { fallback: deps.fallbackGenerator },
+      );
+    } catch (e) {
+      if (e instanceof GatewayError) throw new HttpError(502, "generator_unavailable", e.message);
+      throw e;
+    }
+  });
+
+  // ---------- stored flows ----------
+  on("GET", "/flows", ROLE.read, async (c) => {
+    const limit = Math.min(Math.max(Number(c.url.searchParams.get("limit") ?? 50) || 50, 1), 200);
+    try {
+      return await deps.store.listFlows(c.tenant, { limit, cursor: c.url.searchParams.get("cursor") ?? undefined, q: c.url.searchParams.get("q") ?? undefined });
+    } catch (e) {
+      if (e instanceof RangeError) throw new HttpError(400, "bad_cursor", "cursor is not valid.");
+      throw e;
+    }
+  });
+
+  on("POST", "/flows", ROLE.author, async (c) => {
+    const b = await c.body();
+    const name = typeof b.name === "string" ? b.name.trim() : typeof (b.definition as Flow | undefined)?.name === "string" ? (b.definition as Flow).name.trim() : "";
+    if (!name || name.length > 120) throw new HttpError(400, "bad_request", "name is required (1-120 characters).", { errors: [{ field: "name", message: "required" }] });
+    const description = typeof b.description === "string" ? b.description.slice(0, 2000) : null;
+    const flow = await deps.store.createFlow(c.tenant, { name, description }, c.principal.sub);
+    let version = null;
+    if (b.definition !== undefined) version = await saveVersion(c, flow.id, b.definition, null);
+    c.res.statusCode = 201;
+    await emit(c, "flow.created", { flow_id: flow.id, name }, `flow/${flow.id}`);
+    return { ...(await deps.store.getFlow(c.tenant, flow.id)), version };
+  });
+
+  on("GET", "/flows/:id", ROLE.read, async (c) => mustFlow(c));
+
+  on("PATCH", "/flows/:id", ROLE.author, async (c) => {
+    const b = await c.body();
+    const patch: { name?: string; description?: string | null } = {};
+    if (b.name !== undefined) {
+      if (typeof b.name !== "string" || !b.name.trim() || b.name.length > 120) throw new HttpError(400, "bad_request", "name must be 1-120 characters.");
+      patch.name = b.name.trim();
+    }
+    if (b.description !== undefined) patch.description = typeof b.description === "string" ? b.description.slice(0, 2000) : null;
+    const f = await deps.store.updateFlow(c.tenant, c.params[0]!, patch);
+    if (!f) throw notFound();
+    return f;
+  });
+
+  on("DELETE", "/flows/:id", ROLE.publish, async (c) => {
+    const f = await mustFlow(c);
+    await deps.store.deleteFlow(c.tenant, f.id);
+    await emit(c, "flow.deleted", { flow_id: f.id, name: f.name }, `flow/${f.id}`);
+    c.res.statusCode = 204;
+    return undefined;
+  });
+
+  on("GET", "/flows/:id/versions", ROLE.read, async (c) => {
+    await mustFlow(c);
+    return { items: await deps.store.listVersions(c.tenant, c.params[0]!), next_cursor: null };
+  });
+
+  on("POST", "/flows/:id/versions", ROLE.author, async (c) => {
+    const b = await c.body();
+    const f = await mustFlow(c);
+    const prev = f.latest_version ? await deps.store.getVersion(c.tenant, f.id, f.latest_version) : null;
+    const v = await saveVersion(c, f.id, b.definition, (prev?.definition as Flow | undefined) ?? null);
+    c.res.statusCode = 201;
+    return v;
+  });
+
+  on("GET", "/flows/:id/versions/:v", ROLE.read, async (c) => {
+    await mustFlow(c);
+    const v = await deps.store.getVersion(c.tenant, c.params[0]!, versionParam(c.params[1]!));
+    if (!v) throw notFound("version");
+    return v;
+  });
+
+  on("GET", "/flows/:id/versions/:v/diff", ROLE.read, async (c) => {
+    await mustFlow(c);
+    const v = versionParam(c.params[1]!);
+    const against = versionParam(c.url.searchParams.get("against") ?? String(v - 1));
+    const [a, b] = await Promise.all([deps.store.getVersion(c.tenant, c.params[0]!, against), deps.store.getVersion(c.tenant, c.params[0]!, v)]);
+    if (!a || !b) throw notFound("version");
+    return { from: against, to: v, ...diffFlows(a.definition as Flow, b.definition as Flow) };
+  });
+
+  // Publish (and roll back, by publishing an older version). The gate: no validator errors, all stored tests pass.
+  on("POST", "/flows/:id/publish", ROLE.publish, async (c) => {
+    const b = await c.body();
+    const f = await mustFlow(c);
+    const version = versionParam(String(b.version ?? f.latest_version));
+    const v = await deps.store.getVersion(c.tenant, f.id, version);
+    if (!v) throw notFound("version");
+    const validation = validateFlow(v.definition, ctxOf(b.context));
+    if (!validation.ok) throw new HttpError(422, "flow_invalid", `Version ${version} has ${validation.errors} validation error(s).`, { validation });
+    const tests = runTests(v.definition as Flow);
+    if (tests.failed) throw new HttpError(422, "flow_tests_failed", `${tests.failed} of ${tests.results.length} flow tests fail.`, { test_run: tests });
+    const previous = f.published_version;
+    const out = await deps.store.publish(c.tenant, f.id, version, c.principal.sub);
+    if (!out) throw notFound();
+    await emit(c, "flow.published", { flow_id: f.id, name: f.name, version, previous_version: previous, rollback: previous !== null && version < previous, published_by: c.principal.sub }, `flow/${f.id}`);
+    log("flow published", { tenant: c.tenant, flow_id: f.id, version, previous_version: previous, correlation_id: c.correlationId });
+    return { ...out, test_run: { passed: tests.passed, failed: tests.failed, coverage: tests.coverage.percent } };
+  });
+
+  // ---------- helpers bound to deps ----------
+  async function mustFlow(c: Ctx) {
+    const f = await deps.store.getFlow(c.tenant, c.params[0]!);
+    if (!f) throw notFound();
+    return f;
+  }
+
+  async function saveVersion(c: Ctx, flowId: string, definition: unknown, previous: Flow | null) {
+    if (!definition || typeof definition !== "object" || Array.isArray(definition)) throw new HttpError(400, "bad_request", "definition must be a flow object.");
+    const validation = validateFlow(definition);
+    let change_summary: string | null = null;
+    if (previous && Array.isArray((definition as Flow).nodes)) {
+      try {
+        change_summary = diffFlows(previous, definition as Flow).summary;
+      } catch {
+        change_summary = null;
+      }
+    }
+    const v = await deps.store.addVersion(c.tenant, flowId, { definition, validation_ok: validation.ok, errors: validation.errors, warnings: validation.warnings, change_summary }, c.principal.sub);
+    if (!v) throw notFound();
+    await emit(c, "flow.version_created", { flow_id: flowId, version: v.version, validation_ok: v.validation_ok, change_summary }, `flow/${flowId}`);
+    const { definition: _d, ...meta } = v;
+    return { ...meta, validation };
+  }
+
+  async function emit(c: Ctx, event: string, data: unknown, subject: string) {
+    try {
+      await deps.events.publish(c.tenant, event, data, { correlationId: c.correlationId, subject });
+    } catch (e) {
+      // The database is the source of truth; a lost event is logged, not fatal.
+      log("event publish failed", { event, error: (e as Error).message, correlation_id: c.correlationId });
+    }
+  }
+
+  async function authenticate(req: IncomingMessage, tenant: string): Promise<Principal> {
+    const h = req.headers.authorization;
+    if (!h) {
+      if (deps.devInsecureAuth) return { sub: "dev-user", tid: tenant, roles: ["tenant_admin"], dev: true };
+      throw new AuthError("Missing bearer token.");
+    }
+    const m = /^Bearer\s+(\S+)$/i.exec(h);
+    if (!m) throw new AuthError("Authorization must be a bearer token.");
+    if (!deps.jwks) throw new AuthError("Token verification is not configured.");
+    return verifyJwt(m[1]!, deps.jwks, { audience: "ivr-studio" });
+  }
+
+  // ---------- server ----------
+  return createServer(async (req, res) => {
+    const correlationId = headerId(req.headers["x-correlation-id"]) ?? randomUUID();
+    res.setHeader("x-correlation-id", correlationId);
+    const url = new URL(req.url ?? "/", "http://localhost");
+    try {
+      if (req.method === "GET" && url.pathname === "/healthz") return json(res, 200, { status: "ok" });
+      if (req.method === "GET" && url.pathname === "/readyz") {
+        try {
+          await deps.store.ping();
+          return json(res, 200, { status: "ok" });
+        } catch {
+          return json(res, 503, { status: "unavailable" });
+        }
+      }
+      if (req.method === "GET" && url.pathname === "/api/v1/ivr/schema") {
+        res.setHeader("content-type", "application/schema+json");
+        return res.end(await readFile(SCHEMA_FILE));
+      }
+      if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/studio")) {
+        res.writeHead(302, { location: "/studio/" });
+        return res.end();
+      }
+      if (req.method === "GET" && url.pathname.startsWith("/studio/")) return serveStatic(res, url.pathname.slice("/studio/".length) || "index.html", deps.devInsecureAuth ?? false);
+
+      for (const r of routes) {
+        const m = r.re.exec(url.pathname);
+        if (!m) continue;
+        if (r.method !== req.method) continue;
+        const tenant = decodeURIComponent(m[1]!).toLowerCase();
+        if (!UUID_RE.test(tenant)) throw new HttpError(404, "not_found", "Unknown tenant.");
+        const principal = await authenticate(req, tenant);
+        authorize(principal, tenant, r.roles);
+        let bodyCache: Promise<Record<string, unknown>> | undefined;
+        const c: Ctx = { req, res, url, tenant, params: m.slice(2).map(decodeURIComponent), principal, correlationId, body: () => (bodyCache ??= readJson(req)) };
+        const out = await r.handler(c);
+        if (res.statusCode === 204) return res.end();
+        return json(res, res.statusCode || 200, out);
+      }
+      if (routes.some((r) => r.re.test(url.pathname))) throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+      throw new HttpError(404, "not_found", "Not found.");
+    } catch (e) {
+      if (e instanceof AuthError) return problem(res, e.status, e.status === 401 ? "unauthorized" : "forbidden", e.message);
+      if (e instanceof HttpError) return problem(res, e.status, e.code, e.message, e.extra);
+      if (e instanceof ConflictError) return problem(res, 409, e.code, e.message);
+      log("request failed", { error: (e as Error).stack, path: url.pathname, correlation_id: correlationId });
+      return problem(res, 500, "internal", "Internal error.");
+    }
+  });
+}
+
+// ---------------- plumbing ----------------
+
+function ctxOf(v: unknown): ValidationContext {
+  if (!v || typeof v !== "object") return {};
+  const o = v as Record<string, unknown>;
+  const list = (k: string) => (Array.isArray(o[k]) ? (o[k] as unknown[]).filter((x): x is string => typeof x === "string") : undefined);
+  return { queues: list("queues"), extensions: list("extensions"), agents: list("agents"), emergency_numbers: list("emergency_numbers") };
+}
+
+function genCtxOf(v: unknown): GenerateContext {
+  const base = ctxOf(v);
+  const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
+  const out: GenerateContext = { queues: base.queues, extensions: base.extensions, agents: base.agents };
+  if (typeof o.timezone === "string") out.timezone = o.timezone;
+  const e = o.emergency as Record<string, unknown> | undefined;
+  if (e && typeof e.pack === "string" && Array.isArray(e.numbers) && typeof e.destination === "string")
+    out.emergency = { pack: e.pack, numbers: e.numbers.filter((x): x is string => typeof x === "string"), destination: e.destination };
+  return out;
+}
+
+function versionParam(s: string): number {
+  const n = Number(s);
+  if (!Number.isInteger(n) || n < 1) throw new HttpError(400, "bad_request", "version must be a positive whole number.");
+  return n;
+}
+
+const notFound = (what = "flow") => new HttpError(404, "not_found", `${what[0]!.toUpperCase()}${what.slice(1)} not found.`);
+
+function headerId(v: string | string[] | undefined): string | undefined {
+  const s = Array.isArray(v) ? v[0] : v;
+  return s && /^[A-Za-z0-9._:-]{1,128}$/.test(s) ? s : undefined;
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const type = req.headers["content-type"] ?? "";
+  if (!/^application\/(json|[\w.+-]+\+json)\b/i.test(type)) throw new HttpError(415, "unsupported_media_type", "Send application/json.");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > MAX_BODY) throw new HttpError(413, "payload_too_large", "Body is larger than 1 MB.");
+    chunks.push(chunk as Buffer);
+  }
+  if (!size) return {};
+  try {
+    const v = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error();
+    return v;
+  } catch {
+    throw new HttpError(400, "bad_json", "Body must be a JSON object.");
+  }
+}
+
+function json(res: ServerResponse, status: number, body: unknown) {
+  res.statusCode = status;
+  res.setHeader("content-type", "application/json; charset=utf-8");
+  res.setHeader("cache-control", "no-store");
+  res.end(JSON.stringify(body));
+}
+
+function problem(res: ServerResponse, status: number, code: string, detail: string, extra: Record<string, unknown> = {}) {
+  res.statusCode = status;
+  res.setHeader("content-type", "application/problem+json; charset=utf-8");
+  if (status === 401) res.setHeader("www-authenticate", 'Bearer realm="ivr-studio"');
+  res.end(JSON.stringify({ type: `https://zenconnect.dev/errors/${code}`, title: TITLES[status] ?? "Error", status, detail, code, ...extra }));
+}
+
+const TITLES: Record<number, string> = {
+  400: "Bad request",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Not found",
+  405: "Method not allowed",
+  409: "Conflict",
+  413: "Payload too large",
+  415: "Unsupported media type",
+  422: "Unprocessable content",
+  500: "Internal error",
+  502: "Bad gateway",
+};
+
+const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml" };
+
+async function serveStatic(res: ServerResponse, rel: string, dev: boolean) {
+  const path = normalize(join(WEB_DIR, rel));
+  if (!path.startsWith(WEB_DIR + "/") || !MIME[extname(path)]) return problem(res, 404, "not_found", "Not found.");
+  let body: Buffer;
+  try {
+    body = await readFile(path);
+  } catch {
+    return problem(res, 404, "not_found", "Not found.");
+  }
+  if (rel === "index.html") body = Buffer.from(body.toString("utf8").replace("__DEV_AUTH__", dev ? "true" : "false"));
+  res.writeHead(200, {
+    "content-type": MIME[extname(path)]!,
+    "cache-control": "no-cache",
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'",
+  });
+  res.end(body);
+}
