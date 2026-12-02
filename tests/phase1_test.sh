@@ -3,7 +3,7 @@
 #   tests/phase1_test.sh                 run all checks
 #   tests/phase1_test.sh echo flood      run only the named checks
 # SIPp runs under sudo because playing RTP from a pcap needs raw sockets.
-# Credentials come from deploy/compose/.sip-credentials.json (generated, 600) and are never printed.
+# Credentials come from deploy/compose/secrets/sip-credentials.json (generated, 600) and are never printed.
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -12,7 +12,7 @@ DC=(docker compose -f "$COMPOSE_DIR/docker-compose.yml")
 SC="$ROOT/tests/sipp"
 TOOLS="$ROOT/tests/tools"
 VENV="$ROOT/tests/.venv"
-CREDS="$COMPOSE_DIR/.sip-credentials.json"
+CREDS="$COMPOSE_DIR/secrets/sip-credentials.json"
 PCAP=/usr/share/sip-tester/g711a.pcap
 SIPP_IMAGE=zenconnect/sipp:test
 WEBRTC_IMAGE=zenconnect/webrtc-test:dev
@@ -126,11 +126,18 @@ check_edge() {
 }
 
 check_tls() {
-  local out
+  local out ca="$COMPOSE_DIR/certs/ca.crt" v5061 v8443
   out=$(echo | timeout 5 openssl s_client -connect "$IP:5061" -tls1_3 2>/dev/null)
-  if grep -q 'TLSv1.3' <<<"$out" && echo | timeout 5 openssl s_client -connect "$IP:8443" -tls1_3 2>/dev/null | grep -q TLSv1.3; then
-    pass tls "SIP-TLS 5061 and WSS 8443 negotiate TLSv1.3 ($(grep -oE 'Cipher is [A-Z0-9_]+' <<<"$out" | head -1 | cut -d' ' -f3))"
-  else fail tls "no TLSv1.3 handshake on $IP:5061/8443"; fi
+  # strict verification against this install's CA, including the IP SAN
+  v5061=$(echo | timeout 5 openssl s_client -connect "$IP:5061" -CAfile "$ca" -verify_ip "$IP" -verify_return_error 2>/dev/null \
+          | grep -oE 'Verify return code: [0-9]+ \([^)]*\)')
+  v8443=$(echo | timeout 5 openssl s_client -connect "$IP:8443" -CAfile "$ca" -verify_ip "$IP" -verify_return_error 2>/dev/null \
+          | grep -oE 'Verify return code: [0-9]+ \([^)]*\)')
+  info "5061: $v5061; 8443: $v8443 (CA $(openssl x509 -in "$ca" -noout -subject 2>/dev/null | sed 's/^subject=//'))"
+  if grep -q 'TLSv1.3' <<<"$out" && echo | timeout 5 openssl s_client -connect "$IP:8443" -tls1_3 2>/dev/null | grep -q TLSv1.3 \
+     && [ "$v5061" = "Verify return code: 0 (ok)" ] && [ "$v8443" = "Verify return code: 0 (ok)" ]; then
+    pass tls "SIP-TLS 5061 and WSS 8443 negotiate TLSv1.3 ($(grep -oE 'Cipher is [A-Z0-9_]+' <<<"$out" | head -1 | cut -d' ' -f3)); certificate verifies against the install CA (certs/ca.crt)"
+  else fail tls "TLS 1.3 / CA verification failed: 5061 '$v5061' 8443 '$v8443'"; fi
 }
 
 check_tenant() {

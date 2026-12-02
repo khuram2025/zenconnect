@@ -15,16 +15,12 @@ sed -e "s|__SIP_IP__|${SIP_IP}|g" -e "s|__FS_PORT__|${FS_PORT}|g" \
     -e "s|__TOPOH_KEY__|${KAM_TOPOH_KEY}|g" \
   /etc/kamailio/kamailio.cfg.tpl > /etc/kamailio/kamailio.cfg
 
+# Certificate signed by this install's CA (deploy/compose/certs.sh), mounted read-only.
 TLS_DIR=/etc/kamailio/certs
-mkdir -p "$TLS_DIR"
-if [ ! -s "$TLS_DIR/server.pem" ]; then
-  # Self-signed dev certificate (SIP-TLS 5061, WSS 8443, web phone). Production uses the appliance PKI.
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 \
-    -subj "/CN=${SIP_IP}/O=ZenConnect Dev" -addext "subjectAltName=IP:${SIP_IP}" \
-    -keyout "$TLS_DIR/server.key" -out "$TLS_DIR/server.pem" 2>/dev/null
+if [ ! -s "$TLS_DIR/server.pem" ] || [ ! -s "$TLS_DIR/server.key" ]; then
+  echo "missing $TLS_DIR/server.pem/server.key - run deploy/compose/certs.sh (make up does)" >&2
+  exit 1
 fi
-chmod 644 "$TLS_DIR/server.pem"
-chmod 600 "$TLS_DIR/server.key"
 
 mkdir -p /run/kamailio
 kamailio -c -f /etc/kamailio/kamailio.cfg

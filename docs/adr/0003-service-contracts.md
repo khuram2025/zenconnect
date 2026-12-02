@@ -164,6 +164,8 @@ structured mode, plus two extension attributes:
 | integrations | 8095 |
 | device-provisioning (phones, HTTPS configs) | 8096 |
 | device-provisioning (phones, plain HTTP bootstrap, never secrets) | 8097 |
+| pbx-provisioner (health only, 127.0.0.1) | 8098 |
+| pbx-control (health only, 127.0.0.1) | 8099 |
 
 Dev data stores stay on `127.0.0.1` (ADR 0001).
 

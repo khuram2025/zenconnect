@@ -23,10 +23,12 @@ for f in migrations/*.sql; do
 done
 
 # Passwords go in through the container environment, not the command line.
-"${DC[@]}" exec -T -e KP="$KAM_DB_PASSWORD" -e CP="$FS_CDR_DB_PASSWORD" -e PP="$PROVISION_DB_PASSWORD" postgres sh -c \
-  'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -qtAX -v kp="$KP" -v cp="$CP" -v pp="$PP"' >/dev/null <<'SQL'
+"${DC[@]}" exec -T -e KP="$KAM_DB_PASSWORD" -e CP="$FS_CDR_DB_PASSWORD" -e PP="$PROVISION_DB_PASSWORD" \
+  -e XP="$PBX_PROVISIONER_DB_PASSWORD" postgres sh -c \
+  'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -qtAX -v kp="$KP" -v cp="$CP" -v pp="$PP" -v xp="$XP"' >/dev/null <<'SQL'
 ALTER ROLE zen_kamailio PASSWORD :'kp';
 ALTER ROLE zen_cdr PASSWORD :'cp';
 ALTER ROLE zen_provision PASSWORD :'pp';
+ALTER ROLE zen_pbx_provisioner PASSWORD :'xp';
 SQL
 echo "migrations up to date: $(psql_admin -c "SELECT string_agg(version, ', ' ORDER BY version) FROM schema_migrations")"

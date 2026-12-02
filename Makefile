@@ -2,8 +2,9 @@ COMPOSE_DIR := deploy/compose
 COMPOSE     := docker compose -f $(COMPOSE_DIR)/docker-compose.yml
 CHECKS      ?=
 P1_CHECKS   ?=
+P1B_CHECKS  ?=
 
-.PHONY: up down test test-phase0 test-phase1 ps logs env migrate provision
+.PHONY: up down test test-phase0 test-phase1 test-phase1b ps logs env migrate provision
 
 env:
 	bash $(COMPOSE_DIR)/gen-env.sh
@@ -13,13 +14,15 @@ up: env
 	$(COMPOSE) up -d --build --wait --wait-timeout 240 postgres valkey nats
 	bash $(COMPOSE_DIR)/migrate.sh
 	python3 $(COMPOSE_DIR)/provision.py
+	bash $(COMPOSE_DIR)/certs.sh
+	bash $(COMPOSE_DIR)/acd-dev-keys.sh
 	$(COMPOSE) up -d --build --wait --wait-timeout 240
 	$(COMPOSE) ps
 
 migrate:
 	bash $(COMPOSE_DIR)/migrate.sh
 
-# Re-run after editing deploy/compose/tenants.json (keeps existing passwords).
+# Seed dev tenants from deploy/compose/tenants.json (keeps existing passwords); pbx-provisioner re-renders.
 provision:
 	python3 $(COMPOSE_DIR)/provision.py
 
@@ -30,7 +33,11 @@ down:
 # make test-phase0 CHECKS="b d"      -> selected Phase 0 checks
 # make test-phase1 P1_CHECKS="flood" -> selected Phase 1 checks
 test:
-	@bash tests/phase0_test.sh; r0=$$?; echo; bash tests/phase1_test.sh; r1=$$?; exit $$((r0 | r1))
+	@bash tests/phase0_test.sh; r0=$$?; echo; bash tests/phase1_test.sh; r1=$$?; echo; \
+	 bash tests/phase1b_test.sh; r2=$$?; exit $$((r0 | r1 | r2))
+
+test-phase1b:
+	bash tests/phase1b_test.sh $(P1B_CHECKS)
 
 test-phase0:
 	bash tests/phase0_test.sh $(CHECKS)
