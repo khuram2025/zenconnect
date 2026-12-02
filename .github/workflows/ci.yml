@@ -110,8 +110,10 @@ jobs:
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
           tar xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks
-      - name: gitleaks (full history, findings redacted)
-        run: gitleaks git . --config .gitleaks.toml --redact=100 --no-banner --verbose
+      # History reachable from this commit only: fetch-depth 0 also brings other branches,
+      # whose own PRs scan them.
+      - name: gitleaks (this commit's history, findings redacted)
+        run: gitleaks git . --log-opts=HEAD --config .gitleaks.toml --redact=100 --no-banner --verbose
 
   lint:
     name: lint (shell, workflows, compose)

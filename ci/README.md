@@ -41,7 +41,7 @@ job here.
 
 ## Secrets scan
 
-`gitleaks` scans the whole history with `.gitleaks.toml` (default rules; `.env.example`
+`gitleaks` scans the history of the commit under test (on a PR, `main` plus the PR) with `.gitleaks.toml` (default rules; `.env.example`
 placeholders such as `change-me` are allowed) and prints findings redacted.
 `ci/check-forbidden-files.sh` fails if a `.env`, private key, certificate, generated SIP
 credentials file, signing key or appliance backup is tracked.
