@@ -98,13 +98,16 @@ or at once if an offer fails); the reply says `pending: true`. Asking for
    or the smaller value sent with the enqueue), or the queue has no
    logged-in member and `overflow_when_no_agents` is set, the ACD sends the
    contact to the overflow target: another ACD queue (internal move) or, via
-   `call.cmd.transfer`, an extension, voicemail box, IVR node or hangup.
+   `call.cmd.transfer`, an extension, voicemail box, IVR node, `play` (play
+   the prompt `value`, then hang up) or hangup.
    A queue with no overflow target keeps the caller waiting.
    Timers run every 250 ms, so a limit fires at most 250 ms late (plus one
    NATS round trip for the transfer). The limit applies while the contact
    waits, not while it is ringing at an agent: a contact offered at 1.9 s of
-   a 2 s limit is not pulled back. Outbound campaign agents should therefore
-   auto-answer (a header `pbx-control` adds on the bridge for campaign queues).
+   a 2 s limit is not pulled back. Outbound campaign queues should therefore
+   set `auto_answer`: every bridge for the queue then carries
+   `"auto_answer": true` and `pbx-control` makes the agent's phone answer by
+   itself.
 9. **Full queue**: when `max_waiting` contacts are already waiting, enqueue
    replies `queue_full` with the overflow target as `fallback`.
 10. **Wrap-up**: when the call ends the agent goes `wrap_up` for
@@ -191,16 +194,19 @@ started (for a bridge: the agent leg is ringing), not that it finished.
   "call_id": "6c0c1e0e-...", "contact_id": "0193a1f2-...", "queue_id": "...", "attempt": 1,
   "target": {"type": "extension", "value": "1001"},
   "ring_timeout_seconds": 20,
-  "caller_id_name": "[sales] Fatima"
+  "caller_id_name": "[sales] Fatima",
+  "auto_answer": true
 }
 ```
+
+`auto_answer` is present (true) only for queues with `auto_answer` set.
 
 **`zc.<tid>.call.cmd.transfer`**
 
 ```json
 {
   "call_id": "6c0c1e0e-...", "contact_id": "0193a1f2-...", "queue_id": "...", "attempt": 2,
-  "target": {"type": "extension | voicemail | ivr | hangup", "value": "1005"}
+  "target": {"type": "extension | voicemail | ivr | play | hangup", "value": "1005"}
 }
 ```
 
@@ -238,7 +244,7 @@ in `queue` or `agent` events; consumers join on `call_id` with
 
 | Type | `data` |
 |------|--------|
-| `zc.agent.state_changed` | `agent_id`, `extension`, `display_name`, `state`, `previous_state`, `reason` (or null), `pending_state` (or null), `since`, `contact_id`, `queue_id` (null when none) |
+| `zc.agent.state_changed` | `agent_id`, `extension` (null for agents without a phone), `display_name`, `state`, `previous_state`, `reason` (or null), `pending_state` (or null), `since`, `contact_id`, `queue_id` (null when none), `load` and `capacity` (contacts held and allowed per channel, section 11) |
 | `zc.queue.contact.enqueued` | `contact_id`, `queue_id`, `queue_name`, `call_id`, `priority`, `language`, `intent`, `required_skills`, `position`, `enqueued_at` |
 | `zc.queue.contact.offered` | `contact_id`, `queue_id`, `call_id`, `agent_id`, `extension`, `attempt`, `wait_seconds` |
 | `zc.queue.contact.offer_failed` | `contact_id`, `queue_id`, `call_id`, `agent_id`, `extension`, `cause`, `wait_seconds` |
@@ -247,6 +253,11 @@ in `queue` or `agent` events; consumers join on `call_id` with
 | `zc.queue.contact.overflowed` | `contact_id`, `from_queue_id`, `call_id`, `target` (`{type, value}`; type `queue` carries the new queue id), `reason` (`max_wait`, `no_agents`), `wait_seconds` |
 | `zc.queue.contact.completed` | `contact_id`, `queue_id`, `call_id`, `agent_id`, `extension`, `wait_seconds`, `talk_seconds` |
 | `zc.queue.stats_updated` | see below |
+
+Every `zc.queue.contact.*` event also carries `channel` and
+`conversation_id`; `call_id` is null for chat, WhatsApp and email contacts,
+`conversation_id` is null for calls, and `extension` is null for agents
+without a phone (section 11).
 
 `zc.queue.stats_updated` (per queue, on change, at most once per second per
 queue, and every 5 s while contacts wait):
@@ -300,7 +311,8 @@ Tables `acd_skills`, `acd_agents`, `acd_agent_skills`, `acd_queues`,
 `acd_queue_skills`, `acd_queue_members`, `acd_agent_status`,
 `acd_agent_state_log` and `acd_contacts`, owned by the ACD, all with
 `tenant_id` and FORCE row-level security. `acd_agents` points at
-`sip_subscribers (id, tenant_id)` and optionally `web_users`. `acd_contacts`
+`sip_subscribers (id, tenant_id)` (optional since section 11) and optionally
+`web_users`. `acd_contacts`
 holds caller numbers (personal data) and is the source for historical
 reports; its retention follows the tenant's call-record retention once that
 exists.
@@ -312,6 +324,80 @@ were `reserved`, `on_call` or `wrap_up` come back as `away` / `recovering`.
 One ACD instance serves a tenant at a time; active/standby with a lease is
 later work (appliance HA).
 
+### 11. Chat, WhatsApp and email
+
+The `channels` service (ADR 0009) routes conversations through the same
+queues and agents. Everything above holds for them except as follows.
+
+**Enqueue.** `zc.<tid>.queue.cmd.enqueue` takes `channel` (`voice` by
+default, `chat`, `whatsapp`, `email`) and, for the digital channels,
+`conversation_id` instead of `call_id`; the enqueue is idempotent on it while
+the contact is live. `preferred_agent_id` is the agent-id form of
+`preferred_extension` (give at most one; an unknown id is ignored).
+`replaces_contact_id` names a connected contact of the same conversation that
+the ACD completes in the same step, for an agent who transfers a conversation
+back to a queue before its `conversation.ended` arrives. New reply code:
+`channel_not_allowed` when the queue does not take that channel.
+
+**Queues** have `channels` (default `["voice"]`); `number` is required only
+when `voice` is in it. `auto_answer` (section 4, rule 8) also makes digital
+offers carry `auto_accept`, so `channels` assigns at once.
+
+**Agents** have `capacity` per channel (defaults `voice 1, chat 3,
+whatsapp 3, email 2`; 0 = never offered that channel; voice is 0 or 1). An
+agent may have no extension; it then needs a `user_id` and never gets voice.
+An agent is eligible for a digital contact when it is `available`, enabled, a
+member, the skill and sticky rules hold, and it holds fewer contacts of that
+channel (offered or open) than its capacity. Voice is offered only to an agent
+with no open or offered chat or WhatsApp contact; email does not block voice.
+`reserved`, `on_call` and `wrap_up` block every channel. An agent keeps the
+`available` state while it holds digital contacts; `agent.state_changed` is
+also published when only its `load` changes. `longest_idle` uses the later of
+"became available" and "last received an offer of any channel", which leaves
+voice routing unchanged.
+
+**Offers.** The ACD sends to `channels`, with the envelope, idempotency and
+`attempt` rules of section 6 (`type` `zc.conversation.cmd.<action>`):
+
+| Subject | Data |
+|---------|------|
+| `zc.<tid>.conversation.cmd.offer` | `conversation_id`, `contact_id`, `queue_id`, `attempt`, `agent_id`, `user_id`, `offer_timeout_seconds` (the queue's ring timeout), `auto_accept` (when set) |
+| `zc.<tid>.conversation.cmd.cancel_offer` | `conversation_id`, `contact_id`, `queue_id`, `attempt` |
+| `zc.<tid>.conversation.cmd.transfer` | `conversation_id`, `contact_id`, `queue_id`, `attempt`, `target` (overflow to a non-queue target; `channels` parks the conversation as backlog) |
+
+Reply codes: `conversation_gone` (abandoned), `agent_offline` (the offer goes
+back to the queue and the agent goes `away` / `offline`), `tenant_mismatch`,
+`invalid`, `internal`; any other failure retries after 2 s as for calls. The
+ACD's own offer timer is `offer_timeout_seconds` + 5 s, after which it sends
+`cancel_offer`; `channels` normally reports a timeout first.
+
+**Events the ACD consumes** (published by `channels`, read through the
+durable consumer `acd-conversation-events` on stream `ZC_CONVERSATION`, or a
+plain subscription until that stream exists):
+
+| Subject | Data the ACD reads | Effect |
+|---------|--------------------|--------|
+| `zc.<tid>.conversation.accepted` | `conversation_id`, `contact_id`, `attempt`, `agent_id` | contact answered (counts as for calls) |
+| `zc.<tid>.conversation.offer_declined` | same + `cause` (`declined`, `timeout`, `agent_offline`) | contact back to waiting; `declined` and `timeout` put the agent `away` / `no_answer` unless the queue's `no_answer_away` is false, `agent_offline` puts it `away` / `offline`. An agent with a voice contact gets this as a pending state. Open conversations stay with the agent. |
+| `zc.<tid>.conversation.ended` | `conversation_id`, `contact_id`, `reason` | waiting or offered: abandoned; open: completed, the slot frees at once (no wrap-up for digital contacts) |
+
+Events without `contact_id` are ignored (conversations the ACD never
+routed). Overflow of a digital contact moves it to another queue only if that
+queue takes the channel; any other target goes out as
+`conversation.cmd.transfer`.
+
+**Restart.** Open digital contacts come back open with their agent (they do
+not make the agent `away` / `recovering`); offered ones go back to waiting
+after a `cancel_offer`.
+
+**Data** (migration `009_acd_channels.sql`): `acd_queues.channels`,
+`acd_queues.auto_answer`, nullable `acd_queues.number`, `acd_agents.capacity`
+(jsonb), nullable `acd_agents.sip_subscriber_id`, and `acd_contacts.channel`,
+`conversation_id`, `preferred_agent_id` with `call_id` nullable.
+
+Queue statistics stay per queue across channels; a per-channel breakdown is
+later work.
+
 ## Consequences
 
 - Routing logic is plain Go code with a fake clock, so the plan's acceptance
@@ -319,5 +405,6 @@ later work (appliance HA).
   runs in unit tests without telephony.
 - One extra NATS round trip sits between a routing decision and the agent's
   phone ringing (well under 10 ms on one box).
-- Adding chat, email and WhatsApp later means a `channel` field on contacts and
-  per-channel capacity per agent; voice stays capacity 1.
+- Chat, email and WhatsApp (section 11) share queues, skills and agents with
+  voice through a `channel` field on contacts and per-channel capacity per
+  agent; voice stays capacity 1.
