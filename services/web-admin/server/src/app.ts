@@ -38,7 +38,8 @@ export interface Ctx {
 export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
   const app = Fastify({
     logger: ctx.cfg.production ? { level: "info" } : { level: process.env.LOG_LEVEL ?? "info" },
-    trustProxy: true,
+    // Only trust X-Forwarded-For behind a known reverse proxy, or login rate limits can be bypassed.
+    trustProxy: process.env.TRUST_PROXY === "1",
     bodyLimit: 256 * 1024,
     genReqId: (req) => (req.headers["x-correlation-id"] as string) || crypto.randomUUID(),
   });
