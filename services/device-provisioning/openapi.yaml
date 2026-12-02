@@ -1,0 +1,462 @@
+openapi: 3.1.0
+info:
+  title: ZenConnect device provisioning
+  version: 1.0.0
+  description: |
+    Desk phone provisioning (Yealink, Poly, Cisco MPP). Admin API on port 8094,
+    called by web-admin with service JWTs (ADR 0003: EdDSA, aud "device-provisioning").
+    Roles: tenant_admin and platform_admin write; supervisor reads.
+    POST .../sip-secret/rotate also accepts sub "service:pbx-provisioner".
+
+    Phones do not use this API. They fetch files from the phone-facing
+    listeners (8096 HTTPS, 8097 HTTP bootstrap) under /p/{token}/, described
+    in the README.
+servers:
+  - url: http://127.0.0.1:8094
+security:
+  - bearer: []
+tags:
+  - name: models
+  - name: devices
+  - name: profiles
+  - name: sites
+  - name: extensions
+paths:
+  /healthz:
+    get:
+      security: []
+      responses:
+        "200": { description: Process alive, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
+  /readyz:
+    get:
+      security: []
+      responses:
+        "200": { description: Database (and NATS, if configured) reachable, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
+        "503": { description: Not ready }
+  /api/v1/phone-models:
+    get:
+      tags: [models]
+      summary: Phone model catalog for the key designer
+      parameters:
+        - { name: vendor, in: query, schema: { type: string, enum: [yealink, poly, cisco] } }
+      responses:
+        "200":
+          description: Models
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Model" } }
+                  next_cursor: { type: "null" }
+  /api/v1/phone-models/{id}:
+    get:
+      tags: [models]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: Model, content: { application/json: { schema: { $ref: "#/components/schemas/Model" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/devices:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }]
+    get:
+      tags: [devices]
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: q, in: query, description: MAC, label or extension, schema: { type: string } }
+      responses:
+        "200":
+          description: Phones
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Device" } }
+                  next_cursor: { type: [string, "null"] }
+    post:
+      tags: [devices]
+      summary: Assign a phone (state pending until it is activated)
+      description: |
+        Every line's extension must exist in the tenant. An extension that has
+        no stored SIP password yet gets a new one now, listed in
+        rotated_extensions: softphones on it need the new password.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/DeviceInput" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/DeviceResult" } } } }
+        "409": { description: "MAC already assigned (code mac_in_use)", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "422": { $ref: "#/components/responses/Invalid" }
+  /api/v1/tenants/{tenant_id}/devices/{id}:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [devices]
+      responses:
+        "200": { description: Phone, content: { application/json: { schema: { $ref: "#/components/schemas/Device" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+    patch:
+      tags: [devices]
+      summary: Change label, profile, lines, keys or disable; an active phone is asked to resync
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/DeviceInput" } } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/DeviceResult" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+    delete:
+      tags: [devices]
+      responses:
+        "204": { description: Deleted; the phone's URLs and credentials stop working }
+  /api/v1/tenants/{tenant_id}/devices/{id}/activation:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [devices]
+      summary: One-time provisioning URL for this phone
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reset: { type: boolean, description: "Re-activate an active phone: its credentials and certificate are revoked first" }
+                expires_hours: { type: integer, minimum: 1, maximum: 336, default: 72 }
+      responses:
+        "201":
+          description: Shown once
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  device_id: { type: string }
+                  https_url: { type: string }
+                  http_url: { type: string, description: For phones that do not trust the appliance CA yet; serves only a secret-free bootstrap }
+                  expires_at: { type: string, format: date-time }
+                  note: { type: string }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/devices/{id}/zero-touch:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [devices]
+      summary: Open (hours > 0) or close (0) the window in which the phone may claim its config from a site URL
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [hours], properties: { hours: { type: integer, minimum: 0, maximum: 336 } } } } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Device" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/devices/{id}/config/preview:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [devices]
+      summary: The phone's rendered files with every secret replaced by ********
+      responses:
+        "200":
+          description: Files
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  files:
+                    type: array
+                    items: { type: object, properties: { name: { type: string }, content_type: { type: string }, body: { type: string } } }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/devices/{id}/resync:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [devices]
+      summary: Ask the phone to re-read its config now (held while it is in a call)
+      responses:
+        "202": { description: Accepted, content: { application/json: { schema: { type: object, properties: { sent: { type: boolean }, deferred: { type: boolean } } } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/devices/{id}/admin-password/reveal:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      tags: [devices]
+      summary: The phone's web UI admin password (audited with event device.admin_password_revealed)
+      responses:
+        "200": { description: Password, content: { application/json: { schema: { type: object, properties: { admin_user: { type: string }, admin_password: { type: string } } } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/discovered-phones:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }]
+    get:
+      tags: [devices]
+      summary: Phones that asked a site URL for a config but are not assigned
+      responses:
+        "200":
+          description: Phones
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        mac: { type: string }
+                        vendor: { type: string }
+                        model: { type: string }
+                        user_agent: { type: string }
+                        ip: { type: string }
+                        first_seen: { type: string, format: date-time }
+                        last_seen: { type: string, format: date-time }
+  /api/v1/tenants/{tenant_id}/profiles:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }]
+    get:
+      tags: [profiles]
+      responses:
+        "200": { description: Profiles, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Profile" } } } } } } }
+    post:
+      tags: [profiles]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ProfileInput" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Profile" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+  /api/v1/tenants/{tenant_id}/profiles/{id}:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [profiles]
+      responses:
+        "200": { description: Profile, content: { application/json: { schema: { $ref: "#/components/schemas/Profile" } } } }
+    patch:
+      tags: [profiles]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ProfileInput" } } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Profile" } } } }
+        "422": { $ref: "#/components/responses/Invalid" }
+    delete:
+      tags: [profiles]
+      responses:
+        "204": { description: Deleted; its phones fall back to the default profile }
+  /api/v1/tenants/{tenant_id}/sites:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }]
+    get:
+      tags: [sites]
+      responses:
+        "200": { description: Site URLs (never the token), content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Token" } } } } } } }
+    post:
+      tags: [sites]
+      summary: Zero-touch URL for DHCP option 66 or a vendor redirect service
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, properties: { label: { type: string, maxLength: 64 }, expires_hours: { type: integer, minimum: 0 } } } } }
+      responses:
+        "201":
+          description: Shown once
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  site: { $ref: "#/components/schemas/Token" }
+                  https_url: { type: string }
+                  http_url: { type: string }
+                  note: { type: string }
+  /api/v1/tenants/{tenant_id}/sites/{id}:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/Id" }]
+    delete:
+      tags: [sites]
+      responses:
+        "204": { description: Revoked }
+  /api/v1/tenants/{tenant_id}/extensions/{ext}/sip-secret/rotate:
+    parameters:
+      - { $ref: "#/components/parameters/Tenant" }
+      - { name: ext, in: path, required: true, schema: { type: string, pattern: "^[0-9]{3,6}$" } }
+    post:
+      tags: [extensions]
+      summary: New SIP password for an extension
+      description: |
+        Writes ha1/ha1b in sip_subscribers and the sealed password in
+        sip_device_secrets in one transaction. Phones carrying the extension
+        are asked to resync (held while they are in a call). The password is
+        returned once and never appears in events.
+      responses:
+        "200":
+          description: Rotated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  extension: { type: string }
+                  password: { type: string }
+                  devices: { type: array, items: { type: string } }
+                  resync_requested: { type: integer }
+                  note: { type: string }
+        "404": { $ref: "#/components/responses/Problem" }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    Tenant: { name: tenant_id, in: path, required: true, schema: { type: string, format: uuid } }
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+  responses:
+    Problem:
+      description: Error
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    Invalid:
+      description: Validation failed; errors[].field is a path such as keys[3].value
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+  schemas:
+    Status: { type: object, properties: { status: { type: string } } }
+    Problem:
+      type: object
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code: { type: string }
+        errors: { type: array, items: { type: object, properties: { field: { type: string }, message: { type: string } } } }
+    KeyType:
+      type: string
+      enum: [none, line, blf, speed_dial, park_slot, park, voicemail, dnd, pickup, intercom, feature_code, xml_app]
+      description: |
+        line (value = line number), blf (extension), speed_dial (number), park_slot (slot, lights when occupied),
+        park (code that parks the current call), voicemail (code), dnd, pickup (extension), intercom (extension),
+        feature_code (code, e.g. queue login), xml_app (https URL). Each model lists the types it supports.
+    Model:
+      type: object
+      properties:
+        id: { type: string, examples: [yealink-t54w] }
+        vendor: { type: string, enum: [yealink, poly, cisco] }
+        name: { type: string }
+        max_lines: { type: integer }
+        line_keys: { type: integer, description: Programmable keys on the phone, all pages }
+        panel:
+          type: object
+          properties:
+            columns: { type: array, items: { type: integer } }
+            pages: { type: integer }
+            screen_color: { type: boolean }
+            touch: { type: boolean }
+            note: { type: string }
+        expansion:
+          type: object
+          properties: { name: { type: string }, max_modules: { type: integer }, keys: { type: integer } }
+        key_types: { type: array, items: { $ref: "#/components/schemas/KeyType" } }
+        device_cert: { type: boolean, description: Receives a ZenConnect device certificate in its config }
+        verified: { type: boolean, description: Template checked on a real phone of this model }
+    Line:
+      type: object
+      required: [extension]
+      properties:
+        extension: { type: string }
+        label: { type: string, maxLength: 32 }
+    Key:
+      type: object
+      required: [index, type]
+      properties:
+        module: { type: integer, minimum: 0, description: 0 = phone, 1.. = expansion module }
+        index: { type: integer, minimum: 1 }
+        type: { $ref: "#/components/schemas/KeyType" }
+        value: { type: string }
+        label: { type: string, maxLength: 32 }
+        line: { type: integer, minimum: 0 }
+    DeviceInput:
+      type: object
+      additionalProperties: false
+      properties:
+        mac: { type: string, description: Required on create; cannot change }
+        model: { type: string }
+        label: { type: string, maxLength: 64 }
+        profile_id: { type: string, description: Empty string = tenant default profile }
+        lines: { type: array, items: { $ref: "#/components/schemas/Line" } }
+        keys: { type: array, items: { $ref: "#/components/schemas/Key" } }
+        disabled: { type: boolean }
+        zero_touch_hours: { type: integer, minimum: 0, maximum: 336 }
+    Device:
+      type: object
+      properties:
+        id: { type: string }
+        mac: { type: string }
+        model: { type: string }
+        vendor: { type: string }
+        label: { type: string }
+        profile_id: { type: string }
+        lines: { type: array, items: { $ref: "#/components/schemas/Line" } }
+        keys: { type: array, items: { $ref: "#/components/schemas/Key" } }
+        state: { type: string, enum: [pending, bound, disabled] }
+        auto_bind_until: { type: string, format: date-time }
+        bound_at: { type: string, format: date-time }
+        bind_method: { type: string, enum: [activation, zero_touch_window, factory_cert] }
+        cert_serial: { type: string }
+        cert_not_after: { type: string, format: date-time }
+        config_changed_at: { type: string, format: date-time }
+        config_pending: { type: boolean }
+        firmware_target: { type: string }
+        firmware_current: { type: boolean }
+        resync_deferred: { type: boolean }
+        last_seen_at: { type: string, format: date-time }
+        last_seen_ip: { type: string }
+        last_seen_user_agent: { type: string }
+        last_seen_firmware: { type: string }
+        last_config_hash: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    DeviceResult:
+      allOf:
+        - $ref: "#/components/schemas/Device"
+        - type: object
+          properties:
+            rotated_extensions: { type: array, items: { type: string } }
+    Settings:
+      type: object
+      properties:
+        language: { type: string, enum: [en] }
+        timezone: { type: string, examples: [Asia/Dubai] }
+        ntp_server: { type: string }
+        codecs: { type: array, items: { type: string, enum: [opus, g722, pcmu, pcma, g729] } }
+        voice_vlan: { type: object, properties: { id: { type: integer }, priority: { type: integer } } }
+        lldp: { type: boolean }
+        cdp: { type: boolean }
+        dot1x: { type: object, properties: { enabled: { type: boolean } }, description: EAP-TLS with the device certificate }
+        wallpaper_url: { type: string }
+        sip_transport: { type: string, enum: [tls, tcp, udp], default: tls }
+        srtp: { type: string, enum: [required, optional, off], default: required }
+        firmware:
+          type: object
+          additionalProperties:
+            type: object
+            properties: { version: { type: string }, file: { type: string }, rollout_percent: { type: integer, minimum: 0, maximum: 100 } }
+        resync_hours: { type: integer }
+        vendor_overrides:
+          type: object
+          description: vendor -> parameter -> value; credentials, provisioning, certificate and security parameters are refused
+          additionalProperties: { type: object, additionalProperties: { type: string } }
+    ProfileInput:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string }
+        is_default: { type: boolean }
+        settings: { $ref: "#/components/schemas/Settings" }
+    Profile:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        is_default: { type: boolean }
+        settings: { $ref: "#/components/schemas/Settings" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Token:
+      type: object
+      properties:
+        id: { type: string }
+        kind: { type: string }
+        label: { type: string }
+        expires_at: { type: [string, "null"], format: date-time }
+        revoked_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
