@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import re
+import struct
 import threading
 import time
 import uuid
@@ -44,11 +45,20 @@ ENV = os.environ.get
 STREAM = "ZC_CALL"
 SOURCE = "service/pbx-control"
 STATE = {"nats": False, "esl": False, "published": 0}
-ESL_EVENTS = ("CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
+SIP_IP = ENV("SIP_IP", "127.0.0.1")
+GW_HOST, GW_PORT = ENV("MEDIA_GW_HOST", "127.0.0.1"), int(ENV("MEDIA_GW_PORT", "8100"))
+GW_SIP_PORT = int(ENV("MEDIA_GW_SIP_PORT", "5098"))
+VOICE_TIMEOUT = float(ENV("VOICE_TIMEOUT_S", "2"))
+PROMPTS_DIR = ENV("FS_PROMPTS_DIR", "/var/lib/freeswitch/prompts")
+FS_RECORDINGS_DIR = ENV("FS_RECORDINGS_DIR", "/var/lib/freeswitch/recordings")
+RECORDINGS_DIR = ENV("RECORDINGS_DIR", "/recordings")
+PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+ESL_EVENTS = ("RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
               "CHANNEL_HANGUP_COMPLETE BACKGROUND_JOB CUSTOM zc::queue")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(r"^[0-9]{3,6}$")
 QUEUE_RE = re.compile(r"^80[0-9]{2}$")
+QNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.-]{0,63}$")  # ACD queue name (handoff by name)
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,64}$")
 NUMBER_RE = re.compile(r"^\+?[0-9]{2,20}$")
 CHECK_SYNC_EVENTS = {"check-sync", "check-sync;reboot=false", "check-sync;reboot=true", "resync"}
@@ -200,6 +210,9 @@ class Control:
         self.orig_wait = {}      # originated leg uuid -> Future(ringing bool)
         self.tenants = {}        # tenant id -> sip domain (from the generated FreeSWITCH directory)
         self.pending_sync = {}   # (ext, domain) -> event string (deferred check-sync)
+        self.streams = {}        # stream_id -> {call_id, tid, mode, leg, ai}
+        self.stream_legs = {}    # gateway leg uuid -> stream_id
+        self.enqueue_opts = {}   # call_id -> extra queue.cmd.enqueue fields
 
     # --- tenant directory
     def load_tenants(self):
@@ -282,6 +295,13 @@ class Control:
                 fut.set_result(name != "CHANNEL_HANGUP_COMPLETE")
         if name == "CUSTOM" and e.get("Event-Subclass") == "zc::queue":
             asyncio.create_task(self.on_queue(e))
+            return
+        if name == "RECORD_STOP":
+            asyncio.create_task(self.on_record_stop(e))
+            return
+        if u in self.stream_legs:
+            if name == "CHANNEL_HANGUP_COMPLETE":
+                asyncio.create_task(self.on_stream_leg_end(e))
             return
         if name == "CHANNEL_BRIDGE":
             for leg in (e.get("Bridge-A-Unique-ID"), e.get("Bridge-B-Unique-ID")):
@@ -382,6 +402,10 @@ class Control:
         dom = self.domain(tid)
         req = {"call_id": call_id, "queue_number": e.get("variable_zc_queue"),
                "caller_number": e.get("Caller-Caller-ID-Number"), "caller_name": e.get("Caller-Caller-ID-Name")}
+        # options from a transfer {type:"queue", enqueue:{required_skills, language, intent, priority}}
+        req.update(self.enqueue_opts.pop(call_id, {}))
+        if req.get("queue_name") or not req.get("queue_number"):  # the ACD takes exactly one queue key
+            req.pop("queue_number", None)
         envelope = {"specversion": "1.0", "id": uuid7(), "type": "zc.queue.cmd.enqueue", "source": SOURCE,
                     "time": now_iso(), "tenantid": tid, "correlationid": call_id, "subject": f"call/{call_id}",
                     "datacontenttype": "application/json", "dataschema": "zc.queue.cmd.enqueue/v1", "data": req}
@@ -396,7 +420,7 @@ class Control:
                 for key, var in (("contact_id", "zc_contact_id"), ("queue_id", "zc_queue_id")):
                     if rep.get(key) and TOKEN_RE.match(str(rep[key])):
                         await self.esl.api(f"uuid_setvar {call_id} {var} {rep[key]}")
-                log.info("queued %s in %s", call_id, req["queue_number"])
+                log.info("queued %s in %s", call_id, req.get("queue_number") or req.get("queue_name"))
                 return
             fallback = (rep or {}).get("fallback")
             if fallback:
@@ -424,14 +448,34 @@ class Control:
         if err:
             return err
         t, v, dom = (target or {}).get("type"), str((target or {}).get("value", "")), self.domain(tid)
+        if t != "ai_agent":  # the runtime (or anyone) moved the call on: the AI session is over, no fallback
+            for sid in self.call_streams(call_id):
+                if self.streams[sid].get("ai"):
+                    self.streams[sid]["ai"]["handed_off"] = t
         if t == "hangup":
             out = await self.esl.api(f"uuid_kill {call_id} NORMAL_CLEARING")
         elif t == "extension" and EXT_RE.match(v):
             out = await self.esl.api(f"uuid_transfer {call_id} {v} XML {dom}")
         elif t == "voicemail" and EXT_RE.match(v):
             out = await self.esl.api(f"uuid_transfer {call_id} *99{v} XML {dom}")
-        elif t == "queue" and QUEUE_RE.match(v):
-            out = await self.esl.api(f"uuid_transfer {call_id} {v} XML {dom}")
+        elif t == "queue" and (QUEUE_RE.match(v) or ((target or {}).get("enqueue") or {}).get("queue_name")
+                               or QNAME_RE.match(v)):
+            # by number (80xx) or by name (ADR 0010/0011 handoff: enqueue.queue_name or a name in value)
+            opts = self.clean_enqueue_opts((target or {}).get("enqueue"))
+            if opts is None:
+                return {"ok": False, "code": "invalid", "message": "bad enqueue options"}
+            if not QUEUE_RE.match(v) and not opts.get("queue_name"):
+                opts["queue_name"] = v
+            if opts:
+                self.enqueue_opts[call_id] = opts
+            out = await self.esl.api(f"uuid_transfer {call_id} {v if QUEUE_RE.match(v) and not opts.get('queue_name') else 'zc_queue_named'} XML {dom}")
+        elif t == "play" and PROMPT_RE.match(v):
+            # tenant prompt file, then hang up (zc_play in the tenant dial plan)
+            await self.esl.api(f"uuid_setvar {call_id} zc_play_file {PROMPTS_DIR}/{dom}/{v}.wav")
+            out = await self.esl.api(f"uuid_transfer {call_id} zc_play XML {dom}")
+        elif t == "ai_agent" and TOKEN_RE.match(v):
+            await self.cancel_agent_legs(call_id)
+            return await self.ai_agent(tid, call_id, target)
         elif t == "ivr":
             return {"ok": False, "code": "invalid", "message": "ivr targets are not available until the IVR runtime lands"}
         else:
@@ -508,7 +552,10 @@ class Control:
                  f"zc_tenant_id={tid},"
                  f"zc_contact_id={contact_id or ''},zc_queue_id={req.get('queue_id') or ''},"
                  f"origination_caller_id_number={cid if NUMBER_RE.match(cid or '') else 'queue'}"
-                 + (f",origination_caller_id_name='{cname}'" if cname else ""))
+                 + (f",origination_caller_id_name='{cname}'" if cname else "")
+                 # auto_answer: headers phones understand as "answer at once" (others just ring as usual)
+                 + (f",sip_h_Call-Info=<sip:{SIP_IP}>;answer-after=0,sip_h_Alert-Info=<http://127.0.0.1>;info=alert-autoanswer"
+                    if req.get("auto_answer") is True else ""))
         job = await self.esl.bgapi(f"originate {{{vars_}}}user/{ext}@{dom} &park()")
         done, _ = await asyncio.wait({leg["ringing"], job}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
         if leg["ringing"].done() and leg["ringing"].result():
@@ -603,6 +650,254 @@ class Control:
         await self.send_check_sync(ext, dom, event)
         return {"ok": True, "deferred": False}
 
+    # --- media streams (services/media-gateway) ---------------------------------------------------
+    async def gw(self, method, path, body=None):
+        """Tiny HTTP/1.1 client for the media gateway's loopback control API."""
+        data = json.dumps(body).encode() if body is not None else b""
+        r, w = await asyncio.wait_for(asyncio.open_connection(GW_HOST, GW_PORT), 3)
+        w.write(f"{method} {path} HTTP/1.1\r\nHost: gw\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
+        await w.drain()
+        raw = await asyncio.wait_for(r.read(), 5)
+        w.close()
+        head, _, payload = raw.partition(b"\r\n\r\n")
+        return int(head.split()[1]), json.loads(payload or b"{}")
+
+    async def media_stream_start(self, tid, req, ai=None):
+        call_id = req.get("call_id")
+        err = await self.check_call(tid, call_id)
+        if err:
+            return err
+        mode, legs = req.get("mode"), req.get("legs", "caller")
+        rate = as_int(req.get("sample_rate")) or 16000
+        url, token = str(req.get("url", "")), str(req.get("token", ""))
+        if mode not in ("listen", "bidirectional") or legs not in ("caller", "agent", "both") or rate not in (8000, 16000):
+            return {"ok": False, "code": "invalid", "message": "mode listen|bidirectional, legs caller|agent|both, sample_rate 8000|16000"}
+        if not re.match(r"^wss?://[^\s]{3,500}$", url) or len(token) > 4096:
+            return {"ok": False, "code": "invalid", "message": "url must be ws:// or wss://"}
+        if mode == "bidirectional" and legs != "caller":
+            return {"ok": False, "code": "invalid", "message": "bidirectional streams talk to the caller (legs: caller)"}
+        sid = str(uuid.uuid4())
+        status, rep = await self.gw("POST", "/streams", {"stream_id": sid, "call_id": call_id, "tenant_id": tid, "mode": mode,
+                                                          "legs": legs, "sample_rate": rate, "url": url, "token": token})
+        if status != 201:
+            return {"ok": False, "code": "invalid", "message": rep.get("message", "gateway refused")}
+        leg = str(uuid.uuid4())
+        codec = f"L16@{rate}h@20i"
+        dom = self.domain(tid)
+        self.streams[sid] = {"call_id": call_id, "tid": tid, "mode": mode, "leg": leg, "ai": ai}
+        self.stream_legs[leg] = sid
+        if mode == "bidirectional":
+            # the caller leaves whatever it was doing and is bridged to the gateway (zc_media_gw in the dial plan)
+            for var, val in (("zc_stream_id", sid), ("zc_gw_leg", leg), ("zc_gw_codec", codec), ("zc_gw_host", f"{SIP_IP}:{GW_SIP_PORT}")):
+                await self.esl.api(f"uuid_setvar {call_id} {var} {val}")
+            out = await self.esl.api(f"uuid_transfer {call_id} zc_media_gw XML {dom}")
+        else:
+            # listen: a gateway leg eavesdrops on the call (stock FreeSWITCH mixes both directions)
+            target = call_id
+            if legs == "agent":
+                other = await self.esl.api(f"uuid_getvar {call_id} bridge_uuid")
+                if not UUID_RE.match(other or ""):
+                    return {"ok": False, "code": "invalid", "message": "call has no agent leg to listen to"}
+                target = other
+            # eavesdrop paces frames at the target's rate: give the gateway leg that rate (the gateway
+            # resamples to the requested sample_rate); otherwise FreeSWITCH sends half the frames
+            native = as_int(await self.esl.api(f"uuid_getvar {target} read_rate"))
+            codec = f"L16@{native if native in (8000, 16000) else rate}h@20i"
+            vars_ = (f"origination_uuid={leg},absolute_codec_string='{codec}',process_cdr=false,zc_tenant_id={tid},"
+                     f"zc_stream_id={sid},eavesdrop_enable_dtmf=false,origination_caller_id_number=zc-stream")
+            out = await self.esl.api(f"originate {{{vars_}}}sofia/internal/zcgw-{sid}@{SIP_IP}:{GW_SIP_PORT} &eavesdrop({target})")
+        if not out.startswith("+OK"):
+            self.streams.pop(sid, None)
+            self.stream_legs.pop(leg, None)
+            await self.gw("DELETE", f"/streams/{sid}")
+            return {"ok": False, "code": "call_gone", "message": out[:120]}
+        return {"ok": True, "stream_id": sid, "channels": 1, "legs": "mixed" if mode == "listen" and legs == "both" else legs}
+
+    async def media_stream_stop(self, tid, req):
+        sid = req.get("stream_id")
+        s = self.streams.get(sid)
+        if not s:
+            return {"ok": False, "code": "invalid", "message": "no such stream"}
+        if s["tid"] != tid:
+            return {"ok": False, "code": "tenant_mismatch", "message": "stream belongs to another tenant"}
+        await self.gw("DELETE", f"/streams/{sid}")  # the gateway sends {type:stop} and hangs up its leg
+        return {"ok": True}
+
+    def call_streams(self, call_id):
+        return [sid for sid, s in self.streams.items() if s["call_id"] == call_id]
+
+    async def pci(self, tid, req, pause):
+        call_id = req.get("call_id")
+        err = await self.check_call(tid, call_id)
+        if err:
+            return err
+        rec = await self.esl.api(f"uuid_getvar {call_id} zen_recording")
+        masked = False
+        if rec and rec.startswith("/"):
+            out = await self.esl.api(f"uuid_record {call_id} {'mask' if pause else 'unmask'} {rec}")
+            masked = out.startswith("+OK")
+        n = 0
+        for sid in self.call_streams(call_id):
+            if pause:
+                st, _ = await self.gw("POST", f"/streams/{sid}/pause", {"reason": "pci"})
+            else:
+                st, _ = await self.gw("POST", f"/streams/{sid}/resume", {})
+            n += st == 200
+        await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused {'true' if pause else 'false'}")
+        return {"ok": True, "recording_masked": masked, "streams": n}
+
+    async def ai_agent(self, tid, call_id, target):
+        """Route the call to an AI voice agent: open a session with the voice runtime, then stream."""
+        info = {}
+        for var in ("caller_id_number", "destination_number", "zc_contact_id"):
+            v = await self.esl.api(f"uuid_getvar {call_id} {var}")
+            info[var] = None if not v or v.startswith("-ERR") or v == "_undef_" else v
+        rate = target.get("sample_rate", 16000)
+        # ADR 0011 §2: {call_id, agent_id, language?, caller_number?, called_number?, contact_id?, flow_id?,
+        #               sample_rate? (8000|16000), inputs?, facts?, node?}
+        data = {"call_id": call_id, "agent_id": target["value"],
+                "sample_rate": rate if rate in (8000, 16000) else 16000}
+        if target.get("language"):
+            data["language"] = str(target["language"])
+        if info["caller_id_number"]:
+            data["caller_number"] = info["caller_id_number"]
+        if info["destination_number"]:
+            data["called_number"] = info["destination_number"]
+        if TOKEN_RE.match(info["zc_contact_id"] or ""):
+            data["contact_id"] = info["zc_contact_id"]
+        if target.get("flow_id") and TOKEN_RE.match(str(target["flow_id"])):
+            data["flow_id"] = str(target["flow_id"])
+        for k in ("inputs", "facts", "node"):  # objects from the route / IVR node, passed through
+            if isinstance(target.get(k), dict) and target[k]:
+                data[k] = target[k]
+        env = {"specversion": "1.0", "id": uuid7(), "type": "zc.voice.cmd.session_open", "source": SOURCE, "time": now_iso(),
+               "tenantid": tid, "correlationid": call_id, "subject": f"call/{call_id}", "datacontenttype": "application/json",
+               "dataschema": "zc.voice.cmd.session_open/v1", "data": data}
+        try:
+            m = await self.nc.request(f"zc.{tid}.voice.cmd.session_open", json.dumps(env).encode(), timeout=VOICE_TIMEOUT)
+            rep = json.loads(m.data)
+        except Exception:  # noqa: BLE001
+            rep = None
+        if rep and rep.get("ok") and rep.get("url"):
+            # chain when the socket closes without an end frame (ADR 0011 §2): reply fallback, its last_resort,
+            # the route's fallback, then voicemail (target.voicemail, else the dialled extension)
+            vm = target.get("voicemail") or (info["destination_number"] if EXT_RE.match(info["destination_number"] or "") else None)
+            ai = {"agent_id": target["value"], "session_id": rep.get("session_id"),
+                  "fallbacks": [f for f in (rep.get("fallback"), rep.get("last_resort"), target.get("fallback"),
+                                            {"type": "voicemail", "value": vm} if vm else None)
+                                if isinstance(f, dict) and f.get("type") not in (None, "ai_agent")]}
+            res = await self.media_stream_start(tid, {"call_id": call_id, "mode": "bidirectional", "legs": "caller",
+                                                      "sample_rate": rep.get("sample_rate", data["sample_rate"]), "url": rep["url"],
+                                                      "token": rep.get("token", "")}, ai=ai)
+            if res.get("ok"):
+                await self.publish(tid, "ai_started", {"call_id": call_id, "agent_id": ai["agent_id"],
+                                                       "session_id": ai["session_id"], "stream_id": res["stream_id"]}, call_id)
+                return {"ok": True, "stream_id": res["stream_id"], "session_id": ai["session_id"]}
+        fallback = (rep or {}).get("fallback") or target.get("fallback")
+        reason = "no_reply" if rep is None else (rep.get("code") or "refused")
+        log.info("ai_agent %s for %s not available (%s)%s", target["value"], call_id, reason, "; fallback" if fallback else "")
+        if fallback and fallback.get("type") != "ai_agent":
+            res = await self.transfer(tid, call_id, fallback)
+            return {"ok": False, "code": "ai_unavailable", "message": reason, "fallback": res.get("ok", False)}
+        await self.esl.api(f"uuid_transfer {call_id} zc_queue_unavailable XML {self.domain(tid)}")
+        return {"ok": False, "code": "ai_unavailable", "message": reason}
+
+    async def dial(self, tid, req):
+        """Customer-first originate for the dialer: no trunks yet, so every external number is no_route."""
+        to = str(req.get("to_number", ""))
+        if NUMBER_RE.match(to) and not EXT_RE.match(to):
+            return {"ok": False, "code": "no_route", "message": "no trunks configured yet"}
+        return {"ok": False, "code": "invalid", "message": "call.cmd.dial is for external numbers; use call.cmd.originate for extensions"}
+
+    async def on_stream_leg_end(self, e):
+        sid = self.stream_legs.pop(e.get("Unique-ID"), None)
+        s = self.streams.pop(sid, None) if sid else None
+        if not s:
+            return
+        end = None
+        try:
+            st, stats = await self.gw("GET", f"/streams/{sid}/stats")
+            end = (stats or {}).get("end") if st == 200 else None
+            await self.gw("DELETE", f"/streams/{sid}")
+        except Exception:  # noqa: BLE001
+            pass
+        ai = s.get("ai")
+        if not ai:
+            return
+        tid, call_id = s["tid"], s["call_id"]
+        # ADR 0011: handed off (call.cmd.transfer) -> nothing to do; end frame -> hang up; bare close -> fallback
+        if ai.get("handed_off"):
+            reason, outcome, action = "handoff", (end or {}).get("outcome") or None, ai["handed_off"]
+        elif end:
+            reason, outcome, action = end.get("reason") or "ended", end.get("outcome") or None, "hangup"
+            await self.esl.api(f"uuid_kill {call_id} NORMAL_CLEARING")
+        else:
+            reason, outcome, action = "no_end_frame", None, "unavailable"
+            alive = await self.check_call(tid, call_id) is None
+            if not alive:
+                reason, action = "caller_hangup", "none"
+            else:
+                for fb in ai.get("fallbacks", []):
+                    if (await self.transfer(tid, call_id, fb)).get("ok"):
+                        action = fb["type"]
+                        break
+                else:
+                    await self.esl.api(f"uuid_transfer {call_id} zc_queue_unavailable XML {self.domain(tid)}")
+        log.info("ai session %s on %s ended: %s -> %s", ai.get("session_id"), call_id, reason, action)
+        await self.publish(tid, "ai_ended", {"call_id": call_id, "agent_id": ai["agent_id"],
+                                             "session_id": ai["session_id"], "stream_id": sid, "reason": reason,
+                                             "outcome": outcome, "next": action,
+                                             "hangup_cause": e.get("Hangup-Cause")}, call_id)
+
+    async def on_record_stop(self, e):
+        path = e.get("Record-File-Path") or ""
+        tid = tenant_of(e)
+        if not tid or not path.startswith(FS_RECORDINGS_DIR + "/"):
+            return
+        rel = path[len(FS_RECORDINGS_DIR) + 1:]
+        dur, ch = None, None
+        for _ in range(20):  # the file is closed just after the event
+            try:
+                with open(os.path.join(RECORDINGS_DIR, rel), "rb") as f:
+                    hdr = f.read(44)
+                    size = os.fstat(f.fileno()).st_size
+                if hdr[:4] == b"RIFF" and hdr[8:12] == b"WAVE":
+                    ch, rate, bits = struct.unpack("<HI", hdr[22:28])[0], struct.unpack("<I", hdr[24:28])[0], struct.unpack("<H", hdr[34:36])[0]
+                    dur = round((size - 44) / (rate * ch * bits / 8), 2)
+                    break
+            except OSError:
+                pass
+            await asyncio.sleep(0.25)
+        await self.publish(tid, "recording_ready", {"call_id": e.get("Unique-ID"), "path": rel,
+                                                    "duration_sec": dur, "channels": ch}, e.get("Unique-ID"))
+
+    def clean_enqueue_opts(self, opts):
+        if not opts:
+            return {}
+        if not isinstance(opts, dict):
+            return None
+        out = {}
+        if "required_skills" in opts:
+            sk = opts["required_skills"]
+            if not isinstance(sk, list) or not all(isinstance(x, str) and re.fullmatch(r"[a-z0-9_]{1,40}", x) for x in sk):
+                return None
+            out["required_skills"] = sk[:20]
+        if opts.get("queue_name") is not None:
+            if not QNAME_RE.match(str(opts["queue_name"])):
+                return None
+            out["queue_name"] = str(opts["queue_name"])
+        for k in ("language", "intent"):
+            if opts.get(k) is not None:
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", str(opts[k])):
+                    return None
+                out[k] = str(opts[k])
+        if opts.get("priority") is not None:
+            if not (isinstance(opts["priority"], int) and 0 <= opts["priority"] <= 9):
+                return None
+            out["priority"] = opts["priority"]
+        return out
+
     async def on_command(self, msg):
         parts = msg.subject.split(".")  # zc.<tid>.<domain>.cmd.<action>
         tid, area, action = parts[1], parts[2], parts[-1]
@@ -629,6 +924,16 @@ class Control:
                 reply = await self.transfer(tid, req.get("call_id"), req.get("target"))
             elif (area, action) == ("call", "originate"):
                 reply = await self.originate(tid, req)
+            elif (area, action) == ("call", "media_stream_start"):
+                reply = await self.media_stream_start(tid, req)
+            elif (area, action) == ("call", "media_stream_stop"):
+                reply = await self.media_stream_stop(tid, req)
+            elif (area, action) == ("call", "pci_pause"):
+                reply = await self.pci(tid, req, True)
+            elif (area, action) == ("call", "pci_resume"):
+                reply = await self.pci(tid, req, False)
+            elif (area, action) == ("call", "dial"):
+                reply = await self.dial(tid, req)
             elif (area, action) == ("pbx", "device_check_sync"):
                 reply = await self.device_check_sync(tid, req)
             else:

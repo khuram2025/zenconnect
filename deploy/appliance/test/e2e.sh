@@ -78,6 +78,7 @@ grep -q '^SITE_ADDR=192.0.2.10$' "$ROOT1/stack/.env" && pass "--set value kept i
 psql1 "INSERT INTO notes (body) VALUES ('alpha'), ('beta'), ('gamma');"
 docker compose -p "$PROJECT" exec -T app sh -c 'echo voicemail-1 > /data/vm.txt'
 pw_before=$(grep '^POSTGRES_PASSWORD=' "$ROOT1/stack/.env")
+key_before=$(cat "$ROOT1/stack/secrets/ca/site.key")
 
 step "update with a corrupted bundle changes nothing"
 cp "$DIST/zenconnect-1.1.0.zcb" "$WORK/corrupt-1.1.0.zcb"
@@ -93,6 +94,7 @@ if zc update "$DIST/zenconnect-1.1.0.zcb" && [ "$(state .current "$ROOT1")" = 1.
 [ "$(psql1 "SELECT count(*) FROM information_schema.columns WHERE table_name = 'notes' AND column_name = 'tag'")" = 1 ] \
   && pass "1.1.0 migration applied" || fail "1.1.0 migration applied"
 [ "$(grep '^POSTGRES_PASSWORD=' "$ROOT1/stack/.env")" = "$pw_before" ] && pass "site secrets kept across update" || fail "site secrets kept across update"
+[ "$(cat "$ROOT1/stack/secrets/ca/site.key")" = "$key_before" ] && pass "site directory kept across update" || fail "site directory kept across update"
 psql1 "UPDATE notes SET tag = 'kept' WHERE body = 'alpha';"
 if zc update "$DIST/zenconnect-1.0.0.zcb" >/dev/null 2>&1; then fail "downgrade refused"; else pass "downgrade refused without --allow-downgrade"; fi
 
@@ -104,7 +106,8 @@ zc update "$DIST/zenconnect-1.2.0.zcb"; rc=$?
   && pass "rows deleted by 1.2.0's migration are back" || fail "rows deleted by 1.2.0's migration are back"
 [ -z "$(psql1 "SELECT 1 FROM schema_migrations WHERE version = '003_wipe'")" ] && pass "1.2.0 migration undone" || fail "1.2.0 migration undone"
 [ "$(docker compose -p "$PROJECT" exec -T app cat /data/vm.txt 2>/dev/null)" = voicemail-1 ] && pass "volume data intact" || fail "volume data intact"
-[ "$(grep '^POSTGRES_PASSWORD=' "$ROOT1/stack/.env")" = "$pw_before" ] && pass "no configuration loss" || fail "no configuration loss"
+[ "$(grep '^POSTGRES_PASSWORD=' "$ROOT1/stack/.env")" = "$pw_before" ] && [ "$(cat "$ROOT1/stack/secrets/ca/site.key")" = "$key_before" ] \
+  && pass "no configuration loss" || fail "no configuration loss"
 state .last_error "$ROOT1" | grep -q "rolled back" && pass "state records why" || fail "state records why"
 st=$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose -p "$PROJECT" ps -q app)")
 [ "$st" = healthy ] && pass "app healthy after rollback" || fail "app healthy after rollback ($st)"
@@ -144,6 +147,7 @@ if zc2 restore "$WORK/site.zcbackup" --passphrase-file "$WORK/pass"; then
   && pass "roles and grants restored" || fail "roles and grants restored"
 [ "$(docker compose -p "$PROJECT" exec -T app cat /data/vm.txt 2>/dev/null)" = voicemail-1 ] && pass "volume restored" || fail "volume restored"
 [ "$(grep '^POSTGRES_PASSWORD=' "$ROOT2/stack/.env")" = "$pw_before" ] && pass "site secrets restored" || fail "site secrets restored"
+[ "$(cat "$ROOT2/stack/secrets/ca/site.key")" = "$key_before" ] && pass "site directory restored (replaces the new install's key)" || fail "site directory restored"
 addr=$(grep '^SITE_ADDR=' "$ROOT2/stack/.env" | cut -d= -f2)
 [ "$addr" != 192.0.2.10 ] && pass "old host address replaced (now $addr)" || fail "old host address replaced"
 [ "$(state .phase "$ROOT2")" = idle ] && pass "new appliance idle" || fail "new appliance idle"

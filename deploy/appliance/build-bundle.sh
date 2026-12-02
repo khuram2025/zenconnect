@@ -44,9 +44,22 @@ echo "== stack files from ${COMPOSE_DIR#"$ROOT"/}"
 # Site files and generated output never go into a bundle.
 tar -C "$COMPOSE_DIR" -cf - \
   --exclude './.env' --exclude '*/.env' --exclude '.sip-credentials*' --exclude '*.pem' --exclude '*.key' \
+  --exclude './secrets' --exclude './certs' \
   --exclude '.venv' --exclude '__pycache__' --exclude './telephony/freeswitch/zen-generated' . \
   | tar -C "$STAGE/stack" -xf -
 cp "$APPLIANCE_JSON" "$STAGE/stack/appliance.json"
+
+# Appliance-only start hooks live next to appliance.json in hooks/ and ship as
+# stack/appliance-hooks/. hooks/build.sh (not shipped) builds the binaries they need.
+HOOKS="$(dirname "$APPLIANCE_JSON")/hooks"
+if [ -d "$HOOKS" ]; then
+  echo "== appliance hooks"
+  mkdir -p "$STAGE/stack/appliance-hooks"
+  for f in "$HOOKS"/*; do
+    [ "$(basename "$f")" = build.sh ] || cp "$f" "$STAGE/stack/appliance-hooks/"
+  done
+  [ -x "$HOOKS/build.sh" ] && "$HOOKS/build.sh" "$ROOT" "$STAGE/stack/appliance-hooks"
+fi
 
 # Compose needs every variable set to read the file; use the example values ("auto" addresses
 # become 127.0.0.1). Nothing here reaches the bundle or the appliance.

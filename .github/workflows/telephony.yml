@@ -42,7 +42,7 @@ env:
   # (echo rtpengine topo ext cdr voicemail conf) still fail on runners and join this list once
   # the telephony build has them passing here; timing-sensitive checks (hunt timecond attxfer
   # mwi load flood) come after. Run any set by hand: Actions -> telephony -> Run workflow.
-  P1_CHECKS: edge tls tenant xtenant register srtp
+  P1_CHECKS: edge tls tenant xtenant register echo rtpengine topo srtp ext cdr voicemail conf
   COMPOSE: docker compose -f deploy/compose/docker-compose.yml
 
 jobs:
@@ -58,6 +58,8 @@ jobs:
           $COMPOSE up -d --wait --wait-timeout 240 postgres valkey nats
           bash deploy/compose/migrate.sh
           python3 deploy/compose/provision.py
+          bash deploy/compose/certs.sh
+          bash deploy/compose/acd-dev-keys.sh
           $COMPOSE up -d --wait --wait-timeout 300
           $COMPOSE ps
       - name: phase 1 tests
@@ -71,7 +73,7 @@ jobs:
       - name: container logs
         if: failure()
         run: |
-          for svc in kamailio freeswitch rtpengine; do
+          for svc in kamailio freeswitch rtpengine pbx-provisioner pbx-control acd; do
             echo "::group::$svc"; $COMPOSE logs --no-color --tail=200 "$svc"; echo "::endgroup::"
           done
           $COMPOSE logs --no-color --tail=100 postgres nats webphone
@@ -107,6 +109,8 @@ jobs:
           $COMPOSE up -d --wait --wait-timeout 240 postgres valkey nats
           bash deploy/compose/migrate.sh
           python3 deploy/compose/provision.py
+          bash deploy/compose/certs.sh
+          bash deploy/compose/acd-dev-keys.sh
           $COMPOSE up -d --wait --wait-timeout 300
       - name: webrtc test
         run: bash tests/phase1_test.sh webrtc

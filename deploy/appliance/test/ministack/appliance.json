@@ -1,7 +1,7 @@
 {
   "project": "zcmini",
   "compose_files": ["docker-compose.yml", "docker-compose.appliance.yml"],
-  "persistent_files": [".env"],
+  "persistent_files": [".env", "secrets"],
   "preserve_paths": [],
   "first_install": [["bash", "gen-env.sh"]],
   "start": [

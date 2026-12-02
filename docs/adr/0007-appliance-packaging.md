@@ -40,11 +40,14 @@ Packaging has to start working now, on what exists, without blocking the move to
    or a bundle.
 
 4. **Stack contract** (`stack/appliance.json`): the compose project name and files, the site
-   files that belong to the customer and survive updates (`.env`, `.sip-credentials.json`,
-   `tenants.json`), generated paths to keep, first-install hooks (`gen-env.sh`), the start
-   sequence (data plane, `migrate.sh`, `provision.py`, everything), extra health checks, the
-   database service and volume, the data volumes to back up, and the `.env` keys that hold
-   the host's address (`SIP_IP`). The telephony build's scripts are used unchanged.
+   files and directories that belong to the customer and survive updates (`.env`,
+   `tenants.json`, `secrets/` with SIP credentials and service keys, `certs/` with the install's
+   own CA), generated paths to keep, first-install hooks (`gen-env.sh`), the start sequence
+   (data plane, `migrate.sh`, `provision.py`, `certs.sh`, appliance hooks, everything), extra
+   health checks, the database service and volume, the data volumes to back up, and the `.env`
+   keys that hold the host's address (`SIP_IP`). The telephony build's scripts are used
+   unchanged. Where one needs a toolchain or source tree (`acd-dev-keys.sh` builds a Go tool),
+   an appliance hook in `stack/hooks/` does the same with a binary built into the bundle.
 
 5. **Update** = verify, load images, full backup, then switch: stop the old release, put the
    new release's files in the stack directory (site files untouched), run the start sequence,
