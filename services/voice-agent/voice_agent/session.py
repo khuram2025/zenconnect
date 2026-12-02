@@ -28,7 +28,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from .agents import Agent, Profile
+from .agents import Agent, Profile, handoff_target
 from .brain import Brain, BrainUnavailable, ToolCall
 from .chunker import SentenceChunker
 from .events import CallControl, CallControlError, EventSink, now_iso
@@ -1060,13 +1060,7 @@ class VoiceSession:
             await self._say_and_wait(self.agent.text(h.say, self.lang), interruptible=False)
         brief = await brief_task
         queue_name = queue or h.queue
-        target = {"type": "queue", "value": h.queue_number if (h.queue_number and not queue) else queue_name}
-        enqueue: dict[str, Any] = {"queue_name": queue_name, "language": self.lang,
-                                   "required_skills": h.skills_by_language.get(self.lang, [])}
-        if self.intent:
-            enqueue["intent"] = self.intent
-        if h.priority is not None:
-            enqueue["priority"] = h.priority
+        target, enqueue = handoff_target(self.agent, self.lang, queue=queue, intent=self.intent)
         await self._publish("handoff_requested", {"queue": queue_name, "target": target, **brief})
         try:
             await self.d.calls.transfer(self.info.tenant_id, self.info.call_id, target, enqueue=enqueue,

@@ -32,7 +32,9 @@ pbx-control (or the media gateway) asks for a session when the dialplan or an IV
 request zc.<tid>.voice.cmd.session_open      (or POST /api/v1/tenants/{tid}/voice/sessions, service token)
 { "call_id", "agent_id", "language"?, "caller_number"?, "called_number"?, "contact_id"?,
   "flow_id"?, "sample_rate"? (8000|16000), "inputs"?, "facts"?, "node"? }
-reply { "ok": true, "session_id", "url", "token", "sample_rate" }
+reply { "ok": true, "session_id", "url", "token", "sample_rate",
+        "fallback": { "type": "queue", "value", "enqueue": { queue_name, language, required_skills, priority? } },
+        "last_resort": { "type", "value" } | null }
       { "ok": false, "code": "invalid|unknown_agent|at_capacity|already_active", "message" }
 ```
 
@@ -43,6 +45,10 @@ reply { "ok": true, "session_id", "url", "token", "sample_rate" }
 - The call is idempotent per `call_id` until the stream connects.
 - `token` is an HMAC token bound to session, call and tenant, valid 60 s, single use.
 - On `at_capacity` the caller goes to the human queue, never to silence.
+- `fallback` is where the media side sends the caller if the stream closes without an
+  `end` frame (the runtime crashed or lost the network): the agent's handoff queue with
+  the ACD `enqueue` block. If that transfer fails, `last_resort` (for example voicemail);
+  if that is null, the route's own fallback.
 
 ### 3. Media stream (WebSocket)
 
@@ -156,8 +162,8 @@ can add a pronunciation lexicon and choose day-first or month-first dates.
 
 - PBX work for AI calls is: send `session_open`, connect the stream, follow the transfer
   command. No AI logic lives in the dialplan.
-- Losing the runtime mid-call loses that conversation; the media side must treat a closed
-  socket without an `end` frame as a handoff to the default queue.
+- Losing the runtime mid-call loses that conversation; the media side treats a closed
+  socket without an `end` frame as a handoff to the `fallback` from the session open.
 - No durable session state: on restart the runtime lets live calls finish for up to 30 s,
   then hands the rest to a human, instead of resuming them.
 - The speech-to-speech provider is a simulator until a vendor is chosen.

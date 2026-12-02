@@ -332,6 +332,9 @@ async def test_nats_command_handler():
                                         "node": {"max_turns": 5, "outcomes": ["resolved", "payment"]}}}
     reply = await handle_nats_command(m, f"zc.{TENANT}.voice.cmd.session_open", json.dumps(env).encode())
     assert reply["ok"] and reply["token"]
+    fb = reply["fallback"]  # where the media side sends the caller if the stream dies without an end frame
+    assert fb["type"] == "queue" and fb["enqueue"]["language"] == "ar" and fb["enqueue"]["required_skills"] == ["lang_ar"]
+    assert reply["last_resort"] == {"type": "voicemail", "value": "1000"}
     pending = m.pending[reply["session_id"]]
     assert pending.agent.max_turns == 5 and set(pending.agent.outcomes) == {"resolved", "payment"}
     assert pending.info.language == "ar"

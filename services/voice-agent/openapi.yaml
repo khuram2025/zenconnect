@@ -72,6 +72,25 @@ paths:
                   url: { type: string, description: Media WebSocket URL }
                   token: { type: string, description: Single-use media token, 60 s }
                   sample_rate: { enum: [8000, 16000] }
+                  fallback:
+                    type: object
+                    description: Where to send the caller if the stream closes without an end frame
+                    properties:
+                      type: { const: queue }
+                      value: { type: string }
+                      enqueue:
+                        type: object
+                        properties:
+                          queue_name: { type: string }
+                          language: { type: string }
+                          required_skills: { type: array, items: { type: string } }
+                          priority: { type: integer }
+                  last_resort:
+                    type: [object, "null"]
+                    description: Used if the fallback transfer fails (e.g. voicemail)
+                    properties:
+                      type: { type: string }
+                      value: { type: string }
         "400": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }

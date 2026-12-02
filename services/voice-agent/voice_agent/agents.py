@@ -129,6 +129,21 @@ class NodeOverrides:
     outputs: list[str] | None = None
 
 
+def handoff_target(agent: Agent, lang: str, *, queue: str | None = None,
+                   intent: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The call.cmd.transfer target and ACD enqueue block for handing this agent's caller to a human."""
+    h = agent.handoff
+    queue_name = queue or h.queue
+    target = {"type": "queue", "value": h.queue_number if (h.queue_number and not queue) else queue_name}
+    enqueue: dict[str, Any] = {"queue_name": queue_name, "language": lang,
+                               "required_skills": h.skills_by_language.get(lang, [])}
+    if intent:
+        enqueue["intent"] = intent
+    if h.priority is not None:
+        enqueue["priority"] = h.priority
+    return target, enqueue
+
+
 def apply_overrides(agent: Agent, o: NodeOverrides) -> Agent:
     import copy
 

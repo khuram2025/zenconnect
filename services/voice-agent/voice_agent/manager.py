@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .agents import Agent, AgentCatalog, NodeOverrides, Profile, apply_overrides
+from .agents import Agent, AgentCatalog, NodeOverrides, Profile, apply_overrides, handoff_target
 from .auth import AuthError, MediaTokens
 from .events import uuid7
 from .session import Deps, SessionInfo, VoiceSession
@@ -104,8 +104,12 @@ class SessionManager:
 
     def _reply(self, p: Pending) -> dict[str, Any]:
         token = self.tokens.mint(p.info.session_id, p.info.call_id, p.info.tenant_id)
+        lang = p.info.language if p.info.language in p.agent.languages else p.agent.default_language
+        target, enqueue = handoff_target(p.agent, lang)
+        # Where the media side sends the caller if the stream closes without an "end" frame (ADR 0011 s.3).
         return {"ok": True, "session_id": p.info.session_id, "url": self.media_url, "token": token,
-                "sample_rate": p.sample_rate}
+                "sample_rate": p.sample_rate, "fallback": {**target, "enqueue": enqueue},
+                "last_resort": p.agent.handoff.fallback}
 
     def claim(self, token: str, start: dict[str, Any]) -> Pending:
         claims = self.tokens.verify(token)
