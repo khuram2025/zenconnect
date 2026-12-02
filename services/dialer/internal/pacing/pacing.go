@@ -24,12 +24,12 @@ import (
 
 // Agents is the campaign queue's agent picture (from the ACD's queue stats).
 type Agents struct {
-	Available int
-	OnCall    int
-	WrapUp    int
-	LoggedIn  int
+	Available int `json:"available"`
+	OnCall    int `json:"on_call"`
+	WrapUp    int `json:"wrap_up"`
+	LoggedIn  int `json:"logged_in"`
 	// AvgTalkSeconds is the queue's average talk time today (0 = unknown).
-	AvgTalkSeconds float64
+	AvgTalkSeconds float64 `json:"avg_talk_seconds"`
 }
 
 // Config is the campaign's pacing configuration.

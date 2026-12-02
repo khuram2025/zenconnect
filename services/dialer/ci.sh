@@ -22,7 +22,8 @@ if [ -z "${DIALER_TEST_ADMIN_URL:-}" ] && [ -n "$pgbin" ] && [ -x "$pgbin/initdb
   psql_admin() { psql "postgres://ci_admin@localhost:55433/zenconnect?host=$tmp" -v ON_ERROR_STOP=1 -qtAX "$@"; }
   psql "postgres://ci_admin@localhost:55433/postgres?host=$tmp" -qtAX -c "CREATE DATABASE zenconnect" >/dev/null
   # Same order as a fresh appliance: initdb schema, then every numbered migration.
-  psql_admin -v app_user=zen_app -v app_pass=ci-only-password -v db_name=zenconnect \
+  app_pass=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')   # random per run, nothing to leak
+  psql_admin -v app_user=zen_app -v app_pass="$app_pass" -v db_name=zenconnect \
     -f "$root/deploy/compose/initdb/sql/001_schema.sql" >/dev/null
   psql_admin -c "CREATE TABLE schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
   for f in "$root"/deploy/compose/migrations/*.sql; do
@@ -31,12 +32,12 @@ if [ -z "${DIALER_TEST_ADMIN_URL:-}" ] && [ -n "$pgbin" ] && [ -x "$pgbin/initdb
       | psql_admin >/dev/null 2>"$tmp/migrate.err" || { cat "$tmp/migrate.err"; exit 1; }
   done
   export DIALER_TEST_ADMIN_URL="postgres://ci_admin@localhost:55433/zenconnect?host=$tmp"
-  export DIALER_TEST_APP_URL="postgres://zen_app:ci-only-password@localhost:55433/zenconnect?host=$tmp"
+  export DIALER_TEST_APP_URL="postgres://zen_app:$app_pass@localhost:55433/zenconnect?host=$tmp"
   echo "started PostgreSQL from $pgbin with migrations applied"
 else
   [ -n "${DIALER_TEST_ADMIN_URL:-}" ] || echo "::warning::no PostgreSQL server binaries; database tests are skipped"
 fi
 
-go test -race -short -count=1 ./...
+go test -race -short -count=1 -v ./... 2>&1 | grep -E "^(=== RUN|--- |ok|FAIL|PASS|panic)|_test.go" && test ${PIPESTATUS[0]} -eq 0
 # The day-long campaign simulations are CPU-heavy under -race; run them once without it.
 go test -count=1 -run "Predictive|Power" ./internal/sim/

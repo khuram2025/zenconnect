@@ -33,7 +33,8 @@ zc.<tenant_id>.<domain>.<event>
 - `tenant_id` is the tenant's UUID from `tenants.id` (lower case, with dashes).
   Events that belong to no tenant use the literal `_platform`.
 - `domain` is one lower-case word naming the owning area: `pbx`, `call`,
-  `agent`, `queue`, `ivr`, `ai`, `admin`, `audit`, `integration` (ADR 0006).
+  `agent`, `queue`, `ivr`, `ai`, `admin`, `audit`, `integration` (ADR 0006),
+  `dialer` (ADR 0010).
 - `event` is one or more lower-case, dot-separated tokens, past tense for
   facts: `call.answered`, `extension.created`, `flow.published`,
   `agent.state_changed`. Use `snake_case` inside a token.
@@ -169,6 +170,7 @@ structured mode, plus two extension attributes:
 | channels (chat, WhatsApp, email) | 8100 |
 | conv-intel (copilot, QA) | 8102 |
 | reporting | 8104 |
+| dialer (outbound campaigns) | 8105 |
 
 Dev data stores stay on `127.0.0.1` (ADR 0001).
 

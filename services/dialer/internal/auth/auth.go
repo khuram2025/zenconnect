@@ -19,11 +19,14 @@ import (
 
 // Claims are the token claims the dialer uses.
 type Claims struct {
-	Issuer   string    `json:"iss"`
-	Subject  string    `json:"sub"`
-	Audience audience  `json:"aud"`
-	TenantID string    `json:"tid,omitempty"`
-	Roles    []string  `json:"roles,omitempty"`
+	Issuer   string   `json:"iss"`
+	Subject  string   `json:"sub"`
+	Audience audience `json:"aud"`
+	TenantID string   `json:"tid,omitempty"`
+	Roles    []string `json:"roles,omitempty"`
+	// Ext is the signed-in agent's extension, when the issuer adds it. The
+	// dialer then refuses preview actions for any other extension.
+	Ext      string    `json:"ext,omitempty"`
 	Expiry   int64     `json:"exp"`
 	IssuedAt int64     `json:"iat"`
 	JTI      string    `json:"jti,omitempty"`

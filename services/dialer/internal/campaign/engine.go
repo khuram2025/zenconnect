@@ -206,6 +206,30 @@ func (e *Engine) Upsert(ctx context.Context, c Campaign) error {
 	return nil
 }
 
+// Reload re-reads the rules for every loaded campaign (after a pack change).
+func (e *Engine) Reload(ctx context.Context) error {
+	e.lock()
+	var cs []Campaign
+	for _, r := range e.runs {
+		cs = append(cs, r.c)
+	}
+	e.unlock(ctx)
+	for _, c := range cs {
+		if err := e.Upsert(ctx, c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Explain runs the compliance check for a number without dialing it.
+func (e *Engine) Explain(ctx context.Context, c Campaign, rec *Record, mode string) (compliance.Decision, compliance.Rules, error) {
+	if mode == "" {
+		mode = c.Mode
+	}
+	return e.check(ctx, c, rec, mode, e.now())
+}
+
 // Campaign returns the engine's copy of a campaign.
 func (e *Engine) Campaign(id string) (Campaign, bool) {
 	e.lock()
@@ -604,7 +628,7 @@ func (e *Engine) liveOutcome(a *Attempt, r *run, abandoned bool, at time.Time) {
 
 func (e *Engine) classify(a *Attempt, r *run, ev CallEvent, at time.Time) string {
 	if a.Mode == compliance.ModePreview {
-		if a.AnsweredAt == nil {
+		if a.AnsweredAt == nil && ev.Billsec == 0 {
 			// The agent's own leg never answered: not an attempt on the number.
 			return OutSkipped
 		}

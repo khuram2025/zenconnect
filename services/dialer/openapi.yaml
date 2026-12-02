@@ -1,0 +1,628 @@
+openapi: 3.1.0
+info:
+  title: ZenConnect outbound dialer
+  version: 1.0.0
+  description: |
+    Outbound campaigns: contact lists, preview / progressive / power /
+    predictive dialing, do-not-call lists, compliance country packs,
+    retries, callbacks and dispositions. NATS commands and events are in
+    docs/adr/0010-outbound-dialer.md (and ADR 0004 section 4 for
+    `call.cmd.dial`).
+
+    Every call needs `Authorization: Bearer <JWT>` (EdDSA, `aud` = `dialer`,
+    ADR 0003). The token's `tid` must match `{tenant_id}` unless the caller
+    is a platform admin. An optional `ext` claim names the agent's
+    extension; when it is present, preview actions and dispositions for any
+    other extension are refused. Errors are RFC 9457 problem documents with
+    a `code`.
+servers:
+  - url: http://127.0.0.1:8105
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      security: []
+      summary: Process alive
+      responses: {"200": {description: ok}}
+  /readyz:
+    get:
+      security: []
+      summary: Database reachable
+      responses: {"200": {description: ok}, "503": {description: not ready}}
+
+  /api/v1/tenants/{tenant_id}/campaigns:
+    parameters: [{$ref: "#/components/parameters/tenant"}]
+    get:
+      summary: List campaigns (supervisor, tenant_admin)
+      parameters:
+        - {name: status, in: query, schema: {$ref: "#/components/schemas/CampaignStatus"}}
+        - {$ref: "#/components/parameters/limit"}
+        - {$ref: "#/components/parameters/cursor"}
+      responses:
+        "200": {description: campaigns, content: {application/json: {schema: {$ref: "#/components/schemas/CampaignPage"}}}}
+    post:
+      summary: Create a campaign in `draft` (tenant_admin)
+      requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/CampaignInput"}}}}
+      responses:
+        "201": {description: created, content: {application/json: {schema: {$ref: "#/components/schemas/Campaign"}}}}
+        "409": {$ref: "#/components/responses/Problem"}
+        "422": {$ref: "#/components/responses/Problem"}
+  /api/v1/tenants/{tenant_id}/campaigns/{id}:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
+    get:
+      summary: Get a campaign (agents too, for its dispositions)
+      responses:
+        "200": {description: campaign, content: {application/json: {schema: {$ref: "#/components/schemas/Campaign"}}}}
+        "404": {$ref: "#/components/responses/Problem"}
+    patch:
+      summary: Change a campaign; omitted fields stay as they are (tenant_admin)
+      description: Mode and queue cannot change while the campaign is running (409).
+      requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/CampaignInput"}}}}
+      responses:
+        "200": {description: updated, content: {application/json: {schema: {$ref: "#/components/schemas/Campaign"}}}}
+        "404": {$ref: "#/components/responses/Problem"}
+        "409": {$ref: "#/components/responses/Problem"}
+        "422": {$ref: "#/components/responses/Problem"}
+    delete:
+      summary: Delete a campaign that is not running, with its lists, records and attempts (tenant_admin)
+      responses: {"204": {description: deleted}, "404": {$ref: "#/components/responses/Problem"}, "409": {$ref: "#/components/responses/Problem"}}
+
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/start:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
+    post:
+      summary: Start or resume a campaign (supervisor, tenant_admin)
+      description: |
+        Hard problems (no caller ID where the pack needs one, a predictive
+        campaign in a country whose pack forbids it, no abandon prompt where
+        the pack requires one) give 422. Softer ones (the pack is still
+        `draft`, the queue has nobody logged in...) give 409 `warnings`
+        until the request repeats with `acknowledge_warnings: true`.
+      requestBody: {content: {application/json: {schema: {$ref: "#/components/schemas/StatusChange"}}}}
+      responses:
+        "200": {$ref: "#/components/responses/StatusChanged"}
+        "404": {$ref: "#/components/responses/Problem"}
+        "409": {$ref: "#/components/responses/Problem"}
+        "422": {$ref: "#/components/responses/Problem"}
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/pause:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
+    post:
+      summary: Pause; calls in progress finish (supervisor, tenant_admin)
+      responses: {"200": {$ref: "#/components/responses/StatusChanged"}, "404": {$ref: "#/components/responses/Problem"}, "409": {$ref: "#/components/responses/Problem"}}
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/complete:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
+    post:
+      summary: Complete; no more dials or imports (supervisor, tenant_admin)
+      responses: {"200": {$ref: "#/components/responses/StatusChanged"}, "404": {$ref: "#/components/responses/Problem"}, "409": {$ref: "#/components/responses/Problem"}}
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/archive:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
+    post:
+      summary: Archive (tenant_admin)
+      responses: {"200": {$ref: "#/components/responses/StatusChanged"}, "404": {$ref: "#/components/responses/Problem"}, "409": {$ref: "#/components/responses/Problem"}}
+
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/stats:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
+    get:
+      summary: Record counts and live pacing (supervisor, tenant_admin)
+      responses:
+        "200": {description: stats, content: {application/json: {schema: {$ref: "#/components/schemas/CampaignStats"}}}}
+        "404": {$ref: "#/components/responses/Problem"}
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/check:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
+    get:
+      summary: Explain whether this campaign could call a number now (supervisor, tenant_admin)
+      parameters: [{name: phone, in: query, required: true, schema: {type: string}}]
+      responses:
+        "200": {description: decision, content: {application/json: {schema: {$ref: "#/components/schemas/CheckResult"}}}}
+        "422": {$ref: "#/components/responses/Problem"}
+
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/lists:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
+    get:
+      summary: Imported lists (supervisor, tenant_admin)
+      responses:
+        "200": {description: lists, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: "#/components/schemas/List"}}}}}}}
+    post:
+      summary: Import records (tenant_admin), at most 50,000 per request
+      description: |
+        JSON body, or `text/csv` with `?name=`. CSV needs a `phone` column;
+        `timezone`, `external_ref`, `priority` and `consent_<kind>` columns
+        are read, and every other column goes into `fields` (shown to the
+        agent). Numbers are normalised to E.164 with the campaign's
+        `default_country`. A number already in the campaign is a duplicate,
+        not an error.
+      parameters: [{name: name, in: query, description: list name (CSV only), schema: {type: string}}]
+      requestBody:
+        required: true
+        content:
+          application/json: {schema: {$ref: "#/components/schemas/ImportInput"}}
+          text/csv: {schema: {type: string}}
+      responses:
+        "201": {description: imported, content: {application/json: {schema: {$ref: "#/components/schemas/ImportResult"}}}}
+        "409": {$ref: "#/components/responses/Problem"}
+        "413": {$ref: "#/components/responses/Problem"}
+        "422": {$ref: "#/components/responses/Problem"}
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/records:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
+    get:
+      summary: Records (supervisor, tenant_admin)
+      parameters:
+        - {name: status, in: query, schema: {$ref: "#/components/schemas/RecordStatus"}}
+        - {name: phone, in: query, schema: {type: string}}
+        - {$ref: "#/components/parameters/limit"}
+        - {$ref: "#/components/parameters/cursor"}
+      responses:
+        "200": {description: records, content: {application/json: {schema: {$ref: "#/components/schemas/RecordPage"}}}}
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/records/{rid}:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}, {name: rid, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      summary: One record (supervisor, tenant_admin)
+      responses:
+        "200": {description: record, content: {application/json: {schema: {$ref: "#/components/schemas/Record"}}}}
+        "404": {$ref: "#/components/responses/Problem"}
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/records/{rid}/cancel:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}, {name: rid, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      summary: Stop calling a record (tenant_admin)
+      responses: {"204": {description: cancelled}, "404": {$ref: "#/components/responses/Problem"}, "409": {$ref: "#/components/responses/Problem"}}
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/attempts:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
+    get:
+      summary: Attempts, newest first (supervisor, tenant_admin)
+      parameters:
+        - {name: record_id, in: query, schema: {type: string, format: uuid}}
+        - {$ref: "#/components/parameters/limit"}
+        - {$ref: "#/components/parameters/cursor"}
+      responses:
+        "200": {description: attempts, content: {application/json: {schema: {$ref: "#/components/schemas/AttemptPage"}}}}
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/attempts/{aid}/disposition:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}, {$ref: "#/components/parameters/aid"}]
+    post:
+      summary: Set the disposition of an attempt (agent, supervisor, tenant_admin)
+      description: |
+        With an `ext` claim, an agent may only dispose attempts their
+        extension handled. A disposition with `callback: true` needs
+        `callback_at`; `personal: true` routes the callback to the same
+        agent (sticky). A `dnc` disposition adds the number to the
+        tenant's `internal` list. Setting it again replaces it.
+      requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/DispositionInput"}}}}
+      responses:
+        "200": {description: attempt, content: {application/json: {schema: {$ref: "#/components/schemas/Attempt"}}}}
+        "403": {$ref: "#/components/responses/Problem"}
+        "404": {$ref: "#/components/responses/Problem"}
+        "422": {$ref: "#/components/responses/Problem"}
+
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/preview/next:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
+    post:
+      summary: Reserve the next record for this agent (preview campaigns)
+      description: |
+        The record is held for `preview_seconds`; with `preview_auto_dial`
+        it is dialled when the time runs out, otherwise it is released.
+        404 `no_records` when nothing can be called now.
+      requestBody: {content: {application/json: {schema: {$ref: "#/components/schemas/ExtensionBody"}}}}
+      responses:
+        "200": {description: preview card, content: {application/json: {schema: {$ref: "#/components/schemas/PreviewCard"}}}}
+        "404": {$ref: "#/components/responses/Problem"}
+        "409": {$ref: "#/components/responses/Problem"}
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/preview/{aid}/dial:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}, {$ref: "#/components/parameters/aid"}]
+    post:
+      summary: Dial the previewed record (rings the agent first, then the customer)
+      description: The compliance check runs again; a refusal is 422 `compliance` with the decision.
+      requestBody: {content: {application/json: {schema: {$ref: "#/components/schemas/ExtensionBody"}}}}
+      responses:
+        "200": {description: attempt, content: {application/json: {schema: {$ref: "#/components/schemas/Attempt"}}}}
+        "403": {$ref: "#/components/responses/Problem"}
+        "409": {$ref: "#/components/responses/Problem"}
+        "422": {$ref: "#/components/responses/Problem"}
+  /api/v1/tenants/{tenant_id}/campaigns/{id}/preview/{aid}/skip:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}, {$ref: "#/components/parameters/aid"}]
+    post:
+      summary: Skip the previewed record; it goes back to the list
+      requestBody: {content: {application/json: {schema: {$ref: "#/components/schemas/ExtensionBody"}}}}
+      responses:
+        "200": {description: attempt, content: {application/json: {schema: {$ref: "#/components/schemas/Attempt"}}}}
+        "403": {$ref: "#/components/responses/Problem"}
+        "409": {$ref: "#/components/responses/Problem"}
+
+  /api/v1/tenants/{tenant_id}/dnc:
+    parameters: [{$ref: "#/components/parameters/tenant"}]
+    get:
+      summary: Do-not-call entries (supervisor, tenant_admin)
+      parameters:
+        - {name: list, in: query, schema: {type: string}}
+        - {name: phone, in: query, schema: {type: string}}
+        - {$ref: "#/components/parameters/limit"}
+        - {$ref: "#/components/parameters/cursor"}
+      responses:
+        "200": {description: entries, content: {application/json: {schema: {$ref: "#/components/schemas/DNCPage"}}}}
+    post:
+      summary: Add numbers (agents may add to `internal` only)
+      requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/DNCInput"}}}}
+      responses:
+        "201": {description: added, content: {application/json: {schema: {$ref: "#/components/schemas/DNCResult"}}}}
+        "403": {$ref: "#/components/responses/Problem"}
+        "422": {$ref: "#/components/responses/Problem"}
+  /api/v1/tenants/{tenant_id}/dnc/check:
+    parameters: [{$ref: "#/components/parameters/tenant"}]
+    get:
+      summary: Is a number on any do-not-call list
+      parameters: [{name: phone, in: query, required: true, schema: {type: string}}]
+      responses:
+        "200": {description: result, content: {application/json: {schema: {type: object, properties: {phone: {type: string}, dnc: {type: boolean}, lists: {type: array, items: {type: string}}}}}}}
+        "422": {$ref: "#/components/responses/Problem"}
+  /api/v1/tenants/{tenant_id}/dnc/{list}/{phone}:
+    parameters:
+      - {$ref: "#/components/parameters/tenant"}
+      - {name: list, in: path, required: true, schema: {type: string}}
+      - {name: phone, in: path, required: true, description: E.164, schema: {type: string}}
+    delete:
+      summary: Remove a number from a list (tenant_admin)
+      responses: {"204": {description: removed}, "404": {$ref: "#/components/responses/Problem"}}
+
+  /api/v1/tenants/{tenant_id}/packs:
+    parameters: [{$ref: "#/components/parameters/tenant"}]
+    get:
+      summary: The tenant's own packs and the built-in ones (supervisor, tenant_admin)
+      responses:
+        "200": {description: packs, content: {application/json: {schema: {type: object, properties: {tenant: {type: array, items: {$ref: "#/components/schemas/Pack"}}, builtin: {type: array, items: {$ref: "#/components/schemas/Pack"}}}}}}}
+  /api/v1/tenants/{tenant_id}/packs/{country}:
+    parameters:
+      - {$ref: "#/components/parameters/tenant"}
+      - {name: country, in: path, required: true, description: "ISO 3166 alpha-2, or `default` for the fallback pack (`*`)", schema: {type: string}}
+    get:
+      summary: The pack that applies (tenant override, else built-in)
+      responses:
+        "200": {description: pack, content: {application/json: {schema: {type: object, properties: {source: {enum: [tenant, builtin]}, pack: {$ref: "#/components/schemas/Pack"}}}}}}
+        "404": {$ref: "#/components/responses/Problem"}
+    put:
+      summary: Set the tenant's own pack for a country (tenant_admin)
+      description: A tenant pack replaces the built-in one for that country. Marking it `reviewed` needs `reviewed_by`.
+      requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/Pack"}}}}
+      responses:
+        "200": {description: saved, content: {application/json: {schema: {$ref: "#/components/schemas/Pack"}}}}
+        "422": {$ref: "#/components/responses/Problem"}
+    delete:
+      summary: Remove the tenant's pack; the built-in one applies again (tenant_admin)
+      responses: {"204": {description: removed}, "404": {$ref: "#/components/responses/Problem"}}
+
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer, bearerFormat: JWT}
+  parameters:
+    tenant: {name: tenant_id, in: path, required: true, schema: {type: string, format: uuid}}
+    id: {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    aid: {name: aid, in: path, required: true, description: attempt id, schema: {type: string, format: uuid}}
+    limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+    cursor: {name: cursor, in: query, schema: {type: string}}
+  responses:
+    Problem:
+      description: RFC 9457 problem
+      content: {application/problem+json: {schema: {$ref: "#/components/schemas/Problem"}}}
+    StatusChanged:
+      description: new status
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              campaign: {$ref: "#/components/schemas/Campaign"}
+              warnings: {type: array, items: {$ref: "#/components/schemas/Warning"}}
+  schemas:
+    Problem:
+      type: object
+      properties:
+        type: {type: string}
+        title: {type: string}
+        status: {type: integer}
+        detail: {type: string}
+        code:
+          type: string
+          description: invalid, compliance, not_found, no_records, conflict, bad_transition, not_running, wrong_mode, already_done, forbidden, warnings, closed, too_large, internal
+        errors: {type: array, items: {type: object, properties: {field: {type: string}, message: {type: string}}}}
+        decision: {$ref: "#/components/schemas/Decision", description: "code `compliance`: the refusal"}
+        warnings: {type: array, items: {$ref: "#/components/schemas/Warning"}, description: "code `warnings`: repeat with acknowledge_warnings"}
+    Warning:
+      type: object
+      properties: {code: {type: string}, message: {type: string}}
+    CampaignStatus: {enum: [draft, running, paused, completed, archived]}
+    Mode: {enum: [preview, progressive, power, predictive]}
+    Window:
+      type: object
+      description: local time of the callee, HH:MM; end after start
+      properties: {start: {type: string, example: "09:00"}, end: {type: string, example: "20:00"}}
+    CallingHours:
+      type: object
+      description: keys sun..sat; a missing or empty day means no calls
+      additionalProperties: {type: array, items: {$ref: "#/components/schemas/Window"}}
+    Restrictions:
+      type: object
+      description: Campaign limits that can only tighten the country pack, never loosen it.
+      properties:
+        calling_hours: {$ref: "#/components/schemas/CallingHours"}
+        max_abandon_rate_pct: {type: number}
+        max_attempts_per_day: {type: integer}
+        max_attempts_per_week: {type: integer}
+        min_minutes_between_attempts: {type: integer}
+    AMD:
+      type: object
+      properties:
+        enabled: {type: boolean}
+        machine_action: {enum: [hangup, play], default: hangup}
+        prompt: {type: string, description: prompt played to a machine when machine_action is play}
+    Pacing:
+      type: object
+      properties:
+        lines_per_agent: {type: number, description: power mode, e.g. 1.5}
+        max_lines: {type: integer, description: dials in flight (0 = 10 per agent)}
+        target_abandon_pct: {type: number, description: predictive target (default 75% of the pack limit)}
+        wrap_seconds: {type: number}
+    RetryRule:
+      type: object
+      properties: {after_minutes: {type: integer}, max: {type: integer}}
+    Disposition:
+      type: object
+      required: [code, label]
+      properties:
+        code: {type: string, pattern: "^[a-z][a-z0-9_]{0,39}$"}
+        label: {type: string}
+        final: {type: boolean, description: the record is finished}
+        success: {type: boolean}
+        callback: {type: boolean, description: needs callback_at}
+        dnc: {type: boolean, description: adds the number to the internal DNC list}
+        retry_as: {type: string, description: "apply this outcome's retry rule (no_answer, busy, machine...)"}
+    CampaignInput:
+      type: object
+      properties:
+        name: {type: string}
+        description: {type: string}
+        mode: {$ref: "#/components/schemas/Mode"}
+        queue_id: {type: string, format: uuid, description: ACD queue that takes the answered calls}
+        queue_number: {type: string, pattern: "^80[0-9]{2}$"}
+        caller_id_number: {type: string, description: E.164}
+        caller_id_name: {type: string}
+        default_country: {type: string, description: ISO alpha-2 used to read numbers without a country code}
+        priority: {type: integer, minimum: 0, maximum: 9}
+        ring_timeout_seconds: {type: integer, description: clamped to the pack's min/max ring time}
+        abandon_prompt: {type: string, description: prompt id played when no agent is free in time}
+        amd: {$ref: "#/components/schemas/AMD"}
+        ai_voice: {type: boolean, description: an AI voice talks to the callee (packs may need consent and disclosure)}
+        pacing: {$ref: "#/components/schemas/Pacing"}
+        restrictions: {$ref: "#/components/schemas/Restrictions"}
+        max_attempts: {type: integer}
+        retry: {type: object, description: "keys: no_answer, busy, machine, abandoned, failed, no_route, lost", additionalProperties: {$ref: "#/components/schemas/RetryRule"}}
+        dispositions: {type: array, items: {$ref: "#/components/schemas/Disposition"}}
+        dnc_lists: {type: array, items: {type: string}, description: "lists checked besides `internal`, e.g. `tps`, `national`"}
+        preview_seconds: {type: integer}
+        preview_auto_dial: {type: boolean}
+    Campaign:
+      allOf:
+        - {$ref: "#/components/schemas/CampaignInput"}
+        - type: object
+          properties:
+            id: {type: string, format: uuid}
+            tenant_id: {type: string, format: uuid}
+            status: {$ref: "#/components/schemas/CampaignStatus"}
+            status_reason: {type: string}
+            created_at: {type: string, format: date-time}
+            updated_at: {type: string, format: date-time}
+    CampaignPage:
+      type: object
+      properties: {items: {type: array, items: {$ref: "#/components/schemas/Campaign"}}, next_cursor: {type: [string, "null"]}}
+    StatusChange:
+      type: object
+      properties: {acknowledge_warnings: {type: boolean}}
+    CampaignStats:
+      type: object
+      properties:
+        campaign_id: {type: string}
+        status: {$ref: "#/components/schemas/CampaignStatus"}
+        records: {type: object, description: "counts by due, scheduled, dialing, done, blocked, cancelled", additionalProperties: {type: integer}}
+        live:
+          type: [object, "null"]
+          description: null when the campaign is not loaded
+          properties:
+            mode: {$ref: "#/components/schemas/Mode"}
+            effective_mode: {type: string, description: "what pacing does now, e.g. progressive while predictive has no room for abandons"}
+            pacing_note: {type: string}
+            in_flight: {type: integer}
+            waiting_live: {type: integer}
+            previews_open: {type: integer}
+            agents: {type: [object, "null"], properties: {available: {type: integer}, on_call: {type: integer}, wrap_up: {type: integer}, logged_in: {type: integer}, avg_talk_seconds: {type: number}}}
+            agents_at: {type: [string, "null"], format: date-time}
+            answer_rate: {type: number}
+            aggressiveness: {type: number}
+            abandon: {type: object, properties: {window: {type: string}, live_answers: {type: integer}, abandoned: {type: integer}, rate_pct: {type: number}, limit_pct: {type: number}}}
+            today: {type: object, additionalProperties: {type: integer}}
+            at: {type: string, format: date-time}
+    Decision:
+      type: object
+      properties:
+        ok: {type: boolean}
+        reason: {type: string, description: "dnc, no_consent, outside_hours, holiday, daily_cap, weekly_cap, too_soon, abandon_cooldown, mode_not_allowed, unknown_country, bad_timezone, no_caller_id, no_abandon_message"}
+        retry_at: {type: string, format: date-time, description: "zero time: never"}
+    CheckResult:
+      type: object
+      properties:
+        phone: {type: string}
+        decision: {$ref: "#/components/schemas/Decision"}
+        pack_id: {type: string}
+        pack_status: {enum: [draft, reviewed]}
+        rules: {$ref: "#/components/schemas/Pack"}
+    RecordStatus: {enum: [pending, dialing, done, blocked, cancelled]}
+    RecordInput:
+      type: object
+      required: [phone]
+      properties:
+        phone: {type: string}
+        timezone: {type: string, description: IANA zone; otherwise every zone of the number's country is checked}
+        consent: {type: object, additionalProperties: {type: boolean}, description: "e.g. {\"autodialer\": true, \"ai_voice\": true}"}
+        fields: {type: object, description: shown to the agent}
+        external_ref: {type: string}
+        priority: {type: integer, minimum: 0, maximum: 9}
+    ImportInput:
+      type: object
+      required: [name, records]
+      properties:
+        name: {type: string, maxLength: 120}
+        source: {enum: [api, integration], default: api}
+        records: {type: array, maxItems: 50000, items: {$ref: "#/components/schemas/RecordInput"}}
+    List:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        campaign_id: {type: string, format: uuid}
+        name: {type: string}
+        source: {enum: [csv, api, integration]}
+        added: {type: integer}
+        rejected: {type: integer}
+        created_at: {type: string, format: date-time}
+    ImportResult:
+      type: object
+      properties:
+        list: {$ref: "#/components/schemas/List"}
+        added: {type: integer}
+        duplicates: {type: integer}
+        rejected: {type: array, items: {type: object, properties: {row: {type: integer}, reason: {type: string}}}}
+    Record:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        campaign_id: {type: string, format: uuid}
+        list_id: {type: string, format: uuid}
+        phone: {type: string}
+        timezone: {type: string}
+        consent: {type: object, additionalProperties: {type: boolean}}
+        fields: {type: object}
+        external_ref: {type: string}
+        priority: {type: integer}
+        status: {$ref: "#/components/schemas/RecordStatus"}
+        attempts: {type: integer}
+        outcome_counts: {type: object, additionalProperties: {type: integer}}
+        next_attempt_at: {type: string, format: date-time}
+        last_outcome: {type: string}
+        last_attempt_at: {type: string, format: date-time}
+        block_reason: {type: string}
+        callback_at: {type: string, format: date-time}
+        callback_extension: {type: string}
+        created_at: {type: string, format: date-time}
+    RecordPage:
+      type: object
+      properties: {items: {type: array, items: {$ref: "#/components/schemas/Record"}}, next_cursor: {type: [string, "null"]}}
+    Attempt:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        campaign_id: {type: string, format: uuid}
+        record_id: {type: string, format: uuid}
+        mode: {$ref: "#/components/schemas/Mode"}
+        call_id: {type: string, format: uuid}
+        phone: {type: string}
+        attempt_no: {type: integer}
+        created_at: {type: string, format: date-time}
+        dialed_at: {type: string, format: date-time}
+        answered_at: {type: string, format: date-time}
+        amd_result: {enum: [human, machine, unknown]}
+        enqueued_at: {type: string, format: date-time}
+        connected_at: {type: string, format: date-time}
+        ended_at: {type: string, format: date-time}
+        outcome: {enum: [connected, abandoned, no_answer, busy, machine, invalid_number, failed, no_route, lost, skipped, blocked, preview_ended, caller_hung_up]}
+        abandoned: {type: boolean, description: counts against the abandon limit}
+        hangup_cause: {type: string}
+        agent_extension: {type: string}
+        wait_to_connect_ms: {type: integer}
+        talk_seconds: {type: integer}
+        disposition: {type: string}
+        disposition_note: {type: string}
+        dispositioned_at: {type: string, format: date-time}
+        dispositioned_by: {type: string}
+        callback_at: {type: string, format: date-time}
+        pack_id: {type: string}
+        pack_status: {type: string}
+        block_reason: {type: string}
+        preview_agent: {type: string}
+        preview_until: {type: string, format: date-time}
+    AttemptPage:
+      type: object
+      properties: {items: {type: array, items: {$ref: "#/components/schemas/Attempt"}}, next_cursor: {type: [string, "null"]}}
+    ExtensionBody:
+      type: object
+      properties: {extension: {type: string, description: "the agent's extension; must match the `ext` claim when the token has one"}}
+    PreviewCard:
+      type: object
+      properties: {attempt: {$ref: "#/components/schemas/Attempt"}, record: {$ref: "#/components/schemas/Record"}}
+    DispositionInput:
+      type: object
+      required: [code]
+      properties:
+        code: {type: string}
+        note: {type: string}
+        callback_at: {type: string, format: date-time}
+        personal: {type: boolean, description: the callback goes to the same agent}
+    DNCEntry:
+      type: object
+      properties:
+        list: {type: string}
+        phone: {type: string}
+        source: {enum: [agent, customer_request, import, api]}
+        reason: {type: string}
+        expires_at: {type: string, format: date-time}
+        added_by: {type: string}
+        created_at: {type: string, format: date-time}
+    DNCPage:
+      type: object
+      properties: {items: {type: array, items: {$ref: "#/components/schemas/DNCEntry"}}, next_cursor: {type: [string, "null"]}}
+    DNCInput:
+      type: object
+      required: [entries]
+      properties:
+        default_country: {type: string}
+        entries:
+          type: array
+          items:
+            type: object
+            required: [phone]
+            properties:
+              list: {type: string, default: internal}
+              phone: {type: string}
+              source: {type: string}
+              reason: {type: string}
+              expires_at: {type: string, format: date-time}
+    DNCResult:
+      type: object
+      properties:
+        added: {type: integer}
+        updated: {type: integer}
+        rejected: {type: array, items: {type: object, properties: {row: {type: integer}, reason: {type: string}}}}
+    Pack:
+      type: object
+      description: Compliance limits for one country. Built-in packs are drafts until a person reviews them.
+      properties:
+        id: {type: string}
+        country: {type: string}
+        name: {type: string}
+        status: {enum: [draft, reviewed]}
+        reviewed_by: {type: string}
+        reviewed_at: {type: string, format: date-time}
+        notes: {type: string}
+        sources: {type: array, items: {type: string}}
+        calling_hours: {$ref: "#/components/schemas/CallingHours"}
+        holidays: {type: array, items: {type: string, format: date}}
+        max_abandon_rate_pct: {type: number}
+        abandon_window: {enum: [24h, 30d]}
+        abandon_connect_seconds: {type: integer}
+        abandon_message_required: {type: boolean}
+        min_ring_seconds: {type: integer}
+        max_ring_seconds: {type: integer}
+        max_attempts_per_day: {type: integer}
+        max_attempts_per_week: {type: integer}
+        min_minutes_between_attempts: {type: integer}
+        abandon_redial_hours: {type: integer}
+        amd_redial_hours: {type: integer}
+        predictive_allowed: {type: boolean}
+        amd_allowed: {type: boolean}
+        caller_id_required: {type: boolean}
+        consent_required_for: {type: array, items: {type: string}}
+        ai_disclosure_required: {type: boolean}
+        dnc_registry_required: {type: boolean}
