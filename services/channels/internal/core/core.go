@@ -175,7 +175,7 @@ func Routing(a model.Account) model.Routing {
 	return r
 }
 
-// LanguageSkills maps a detected language to an ACD skill (lang_<code>), the
+// languageSkill maps a detected language to an ACD skill (lang_<code>), the
 // convention the IVR studio uses for calls.
 func languageSkill(lang string) string {
 	if lang == "" {
@@ -584,8 +584,11 @@ func (s *Service) enqueue(ctx context.Context, tid, convID string, o enqueueOpts
 		}
 		qn := firstNonEmpty(o.queueName, c.QueueName, Routing(acct).QueueName)
 		skills := append([]string{}, c.RequiredSkills...)
-		if sk := languageSkill(c.Language); sk != "" && Routing(acct).Language == "" && c.Language != "en" {
-			skills = appendUnique(skills, sk)
+		if r := Routing(acct); r.LanguageSkills && r.Language == "" && c.Language != "en" {
+			sk := languageSkill(c.Language)
+			if sk != "" {
+				skills = appendUnique(skills, sk)
+			}
 		}
 		req = EnqueueRequest{
 			Channel: c.Channel, ConversationID: c.ID, QueueName: qn, CallerName: cust.DisplayName,

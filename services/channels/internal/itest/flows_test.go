@@ -62,7 +62,7 @@ func visitorStart(t *testing.T, e *env, key, text string, extra map[string]any) 
 }
 
 func webChat(t *testing.T, e *env) {
-	key, _ := widget(t, e, tA, map[string]any{"greeting_text": "Welcome!", "queued_text": "An agent will be with you shortly."})
+	key, _ := widget(t, e, tA, map[string]any{"greeting_text": "Welcome!", "queued_text": "An agent will be with you shortly.", "language_skills": true})
 	// Widget config is public.
 	cfg := e.must(e.call("GET", "/public/v1/widgets/"+key+"/config", "", nil), 200).m(t)
 	if cfg["enabled"] != true {

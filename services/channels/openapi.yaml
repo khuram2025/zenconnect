@@ -615,7 +615,9 @@ components:
           type: object
           description: |
             Routing for every kind: queue_name, priority (0-9), required_skills,
-            language, bot {enabled, route, system_prompt, max_turns},
+            language, language_skills (add lang_<code> for a detected non-English
+            language; only when agents have those skills), bot {enabled, route,
+            system_prompt, max_turns},
             greeting_text, queued_text, offline_text, closed_text,
             reopen_window_hours, idle_close_minutes.
             chat: title, subtitle, color, position, ask_name, ask_email, allowed_origins.

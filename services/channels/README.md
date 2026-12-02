@@ -22,7 +22,8 @@ API: [openapi.yaml](openapi.yaml). Port 8100, JWT audience `channels`.
   WhatsApp threads, emails and calls (from the CDRs) together. Supervisors can
   merge duplicates.
 - **Routing through the ACD.** A new conversation is sent to the ACD with
-  `channel`, queue, priority, skills (`lang_ar` is added for Arabic text) and a
+  `channel`, queue, priority, skills (with `config.language_skills`, `lang_ar` is
+  added for Arabic text; turn it on only when agents have that skill) and a
   preferred agent (whoever handled the customer last). The ACD offers it to an
   agent with capacity (`conversation.cmd.offer`); the agent accepts or declines
   in the agent desktop, or it is auto-accepted when the queue has `auto_answer`.

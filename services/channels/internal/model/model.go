@@ -100,6 +100,10 @@ type Routing struct {
 	Priority       *int     `json:"priority,omitempty"`
 	RequiredSkills []string `json:"required_skills,omitempty"`
 	Language       string   `json:"language,omitempty"`
+	// LanguageSkills adds lang_<code> (e.g. lang_ar) to required_skills for a detected
+	// language other than English. Off by default: the ACD holds a contact whose skill
+	// no agent has, so turn it on only when agents carry those skills.
+	LanguageSkills bool `json:"language_skills,omitempty"`
 	// Bot: answer first with an AI bot through ai-gateway.
 	Bot *BotConfig `json:"bot,omitempty"`
 	// Automatic replies (empty = none).

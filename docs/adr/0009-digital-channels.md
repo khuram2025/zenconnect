@@ -80,6 +80,10 @@ new fields:
 }
 ```
 
+`lang_<code>` is added to `required_skills` for a detected non-English
+language only when the account's routing sets `language_skills`: the ACD holds
+a contact whose skill no agent has, so it is off by default.
+
 `channel` defaults to `voice`. For other channels `conversation_id` replaces
 `call_id` (the enqueue is idempotent on it) and `caller_number` /
 `caller_name` carry the customer's handle and name for the wallboard snapshot
