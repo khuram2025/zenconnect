@@ -45,7 +45,7 @@ the TypeScript types are `src/flow/types.ts`.
 | `play` | `prompt` | `next` |
 | `collect_dtmf` | `mode` (`menu`/`input`), `prompt`, `retry_prompt?`, `min_digits`, `max_digits`, `timeout_ms`, `terminator?`, `max_attempts`, `save_as?`, `pattern?`, `sensitive?` | menu: `options{digits: {next, set?}}`; input: `next`; both: `on_failure` |
 | `condition` | `branches[{when}]` | `branches[].next`, `else` |
-| `route` | `target` (`{kind: queue, queue}` or `{kind: extension, extension}`), `timeout_s`, `priority?` | success leaves the flow; `on_failure` |
+| `route` | `target` (`{kind: queue, queue}` or `{kind: extension, extension}`), `timeout_s`, `priority?` (0-9), `required_skills?` (e.g. `["lang_ar"]`, queues only), `intent?` | success leaves the flow; `on_failure` |
 | `ai_agent` | `agent` (profile id), `instructions?`, `language?`, `max_turns`, `timeout_s`, `inputs?`, `outputs?` | `outcomes{name: node}`, `on_error` |
 | `http_tool` | `method`, `url`, `headers?`, `body?`, `timeout_ms`, `save_as?` | `next` (2xx), `on_error` |
 | `transfer` | `to` (E.164 or `sip:`), `timeout_s` | success leaves the flow; `on_failure` |
@@ -70,6 +70,14 @@ everything except the builder and the diff).
   `call_id`, `tenant_id`.
 - **AI agents** end with one of their `outcomes`. The outcome `emergency` is
   reserved: the runtime sends it to the emergency destination.
+
+## Binding to the ACD (ADR 0005)
+
+A `route` to a queue becomes a `zc.<tid>.queue.cmd.enqueue` request:
+`queue_name` = `target.queue`, `priority`, `required_skills`, `intent`,
+`language` from the call's `language` variable, `max_wait_seconds` =
+`timeout_s`, and `on_timeout` = `{"type": "ivr", "value": "<flow_id>:<on_failure>"}`.
+Replies `unknown_queue`, `queue_disabled` and `queue_full` also take `on_failure`.
 
 ## Emergency bypass
 

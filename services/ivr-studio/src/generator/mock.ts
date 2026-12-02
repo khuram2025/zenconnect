@@ -196,7 +196,7 @@ export function buildFromPrompt(req: GenerateRequest): GeneratorOutput {
     for (const i of intents) {
       const q = queueOf(i.slug);
       if (!nodes.some((n) => n.id === `route_${i.slug}`))
-        add({ id: `route_${i.slug}`, type: "route", label: `${i.label.en} queue`, target: { kind: "queue", queue: q }, timeout_s: 300, on_failure: "busy" });
+        add({ id: `route_${i.slug}`, type: "route", label: `${i.label.en} queue`, target: { kind: "queue", queue: q }, timeout_s: 300, intent: i.slug, on_failure: "busy" });
       if (i.ai) {
         const agent = pickAgent(i.slug, ctx.agents);
         add({

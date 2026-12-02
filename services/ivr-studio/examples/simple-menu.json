@@ -158,6 +158,7 @@
         "queue": "sales"
       },
       "timeout_s": 300,
+      "intent": "sales",
       "on_failure": "busy"
     },
     {
@@ -169,6 +170,7 @@
         "queue": "support"
       },
       "timeout_s": 300,
+      "intent": "support",
       "on_failure": "busy"
     },
     {
