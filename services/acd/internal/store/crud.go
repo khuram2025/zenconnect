@@ -152,7 +152,9 @@ func resolveSkills(ctx context.Context, tx pgx.Tx, field string, refs []SkillRef
 type QueueInput struct {
 	Name                 *string         `json:"name"`
 	DisplayName          *string         `json:"display_name"`
-	Number               *string         `json:"number"`
+	Number               *string         `json:"number"` // "" clears it (queues without voice)
+	Channels             *[]string       `json:"channels"`
+	AutoAnswer           *bool           `json:"auto_answer"`
 	Strategy             *string         `json:"strategy"`
 	DefaultPriority      *int            `json:"default_priority"`
 	SLASeconds           *int            `json:"sla_seconds"`
@@ -170,7 +172,7 @@ type QueueInput struct {
 	Members              *[]string       `json:"members"` // agent ids
 }
 
-const queueCols = `q.id::text, q.name, q.display_name, q.number, q.strategy, q.default_priority, q.sla_seconds,
+const queueCols = `q.id::text, q.name, q.display_name, q.number, q.channels, q.auto_answer, q.strategy, q.default_priority, q.sla_seconds,
   q.short_abandon_seconds, q.ring_timeout_seconds, q.wrap_up_seconds, q.max_wait_seconds, q.max_waiting,
   q.bullseye_step_seconds, q.no_answer_away, q.overflow_when_no_agents, q.overflow_type, q.overflow_value,
   q.enabled, q.created_at, q.updated_at,
@@ -193,7 +195,7 @@ func listQueues(ctx context.Context, tx pgx.Tx, id string) ([]Queue, error) {
 		var q Queue
 		var ot, ov *string
 		var skills, members []byte
-		err := r.Scan(&q.ID, &q.Name, &q.DisplayName, &q.Number, &q.Strategy, &q.DefaultPriority, &q.SLASeconds,
+		err := r.Scan(&q.ID, &q.Name, &q.DisplayName, &q.Number, &q.Channels, &q.AutoAnswer, &q.Strategy, &q.DefaultPriority, &q.SLASeconds,
 			&q.ShortAbandonSeconds, &q.RingTimeoutSeconds, &q.WrapUpSeconds, &q.MaxWaitSeconds, &q.MaxWaiting,
 			&q.BullseyeStepSeconds, &q.NoAnswerAway, &q.OverflowWhenNoAgents, &ot, &ov, &q.Enabled, &q.CreatedAt,
 			&q.UpdatedAt, &skills, &members)
@@ -241,7 +243,7 @@ func (s *Store) GetQueue(ctx context.Context, tid, id string) (Queue, error) {
 func defaultQueue() Queue {
 	return Queue{
 		Strategy: string(engine.LongestIdle), SLASeconds: 20, ShortAbandonSeconds: 5, RingTimeoutSeconds: 20,
-		WrapUpSeconds: 10, NoAnswerAway: true, Enabled: true,
+		WrapUpSeconds: 10, NoAnswerAway: true, Enabled: true, Channels: []string{engine.ChannelVoice},
 	}
 }
 
@@ -259,7 +261,35 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 		q.DisplayName = strings.TrimSpace(*in.DisplayName)
 	}
 	if in.Number != nil {
-		q.Number = *in.Number
+		if *in.Number == "" {
+			q.Number = nil
+		} else {
+			n := *in.Number
+			q.Number = &n
+		}
+	}
+	if in.Channels != nil {
+		seen := map[string]bool{}
+		q.Channels = []string{}
+		for _, ch := range engine.Channels { // keep display order
+			for _, x := range *in.Channels {
+				if x == ch && !seen[ch] {
+					seen[ch] = true
+					q.Channels = append(q.Channels, ch)
+				}
+			}
+		}
+		for _, x := range *in.Channels {
+			if !engine.ValidChannel(x) {
+				return &FieldError{"channels", "each one of voice, chat, whatsapp, email"}
+			}
+		}
+		if len(q.Channels) == 0 {
+			return &FieldError{"channels", "at least one channel"}
+		}
+	}
+	if in.AutoAnswer != nil {
+		q.AutoAnswer = *in.AutoAnswer
 	}
 	if in.Strategy != nil {
 		q.Strategy = *in.Strategy
@@ -306,8 +336,10 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 		return &FieldError{"name", "required, snake_case, at most 40 characters (IVR flows use it)"}
 	case len(q.DisplayName) > 120:
 		return &FieldError{"display_name", "at most 120 characters"}
-	case !numberRe.MatchString(q.Number):
-		return &FieldError{"number", "required, 8000-8099"}
+	case q.Number != nil && !numberRe.MatchString(*q.Number):
+		return &FieldError{"number", "8000-8099"}
+	case q.Number == nil && hasChannel(q.Channels, engine.ChannelVoice):
+		return &FieldError{"number", "required when the queue takes voice calls, 8000-8099"}
 	case !engine.ValidStrategy(engine.Strategy(q.Strategy)):
 		return &FieldError{"strategy", "one of longest_idle, fewest_answered, most_skilled"}
 	}
@@ -323,7 +355,7 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 	}
 	if t := q.Overflow; t != nil {
 		if !engine.TargetTypes[t.Type] {
-			return &FieldError{"overflow.type", "one of queue, extension, voicemail, ivr, hangup"}
+			return &FieldError{"overflow.type", "one of queue, extension, voicemail, ivr, play, hangup"}
 		}
 		switch t.Type {
 		case "queue":
@@ -341,11 +373,24 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 			if t.Value == "" || len(t.Value) > 200 {
 				return &FieldError{"overflow.value", "IVR target, e.g. <flow_id>:<node_id>"}
 			}
+		case "play":
+			if t.Value == "" || len(t.Value) > 200 {
+				return &FieldError{"overflow.value", "prompt id to play before hanging up"}
+			}
 		case "hangup":
 			t.Value = ""
 		}
 	}
 	return nil
+}
+
+func hasChannel(chs []string, ch string) bool {
+	for _, x := range chs {
+		if x == ch {
+			return true
+		}
+	}
+	return false
 }
 
 func itoa(i int) string {
@@ -361,8 +406,8 @@ func (s *Store) CreateQueue(ctx context.Context, tid string, in QueueInput) (Que
 	}
 	var out Queue
 	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `INSERT INTO acd_queues (tenant_id, name, display_name, number) VALUES ($1, $2, $3, $4)
-		  RETURNING id::text`, tid, q.Name, q.DisplayName, q.Number).Scan(&q.ID); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO acd_queues (tenant_id, name, display_name, number, channels)
+		  VALUES ($1, $2, $3, $4, $5) RETURNING id::text`, tid, q.Name, q.DisplayName, q.Number, q.Channels).Scan(&q.ID); err != nil {
 			return mapPgErr(err)
 		}
 		if err := writeQueue(ctx, tx, q, in); err != nil {
@@ -425,10 +470,10 @@ func writeQueue(ctx context.Context, tx pgx.Tx, q Queue, in QueueInput) error {
 	    default_priority = $6, sla_seconds = $7, short_abandon_seconds = $8, ring_timeout_seconds = $9,
 	    wrap_up_seconds = $10, max_wait_seconds = $11, max_waiting = $12, bullseye_step_seconds = $13,
 	    no_answer_away = $14, overflow_when_no_agents = $15, overflow_type = $16, overflow_value = $17,
-	    enabled = $18, updated_at = now()
+	    enabled = $18, channels = $19, auto_answer = $20, updated_at = now()
 	  WHERE id = $1`, q.ID, q.Name, q.DisplayName, q.Number, q.Strategy, q.DefaultPriority, q.SLASeconds,
 		q.ShortAbandonSeconds, q.RingTimeoutSeconds, q.WrapUpSeconds, q.MaxWaitSeconds, q.MaxWaiting,
-		q.BullseyeStepSeconds, q.NoAnswerAway, q.OverflowWhenNoAgents, ot, ov, q.Enabled)
+		q.BullseyeStepSeconds, q.NoAnswerAway, q.OverflowWhenNoAgents, ot, ov, q.Enabled, q.Channels, q.AutoAnswer)
 	if err != nil {
 		return mapPgErr(err)
 	}
@@ -507,29 +552,34 @@ type AgentInput struct {
 	DisplayName     *string         `json:"display_name"`
 	Enabled         *bool           `json:"enabled"`
 	Skills          *[]SkillRef     `json:"skills"`
+	Capacity        map[string]int  `json:"capacity"` // per channel; given channels replace, others keep
 }
 
 const agentCols = `a.id::text, a.sip_subscriber_id, s.username, a.user_id::text, a.display_name, a.enabled,
-  a.created_at, a.updated_at,
+  a.capacity, a.created_at, a.updated_at,
   coalesce((SELECT json_agg(json_build_object('skill_id', k.id, 'name', k.name, 'level', ak.level) ORDER BY k.name)
               FROM acd_agent_skills ak JOIN acd_skills k ON k.id = ak.skill_id WHERE ak.agent_id = a.id), '[]')`
 
 func listAgents(ctx context.Context, tx pgx.Tx, id string) ([]Agent, error) {
-	sql := `SELECT ` + agentCols + ` FROM acd_agents a JOIN sip_subscribers s ON s.id = a.sip_subscriber_id`
+	sql := `SELECT ` + agentCols + ` FROM acd_agents a LEFT JOIN sip_subscribers s ON s.id = a.sip_subscriber_id`
 	args := []any{}
 	if id != "" {
 		sql += ` WHERE a.id = $1`
 		args = append(args, id)
 	}
-	rows, err := tx.Query(ctx, sql+` ORDER BY s.username`, args...)
+	rows, err := tx.Query(ctx, sql+` ORDER BY s.username NULLS LAST, a.display_name, a.id`, args...)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Agent, error) {
 		var a Agent
-		var skills []byte
+		var skills, capacity []byte
 		if err := r.Scan(&a.ID, &a.SipSubscriberID, &a.Extension, &a.UserID, &a.DisplayName, &a.Enabled,
-			&a.CreatedAt, &a.UpdatedAt, &skills); err != nil {
+			&capacity, &a.CreatedAt, &a.UpdatedAt, &skills); err != nil {
+			return a, err
+		}
+		a.Capacity = engine.DefaultCapacity()
+		if err := json.Unmarshal(capacity, &a.Capacity); err != nil {
 			return a, err
 		}
 		return a, json.Unmarshal(skills, &a.Skills)
@@ -572,8 +622,14 @@ func (s *Store) CreateAgent(ctx context.Context, tid string, in AgentInput) (Age
 		if err != nil {
 			return err
 		}
-		if subID == 0 {
-			return &FieldError{"extension", "extension or sip_subscriber_id is required"}
+		userID, _, err := parseUserID(ctx, tx, in.UserID)
+		if err != nil {
+			return err
+		}
+		if subID == 0 && userID == nil {
+			// An agent without a phone takes chat, WhatsApp and email only and
+			// is reached through its web user.
+			return &FieldError{"extension", "extension, sip_subscriber_id or user_id is required"}
 		}
 		name := subName
 		if in.DisplayName != nil {
@@ -582,14 +638,18 @@ func (s *Store) CreateAgent(ctx context.Context, tid string, in AgentInput) (Age
 		if name == "" || len(name) > 120 {
 			return &FieldError{"display_name", "1-120 characters"}
 		}
-		userID, _, err := parseUserID(ctx, tx, in.UserID)
+		capacity, err := mergeCapacity(engine.DefaultCapacity(), in.Capacity)
 		if err != nil {
 			return err
 		}
+		var sub any
+		if subID != 0 {
+			sub = subID
+		}
 		enabled := in.Enabled == nil || *in.Enabled
 		var id string
-		if err := tx.QueryRow(ctx, `INSERT INTO acd_agents (tenant_id, sip_subscriber_id, user_id, display_name, enabled)
-		  VALUES ($1, $2, $3, $4, $5) RETURNING id::text`, tid, subID, userID, name, enabled).Scan(&id); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO acd_agents (tenant_id, sip_subscriber_id, user_id, display_name, enabled, capacity)
+		  VALUES ($1, $2, $3, $4, $5, $6) RETURNING id::text`, tid, sub, userID, name, enabled, capacity).Scan(&id); err != nil {
 			return mapPgErr(err)
 		}
 		if err := writeAgentSkills(ctx, tx, id, in.Skills); err != nil {
@@ -620,8 +680,15 @@ func (s *Store) UpdateAgent(ctx context.Context, tid, id string, in AgentInput) 
 		if err != nil {
 			return err
 		}
-		if subID == 0 {
-			subID = a.SipSubscriberID
+		var sub any
+		if subID != 0 {
+			sub = subID
+		} else if a.SipSubscriberID != nil {
+			sub = *a.SipSubscriberID
+		}
+		capacity, err := mergeCapacity(a.Capacity, in.Capacity)
+		if err != nil {
+			return err
 		}
 		if in.DisplayName != nil {
 			a.DisplayName = strings.TrimSpace(*in.DisplayName)
@@ -639,8 +706,12 @@ func (s *Store) UpdateAgent(ctx context.Context, tid, id string, in AgentInput) 
 		if !given && a.UserID != nil {
 			userID = *a.UserID
 		}
+		if sub == nil && userID == nil {
+			return &FieldError{"user_id", "an agent without an extension needs a user"}
+		}
 		if _, err := tx.Exec(ctx, `UPDATE acd_agents SET sip_subscriber_id = $2, user_id = $3, display_name = $4,
-		    enabled = $5, updated_at = now() WHERE id = $1`, id, subID, userID, a.DisplayName, a.Enabled); err != nil {
+		    enabled = $5, capacity = $6, updated_at = now() WHERE id = $1`, id, sub, userID, a.DisplayName, a.Enabled,
+			capacity); err != nil {
 			return mapPgErr(err)
 		}
 		if err := writeAgentSkills(ctx, tx, id, in.Skills); err != nil {
@@ -722,6 +793,24 @@ func parseUserID(ctx context.Context, tx pgx.Tx, raw json.RawMessage) (any, bool
 		return nil, true, &FieldError{"user_id", "no such user in this tenant"}
 	}
 	return u, true, nil
+}
+
+// mergeCapacity applies the given per-channel capacities (0-50) to base.
+func mergeCapacity(base, in map[string]int) (map[string]int, error) {
+	out := engine.DefaultCapacity()
+	for ch, n := range base {
+		out[ch] = n
+	}
+	for ch, n := range in {
+		if !engine.ValidChannel(ch) {
+			return nil, &FieldError{"capacity", "keys are voice, chat, whatsapp, email"}
+		}
+		if n < 0 || n > 50 || (ch == engine.ChannelVoice && n > 1) {
+			return nil, &FieldError{"capacity." + ch, "0-50 (voice 0 or 1)"}
+		}
+		out[ch] = n
+	}
+	return out, nil
 }
 
 func writeAgentSkills(ctx context.Context, tx pgx.Tx, agentID string, refs *[]SkillRef) error {

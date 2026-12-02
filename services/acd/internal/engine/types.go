@@ -39,15 +39,37 @@ const (
 // record away from inbound offers.
 var AwayReasons = map[string]bool{"break": true, "lunch": true, "meeting": true, "training": true, "outbound": true, "other": true}
 
+// Channels a contact can arrive on (ADR 0005 section 11).
+const (
+	ChannelVoice    = "voice"
+	ChannelChat     = "chat"
+	ChannelWhatsApp = "whatsapp"
+	ChannelEmail    = "email"
+)
+
+// Channels lists every channel, in display order.
+var Channels = []string{ChannelVoice, ChannelChat, ChannelWhatsApp, ChannelEmail}
+
+// ValidChannel reports whether ch is a known channel.
+func ValidChannel(ch string) bool {
+	return ch == ChannelVoice || ch == ChannelChat || ch == ChannelWhatsApp || ch == ChannelEmail
+}
+
+// DefaultCapacity is an agent's capacity per channel unless configured.
+func DefaultCapacity() map[string]int {
+	return map[string]int{ChannelVoice: 1, ChannelChat: 3, ChannelWhatsApp: 3, ChannelEmail: 2}
+}
+
 // Target is where a call goes when it leaves a queue: another queue (Value =
-// queue id), an extension, a voicemail box, an IVR node or hangup.
+// queue id), an extension, a voicemail box, an IVR node, a prompt to play
+// before hanging up (Value = prompt id) or hangup.
 type Target struct {
 	Type  string `json:"type"`
 	Value string `json:"value"`
 }
 
 // TargetTypes are the allowed Target.Type values.
-var TargetTypes = map[string]bool{"queue": true, "extension": true, "voicemail": true, "ivr": true, "hangup": true}
+var TargetTypes = map[string]bool{"queue": true, "extension": true, "voicemail": true, "ivr": true, "play": true, "hangup": true}
 
 // QueueConfig is a queue as configured by a tenant admin.
 type QueueConfig struct {
@@ -68,6 +90,8 @@ type QueueConfig struct {
 	OverflowWhenNoAgents bool
 	Overflow             *Target
 	Enabled              bool
+	Channels             map[string]bool // allowed channels; empty = voice only
+	AutoAnswer           bool            // voice bridges auto-answer; digital offers are assigned without a click
 	Skills               map[string]int  // skill name -> min level 1-5
 	Members              map[string]bool // agent ids
 }
@@ -80,6 +104,7 @@ type AgentConfig struct {
 	DisplayName string
 	Enabled     bool
 	Skills      map[string]int // skill name -> level 1-5
+	Capacity    map[string]int // channel -> parallel contacts; missing = DefaultCapacity
 }
 
 // Config is everything the engine needs to know about a tenant's setup.
@@ -90,7 +115,9 @@ type Config struct {
 
 // EnqueueRequest is the data of zc.<tid>.queue.cmd.enqueue.
 type EnqueueRequest struct {
-	CallID             string   `json:"call_id"`
+	Channel            string   `json:"channel,omitempty"` // default voice
+	CallID             string   `json:"call_id,omitempty"`
+	ConversationID     string   `json:"conversation_id,omitempty"` // instead of call_id for digital channels
 	QueueID            string   `json:"queue_id,omitempty"`
 	QueueName          string   `json:"queue_name,omitempty"`
 	QueueNumber        string   `json:"queue_number,omitempty"`
@@ -103,7 +130,11 @@ type EnqueueRequest struct {
 	MaxWaitSeconds     int      `json:"max_wait_seconds,omitempty"`
 	OnTimeout          *Target  `json:"on_timeout,omitempty"`
 	PreferredExtension string   `json:"preferred_extension,omitempty"`
+	PreferredAgentID   string   `json:"preferred_agent_id,omitempty"`
 	StickySeconds      int      `json:"sticky_seconds,omitempty"`
+	// ReplacesContactID completes that (connected) contact in the same step,
+	// for a conversation an agent transferred back to a queue.
+	ReplacesContactID string `json:"replaces_contact_id,omitempty"`
 }
 
 // EnqueueResult is the reply to an enqueue.
@@ -150,28 +181,48 @@ type Event struct {
 	CoreOnly      bool // not stored in JetStream (stats snapshots)
 }
 
-// Command is a request for pbx-control: zc.<tid>.call.cmd.<Action>.
+// Command is a request for pbx-control (zc.<tid>.call.cmd.<Action>: bridge,
+// cancel_bridge, transfer) or for the channels service
+// (zc.<tid>.conversation.cmd.<Action>: offer, cancel_offer, transfer).
 type Command struct {
-	Action string // bridge, transfer, cancel_bridge
+	Domain string // "call" or "conversation"
+	Action string
 	Data   CommandData
 }
 
-// CommandData is the body of a call command.
+// Key identifies the call or conversation a command is about.
+func (c Command) Key() string {
+	if c.Data.ConversationID != "" {
+		return c.Data.ConversationID
+	}
+	return c.Data.CallID
+}
+
+// CommandData is the body of a call or conversation command.
 type CommandData struct {
-	CallID             string  `json:"call_id"`
-	ContactID          string  `json:"contact_id"`
-	QueueID            string  `json:"queue_id"`
-	Attempt            int     `json:"attempt"`
-	Target             *Target `json:"target,omitempty"`
-	RingTimeoutSeconds int     `json:"ring_timeout_seconds,omitempty"`
-	CallerIDName       string  `json:"caller_id_name,omitempty"`
+	CallID              string  `json:"call_id,omitempty"`
+	ConversationID      string  `json:"conversation_id,omitempty"`
+	AgentID             string  `json:"agent_id,omitempty"`
+	UserID              string  `json:"user_id,omitempty"`
+	OfferTimeoutSeconds int     `json:"offer_timeout_seconds,omitempty"`
+	AutoAccept          bool    `json:"auto_accept,omitempty"`
+	AutoAnswer          bool    `json:"auto_answer,omitempty"`
+	ContactID           string  `json:"contact_id"`
+	QueueID             string  `json:"queue_id"`
+	Attempt             int     `json:"attempt"`
+	Target              *Target `json:"target,omitempty"`
+	RingTimeoutSeconds  int     `json:"ring_timeout_seconds,omitempty"`
+	CallerIDName        string  `json:"caller_id_name,omitempty"`
 }
 
 // ContactRecord is the persisted form of a contact (acd_contacts row).
 type ContactRecord struct {
 	ID                 string
+	Channel            string // voice when empty
+	PreferredAgentID   string
 	QueueID            string
 	CallID             string
+	ConversationID     string
 	CallerNumber       string
 	CallerName         string
 	Language           string
