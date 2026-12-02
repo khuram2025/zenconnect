@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZenConnect chat widget demo</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; color: #111; }
+  code { background: #f3f4f6; padding: 2px 6px; border-radius: 4px; }
+  input { padding: 8px; width: 100%; max-width: 420px; }
+</style>
+</head>
+<body>
+<h1>Chat widget demo</h1>
+<p>This page loads the widget from this server. Put a widget's public key in the address as
+<code>/widget/demo?key=&lt;public_key&gt;</code> (add <code>&amp;lang=ar</code> for Arabic).</p>
+<p>Embed on a website with:</p>
+<pre><code>&lt;script src="https://&lt;appliance&gt;/widget.js" data-key="&lt;public_key&gt;" async&gt;&lt;/script&gt;</code></pre>
+<script>
+  (function () {
+    var p = new URLSearchParams(location.search);
+    var key = p.get("key");
+    if (!key || !/^[A-Za-z0-9_-]{16,64}$/.test(key)) { document.body.insertAdjacentHTML("beforeend", "<p><b>No widget key in the address.</b></p>"); return; }
+    var s = document.createElement("script");
+    s.src = "/widget.js"; s.async = true; s.setAttribute("data-key", key); s.setAttribute("data-open", "true");
+    if (p.get("lang")) s.setAttribute("data-lang", p.get("lang"));
+    document.body.appendChild(s);
+  })();
+</script>
+</body>
+</html>

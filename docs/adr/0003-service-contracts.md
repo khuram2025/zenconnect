@@ -35,7 +35,7 @@ zc.<tenant_id>.<domain>.<event>
 - `domain` is one lower-case word naming the owning area: `pbx`, `call`,
   `agent`, `queue`, `ivr`, `ai`, `admin`, `audit`, `integration` (ADR 0006),
   `voice` (AI voice agent sessions, ADR 0011), `dialer` (outbound campaigns,
-  ADR 0012).
+  ADR 0012), `conversation` (chat, WhatsApp and email, ADR 0009).
 - `event` is one or more lower-case, dot-separated tokens, past tense for
   facts: `call.answered`, `extension.created`, `flow.published`,
   `agent.state_changed`. Use `snake_case` inside a token.
@@ -84,8 +84,9 @@ structured mode, plus two extension attributes:
   version; removing or changing a field needs `/v2`, and the producer publishes
   both versions until consumers move.
 - Never put secrets, passwords, HA1 hashes or full card numbers in an event.
-  Personal data (caller numbers, transcripts) is allowed only in the `call`,
-  `ai`, `ivr`, `integration` and `voice` domains, which have retention limits.
+  Personal data (caller numbers, transcripts, message text) is allowed only in
+  the `call`, `ai`, `ivr`, `integration`, `voice` and `conversation` domains,
+  which have retention limits.
 
 ### 4. REST style
 

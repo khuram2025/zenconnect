@@ -1,0 +1,163 @@
+// Command channels is ZenConnect's digital channels service: web chat (with an
+// embeddable widget), WhatsApp and email conversations routed to agents through
+// the ACD. See services/channels/README.md and docs/adr/0009-digital-channels.md.
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/email"
+	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/webchat"
+	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/whatsapp"
+	"github.com/khuram2025/zenconnect/services/channels/internal/auth"
+	"github.com/khuram2025/zenconnect/services/channels/internal/bot"
+	"github.com/khuram2025/zenconnect/services/channels/internal/core"
+	"github.com/khuram2025/zenconnect/services/channels/internal/events"
+	"github.com/khuram2025/zenconnect/services/channels/internal/model"
+	"github.com/khuram2025/zenconnect/services/channels/internal/secrets"
+	"github.com/khuram2025/zenconnect/services/channels/internal/server"
+	"github.com/khuram2025/zenconnect/services/channels/internal/store"
+)
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := run(log); err != nil {
+		log.Error("channels stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(log *slog.Logger) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	box, err := secrets.Parse(os.Getenv("CHANNELS_SECRET_KEYS"))
+	if err != nil {
+		return err
+	}
+	if !box.Enabled() {
+		log.Warn("CHANNELS_SECRET_KEYS is empty: WhatsApp and email accounts cannot store credentials")
+	}
+	dsn := env("CHANNELS_DATABASE_URL", os.Getenv("DATABASE_URL"))
+	if dsn == "" {
+		return errors.New("CHANNELS_DATABASE_URL is required")
+	}
+	st, err := store.Open(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	var keys auth.KeySource
+	if f := os.Getenv("AUTH_JWKS_FILE"); f != "" {
+		k, err := auth.LoadJWKSFile(f)
+		if err != nil {
+			return err
+		}
+		keys = k
+	} else {
+		keys = &auth.RemoteJWKS{URL: env("AUTH_JWKS_URL", "http://127.0.0.1:8090/api/v1/auth/jwks.json")}
+	}
+
+	var bus events.Bus = &events.LogBus{Log: log}
+	if url := os.Getenv("NATS_URL"); url != "" {
+		nb, err := events.Connect(ctx, url, os.Getenv("NATS_APP_USER"), os.Getenv("NATS_APP_PASSWORD"), log)
+		if err != nil {
+			return err
+		}
+		bus = nb
+	} else {
+		log.Warn("no NATS_URL: events are only logged and the ACD cannot be reached; conversations wait in the backlog")
+	}
+	defer bus.Close()
+
+	var visitorKey []byte
+	if v := os.Getenv("CHANNELS_VISITOR_KEY"); v != "" {
+		if visitorKey, err = base64.StdEncoding.DecodeString(v); err != nil || len(visitorKey) < 32 {
+			return errors.New("CHANNELS_VISITOR_KEY must be at least 32 bytes, base64")
+		}
+	} else {
+		log.Warn("no CHANNELS_VISITOR_KEY: web chat visitors lose their session when the service restarts")
+	}
+
+	wa := &whatsapp.Adapter{Client: &whatsapp.Client{}}
+	smtp := &email.Sender{}
+	svc := &core.Service{
+		Store: st, Bus: bus, Box: box, Log: log,
+		Adapters: map[string]core.Adapter{model.ChannelChat: webchat.Adapter{}, model.ChannelWhatsApp: wa, model.ChannelEmail: smtp},
+	}
+	if u := os.Getenv("AI_GATEWAY_URL"); u != "" {
+		tok := os.Getenv("AI_GATEWAY_TOKEN")
+		svc.Bot = &bot.Client{BaseURL: u, Token: func(context.Context, string) (string, error) { return tok, nil }}
+	} else {
+		log.Info("no AI_GATEWAY_URL: bots are off; conversations go straight to agents")
+	}
+	svc.Background(ctx)
+
+	hub := &webchat.Hub{}
+	if err := bus.Watch(ctx, hub.Feed); err != nil {
+		return err
+	}
+	trust, _ := strconv.ParseBool(os.Getenv("CHANNELS_TRUST_PROXY"))
+	poller := &email.Poller{Svc: svc, Log: log}
+	srv := &server.Server{
+		Svc: svc, Log: log, PublicURL: env("CHANNELS_PUBLIC_URL", "http://127.0.0.1:8100"),
+		Verifier: &auth.Verifier{Keys: keys, Issuer: env("AUTH_ISSUER", "zenconnect"), Audience: env("AUTH_AUDIENCE", "channels")},
+		Webchat:  &webchat.Handler{Svc: svc, Tokens: webchat.NewTokens(visitorKey), Hub: hub, Log: log, TrustProxy: trust},
+		WhatsApp: &whatsapp.Handler{Svc: svc, Log: log},
+		Checkers: map[string]server.Checker{model.ChannelWhatsApp: wa.Check, model.ChannelEmail: poller.Check},
+		Media: func(ctx context.Context, a model.Account, sec map[string]string, ref string) ([]byte, string, error) {
+			return wa.FetchMedia(ctx, a, sec, ref)
+		},
+		Ready: func(ctx context.Context) error {
+			if err := st.Ping(ctx); err != nil {
+				return errors.New("database unreachable")
+			}
+			return bus.Ready()
+		},
+	}
+
+	go func() {
+		if err := bus.Serve(ctx, svc.HandleCommand); err != nil && ctx.Err() == nil {
+			log.Error("conversation command server stopped", "err", err)
+		}
+	}()
+	go svc.RunOutbox(ctx, 5*time.Second)
+	go svc.RunTimers(ctx, 2*time.Second)
+	go poller.Run(ctx, time.Minute)
+
+	hs := &http.Server{
+		Addr: env("CHANNELS_ADDR", "127.0.0.1:8100"), Handler: srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second,
+		IdleTimeout: 2 * time.Minute,
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- hs.ListenAndServe() }()
+	log.Info("channels listening", "addr", hs.Addr)
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = hs.Shutdown(sctx)
+	svc.Wait()
+	return err
+}
