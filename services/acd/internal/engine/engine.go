@@ -1,0 +1,1414 @@
+package engine
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"fmt"
+	"math"
+	"sort"
+	"sync"
+	"time"
+)
+
+// offerGrace is added to a queue's ring timeout before the ACD gives up on an
+// offer that pbx-control never reported on.
+const offerGrace = 5 * time.Second
+
+// commandRetryDelay keeps a contact out of routing for a moment after a
+// command to pbx-control failed, so a broken PBX link does not spin.
+const commandRetryDelay = 2 * time.Second
+
+// maxHops limits overflow chains between ACD queues (a -> b -> a ...).
+const maxHops = 5
+
+type agent struct {
+	cfg            AgentConfig
+	state          AgentState
+	reason         string
+	since          time.Time
+	pending        AgentState
+	pendingReason  string
+	availableSince time.Time
+	contact        *contact
+	wrapUntil      time.Time
+	answeredToday  int
+	deleted        bool // removed from config; dropped when its contact ends
+}
+
+type contact struct {
+	id              string
+	callID          string
+	q               *queue
+	callerNumber    string
+	callerName      string
+	language        string
+	intent          string
+	priority        int
+	requiredSkills  []string
+	maxWait         int
+	onTimeout       *Target
+	preferredExt    string
+	stickyUntil     time.Time
+	enqueuedAt      time.Time
+	queueEnteredAt  time.Time
+	status          string
+	agent           *agent
+	attempts        int
+	offerDeadline   time.Time
+	notBefore       time.Time
+	answeredAt      time.Time
+	seq             uint64
+	hops            int
+	timeoutHandled  bool // max wait reached with nowhere to go: stop re-checking
+	noAgentsHandled bool
+}
+
+type queue struct {
+	cfg       QueueConfig
+	contacts  map[string]*contact // waiting, offered and connected contacts that belong here
+	day       DayCounters
+	dirty     bool
+	lastStats time.Time
+	removed   bool // deleted from config; kept until its contacts are gone
+}
+
+// Engine routes contacts for one tenant. All methods are safe for concurrent use.
+type Engine struct {
+	mu       sync.Mutex
+	tenantID string
+	clock    Clock
+	sink     Sink
+
+	queues   map[string]*queue
+	byName   map[string]*queue
+	byNumber map[string]*queue
+	agents   map[string]*agent
+	byExt    map[string]*agent
+	byUser   map[string]*agent
+	contacts map[string]*contact // by id, active only
+	byCall   map[string]*contact // by call id, active only
+	seq      uint64
+	day      string // YYYY-MM-DD (UTC) the day counters belong to
+
+	// DecisionTime, if set, receives the duration of every routing pass
+	// (used by tests and metrics).
+	DecisionTime func(time.Duration)
+}
+
+// New builds an engine for a tenant.
+func New(tenantID string, clock Clock, sink Sink, cfg Config) *Engine {
+	if clock == nil {
+		clock = SystemClock{}
+	}
+	e := &Engine{
+		tenantID: tenantID, clock: clock, sink: sink,
+		queues: map[string]*queue{}, byName: map[string]*queue{}, byNumber: map[string]*queue{},
+		agents: map[string]*agent{}, byExt: map[string]*agent{}, byUser: map[string]*agent{},
+		contacts: map[string]*contact{}, byCall: map[string]*contact{},
+	}
+	e.day = dayOf(clock.Now())
+	e.mu.Lock()
+	e.applyConfig(cfg)
+	e.mu.Unlock()
+	return e
+}
+
+// TenantID returns the tenant this engine serves.
+func (e *Engine) TenantID() string { return e.tenantID }
+
+func dayOf(t time.Time) string { return t.UTC().Format("2006-01-02") }
+
+// ApplyConfig replaces queue and agent configuration and keeps live state.
+func (e *Engine) ApplyConfig(cfg Config) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.applyConfig(cfg)
+	e.dispatch()
+}
+
+func (e *Engine) applyConfig(cfg Config) {
+	now := e.clock.Now()
+	seenQ := map[string]bool{}
+	for _, qc := range cfg.Queues {
+		qc := normalizeQueue(qc)
+		seenQ[qc.ID] = true
+		q := e.queues[qc.ID]
+		if q == nil {
+			q = &queue{contacts: map[string]*contact{}}
+			e.queues[qc.ID] = q
+		}
+		q.cfg, q.removed, q.dirty = qc, false, true
+	}
+	for id, q := range e.queues {
+		if !seenQ[id] {
+			q.removed, q.cfg.Enabled, q.dirty = true, false, true
+			if len(q.contacts) == 0 {
+				delete(e.queues, id)
+			}
+		}
+	}
+	e.byName, e.byNumber = map[string]*queue{}, map[string]*queue{}
+	for _, q := range e.queues {
+		if q.removed {
+			continue
+		}
+		e.byName[q.cfg.Name] = q
+		if q.cfg.Number != "" {
+			e.byNumber[q.cfg.Number] = q
+		}
+	}
+
+	seenA := map[string]bool{}
+	for _, ac := range cfg.Agents {
+		seenA[ac.ID] = true
+		a := e.agents[ac.ID]
+		if a == nil {
+			a = &agent{state: LoggedOut, since: now}
+			e.agents[ac.ID] = a
+		}
+		if ac.Skills == nil {
+			ac.Skills = map[string]int{}
+		}
+		a.cfg = ac
+		a.deleted = false
+		if !ac.Enabled && (a.state == Available || a.state == Away) {
+			e.setState(a, LoggedOut, "disabled", nil)
+		} else if !ac.Enabled && (a.state == Reserved || a.state == OnCall || a.state == WrapUp) {
+			a.pending, a.pendingReason = LoggedOut, "disabled"
+		}
+	}
+	for id, a := range e.agents {
+		if seenA[id] {
+			continue
+		}
+		if a.state == Reserved || a.state == OnCall || a.state == WrapUp {
+			a.cfg.Enabled, a.deleted = false, true
+			a.pending, a.pendingReason = LoggedOut, "deleted"
+			continue
+		}
+		if a.state != LoggedOut {
+			e.setState(a, LoggedOut, "deleted", nil)
+		}
+		delete(e.agents, id)
+	}
+	e.byExt, e.byUser = map[string]*agent{}, map[string]*agent{}
+	for _, a := range e.agents {
+		if a.cfg.Extension != "" {
+			e.byExt[a.cfg.Extension] = a
+		}
+		if a.cfg.UserID != "" {
+			e.byUser[a.cfg.UserID] = a
+		}
+	}
+	for _, q := range e.queues {
+		q.dirty = true
+	}
+}
+
+func normalizeQueue(q QueueConfig) QueueConfig {
+	if !ValidStrategy(q.Strategy) {
+		q.Strategy = LongestIdle
+	}
+	if q.RingTimeoutSeconds <= 0 {
+		q.RingTimeoutSeconds = 20
+	}
+	if q.SLASeconds <= 0 {
+		q.SLASeconds = 20
+	}
+	if q.Skills == nil {
+		q.Skills = map[string]int{}
+	}
+	if q.Members == nil {
+		q.Members = map[string]bool{}
+	}
+	q.DefaultPriority = clamp(q.DefaultPriority, 0, 9)
+	return q
+}
+
+func clamp(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// ---------------------------------------------------------------------------
+// Enqueue
+// ---------------------------------------------------------------------------
+
+// Enqueue puts a call in a queue (zc.<tid>.queue.cmd.enqueue).
+func (e *Engine) Enqueue(req EnqueueRequest) EnqueueResult {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.clock.Now()
+	e.rollDay(now)
+
+	if req.CallID == "" {
+		return EnqueueResult{Code: "invalid", Message: "call_id is required"}
+	}
+	if c := e.byCall[req.CallID]; c != nil {
+		return EnqueueResult{OK: true, ContactID: c.id, QueueID: c.q.cfg.ID, Position: e.position(c)}
+	}
+	var q *queue
+	n := 0
+	if req.QueueID != "" {
+		n++
+		if x := e.queues[req.QueueID]; x != nil && !x.removed {
+			q = x
+		}
+	}
+	if req.QueueName != "" {
+		n++
+		q = e.byName[req.QueueName]
+	}
+	if req.QueueNumber != "" {
+		n++
+		q = e.byNumber[req.QueueNumber]
+	}
+	if n != 1 {
+		return EnqueueResult{Code: "invalid", Message: "give exactly one of queue_id, queue_name, queue_number"}
+	}
+	if q == nil {
+		return EnqueueResult{Code: "unknown_queue", Message: "no such queue"}
+	}
+	if !q.cfg.Enabled {
+		return EnqueueResult{Code: "queue_disabled", Message: "queue is disabled", Fallback: q.cfg.Overflow}
+	}
+	if req.Priority != nil && (*req.Priority < 0 || *req.Priority > 9) {
+		return EnqueueResult{Code: "invalid", Message: "priority must be 0-9"}
+	}
+	if req.OnTimeout != nil && !TargetTypes[req.OnTimeout.Type] {
+		return EnqueueResult{Code: "invalid", Message: "on_timeout.type is not valid"}
+	}
+	if req.MaxWaitSeconds < 0 || req.StickySeconds < 0 {
+		return EnqueueResult{Code: "invalid", Message: "max_wait_seconds and sticky_seconds must not be negative"}
+	}
+	if q.cfg.MaxWaiting > 0 && e.waitingIn(q) >= q.cfg.MaxWaiting {
+		return EnqueueResult{Code: "queue_full", Message: "queue is full", Fallback: q.cfg.Overflow}
+	}
+	if q.cfg.OverflowWhenNoAgents && e.loggedInMembers(q) == 0 {
+		return EnqueueResult{Code: "no_agents", Message: "no agent is logged in to this queue", Fallback: q.cfg.Overflow}
+	}
+
+	prio := q.cfg.DefaultPriority
+	if req.Priority != nil {
+		prio = *req.Priority
+	}
+	e.seq++
+	c := &contact{
+		id: NewID(), callID: req.CallID, q: q, callerNumber: req.CallerNumber, callerName: req.CallerName,
+		language: req.Language, intent: req.Intent, priority: prio, requiredSkills: dedupe(req.RequiredSkills),
+		maxWait: req.MaxWaitSeconds, onTimeout: req.OnTimeout, preferredExt: req.PreferredExtension,
+		enqueuedAt: now, queueEnteredAt: now, status: StatusWaiting, seq: e.seq,
+	}
+	if c.preferredExt != "" && req.StickySeconds > 0 {
+		c.stickyUntil = now.Add(time.Duration(req.StickySeconds) * time.Second)
+	}
+	e.addContact(c)
+	q.day.Offered++
+	q.dirty = true
+	pos := e.position(c)
+	e.emit("queue.contact.enqueued", c, map[string]any{
+		"contact_id": c.id, "queue_id": q.cfg.ID, "queue_name": q.cfg.Name, "call_id": c.callID,
+		"priority": c.priority, "language": nullStr(c.language), "intent": nullStr(c.intent),
+		"required_skills": nonNil(c.requiredSkills), "position": pos, "enqueued_at": c.enqueuedAt,
+	})
+	e.save(c)
+	e.dispatch()
+	if c.status == StatusWaiting {
+		pos = e.position(c)
+	} else {
+		pos = 0
+	}
+	return EnqueueResult{OK: true, ContactID: c.id, QueueID: q.cfg.ID, Position: pos}
+}
+
+func (e *Engine) addContact(c *contact) {
+	e.contacts[c.id] = c
+	e.byCall[c.callID] = c
+	c.q.contacts[c.id] = c
+}
+
+func (e *Engine) removeContact(c *contact) {
+	delete(e.contacts, c.id)
+	if e.byCall[c.callID] == c {
+		delete(e.byCall, c.callID)
+	}
+	delete(c.q.contacts, c.id)
+	if c.q.removed && len(c.q.contacts) == 0 {
+		delete(e.queues, c.q.cfg.ID)
+	}
+}
+
+func (e *Engine) waitingIn(q *queue) int {
+	n := 0
+	for _, c := range q.contacts {
+		if c.status == StatusWaiting || c.status == StatusOffered {
+			n++
+		}
+	}
+	return n
+}
+
+func (e *Engine) loggedInMembers(q *queue) int {
+	n := 0
+	for id := range q.cfg.Members {
+		if a := e.agents[id]; a != nil && a.cfg.Enabled && a.state != LoggedOut {
+			n++
+		}
+	}
+	return n
+}
+
+// position is the 1-based place of a waiting contact in its queue, counting
+// only contacts that are not already ringing at an agent.
+func (e *Engine) position(c *contact) int {
+	if c.status != StatusWaiting && c.status != StatusOffered {
+		return 0
+	}
+	pos := 1
+	for _, o := range c.q.contacts {
+		if o != c && o.status == StatusWaiting && before(o, c) {
+			pos++
+		}
+	}
+	return pos
+}
+
+// before orders contacts: priority (high first), then enqueued_at, then arrival sequence.
+func before(a, b *contact) bool {
+	if a.priority != b.priority {
+		return a.priority > b.priority
+	}
+	if !a.enqueuedAt.Equal(b.enqueuedAt) {
+		return a.enqueuedAt.Before(b.enqueuedAt)
+	}
+	return a.seq < b.seq
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+// dispatch offers waiting contacts to available agents. Greedy in contact order.
+func (e *Engine) dispatch() {
+	start := time.Now()
+	defer func() {
+		if e.DecisionTime != nil {
+			e.DecisionTime(time.Since(start))
+		}
+	}()
+	now := e.clock.Now()
+	var avail []*agent
+	for _, a := range e.agents {
+		if a.state == Available && a.cfg.Enabled {
+			avail = append(avail, a)
+		}
+	}
+	if len(avail) == 0 {
+		return
+	}
+	var waiting []*contact
+	for _, c := range e.contacts {
+		if c.status == StatusWaiting && !c.notBefore.After(now) && c.q.cfg.Enabled {
+			waiting = append(waiting, c)
+		}
+	}
+	if len(waiting) == 0 {
+		return
+	}
+	sort.Slice(waiting, func(i, j int) bool { return before(waiting[i], waiting[j]) })
+	free := len(avail)
+	for _, c := range waiting {
+		if free == 0 {
+			return
+		}
+		var best *agent
+		bestScore := 0
+		for _, a := range avail {
+			if a.state != Available {
+				continue
+			}
+			score, ok := e.eligible(c, a, now)
+			if !ok {
+				continue
+			}
+			if best == nil || better(c.q.cfg.Strategy, a, score, best, bestScore) {
+				best, bestScore = a, score
+			}
+		}
+		if best != nil {
+			e.offer(c, best, now)
+			free--
+		}
+	}
+}
+
+// eligible reports whether a may take c now, and a's skill score for c.
+func (e *Engine) eligible(c *contact, a *agent, now time.Time) (int, bool) {
+	q := c.q
+	if !q.cfg.Members[a.cfg.ID] {
+		return 0, false
+	}
+	if c.preferredExt != "" && now.Before(c.stickyUntil) {
+		if p := e.byExt[c.preferredExt]; p != nil && p.cfg.Enabled && p.state != LoggedOut && q.cfg.Members[p.cfg.ID] {
+			if p != a {
+				return 0, false
+			}
+		}
+	}
+	relax := 0
+	if q.cfg.BullseyeStepSeconds > 0 {
+		relax = int(now.Sub(c.queueEnteredAt) / (time.Duration(q.cfg.BullseyeStepSeconds) * time.Second))
+	}
+	score := 0
+	for skill, min := range q.cfg.Skills {
+		need := min - relax
+		if need < 1 {
+			need = 1
+		}
+		lvl := a.cfg.Skills[skill]
+		if lvl < need {
+			return 0, false
+		}
+		score += lvl
+	}
+	for _, skill := range c.requiredSkills {
+		lvl := a.cfg.Skills[skill]
+		if lvl < 1 {
+			return 0, false
+		}
+		if _, counted := q.cfg.Skills[skill]; !counted {
+			score += lvl
+		}
+	}
+	return score, true
+}
+
+// better reports whether candidate a beats the current best b.
+func better(s Strategy, a *agent, as int, b *agent, bs int) bool {
+	switch s {
+	case FewestAnswered:
+		if a.answeredToday != b.answeredToday {
+			return a.answeredToday < b.answeredToday
+		}
+	case MostSkilled:
+		if as != bs {
+			return as > bs
+		}
+	}
+	if !a.availableSince.Equal(b.availableSince) {
+		return a.availableSince.Before(b.availableSince)
+	}
+	return a.cfg.ID < b.cfg.ID
+}
+
+func (e *Engine) offer(c *contact, a *agent, now time.Time) {
+	q := c.q
+	c.status, c.agent = StatusOffered, a
+	c.attempts++
+	c.offerDeadline = now.Add(time.Duration(q.cfg.RingTimeoutSeconds)*time.Second + offerGrace)
+	a.contact = c
+	e.setState(a, Reserved, "", c)
+	e.emit("queue.contact.offered", c, map[string]any{
+		"contact_id": c.id, "queue_id": q.cfg.ID, "call_id": c.callID, "agent_id": a.cfg.ID,
+		"extension": a.cfg.Extension, "attempt": c.attempts, "wait_seconds": secs(now.Sub(c.enqueuedAt)),
+	})
+	name := q.cfg.Name
+	if c.callerName != "" {
+		name = "[" + q.cfg.Name + "] " + c.callerName
+	} else if c.callerNumber != "" {
+		name = "[" + q.cfg.Name + "] " + c.callerNumber
+	}
+	e.sink.Command(e.tenantID, Command{Action: "bridge", Data: CommandData{
+		CallID: c.callID, ContactID: c.id, QueueID: q.cfg.ID, Attempt: c.attempts,
+		Target: &Target{Type: "extension", Value: a.cfg.Extension}, RingTimeoutSeconds: q.cfg.RingTimeoutSeconds,
+		CallerIDName: name,
+	}})
+	q.dirty = true
+	e.save(c)
+}
+
+// ---------------------------------------------------------------------------
+// Call events from pbx-control
+// ---------------------------------------------------------------------------
+
+// findContact resolves a contact by id, falling back to the call id.
+func (e *Engine) findContact(callID, contactID string) *contact {
+	if contactID != "" {
+		if c := e.contacts[contactID]; c != nil {
+			return c
+		}
+		return nil
+	}
+	return e.byCall[callID]
+}
+
+// CallBridged handles zc.<tid>.call.bridged: the agent answered.
+func (e *Engine) CallBridged(callID, contactID string, attempt int, extension string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.clock.Now()
+	e.rollDay(now)
+	c := e.findContact(callID, contactID)
+	if c == nil || c.status != StatusOffered || (attempt != 0 && attempt != c.attempts) {
+		return false
+	}
+	a := c.agent
+	if a == nil || (extension != "" && a.cfg.Extension != extension) {
+		return false
+	}
+	q := c.q
+	c.status, c.answeredAt = StatusConnected, now
+	wait := now.Sub(c.enqueuedAt)
+	within := wait <= time.Duration(q.cfg.SLASeconds)*time.Second
+	q.day.Answered++
+	q.day.WaitSecondsAnswered += wait.Seconds()
+	if within {
+		q.day.AnsweredWithinSLA++
+	}
+	q.dirty = true
+	a.answeredToday++
+	e.setState(a, OnCall, "", c)
+	e.emit("queue.contact.answered", c, map[string]any{
+		"contact_id": c.id, "queue_id": q.cfg.ID, "call_id": c.callID, "agent_id": a.cfg.ID,
+		"extension": a.cfg.Extension, "wait_seconds": secs(wait), "within_sla": within,
+	})
+	e.save(c)
+	return true
+}
+
+// BridgeFailed handles zc.<tid>.call.bridge_failed: the agent leg did not connect.
+func (e *Engine) BridgeFailed(callID, contactID string, attempt int, extension, cause string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.clock.Now()
+	e.rollDay(now)
+	c := e.findContact(callID, contactID)
+	if c == nil || c.status != StatusOffered || (attempt != 0 && attempt != c.attempts) {
+		return false
+	}
+	if c.agent == nil || (extension != "" && c.agent.cfg.Extension != extension) {
+		return false
+	}
+	if cause == "call_gone" {
+		e.endContact(c, now, "call_gone")
+		e.dispatch()
+		return true
+	}
+	e.offerFailed(c, now, cause, false)
+	e.dispatch()
+	return true
+}
+
+// offerFailed returns an offered contact to its queue and decides the agent's next state.
+func (e *Engine) offerFailed(c *contact, now time.Time, cause string, retryLater bool) {
+	a, q := c.agent, c.q
+	c.status, c.agent = StatusWaiting, nil
+	if retryLater {
+		c.notBefore = now.Add(commandRetryDelay)
+	}
+	if a != nil {
+		a.contact = nil
+		switch {
+		case a.pending != "":
+			e.applyPending(a, nil)
+		case cause == "unregistered":
+			e.setState(a, Away, "unregistered", nil)
+		case retryLater:
+			// The PBX link failed, not the agent.
+			e.setState(a, Available, "", nil)
+		case q.cfg.NoAnswerAway:
+			e.setState(a, Away, "no_answer", nil)
+		default:
+			e.setState(a, Available, "", nil)
+		}
+	}
+	ext, agentID := "", ""
+	if a != nil {
+		ext, agentID = a.cfg.Extension, a.cfg.ID
+	}
+	e.emit("queue.contact.offer_failed", c, map[string]any{
+		"contact_id": c.id, "queue_id": q.cfg.ID, "call_id": c.callID, "agent_id": agentID,
+		"extension": ext, "cause": cause, "wait_seconds": secs(now.Sub(c.enqueuedAt)),
+	})
+	q.dirty = true
+	e.save(c)
+}
+
+// CallEnded handles zc.<tid>.call.ended for the caller's leg.
+func (e *Engine) CallEnded(callID, contactID, cause string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.clock.Now()
+	e.rollDay(now)
+	c := e.findContact(callID, contactID)
+	if c == nil {
+		return false
+	}
+	e.endContact(c, now, cause)
+	e.dispatch()
+	return true
+}
+
+// endContact ends a contact because the caller's call is over.
+func (e *Engine) endContact(c *contact, now time.Time, cause string) {
+	q := c.q
+	switch c.status {
+	case StatusWaiting, StatusOffered:
+		if c.status == StatusOffered && c.agent != nil {
+			a := c.agent
+			a.contact = nil
+			if a.pending != "" {
+				e.applyPending(a, nil)
+			} else {
+				e.setState(a, Available, "", nil)
+			}
+		}
+		wait := now.Sub(c.enqueuedAt)
+		short := wait < time.Duration(q.cfg.ShortAbandonSeconds)*time.Second
+		q.day.Abandoned++
+		if short {
+			q.day.ShortAbandoned++
+		}
+		c.status = StatusEnded
+		e.emit("queue.contact.abandoned", c, map[string]any{
+			"contact_id": c.id, "queue_id": q.cfg.ID, "call_id": c.callID,
+			"wait_seconds": secs(wait), "short_abandon": short,
+		})
+		e.saveEnd(c, now, OutcomeAbandoned, nil, short)
+	case StatusConnected:
+		a := c.agent
+		talk := now.Sub(c.answeredAt)
+		q.day.Completed++
+		q.day.TalkSeconds += talk.Seconds()
+		c.status = StatusEnded
+		agentID, ext := "", ""
+		if a != nil {
+			agentID, ext = a.cfg.ID, a.cfg.Extension
+		}
+		e.emit("queue.contact.completed", c, map[string]any{
+			"contact_id": c.id, "queue_id": q.cfg.ID, "call_id": c.callID, "agent_id": agentID,
+			"extension": ext, "wait_seconds": secs(c.answeredAt.Sub(c.enqueuedAt)), "talk_seconds": secs(talk),
+		})
+		e.saveEnd(c, now, OutcomeCompleted, nil, false)
+		if a != nil {
+			a.contact = nil
+			if q.cfg.WrapUpSeconds > 0 {
+				a.wrapUntil = now.Add(time.Duration(q.cfg.WrapUpSeconds) * time.Second)
+				e.setState(a, WrapUp, "", c)
+			} else if a.pending != "" {
+				e.applyPending(a, c)
+			} else {
+				e.setState(a, Available, "", c)
+			}
+		}
+	default:
+		return
+	}
+	q.dirty = true
+	e.removeContact(c)
+}
+
+// CommandFailed is called when a command to pbx-control got an error reply
+// or no reply. code "call_gone" means the caller has left.
+func (e *Engine) CommandFailed(cmd Command, code string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.clock.Now()
+	c := e.contacts[cmd.Data.ContactID]
+	if c == nil {
+		return
+	}
+	switch cmd.Action {
+	case "bridge":
+		if c.status != StatusOffered || c.attempts != cmd.Data.Attempt {
+			return
+		}
+		if code == "call_gone" {
+			e.endContact(c, now, "call_gone")
+		} else {
+			e.offerFailed(c, now, "command_failed", true)
+		}
+		e.dispatch()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Agent state
+// ---------------------------------------------------------------------------
+
+// SetAgentState is a person's request to change an agent's state.
+func (e *Engine) SetAgentState(agentID string, state AgentState, reason string) StateResult {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	a := e.agents[agentID]
+	if a == nil {
+		return StateResult{Code: "not_found", Message: "no such agent"}
+	}
+	return e.setAgentState(a, state, reason)
+}
+
+// SetAgentStateByExtension is SetAgentState for desk-phone feature codes.
+func (e *Engine) SetAgentStateByExtension(ext string, state AgentState, reason string) StateResult {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	a := e.byExt[ext]
+	if a == nil {
+		return StateResult{Code: "not_found", Message: "no agent has this extension"}
+	}
+	return e.setAgentState(a, state, reason)
+}
+
+func (e *Engine) setAgentState(a *agent, state AgentState, reason string) StateResult {
+	now := e.clock.Now()
+	e.rollDay(now)
+	if !a.cfg.Enabled {
+		return StateResult{Code: "agent_disabled", Message: "agent is disabled"}
+	}
+	switch state {
+	case Available, LoggedOut:
+		reason = ""
+	case Away:
+		if reason == "" {
+			reason = "other"
+		}
+		if !AwayReasons[reason] {
+			return StateResult{Code: "invalid", Message: "reason must be one of break, lunch, meeting, training, other"}
+		}
+	default:
+		return StateResult{Code: "invalid", Message: "state must be available, away or logged_out"}
+	}
+	switch a.state {
+	case Reserved, OnCall:
+		if state == Available {
+			a.pending, a.pendingReason = "", ""
+		} else {
+			a.pending, a.pendingReason = state, reason
+		}
+		e.emitAgentPrev(a, a.state, a.contact)
+		e.saveAgent(a)
+		return StateResult{OK: true, State: a.state, Pending: a.pending != ""}
+	}
+	a.pending, a.pendingReason = "", ""
+	if a.state == state && a.reason == reason {
+		return StateResult{OK: true, State: a.state}
+	}
+	e.setState(a, state, reason, nil)
+	e.dispatch()
+	return StateResult{OK: true, State: a.state}
+}
+
+func (e *Engine) applyPending(a *agent, c *contact) {
+	st, rs := a.pending, a.pendingReason
+	a.pending, a.pendingReason = "", ""
+	if !a.cfg.Enabled {
+		st, rs = LoggedOut, "disabled"
+	}
+	e.setState(a, st, rs, c)
+	if a.deleted {
+		delete(e.agents, a.cfg.ID)
+		if e.byExt[a.cfg.Extension] == a {
+			delete(e.byExt, a.cfg.Extension)
+		}
+		if a.cfg.UserID != "" && e.byUser[a.cfg.UserID] == a {
+			delete(e.byUser, a.cfg.UserID)
+		}
+	}
+}
+
+// setState changes an agent's state and emits agent.state_changed. c is the
+// contact that caused it (for correlation), if any.
+func (e *Engine) setState(a *agent, st AgentState, reason string, c *contact) {
+	now := e.clock.Now()
+	prev := a.state
+	a.state, a.reason, a.since = st, reason, now
+	if st == Available {
+		a.availableSince = now
+	}
+	if st != WrapUp {
+		a.wrapUntil = time.Time{}
+	}
+	e.emitAgentPrev(a, prev, c)
+	e.saveAgent(a)
+	e.markAgentQueuesDirty(a)
+}
+
+func (e *Engine) markAgentQueuesDirty(a *agent) {
+	for _, q := range e.queues {
+		if q.cfg.Members[a.cfg.ID] {
+			q.dirty = true
+		}
+	}
+}
+
+func (e *Engine) emitAgentPrev(a *agent, prev AgentState, c *contact) {
+	if c == nil {
+		c = a.contact
+	}
+	var contactID, queueID, corr any
+	if c != nil {
+		contactID, queueID, corr = c.id, c.q.cfg.ID, c.id
+	}
+	corrStr, _ := corr.(string)
+	e.sink.Event(e.tenantID, Event{
+		Type: "agent.state_changed", Subject: "agent/" + a.cfg.ID, CorrelationID: corrStr,
+		Data: map[string]any{
+			"agent_id": a.cfg.ID, "extension": a.cfg.Extension, "display_name": a.cfg.DisplayName,
+			"state": a.state, "previous_state": prev, "reason": nullStr(a.reason),
+			"pending_state": nullStr(string(a.pending)), "since": a.since,
+			"contact_id": contactID, "queue_id": queueID,
+		},
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Timers
+// ---------------------------------------------------------------------------
+
+// Tick runs timers (offer timeouts, wrap-up, overflow, bullseye and sticky
+// expiry, statistics). Call it about every 250 ms.
+func (e *Engine) Tick() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.clock.Now()
+	e.rollDay(now)
+
+	for _, a := range e.agents {
+		if a.state == WrapUp && !a.wrapUntil.IsZero() && !now.Before(a.wrapUntil) {
+			if a.pending != "" {
+				e.applyPending(a, nil)
+			} else {
+				e.setState(a, Available, "", nil)
+			}
+		}
+	}
+	// Stable order so effects are deterministic.
+	cs := make([]*contact, 0, len(e.contacts))
+	for _, c := range e.contacts {
+		cs = append(cs, c)
+	}
+	sort.Slice(cs, func(i, j int) bool { return cs[i].seq < cs[j].seq })
+	for _, c := range cs {
+		switch c.status {
+		case StatusOffered:
+			if !now.Before(c.offerDeadline) {
+				e.sink.Command(e.tenantID, Command{Action: "cancel_bridge", Data: CommandData{
+					CallID: c.callID, ContactID: c.id, QueueID: c.q.cfg.ID, Attempt: c.attempts,
+				}})
+				e.offerFailed(c, now, "timeout", false)
+			}
+		case StatusWaiting:
+			e.checkOverflow(c, now)
+		}
+	}
+	e.dispatch()
+	e.publishStats(now, false)
+}
+
+func (e *Engine) checkOverflow(c *contact, now time.Time) {
+	q := c.q
+	waited := now.Sub(c.queueEnteredAt)
+	total := now.Sub(c.enqueuedAt)
+	if c.maxWait > 0 && total >= time.Duration(c.maxWait)*time.Second && !c.timeoutHandled {
+		t := c.onTimeout
+		if t == nil {
+			t = q.cfg.Overflow
+		}
+		if e.overflow(c, now, t, "max_wait") {
+			return
+		}
+		c.timeoutHandled = true
+	}
+	if q.cfg.MaxWaitSeconds > 0 && waited >= time.Duration(q.cfg.MaxWaitSeconds)*time.Second && !c.timeoutHandled {
+		if e.overflow(c, now, q.cfg.Overflow, "max_wait") {
+			return
+		}
+		c.timeoutHandled = true
+	}
+	if q.cfg.OverflowWhenNoAgents && !c.noAgentsHandled && e.loggedInMembers(q) == 0 {
+		if e.overflow(c, now, q.cfg.Overflow, "no_agents") {
+			return
+		}
+		c.noAgentsHandled = true
+	}
+}
+
+// overflow moves c to target. It returns false when there is nowhere to go.
+func (e *Engine) overflow(c *contact, now time.Time, t *Target, reason string) bool {
+	if t == nil || c.hops >= maxHops {
+		return false
+	}
+	from := c.q
+	var to *queue
+	if t.Type == "queue" {
+		to = e.queues[t.Value]
+		if to == nil || to.removed || !to.cfg.Enabled || to == from {
+			return false
+		}
+	}
+	from.day.Overflowed++
+	from.dirty = true
+	c.hops++
+	e.emit("queue.contact.overflowed", c, map[string]any{
+		"contact_id": c.id, "from_queue_id": from.cfg.ID, "call_id": c.callID,
+		"target": t, "reason": reason, "wait_seconds": secs(now.Sub(c.enqueuedAt)),
+	})
+	if to != nil {
+		delete(from.contacts, c.id)
+		if from.removed && len(from.contacts) == 0 {
+			delete(e.queues, from.cfg.ID)
+		}
+		c.q, c.queueEnteredAt = to, now
+		c.timeoutHandled, c.noAgentsHandled = false, false
+		if c.maxWait > 0 {
+			// The caller's own limit (from the IVR) is spent; the new queue's rules apply.
+			c.maxWait, c.onTimeout = 0, nil
+		}
+		to.contacts[c.id] = c
+		to.day.Offered++
+		to.dirty = true
+		e.emit("queue.contact.enqueued", c, map[string]any{
+			"contact_id": c.id, "queue_id": to.cfg.ID, "queue_name": to.cfg.Name, "call_id": c.callID,
+			"priority": c.priority, "language": nullStr(c.language), "intent": nullStr(c.intent),
+			"required_skills": nonNil(c.requiredSkills), "position": e.position(c), "enqueued_at": c.enqueuedAt,
+		})
+		e.save(c)
+		return true
+	}
+	c.attempts++
+	e.sink.Command(e.tenantID, Command{Action: "transfer", Data: CommandData{
+		CallID: c.callID, ContactID: c.id, QueueID: from.cfg.ID, Attempt: c.attempts, Target: t,
+	}})
+	c.status = StatusEnded
+	e.saveEnd(c, now, OutcomeOverflowed, t, false)
+	e.removeContact(c)
+	return true
+}
+
+// rollDay resets day counters at midnight UTC.
+func (e *Engine) rollDay(now time.Time) {
+	d := dayOf(now)
+	if d == e.day {
+		return
+	}
+	e.day = d
+	for _, q := range e.queues {
+		q.day = DayCounters{}
+		q.dirty = true
+	}
+	for _, a := range e.agents {
+		a.answeredToday = 0
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Statistics and snapshots
+// ---------------------------------------------------------------------------
+
+func (e *Engine) publishStats(now time.Time, force bool) {
+	ids := make([]string, 0, len(e.queues))
+	for id := range e.queues {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		q := e.queues[id]
+		if q.removed {
+			continue
+		}
+		since := now.Sub(q.lastStats)
+		due := force || (q.dirty && since >= time.Second) || (e.waitingIn(q) > 0 && since >= 5*time.Second)
+		if !due {
+			continue
+		}
+		q.dirty, q.lastStats = false, now
+		e.sink.Event(e.tenantID, Event{
+			Type: "queue.stats_updated", Subject: "queue/" + q.cfg.ID, Data: e.stats(q, now), CoreOnly: true,
+		})
+	}
+}
+
+func (e *Engine) stats(q *queue, now time.Time) QueueStats {
+	s := QueueStats{
+		QueueID: q.cfg.ID, Name: q.cfg.Name, DisplayName: q.cfg.DisplayName, Number: q.cfg.Number,
+		Today: q.day, SLASeconds: q.cfg.SLASeconds, At: now,
+	}
+	for _, c := range q.contacts {
+		if c.status == StatusWaiting || c.status == StatusOffered {
+			s.Waiting++
+			if w := int(now.Sub(c.enqueuedAt).Seconds()); w > s.LongestWaitSeconds {
+				s.LongestWaitSeconds = w
+			}
+		}
+	}
+	for id := range q.cfg.Members {
+		a := e.agents[id]
+		if a == nil || a.state == LoggedOut {
+			continue
+		}
+		s.Agents.LoggedIn++
+		switch a.state {
+		case Available:
+			s.Agents.Available++
+		case Reserved:
+			s.Agents.Reserved++
+		case OnCall:
+			s.Agents.OnCall++
+		case WrapUp:
+			s.Agents.WrapUp++
+		case Away:
+			s.Agents.Away++
+		}
+	}
+	d := q.day
+	if den := d.Answered + d.Abandoned - d.ShortAbandoned; den > 0 {
+		v := round1(100 * float64(d.AnsweredWithinSLA) / float64(den))
+		s.ServiceLevelPct = &v
+	}
+	if d.Answered > 0 {
+		v := round1(d.WaitSecondsAnswered / float64(d.Answered))
+		s.AvgWaitSeconds = &v
+	}
+	if d.Completed > 0 {
+		v := round1(d.TalkSeconds / float64(d.Completed))
+		s.AvgTalkSeconds = &v
+	}
+	return s
+}
+
+// AgentView is an agent in a snapshot.
+type AgentView struct {
+	AgentID       string         `json:"agent_id"`
+	UserID        *string        `json:"user_id"`
+	Extension     string         `json:"extension"`
+	DisplayName   string         `json:"display_name"`
+	Enabled       bool           `json:"enabled"`
+	State         AgentState     `json:"state"`
+	Reason        *string        `json:"reason"`
+	PendingState  *string        `json:"pending_state"`
+	Since         time.Time      `json:"since"`
+	ContactID     *string        `json:"contact_id"`
+	QueueIDs      []string       `json:"queue_ids"`
+	Skills        map[string]int `json:"skills"`
+	AnsweredToday int            `json:"answered_today"`
+}
+
+// ContactView is a live contact in a snapshot (includes caller data).
+type ContactView struct {
+	ContactID      string    `json:"contact_id"`
+	QueueID        string    `json:"queue_id"`
+	CallID         string    `json:"call_id"`
+	CallerNumber   string    `json:"caller_number"`
+	CallerName     string    `json:"caller_name"`
+	Language       *string   `json:"language"`
+	Intent         *string   `json:"intent"`
+	Priority       int       `json:"priority"`
+	RequiredSkills []string  `json:"required_skills"`
+	Status         string    `json:"status"`
+	Position       int       `json:"position"`
+	AgentID        *string   `json:"agent_id"`
+	EnqueuedAt     time.Time `json:"enqueued_at"`
+	WaitSeconds    int       `json:"wait_seconds"`
+}
+
+// Snapshot is the wallboard bootstrap.
+type Snapshot struct {
+	TenantID string        `json:"tenant_id"`
+	At       time.Time     `json:"at"`
+	Queues   []QueueStats  `json:"queues"`
+	Agents   []AgentView   `json:"agents"`
+	Contacts []ContactView `json:"contacts"`
+}
+
+// Snapshot returns the live view of every queue, agent and contact.
+func (e *Engine) Snapshot() Snapshot {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.clock.Now()
+	e.rollDay(now)
+	s := Snapshot{TenantID: e.tenantID, At: now, Queues: []QueueStats{}, Agents: []AgentView{}, Contacts: []ContactView{}}
+	for _, q := range e.queues {
+		if !q.removed {
+			s.Queues = append(s.Queues, e.stats(q, now))
+		}
+	}
+	sort.Slice(s.Queues, func(i, j int) bool { return s.Queues[i].Name < s.Queues[j].Name })
+	for _, a := range e.agents {
+		s.Agents = append(s.Agents, e.agentView(a))
+	}
+	sort.Slice(s.Agents, func(i, j int) bool { return s.Agents[i].Extension < s.Agents[j].Extension })
+	for _, c := range e.contacts {
+		v := ContactView{
+			ContactID: c.id, QueueID: c.q.cfg.ID, CallID: c.callID, CallerNumber: c.callerNumber,
+			CallerName: c.callerName, Language: strPtr(c.language), Intent: strPtr(c.intent), Priority: c.priority,
+			RequiredSkills: nonNil(c.requiredSkills), Status: c.status, Position: e.position(c),
+			EnqueuedAt: c.enqueuedAt, WaitSeconds: int(now.Sub(c.enqueuedAt).Seconds()),
+		}
+		if c.agent != nil {
+			v.AgentID = strPtr(c.agent.cfg.ID)
+		}
+		s.Contacts = append(s.Contacts, v)
+	}
+	sort.Slice(s.Contacts, func(i, j int) bool { return s.Contacts[i].EnqueuedAt.Before(s.Contacts[j].EnqueuedAt) })
+	return s
+}
+
+func (e *Engine) agentView(a *agent) AgentView {
+	v := AgentView{
+		AgentID: a.cfg.ID, UserID: strPtr(a.cfg.UserID), Extension: a.cfg.Extension, DisplayName: a.cfg.DisplayName,
+		Enabled: a.cfg.Enabled, State: a.state, Reason: strPtr(a.reason), PendingState: strPtr(string(a.pending)),
+		Since: a.since, QueueIDs: []string{}, Skills: a.cfg.Skills, AnsweredToday: a.answeredToday,
+	}
+	if a.contact != nil {
+		v.ContactID = strPtr(a.contact.id)
+	}
+	for _, q := range e.queues {
+		if q.cfg.Members[a.cfg.ID] && !q.removed {
+			v.QueueIDs = append(v.QueueIDs, q.cfg.ID)
+		}
+	}
+	sort.Strings(v.QueueIDs)
+	return v
+}
+
+// Agent returns one agent's view.
+func (e *Engine) Agent(id string) (AgentView, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	a := e.agents[id]
+	if a == nil {
+		return AgentView{}, false
+	}
+	return e.agentView(a), true
+}
+
+// AgentIDForUser maps a web_users id to an agent id.
+func (e *Engine) AgentIDForUser(userID string) (string, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	a := e.byUser[userID]
+	if a == nil {
+		return "", false
+	}
+	return a.cfg.ID, true
+}
+
+// ActiveContacts counts live contacts in a queue (to refuse deleting a busy queue).
+func (e *Engine) ActiveContacts(queueID string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if q := e.queues[queueID]; q != nil {
+		return len(q.contacts)
+	}
+	return 0
+}
+
+// AgentBusy reports whether an agent is reserved or on a call.
+func (e *Engine) AgentBusy(agentID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	a := e.agents[agentID]
+	return a != nil && (a.state == Reserved || a.state == OnCall)
+}
+
+// ---------------------------------------------------------------------------
+// Restore after restart
+// ---------------------------------------------------------------------------
+
+// RestoreAgent sets an agent's state from acd_agent_status after a restart.
+// Agents that were mid-contact come back as away/recovering.
+func (e *Engine) RestoreAgent(r AgentStatusRecord) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	a := e.agents[r.AgentID]
+	if a == nil || !a.cfg.Enabled {
+		return
+	}
+	switch r.State {
+	case Available, Away, LoggedOut:
+		a.state, a.reason, a.since = r.State, r.Reason, r.Since
+		if r.State == Available {
+			a.availableSince = r.Since
+		}
+	default:
+		now := e.clock.Now()
+		a.state, a.reason, a.since = Away, "recovering", now
+		e.emitAgentPrev(a, r.State, nil)
+		e.saveAgent(a)
+	}
+	e.markAgentQueuesDirty(a)
+}
+
+// RestoreContact puts a contact that was waiting (or being offered) before a
+// restart back in its queue. Offers in flight are not resumed.
+func (e *Engine) RestoreContact(r ContactRecord) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	q := e.queues[r.QueueID]
+	if q == nil || q.removed || e.byCall[r.CallID] != nil {
+		return false
+	}
+	e.seq++
+	c := &contact{
+		id: r.ID, callID: r.CallID, q: q, callerNumber: r.CallerNumber, callerName: r.CallerName,
+		language: r.Language, intent: r.Intent, priority: r.Priority, requiredSkills: r.RequiredSkills,
+		maxWait: r.MaxWaitSeconds, onTimeout: r.OnTimeout, preferredExt: r.PreferredExtension,
+		enqueuedAt: r.EnqueuedAt, queueEnteredAt: r.QueueEnteredAt, status: StatusWaiting,
+		attempts: r.Attempts, seq: e.seq, hops: r.Hops,
+	}
+	if r.StickyUntil != nil {
+		c.stickyUntil = *r.StickyUntil
+	}
+	if r.Status == StatusOffered {
+		// Ask pbx-control to drop any agent leg that may still be ringing.
+		e.sink.Command(e.tenantID, Command{Action: "cancel_bridge", Data: CommandData{
+			CallID: c.callID, ContactID: c.id, QueueID: q.cfg.ID, Attempt: c.attempts,
+		}})
+	}
+	e.addContact(c)
+	q.dirty = true
+	e.save(c)
+	return true
+}
+
+// RestoreDay loads a queue's counters for today (from acd_contacts).
+func (e *Engine) RestoreDay(queueID string, d DayCounters) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if q := e.queues[queueID]; q != nil {
+		q.day = d
+		q.dirty = true
+	}
+}
+
+// RestoreAnswered sets agents' answered-today counts (for fewest_answered).
+func (e *Engine) RestoreAnswered(counts map[string]int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for id, n := range counts {
+		if a := e.agents[id]; a != nil {
+			a.answeredToday = n
+		}
+	}
+}
+
+// Kick runs a routing pass (after restores).
+func (e *Engine) Kick() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.dispatch()
+	e.publishStats(e.clock.Now(), true)
+}
+
+// ---------------------------------------------------------------------------
+// Persistence and event helpers
+// ---------------------------------------------------------------------------
+
+func (e *Engine) emit(typ string, c *contact, data map[string]any) {
+	e.sink.Event(e.tenantID, Event{Type: typ, Subject: "contact/" + c.id, CorrelationID: c.id, Data: data})
+}
+
+func (e *Engine) record(c *contact) ContactRecord {
+	r := ContactRecord{
+		ID: c.id, QueueID: c.q.cfg.ID, CallID: c.callID, CallerNumber: c.callerNumber, CallerName: c.callerName,
+		Language: c.language, Intent: c.intent, Priority: c.priority, RequiredSkills: nonNil(c.requiredSkills),
+		MaxWaitSeconds: c.maxWait, OnTimeout: c.onTimeout, PreferredExtension: c.preferredExt,
+		Status: c.status, Attempts: c.attempts, EnqueuedAt: c.enqueuedAt, QueueEnteredAt: c.queueEnteredAt, Hops: c.hops,
+	}
+	if !c.stickyUntil.IsZero() {
+		t := c.stickyUntil
+		r.StickyUntil = &t
+	}
+	if c.agent != nil {
+		r.AgentID = c.agent.cfg.ID
+	}
+	if !c.answeredAt.IsZero() {
+		t := c.answeredAt
+		r.AnsweredAt = &t
+		w := c.answeredAt.Sub(c.enqueuedAt).Seconds()
+		r.WaitSeconds = &w
+		within := c.answeredAt.Sub(c.enqueuedAt) <= time.Duration(c.q.cfg.SLASeconds)*time.Second
+		r.WithinSLA = &within
+	}
+	return r
+}
+
+func (e *Engine) save(c *contact) { e.sink.SaveContact(e.tenantID, e.record(c)) }
+
+func (e *Engine) saveEnd(c *contact, now time.Time, outcome string, t *Target, short bool) {
+	r := e.record(c)
+	r.Status, r.Outcome, r.OverflowTarget, r.ShortAbandon = StatusEnded, outcome, t, short
+	r.EndedAt = &now
+	if r.WaitSeconds == nil {
+		w := now.Sub(c.enqueuedAt).Seconds()
+		r.WaitSeconds = &w
+	}
+	if !c.answeredAt.IsZero() {
+		talk := now.Sub(c.answeredAt).Seconds()
+		r.TalkSeconds = &talk
+	}
+	e.sink.SaveContact(e.tenantID, r)
+}
+
+func (e *Engine) saveAgent(a *agent) {
+	r := AgentStatusRecord{
+		AgentID: a.cfg.ID, State: a.state, Reason: a.reason, PendingState: a.pending,
+		PendingReason: a.pendingReason, Since: a.since,
+	}
+	if a.contact != nil {
+		r.ContactID = a.contact.id
+	}
+	e.sink.SaveAgentStatus(e.tenantID, r)
+}
+
+func secs(d time.Duration) float64 { return round1(d.Seconds()) }
+
+func round1(v float64) float64 { return math.Round(v*10) / 10 }
+
+func nullStr(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func strPtr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func dedupe(s []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, x := range s {
+		if x != "" && !seen[x] {
+			seen[x] = true
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// NewID returns a UUIDv7 (RFC 9562), time-ordered.
+func NewID() string {
+	var b [16]byte
+	ms := uint64(time.Now().UnixMilli())
+	binary.BigEndian.PutUint64(b[0:8], ms<<16)
+	_, _ = rand.Read(b[6:])
+	b[6] = (b[6] & 0x0f) | 0x70
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
