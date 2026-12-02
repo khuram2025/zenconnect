@@ -79,7 +79,7 @@ async def collect(stream, after):
 def envelope(subject, data, tenantid=None):
     """CloudEvents command envelope for zc.<tid>.<domain>.cmd.<action> (ADR 0003 / 0005)."""
     p = subject.split(".")
-    eid = uuid7()
+    eid = os.environ.get("ZC_ENVELOPE_ID") or uuid7()  # fixed id: idempotent-retry tests
     return {"specversion": "1.0", "id": eid, "type": f"zc.{p[2]}.cmd.{p[4]}", "source": "service/zc-test",
             "time": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "tenantid": tenantid or p[1], "correlationid": data.get("call_id") or eid,

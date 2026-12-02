@@ -220,6 +220,44 @@ on): `call_id`, `result` (`human` \| `machine` \| `unknown`), `detect_ms`,
 `origin`. Open-source detection in FreeSWITCH is weak, so `unknown` will be
 common at first; the dialer treats `unknown` as a live answer.
 
+**Implementation notes (pbx-control and media-gateway, 2026-12-03):**
+
+- **Routes.** There are no carrier trunks. The only route is a lab loopback
+  trunk for dev and CI: numbers starting with `LAB_TRUNK_PREFIX` (compose
+  default `+99900`) go to the SIP UAS at `LAB_TRUNK_TARGET` (`SIP_IP:5094`,
+  not opened in ufw), which `tests/phase1d_test.sh` runs with SIPp. Every
+  other number gets `no_route`. Set `LAB_TRUNK_PREFIX` empty on a real
+  install.
+- **Capacity.** `DIAL_MAX_PER_TENANT` (default 4) live `dial` calls per
+  tenant, counted from the reply until `call.ended`.
+- **Idempotency.** Replies are kept per envelope `id`; a `call_id` is
+  remembered for 24 hours (and refused while FreeSWITCH knows it).
+- **Reply.** `{ok:true, call_id}` as soon as the originate is sent. Busy and
+  no answer arrive as `call.ended` with `hangup_cause` `USER_BUSY` or
+  `NO_ANSWER` (no `call.answered`).
+- **On answer.** `on_answer.value` may be a queue number (`80xx`, as the
+  dialer sends it) or a `queue_id`. pbx-control moves the call to that number
+  or to `zc_queue_named` and sends `queue.cmd.enqueue` with `queue_number` or
+  `queue_id`, `caller_number` = `to_number`, and `priority`,
+  `max_wait_seconds`, `on_timeout`, `preferred_extension` and
+  `sticky_seconds` passed through. `answered_by_extension` is `null` (the
+  customer answered).
+- **`on_timeout {type:"play"}`.** The ACD accepts `play` as a target type and
+  sends it back as `call.cmd.transfer {type:"play"}` (section 7), which plays
+  the tenant prompt and hangs up.
+- **AMD.** pbx-control registers a stream with `mode: "amd"` at the media
+  gateway and an eavesdrop leg sends it the customer's audio after the
+  answer. The gateway runs an energy and silence detector on 20 ms frames,
+  in the style of Asterisk's `app_amd`, with no speech recognition:
+  - no voice in 2.5 s gives `unknown`;
+  - a greeting shorter than 1.5 s followed by 0.8 s of silence gives `human`;
+  - a greeting longer than 1.5 s, or more than 4 words, gives `machine`;
+  - otherwise the result is `unknown` after 5 s.
+
+  `detect_ms` counts from the answer. On `machine`, `machine_action: hangup`
+  hangs up and `play` plays `prompt` and then hangs up. On `human` and
+  `unknown` the call goes to the queue.
+
 **`zc.<tid>.pbx.cmd.device_check_sync`** (desk-phone config push)
 
 Request fields: `extension`, `sip_domain`, `event`. `event` is one of
@@ -371,9 +409,8 @@ carries `Call-Info: <sip:SIP_IP>;answer-after=0` and
 `Alert-Info: <http://127.0.0.1>;info=alert-autoanswer`. Phones that ignore
 these just ring until the normal timeout.
 
-**`zc.<tid>.call.cmd.dial`** (dialer, customer first) is a stub until trunks
-exist: an external number gets `no_route`, and an internal extension gets
-`invalid` (use `originate`). The full spec will come from the dialer thread.
+**`zc.<tid>.call.cmd.dial`** is implemented as specified in section 4
+(added 2026-12-03, with the notes there on the lab trunk and AMD).
 
 ## Consequences
 
