@@ -1,0 +1,200 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, makeApp } from "./helpers.js";
+
+const suite = ADMIN_URL ? describe : describe.skip;
+
+suite("web-admin API against PostgreSQL with RLS", () => {
+  let dbi: Awaited<ReturnType<typeof freshDatabase>>;
+  let h: Awaited<ReturnType<typeof makeApp>>;
+  let root: ReturnType<typeof client>;
+  let acme = "";
+  let globex = "";
+
+  beforeAll(async () => {
+    dbi = await freshDatabase();
+    h = await makeApp(dbi);
+    const creds = await bootstrapAdmin(h.db);
+    root = client(h.app);
+    expect((await root.login(creds.email, creds.password)).status).toBe(200);
+    acme = (await root.post("/platform/tenants", { name: "Acme", slug: "acme", sip_domain: "acme.test" })).body.id;
+    globex = (await root.post("/platform/tenants", { name: "Globex", slug: "globex", sip_domain: "globex.test" })).body.id;
+  });
+  afterAll(async () => {
+    await h?.close();
+    await dbi?.drop();
+  });
+
+  it("bootstrap creates the first platform admin only once", async () => {
+    const r = await h.db.platform((c) => c.query("SELECT auth_bootstrap_admin('second@zc.test', 'X', '$argon2id$x') AS created"));
+    expect(r.rows[0].created).toBe(false);
+  });
+
+  it("rejects bad credentials without revealing which part was wrong", async () => {
+    const c = client(h.app);
+    const a = await c.login("root@zc.test", "wrong-password");
+    const b = await c.login("nobody@zc.test", "wrong-password");
+    expect(a.status).toBe(401);
+    expect(b.status).toBe(401);
+    expect(a.body.detail).toBe(b.body.detail);
+  });
+
+  it("requires the CSRF header on state-changing calls", async () => {
+    const r = await h.app.inject({ method: "POST", url: "/api/v1/auth/login", payload: { email: "a@b.c", password: "x" } });
+    expect(r.statusCode).toBe(403);
+    expect(JSON.parse(r.body).code).toBe("csrf");
+  });
+
+  it("sets an HttpOnly SameSite=Strict session cookie", async () => {
+    const r = await client(h.app).login("root@zc.test", "Root-Passw0rd!");
+    expect(String(r.headers["set-cookie"])).toMatch(/zc_session=.*HttpOnly.*SameSite=Strict/i);
+  });
+
+  it("validates tenant input with field errors", async () => {
+    const r = await root.post("/platform/tenants", { name: "X", slug: "Bad Slug", sip_domain: "nodot" });
+    expect(r.status).toBe(422);
+    expect(r.body.errors.map((e: any) => e.field).sort()).toEqual(["name", "sip_domain", "slug"]);
+    const dup = await root.post("/platform/tenants", { name: "Acme again", slug: "acme", sip_domain: "other.test" });
+    expect(dup.status).toBe(409);
+  });
+
+  it("creates an extension with HA1 only, returns the password once and publishes an event", async () => {
+    const r = await root.post(`/tenants/${acme}/extensions`, { extension: "1001", display_name: "Alice" });
+    expect(r.status).toBe(201);
+    expect(r.body.sip_password).toMatch(/^[A-Za-z0-9]{20}$/);
+    const row = (await dbi.admin.query("SELECT ha1, ha1b FROM sip_subscribers WHERE username = '1001'")).rows[0];
+    const { createHash } = await import("node:crypto");
+    expect(row.ha1).toBe(createHash("md5").update(`1001:acme.test:${r.body.sip_password}`).digest("hex"));
+    const list = await root.get(`/tenants/${acme}/extensions`);
+    expect(JSON.stringify(list.body)).not.toContain(r.body.sip_password);
+    expect(JSON.stringify(list.body)).not.toContain(row.ha1);
+    const ev = h.events.find((e) => e.type === "zc.pbx.extension.created");
+    expect(ev?.subject).toBe(`zc.${acme}.pbx.extension.created`);
+    expect(JSON.stringify(ev)).not.toMatch(/password|ha1/);
+  });
+
+  it("creates tenant users, who see only their own tenant", async () => {
+    const ext = (await root.get(`/tenants/${acme}/extensions`)).body.items[0];
+    const u = await root.post(`/tenants/${acme}/users`, { email: "Agent@Acme.test", display_name: "Agent A", roles: ["agent"], sip_subscriber_id: ext.id });
+    expect(u.status).toBe(201);
+    expect(u.body.email).toBe("agent@acme.test");
+    expect(u.body.extension).toBe("1001");
+    await root.post(`/tenants/${globex}/users`, { email: "boss@globex.test", display_name: "Globex Admin", roles: ["tenant_admin"], password: "Globex-Passw0rd!" });
+
+    const agent = client(h.app);
+    expect((await agent.login("agent@acme.test", u.body.initial_password)).status).toBe(200);
+    const me = await agent.get("/auth/me");
+    expect(me.body.tenants.map((t: any) => t.id)).toEqual([acme]);
+    expect(me.body.user.extension).toBe("1001");
+    // Another tenant does not exist for this user (404, not 403, so ids are not confirmed).
+    expect((await agent.get(`/tenants/${globex}/extensions`)).status).toBe(404);
+    // Agents cannot administer.
+    expect((await agent.post(`/tenants/${acme}/extensions`, { extension: "1002", display_name: "x" })).status).toBe(403);
+    expect((await agent.get("/platform/tenants")).status).toBe(403);
+  });
+
+  it("keeps tenant admins inside their tenant", async () => {
+    const g = client(h.app);
+    expect((await g.login("boss@globex.test", "Globex-Passw0rd!")).status).toBe(200);
+    const users = await g.get(`/tenants/${globex}/users`);
+    expect(users.body.items.map((u: any) => u.email)).toEqual(["boss@globex.test"]);
+    expect((await g.get(`/tenants/${acme}/users`)).status).toBe(404);
+    // Cannot link another tenant's extension (composite FK) even by guessing its id.
+    const acmeExt = (await root.get(`/tenants/${acme}/extensions`)).body.items[0].id;
+    const bad = await g.post(`/tenants/${globex}/users`, { email: "x@globex.test", display_name: "X", roles: ["agent"], sip_subscriber_id: acmeExt });
+    expect(bad.status).toBe(422);
+    // Cannot demote or disable themselves.
+    const self = users.body.items[0];
+    expect((await g.patch(`/tenants/${globex}/users/${self.id}`, { roles: ["agent"] })).status).toBe(422);
+  });
+
+  it("enforces RLS in the database itself, not only in the API", async () => {
+    const run = (tid: string | null, sql: string) =>
+      tid ? h.db.tenant(tid, (c) => c.query(sql)) : h.db.platform((c) => c.query(sql));
+    expect((await run(null, "SELECT * FROM web_users")).rowCount).toBe(0);
+    expect((await run(null, "SELECT * FROM tenants")).rowCount).toBe(0);
+    expect((await run(globex, "SELECT * FROM web_users")).rows.map((r) => r.email)).toEqual(["boss@globex.test"]);
+    expect((await run(globex, "SELECT * FROM sip_subscribers")).rowCount).toBe(0);
+    // Platform admins (tenant_id NULL) are never visible to a tenant session.
+    expect((await run(acme, "SELECT * FROM web_users WHERE tenant_id IS NULL")).rowCount).toBe(0);
+    // Inserting into another tenant is refused by WITH CHECK.
+    await expect(run(globex, `INSERT INTO web_users (tenant_id, email, display_name, password_hash, roles) VALUES ('${acme}', 'evil@x.y', 'E', '$argon2id$x', '{agent}')`)).rejects.toThrow(/row-level security/);
+    // The audit log is append-only for the app.
+    await expect(run(acme, "DELETE FROM audit_log")).rejects.toThrow(/permission denied/);
+  });
+
+  it("platform functions refuse callers who are not platform admins", async () => {
+    const agentId = (await dbi.admin.query("SELECT id FROM web_users WHERE email = 'agent@acme.test'")).rows[0].id;
+    await expect(h.db.platform((c) => c.query("SELECT * FROM platform_list_tenants($1)", [agentId]))).rejects.toThrow(/not a platform admin/);
+    // auth_find_user exposes only what sign-in needs.
+    const cols = (await h.db.platform((c) => c.query("SELECT * FROM auth_find_user('agent@acme.test')"))).fields.map((f) => f.name);
+    expect(cols.sort()).toEqual(["disabled", "id", "password_hash", "roles", "tenant_id"]);
+  });
+
+  it("disabling a user ends their session on the next request", async () => {
+    const c = client(h.app);
+    await root.post(`/tenants/${acme}/users`, { email: "temp@acme.test", display_name: "Temp", roles: ["agent"], password: "Temp-Passw0rd!" });
+    expect((await c.login("temp@acme.test", "Temp-Passw0rd!")).status).toBe(200);
+    expect((await c.get("/auth/me")).status).toBe(200);
+    const id = (await dbi.admin.query("SELECT id FROM web_users WHERE email = 'temp@acme.test'")).rows[0].id;
+    expect((await root.patch(`/tenants/${acme}/users/${id}`, { disabled: true })).status).toBe(200);
+    expect((await c.get("/auth/me")).status).toBe(401);
+  });
+
+  it("writes audit entries for admin actions", async () => {
+    const r = await root.get(`/tenants/${acme}/audit`);
+    const actions = r.body.items.map((i: any) => i.action);
+    expect(actions).toEqual(expect.arrayContaining(["pbx.extension_created", "admin.user_created", "admin.user_updated"]));
+  });
+
+  it("serves health, readiness and JWKS", async () => {
+    expect((await h.app.inject({ url: "/healthz" })).statusCode).toBe(200);
+    expect(JSON.parse((await h.app.inject({ url: "/readyz" })).body).status).toBe("ok");
+    const jwks = JSON.parse((await h.app.inject({ url: "/api/v1/auth/jwks.json" })).body);
+    expect(jwks.keys[0]).toMatchObject({ kty: "OKP", crv: "Ed25519", alg: "EdDSA" });
+  });
+});
+
+suite("live wallboard and agent desktop (simulated)", () => {
+  let dbi: Awaited<ReturnType<typeof freshDatabase>>;
+  let h: Awaited<ReturnType<typeof makeApp>>;
+  let tid = "";
+
+  beforeAll(async () => {
+    dbi = await freshDatabase();
+    h = await makeApp(dbi, { simulate: true });
+    const creds = await bootstrapAdmin(h.db);
+    const root = client(h.app);
+    await root.login(creds.email, creds.password);
+    tid = (await root.post("/platform/tenants", { name: "Acme", slug: "acme", sip_domain: "acme.test" })).body.id;
+    for (const [e, n] of [["1001", "Alice"], ["1002", "Bob"], ["1003", "Cara"], ["1004", "Dev"]]) {
+      await root.post(`/tenants/${tid}/extensions`, { extension: e, display_name: n });
+    }
+    const ext = (await root.get(`/tenants/${tid}/extensions`)).body.items[0];
+    await root.post(`/tenants/${tid}/users`, { email: "alice@acme.test", display_name: "Alice", roles: ["agent"], sip_subscriber_id: ext.id, password: "Alice-Passw0rd!" });
+  });
+  afterAll(async () => {
+    await h?.close();
+    await dbi?.drop();
+  });
+
+  it("returns a warmed-up snapshot with queues and agents", async () => {
+    const c = client(h.app);
+    await c.login("alice@acme.test", "Alice-Passw0rd!");
+    const s = await c.get(`/tenants/${tid}/live/snapshot`);
+    expect(s.status).toBe(200);
+    expect(s.body.simulated).toBe(true);
+    expect(s.body.agents.map((a: any) => a.extension)).toEqual(["1001", "1002", "1003", "1004"]);
+    expect(s.body.queues.reduce((n: number, q: any) => n + q.offered, 0)).toBeGreaterThan(0);
+  });
+
+  it("lets an agent change state and only control their own calls", async () => {
+    const c = client(h.app);
+    await c.login("alice@acme.test", "Alice-Passw0rd!");
+    const busy = h.live.agent(tid, "1001");
+    if (busy?.state === "busy" || busy?.state === "ringing") return; // simulator already gave Alice a call
+    const r = await c.post(`/tenants/${tid}/agent/control`, { action: "set_state", state: "away" });
+    expect(r.status).toBe(202);
+    expect(h.live.agent(tid, "1001")?.state).toBe("away");
+    expect((await c.post(`/tenants/${tid}/agent/control`, { action: "set_state", state: "away", extension: "1002" })).status).toBe(403);
+  });
+});

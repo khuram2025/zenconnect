@@ -23,6 +23,7 @@ This repository currently holds:
 | `deploy/compose/telephony/` | Kamailio, FreeSWITCH, RTPEngine images and config |
 | `deploy/compose/webphone/` | Dev WebRTC web phone (JsSIP) |
 | `services/` | Application services (later phases) |
+| `services/web-admin/` | Web app: admin console, agent desktop, supervisor wallboard, sign-in service |
 | `tests/` | Acceptance tests (`phase0_test.sh`, `phase1_test.sh`, SIPp scenarios, tools) |
 | `Makefile` | Entry points: `make up`, `make down`, `make test`, `make provision` |
 

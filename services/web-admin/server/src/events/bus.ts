@@ -1,0 +1,96 @@
+import { connect, headers, type NatsConnection, type Subscription } from "nats";
+import type { Envelope } from "./envelope.js";
+import { parseEnvelope } from "./envelope.js";
+
+export type Handler = (subject: string, env: Envelope) => void;
+
+/** NATS-style subject match: `*` = one token, `>` = one or more trailing tokens. */
+export function subjectMatches(pattern: string, subject: string): boolean {
+  const p = pattern.split(".");
+  const s = subject.split(".");
+  for (let i = 0; i < p.length; i++) {
+    if (p[i] === ">") return s.length > i;
+    if (i >= s.length) return false;
+    if (p[i] !== "*" && p[i] !== s[i]) return false;
+  }
+  return p.length === s.length;
+}
+
+/**
+ * Event bus with local fan-out. With NATS configured, publish() goes to NATS and
+ * everything received on `zc.>` is dispatched to local subscribers. publishLocal()
+ * never leaves the process (used by the dev simulator so fake calls never land in
+ * real JetStream streams).
+ */
+export class Bus {
+  private subs = new Set<{ pattern: string; fn: Handler }>();
+  private nc: NatsConnection | null = null;
+  private natsSub: Subscription | null = null;
+
+  static async create(nats: { url: string; user?: string; pass?: string } | null, log?: { info: (m: string) => void; error: (o: unknown, m: string) => void }) {
+    const bus = new Bus();
+    if (nats) {
+      bus.nc = await connect({ servers: nats.url, user: nats.user, pass: nats.pass, name: "web-admin", maxReconnectAttempts: -1 });
+      bus.natsSub = bus.nc.subscribe("zc.>");
+      (async () => {
+        for await (const m of bus.natsSub!) {
+          const env = parseEnvelope(m.subject, m.string());
+          if (env) bus.dispatch(m.subject, env);
+        }
+      })().catch((e) => log?.error(e, "nats subscription ended"));
+      log?.info(`event bus connected to NATS ${nats.url}`);
+    } else {
+      log?.info("event bus running in-process (NATS_URL not set)");
+    }
+    return bus;
+  }
+
+  /** Creates stream ZC_<DOMAIN> on zc.*.<domain>.> if missing (ADR 0003 §2). */
+  async ensureStream(domain: string): Promise<void> {
+    if (!this.nc) return;
+    const jsm = await this.nc.jetstreamManager();
+    const name = `ZC_${domain.toUpperCase()}`;
+    try {
+      await jsm.streams.info(name);
+    } catch {
+      await jsm.streams.add({ name, subjects: [`zc.*.${domain}.>`], duplicate_window: 120_000_000_000 });
+    }
+  }
+
+  get connected(): boolean {
+    return this.nc ? !this.nc.isClosed() : true;
+  }
+
+  async publish(subject: string, env: Envelope): Promise<void> {
+    if (!this.nc) return this.dispatch(subject, env);
+    const h = headers();
+    h.set("Nats-Msg-Id", env.id);
+    this.nc.publish(subject, JSON.stringify(env), { headers: h });
+  }
+
+  publishLocal(subject: string, env: Envelope): void {
+    this.dispatch(subject, env);
+  }
+
+  subscribe(pattern: string, fn: Handler): () => void {
+    const s = { pattern, fn };
+    this.subs.add(s);
+    return () => this.subs.delete(s);
+  }
+
+  private dispatch(subject: string, env: Envelope) {
+    for (const s of this.subs) {
+      if (subjectMatches(s.pattern, subject)) {
+        try {
+          s.fn(subject, env);
+        } catch {
+          /* a bad subscriber must not break the others */
+        }
+      }
+    }
+  }
+
+  async close() {
+    await this.nc?.drain();
+  }
+}

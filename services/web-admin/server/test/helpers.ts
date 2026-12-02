@@ -1,0 +1,110 @@
+import pg from "pg";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { buildApp } from "../src/app.js";
+import { loadConfig } from "../src/config.js";
+import { Db } from "../src/lib/db.js";
+import { MemorySessions } from "../src/auth/sessions.js";
+import { TokenIssuer } from "../src/auth/jwt.js";
+import { Bus } from "../src/events/bus.js";
+import { LiveHub } from "../src/live/hub.js";
+import { hashPassword } from "../src/auth/password.js";
+
+/**
+ * Integration tests need a PostgreSQL superuser connection to create a throw-away database
+ * and apply the real schema (initdb 001 + migrations). Set TEST_PG_ADMIN_URL, e.g.
+ *   TEST_PG_ADMIN_URL=postgres://postgres:pw@127.0.0.1:5432/postgres
+ * Without it the database suites are skipped.
+ */
+export const ADMIN_URL = process.env.TEST_PG_ADMIN_URL;
+const REPO = resolve(import.meta.dirname, "../../../..");
+const APP_PASS = "test-app-pass";
+
+export async function freshDatabase(): Promise<{ name: string; admin: pg.Client; host: string; port: number; drop: () => Promise<void> }> {
+  const root = new pg.Client({ connectionString: ADMIN_URL });
+  await root.connect();
+  const name = `zc_test_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+  await root.query(`CREATE DATABASE ${name}`);
+  const u = new URL(ADMIN_URL!);
+  u.pathname = `/${name}`;
+  const admin = new pg.Client({ connectionString: u.toString() });
+  await admin.connect();
+  // zen_app may already exist cluster-wide from an earlier run; 001 creates it, so drop first.
+  const roleExists = (await admin.query("SELECT 1 FROM pg_roles WHERE rolname = 'zen_app'")).rowCount;
+  let sql001 = readFileSync(resolve(REPO, "deploy/compose/initdb/sql/001_schema.sql"), "utf8")
+    .replace(/:"app_user"/g, "zen_app").replace(/:'app_pass'/g, `'${APP_PASS}'`).replace(/:"db_name"/g, name);
+  if (roleExists) sql001 = sql001.replace(/CREATE ROLE zen_app LOGIN[^;]*;/, `ALTER ROLE zen_app PASSWORD '${APP_PASS}';`);
+  await admin.query(sql001);
+  for (const f of ["002_telephony_tenants.sql", "003_web_users.sql"]) {
+    let sql = readFileSync(resolve(REPO, "deploy/compose/migrations", f), "utf8");
+    await admin.query(`BEGIN; ${sql} COMMIT;`);
+  }
+  return {
+    name,
+    admin,
+    host: u.hostname,
+    port: Number(u.port || 5432),
+    drop: async () => {
+      await admin.end();
+      await root.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+      await root.end();
+    },
+  };
+}
+
+export async function makeApp(dbInfo: { name: string; host: string; port: number }, opts: { simulate?: boolean } = {}) {
+  const cfg = loadConfig({
+    NODE_ENV: "test",
+    PGHOST: process.env.TEST_PGHOST ?? dbInfo.host,
+    PGPORT: String(dbInfo.port),
+    POSTGRES_DB: dbInfo.name,
+    APP_DB_USER: "zen_app",
+    APP_DB_PASSWORD: APP_PASS,
+    LIVE_SIMULATOR: opts.simulate ? "1" : "0",
+    WEB_ROOT: "/nonexistent",
+  });
+  const db = new Db(cfg.db);
+  const sessions = new MemorySessions(3600);
+  const { issuer } = await TokenIssuer.create(null);
+  const bus = await Bus.create(null);
+  const live = new LiveHub(bus, db, !!opts.simulate);
+  const app = await buildApp({ cfg, db, sessions, issuer, bus, live });
+  app.log.level = "silent";
+  const events: Array<{ subject: string; type: string; data: any }> = [];
+  bus.subscribe("zc.>", (subject, env) => events.push({ subject, type: env.type, data: env.data }));
+  return {
+    app, db, bus, live, events,
+    close: async () => { live.stop(); await app.close(); await db.close(); },
+  };
+}
+
+export async function bootstrapAdmin(db: Db, email = "root@zc.test", password = "Root-Passw0rd!") {
+  const h = await hashPassword(password);
+  await db.platform((c) => c.query("SELECT auth_bootstrap_admin($1, 'Root', $2)", [email, h]));
+  return { email, password };
+}
+
+type App = Awaited<ReturnType<typeof makeApp>>["app"];
+
+/** A cookie-carrying client for app.inject. */
+export function client(app: App) {
+  let cookie = "";
+  const call = async (method: string, url: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const res = await app.inject({
+      method: method as any,
+      url: `/api/v1${url}`,
+      headers: { ...(cookie ? { cookie } : {}), ...(method !== "GET" ? { "x-requested-with": "zenconnect" } : {}), ...headers },
+      ...(body !== undefined ? { payload: body as any } : {}),
+    });
+    const set = res.headers["set-cookie"];
+    if (set) cookie = String(Array.isArray(set) ? set[0] : set).split(";")[0]!;
+    return { status: res.statusCode, body: res.body ? JSON.parse(res.body) : null, headers: res.headers };
+  };
+  return {
+    get: (u: string) => call("GET", u),
+    post: (u: string, b: unknown = {}, h?: Record<string, string>) => call("POST", u, b, h),
+    patch: (u: string, b: unknown) => call("PATCH", u, b),
+    del: (u: string) => call("DELETE", u),
+    login: (email: string, password: string) => call("POST", "/auth/login", { email, password }),
+  };
+}

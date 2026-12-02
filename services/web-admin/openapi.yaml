@@ -1,0 +1,137 @@
+openapi: 3.1.0
+info:
+  title: ZenConnect web-admin API
+  version: 0.1.0
+  description: |
+    Admin console, agent desktop and wallboard backend, and the platform sign-in service.
+    Conventions follow docs/adr/0003-service-contracts.md: snake_case JSON, RFC 9457 errors
+    (application/problem+json), cursor pagination `{items, next_cursor}`.
+    Browsers authenticate with the `zc_session` cookie; every non-GET request must send
+    `X-Requested-With: zenconnect`.
+servers: [{ url: /api/v1 }]
+components:
+  securitySchemes:
+    session: { type: apiKey, in: cookie, name: zc_session }
+  parameters:
+    tid: { name: tid, in: path, required: true, schema: { type: string, format: uuid } }
+    id: { name: id, in: path, required: true, schema: { type: string } }
+    limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+    cursor: { name: cursor, in: query, schema: { type: string } }
+  schemas:
+    Problem:
+      type: object
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        code: { type: string }
+        detail: { type: string }
+        errors: { type: array, items: { type: object, properties: { field: { type: string }, message: { type: string } } } }
+    Role: { type: string, enum: [platform_admin, tenant_admin, supervisor, agent, developer] }
+    Extension:
+      type: object
+      properties:
+        id: { type: string }
+        extension: { type: string, pattern: "^[0-9]{3,6}$" }
+        domain: { type: string }
+        display_name: { type: string }
+        record_calls: { type: boolean }
+        created_at: { type: string, format: date-time }
+        user_id: { type: [string, "null"] }
+        user_name: { type: [string, "null"] }
+        sip_password: { type: string, description: Only in create and reset responses. Never stored. }
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string }
+        display_name: { type: string }
+        roles: { type: array, items: { $ref: "#/components/schemas/Role" } }
+        sip_subscriber_id: { type: [string, "null"] }
+        extension: { type: [string, "null"] }
+        disabled: { type: boolean }
+        last_login_at: { type: [string, "null"], format: date-time }
+        initial_password: { type: string, description: Only when the server generated the password. }
+  responses:
+    Problem: { description: Error, content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+security: [{ session: [] }]
+paths:
+  /auth/login:
+    post:
+      security: []
+      summary: Sign in (rate limited, 10/min per IP)
+      requestBody: { content: { application/json: { schema: { type: object, required: [email, password], properties: { email: { type: string }, password: { type: string } } } } } }
+      responses: { "200": { description: Session cookie set }, "401": { $ref: "#/components/responses/Problem" } }
+  /auth/logout: { post: { summary: Sign out, responses: { "204": { description: Signed out } } } }
+  /auth/me: { get: { summary: Current user and the tenants they can open, responses: { "200": { description: OK }, "401": { $ref: "#/components/responses/Problem" } } } }
+  /auth/password:
+    post:
+      summary: Change own password
+      requestBody: { content: { application/json: { schema: { type: object, properties: { current_password: { type: string }, new_password: { type: string } } } } } }
+      responses: { "204": { description: Changed }, "422": { $ref: "#/components/responses/Problem" } }
+  /auth/jwks.json: { get: { security: [], summary: Public Ed25519 keys for service JWTs (ADR 0003 §5), responses: { "200": { description: JWKS } } } }
+  /platform/tenants:
+    get: { summary: List tenants (platform admin), responses: { "200": { description: OK } } }
+    post:
+      summary: Create a tenant (platform admin)
+      requestBody: { content: { application/json: { schema: { type: object, required: [name, slug, sip_domain], properties: { name: { type: string }, slug: { type: string }, sip_domain: { type: string } } } } } }
+      responses: { "201": { description: Created }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /platform/tenants/{id}:
+    patch: { summary: Rename a tenant, parameters: [{ $ref: "#/components/parameters/id" }], responses: { "200": { description: OK } } }
+  /platform/admins:
+    get: { summary: List platform admins, responses: { "200": { description: OK } } }
+    post: { summary: Add a platform admin (temporary password returned once), responses: { "201": { description: Created } } }
+  /tenants/{tid}/overview:
+    get: { summary: Tenant overview and today's call stats, parameters: [{ $ref: "#/components/parameters/tid" }], responses: { "200": { description: OK } } }
+  /tenants/{tid}/extensions:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: List extensions, responses: { "200": { description: OK } } }
+    post:
+      summary: Create an extension; publishes zc.<tid>.pbx.extension.created
+      requestBody: { content: { application/json: { schema: { type: object, required: [extension, display_name], properties: { extension: { type: string }, display_name: { type: string }, record_calls: { type: boolean } } } } } }
+      responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Extension" } } } }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/extensions/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    patch: { summary: Update display name or recording; publishes extension.updated, responses: { "200": { description: OK } } }
+    delete: { summary: Delete; publishes extension.deleted, responses: { "204": { description: Deleted } } }
+  /tenants/{tid}/extensions/{id}/reset_password:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    post: { summary: New random SIP password (returned once), responses: { "200": { description: OK } } }
+  /tenants/{tid}/users:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: List users, responses: { "200": { description: OK } } }
+    post:
+      summary: Add a user
+      requestBody: { content: { application/json: { schema: { type: object, required: [email, display_name, roles], properties: { email: { type: string }, display_name: { type: string }, roles: { type: array, items: { $ref: "#/components/schemas/Role" } }, sip_subscriber_id: { type: [string, "null"] }, password: { type: string } } } } } }
+      responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } } }
+  /tenants/{tid}/users/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    patch: { summary: Update name, roles, extension or disabled, responses: { "200": { description: OK } } }
+    delete: { summary: Delete a user, responses: { "204": { description: Deleted } } }
+  /tenants/{tid}/users/{id}/reset_password:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    post: { summary: New temporary password (returned once), responses: { "200": { description: OK } } }
+  /tenants/{tid}/cdrs:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/limit" }, { $ref: "#/components/parameters/cursor" }, { name: q, in: query, schema: { type: string } }]
+    get: { summary: Call detail records, newest first (read-only), responses: { "200": { description: OK } } }
+  /tenants/{tid}/audit:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/limit" }, { $ref: "#/components/parameters/cursor" }]
+    get: { summary: Audit log (tenant admin), responses: { "200": { description: OK } } }
+  /tenants/{tid}/live/snapshot:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: Live calls, agents, queues and AI alerts, responses: { "200": { description: OK } } }
+  /tenants/{tid}/live/stream:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: "Server-sent events: `snapshot` event, then every zc.<tid>.(call|agent|ai).* CloudEvent", responses: { "200": { description: text/event-stream } } }
+  /tenants/{tid}/live/calls/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    get: { summary: One live call with transcript and AI suggestions, responses: { "200": { description: OK } } }
+  /tenants/{tid}/live/monitor:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post: { summary: "Supervisor listen / whisper / barge (publishes zc.<tid>.pbx.cmd.monitor)", responses: { "202": { description: Accepted } } }
+  /tenants/{tid}/agent/control:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Agent actions: set_state, answer, hold, resume, hangup, transfer (publishes zc.<tid>.pbx.cmd.<action>)"
+      requestBody: { content: { application/json: { schema: { type: object, required: [action], properties: { action: { type: string, enum: [set_state, answer, hold, resume, hangup, transfer] }, call_uuid: { type: string }, state: { type: string, enum: [available, away, wrap_up, offline] }, disposition: { type: string }, notes: { type: string }, target: { type: string } } } } } }
+      responses: { "202": { description: Accepted } }
