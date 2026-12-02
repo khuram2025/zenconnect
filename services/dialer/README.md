@@ -84,6 +84,18 @@ dialer:
   depends_on: [postgres, nats]
 ```
 
+## Lab numbers (test stacks only)
+
+`pbx-control` can send numbers that start with `LAB_TRUNK_PREFIX` (default
+`+99900`) to a test SIP endpoint instead of a carrier. Set
+`DIALER_LAB_PREFIX=+99900` on the dialer to call them through campaigns.
+Those numbers then belong to the pseudo-country `ZZ`, in UTC, with a
+permissive built-in pack: calls at any hour, no attempt caps, every mode
+allowed. DNC lists and the abandon limit still apply. The prefix must start
+with `+999`, which no country uses, so a real number can never match. The
+dialer logs a warning at start while it is on. Leave it empty on a real
+install.
+
 ## Tests
 
 ```sh
