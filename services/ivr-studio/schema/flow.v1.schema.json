@@ -694,10 +694,22 @@
         "priority": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 10
+          "maximum": 9
         },
         "on_failure": {
           "$ref": "#/$defs/node_ref"
+        },
+        "required_skills": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          }
+        },
+        "intent": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
         }
       },
       "additionalProperties": false

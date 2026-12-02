@@ -302,6 +302,7 @@
         "queue": "balance"
       },
       "timeout_s": 300,
+      "intent": "balance",
       "on_failure": "busy"
     },
     {
@@ -331,6 +332,7 @@
         "queue": "lost_card"
       },
       "timeout_s": 300,
+      "intent": "lost_card",
       "on_failure": "busy"
     },
     {

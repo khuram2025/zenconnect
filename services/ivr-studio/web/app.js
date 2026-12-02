@@ -504,7 +504,9 @@ function renderInspector() {
           ? field("Queue", n.target.queue, (v) => ((n.target.queue = v), changed()))
           : field("Extension", n.target.extension, (v) => ((n.target.extension = v), changed())),
         num("timeout_s", "Timeout (s)"),
-        num("priority", "Priority (0-10)"),
+        num("priority", "Priority (0-9)"),
+        ...(n.target.kind === "queue" ? [field("Required skills (comma separated)", (n.required_skills || []).join(", "), (v) => ((n.required_skills = splitList(v)), changed()))] : []),
+        field("Intent", n.intent, (v) => ((n.intent = v || undefined), changed())),
         portField(n, "on_failure", "If nobody answers"),
       );
       break;
