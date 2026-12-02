@@ -73,7 +73,7 @@ jobs:
       - name: container logs
         if: failure()
         run: |
-          for svc in kamailio freeswitch rtpengine; do
+          for svc in kamailio freeswitch rtpengine pbx-provisioner pbx-control acd; do
             echo "::group::$svc"; $COMPOSE logs --no-color --tail=200 "$svc"; echo "::endgroup::"
           done
           $COMPOSE logs --no-color --tail=100 postgres nats webphone
