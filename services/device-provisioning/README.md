@@ -84,7 +84,7 @@ a publicly trusted certificate on 8096 (`PROV_TLS_CERT_FILE`).
 
 **Telephony (VM build).** Reads `tenants.sip_domain` and `sip_subscribers`
 (role `zen_provision`, RLS per transaction). Writes only `ha1`/`ha1b` on
-rotation. Migration `005_device_provisioning.sql` owns `sip_device_secrets`
+rotation. Migration `007_device_provisioning.sql` owns `sip_device_secrets`
 and the `prov_*` tables. Sealed SIP secret layout, so provision.py can write
 the same bytes: AES-256-GCM with key `PROVISION_SECRET_KEY` (base64, 32 bytes),
 12-byte random nonce, additional data

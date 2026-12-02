@@ -1,4 +1,4 @@
--- 005: desk phone provisioning. Owner: services/device-provisioning.
+-- 007: desk phone provisioning. Owner: services/device-provisioning.
 -- Applied by deploy/compose/migrate.sh inside a transaction; the zen_provision
 -- password is set there from PROVISION_DB_PASSWORD.
 --
