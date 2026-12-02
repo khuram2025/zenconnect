@@ -156,6 +156,7 @@ Request fields: `call_id`, `contact_id`, `attempt`, `target {type, value}`.
 | `voicemail` | extension | Transfer to that extension's voicemail |
 | `queue` | 80xx | Transfer to the queue |
 | `hangup` | (none) | Hang up the call |
+| `play` | prompt id | Play the prompt, then hang up (dialer abandon message) |
 | `ivr` | `flow_id:node_id` | Replies `invalid` until the IVR runtime exists |
 
 Ringing agent legs for the call are cancelled.
@@ -175,6 +176,49 @@ Request fields: `from_extension`, `to_number`,
     no trunks yet);
   - `unregistered` / `busy` / `rejected`: the first leg failed.
 - The call's events have `direction: "outbound"` and echo `origin`.
+
+**`zc.<tid>.call.cmd.dial`** (outbound campaigns, customer first; ADR 0012)
+
+Request fields:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `call_id` | UUID | Chosen by the dialer and used as the A-leg uuid (`origination_uuid`), so events that arrive before the reply can be matched |
+| `to_number` | E.164 | The customer |
+| `caller_id_number`, `caller_id_name?` | string | Must be a number the tenant owns (enforced once trunks and DIDs exist) |
+| `ring_timeout_seconds` | int | No answer after this ends the call with `NO_ANSWER` |
+| `amd` | `{enabled, machine_action, prompt?}` | `machine_action`: `hangup` or `play` (play `prompt`, then hang up) |
+| `on_answer` | object | What to do with a live answer, below |
+| `origin` | `{connector:"dialer", record_id}` | `record_id` is the dialer's attempt id; echoed in this call's events |
+
+`on_answer` is `{type:"queue", value:<queue_id>, priority, max_wait_seconds,
+on_timeout?, preferred_extension?, sticky_seconds?}`. On a live answer
+(after AMD says `human` or `unknown`, or at once when AMD is off)
+pbx-control sends `queue.cmd.enqueue` with these fields passed through, as
+for an inbound queue call (section 5). The ACD owns connect-or-abandon:
+`max_wait_seconds` is the dialer's abandon timer and `on_timeout` is what
+happens when it fires. `on_timeout {type:"play", value:<prompt_id>}` plays
+the prompt and hangs up (the abandon message); `hangup` plays nothing.
+
+- Dials `to_number` in the tenant's dial plan. The reply comes once the call
+  is placed: `{ok:true, call_id}`.
+- Errors (besides the common codes):
+  - `duplicate_call_id`: the `call_id` was used before. Retrying the same
+    envelope `id` is idempotent and gets the first reply;
+  - `invalid_caller_id`: `caller_id_number` is not the tenant's;
+  - `capacity`: the tenant's outbound concurrency cap is reached;
+  - `no_route`: `to_number` cannot be routed (no trunks yet).
+- Events: `call.started`, `call.answered`, `call.ended` with
+  `direction: "outbound"` and `origin`, plus `call.amd` (below) when AMD is
+  on. Queue events for the call come from the ACD (ADR 0005).
+- A call bridged to a campaign queue's agent carries an auto-answer header,
+  set by the queue's `auto_answer` setting (ADR 0005), so a contact offered
+  near the end of a short `max_wait_seconds` is not left ringing.
+
+**`zc.<tid>.call.amd`** (event, published for `call.cmd.dial` calls with AMD
+on): `call_id`, `result` (`human` \| `machine` \| `unknown`), `detect_ms`,
+`origin`. Open-source detection in FreeSWITCH is weak, so `unknown` will be
+common at first; the dialer treats `unknown` as a live answer.
 
 **`zc.<tid>.pbx.cmd.device_check_sync`** (desk-phone config push)
 
