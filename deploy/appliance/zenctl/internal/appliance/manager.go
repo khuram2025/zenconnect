@@ -509,7 +509,7 @@ func (m *Manager) restoreFrom(ctx context.Context, backupPath, passphrase string
 		if _, err := os.Stat(src); err != nil {
 			continue
 		}
-		if err := copyFile(src, filepath.Join(m.stackDir(), p), 0o600); err != nil {
+		if err := replaceSiteData(src, filepath.Join(m.stackDir(), p)); err != nil {
 			return err
 		}
 	}

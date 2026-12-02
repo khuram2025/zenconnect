@@ -1,0 +1,1166 @@
+package campaign
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/khuram2025/zenconnect/services/dialer/internal/compliance"
+	"github.com/khuram2025/zenconnect/services/dialer/internal/pacing"
+	"github.com/khuram2025/zenconnect/services/dialer/internal/phone"
+)
+
+// Extra outcomes and refusal reasons the engine adds to the compliance ones.
+const (
+	OutCallerHungUp    = "caller_hung_up" // live answer that hung up within the connect limit, before an agent
+	ReasonNoAbandonMsg = "no_abandon_message"
+)
+
+func init() { RetryOutcomes = append(RetryOutcomes, OutCallerHungUp) }
+
+// Errors returned to the API.
+var (
+	ErrNotFound      = errors.New("not found")
+	ErrNotRunning    = errors.New("campaign is not running")
+	ErrWrongMode     = errors.New("campaign mode does not allow this")
+	ErrNotYours      = errors.New("this preview belongs to another agent")
+	ErrAlreadyDialed = errors.New("already dialed")
+	ErrNoRecords     = errors.New("no record can be called now")
+	ErrBadRequest    = errors.New("bad request")
+)
+
+// ComplianceError is returned when a preview dial is refused.
+type ComplianceError struct{ Decision compliance.Decision }
+
+func (e *ComplianceError) Error() string { return "dial refused: " + e.Decision.Reason }
+
+// Engine runs one tenant's campaigns. All exported methods are safe for
+// concurrent use.
+type Engine struct {
+	TID    string
+	Store  Store
+	Placer Placer
+	Pub    Publisher
+	Log    *slog.Logger
+	Now    func() time.Time
+	// Go runs placer calls; default: a goroutine. The simulator runs them inline.
+	Go func(func())
+	// StatsEvery is how often campaign stats are published (default 2 s).
+	StatsEvery time.Duration
+
+	mu       sync.Mutex
+	runs     map[string]*run
+	attempts map[string]*Attempt // open attempts by id
+	byCall   map[string]*Attempt // open attempts by call id
+	queues   map[string]*queueView
+	effects  []func(context.Context)
+}
+
+type run struct {
+	c         Campaign
+	pacer     *pacing.Pacer
+	limitPct  float64
+	connectS  int
+	lastPlan  pacing.Plan
+	lastStats time.Time
+	day       string
+	today     map[string]int
+}
+
+type queueView struct {
+	agents        pacing.Agents
+	at            time.Time
+	have          bool
+	connectsSince int
+}
+
+func (e *Engine) now() time.Time {
+	if e.Now != nil {
+		return e.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (e *Engine) goFn(f func()) {
+	if e.Go != nil {
+		e.Go(f)
+		return
+	}
+	go f()
+}
+
+func (e *Engine) log() *slog.Logger {
+	if e.Log != nil {
+		return e.Log
+	}
+	return slog.Default()
+}
+
+func (e *Engine) init() {
+	if e.runs == nil {
+		e.runs = map[string]*run{}
+		e.attempts = map[string]*Attempt{}
+		e.byCall = map[string]*Attempt{}
+		e.queues = map[string]*queueView{}
+	}
+}
+
+// lock takes the engine lock; unlock releases it and then runs the store
+// writes and publishes queued while it was held, in order.
+func (e *Engine) lock() { e.mu.Lock(); e.init() }
+
+func (e *Engine) unlock(ctx context.Context) {
+	fx := e.effects
+	e.effects = nil
+	e.mu.Unlock()
+	for _, f := range fx {
+		f(ctx)
+	}
+}
+
+func (e *Engine) later(f func(context.Context)) { e.effects = append(e.effects, f) }
+
+// NewID returns a UUIDv7.
+func NewID() string {
+	var b [16]byte
+	binary.BigEndian.PutUint64(b[0:8], uint64(time.Now().UnixMilli())<<16)
+	_, _ = rand.Read(b[6:])
+	b[6] = (b[6] & 0x0f) | 0x70
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// Load reads running and paused campaigns, their open attempts and the live
+// answers in each compliance window. Call once at start.
+func (e *Engine) Load(ctx context.Context) error {
+	cs, err := e.Store.RunningCampaigns(ctx, e.TID)
+	if err != nil {
+		return err
+	}
+	for _, c := range cs {
+		if err := e.Upsert(ctx, c); err != nil {
+			return err
+		}
+		open, err := e.Store.OpenAttempts(ctx, e.TID, c.ID)
+		if err != nil {
+			return err
+		}
+		e.lock()
+		for i := range open {
+			a := open[i]
+			a.lastChange = e.now()
+			e.attempts[a.ID] = &a
+			if a.CallID != "" {
+				e.byCall[a.CallID] = &a
+			}
+		}
+		e.unlock(ctx)
+	}
+	return nil
+}
+
+// Upsert adds or refreshes a campaign (after create, update, start, pause...).
+func (e *Engine) Upsert(ctx context.Context, c Campaign) error {
+	c.ApplyDefaults()
+	pack, err := e.Store.PackFor(ctx, e.TID, c.DefaultCountry, c.DefaultCountry)
+	if err != nil {
+		return err
+	}
+	rules := compliance.Merge(pack, c.Restrictions)
+	span := 24 * time.Hour
+	if rules.AbandonWindow == "30d" {
+		span = 30 * 24 * time.Hour
+	}
+	cfg := pacing.Config{
+		Mode: c.Mode, LinesPerAgent: c.Pacing.LinesPerAgent, MaxLines: c.Pacing.MaxLines,
+		LimitPct: rules.MaxAbandonRatePct, TargetPct: c.Pacing.TargetAbandonPct, WrapSeconds: c.Pacing.WrapSeconds,
+	}
+	e.lock()
+	r := e.runs[c.ID]
+	needWarm := false
+	if r == nil || r.pacer.Window.Span() != span {
+		r = &run{pacer: pacing.New(cfg, span), today: map[string]int{}}
+		e.runs[c.ID] = r
+		needWarm = true
+	}
+	r.c, r.limitPct, r.connectS = c, rules.MaxAbandonRatePct, rules.AbandonConnectSeconds
+	r.pacer.SetConfig(cfg)
+	e.unlock(ctx)
+	if needWarm {
+		live, err := e.Store.LiveAnswers(ctx, e.TID, c.ID, e.now().Add(-span))
+		if err != nil {
+			return err
+		}
+		e.lock()
+		for _, l := range live {
+			r.pacer.Window.Add(l.At, l.Abandoned)
+		}
+		e.unlock(ctx)
+	}
+	return nil
+}
+
+// Reload re-reads the rules for every loaded campaign (after a pack change).
+func (e *Engine) Reload(ctx context.Context) error {
+	e.lock()
+	var cs []Campaign
+	for _, r := range e.runs {
+		cs = append(cs, r.c)
+	}
+	e.unlock(ctx)
+	for _, c := range cs {
+		if err := e.Upsert(ctx, c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Explain runs the compliance check for a number without dialing it.
+func (e *Engine) Explain(ctx context.Context, c Campaign, rec *Record, mode string) (compliance.Decision, compliance.Rules, error) {
+	if mode == "" {
+		mode = c.Mode
+	}
+	return e.check(ctx, c, rec, mode, e.now())
+}
+
+// Campaign returns the engine's copy of a campaign.
+func (e *Engine) Campaign(id string) (Campaign, bool) {
+	e.lock()
+	defer e.unlock(context.Background())
+	r, ok := e.runs[id]
+	if !ok {
+		return Campaign{}, false
+	}
+	return r.c, true
+}
+
+// RunningOnQueue returns another running campaign using the queue, if any.
+func (e *Engine) RunningOnQueue(queueID, except string) string {
+	e.lock()
+	defer e.unlock(context.Background())
+	for id, r := range e.runs {
+		if id != except && r.c.Status == StatusRunning && r.c.QueueID == queueID {
+			return id
+		}
+	}
+	return ""
+}
+
+// OnQueueStats records the ACD's view of a queue.
+func (e *Engine) OnQueueStats(s QueueStats) {
+	e.lock()
+	defer e.unlock(context.Background())
+	q := e.queues[s.QueueID]
+	if q == nil {
+		q = &queueView{}
+		e.queues[s.QueueID] = q
+	}
+	if q.have && s.At.Before(q.at) {
+		return
+	}
+	q.agents, q.at, q.have, q.connectsSince = s.Agents, s.At, true, 0
+}
+
+// counts returns dials in flight and live answers waiting for an agent.
+func (e *Engine) counts(campaignID string) (inFlight, waiting int) {
+	for _, a := range e.attempts {
+		if a.CampaignID != campaignID || a.Mode == compliance.ModePreview {
+			continue
+		}
+		switch {
+		case a.AnsweredAt == nil:
+			inFlight++
+		case a.ConnectedAt == nil && a.AMDResult != "machine":
+			waiting++
+		}
+	}
+	return
+}
+
+type launchJob struct {
+	c Campaign
+	n int
+}
+
+// Tick runs one pacing pass: timeouts, then dials for every running
+// campaign. Call it every 250 ms to 1 s.
+func (e *Engine) Tick(ctx context.Context) {
+	now := e.now()
+	e.lock()
+	e.sweep(now)
+	var jobs []launchJob
+	ids := make([]string, 0, len(e.runs))
+	for id := range e.runs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		r := e.runs[id]
+		if r.c.Status != StatusRunning {
+			continue
+		}
+		if r.c.Mode != compliance.ModePreview {
+			q := e.queues[r.c.QueueID]
+			var ag pacing.Agents
+			if q != nil && q.have {
+				ag = q.agents
+				ag.Available = max(0, ag.Available-q.connectsSince)
+			}
+			inFlight, waiting := e.counts(id)
+			r.lastPlan = r.pacer.Decide(ag, inFlight, waiting, now)
+			if r.lastPlan.Dials > 0 {
+				jobs = append(jobs, launchJob{r.c, r.lastPlan.Dials})
+			}
+		}
+		every := e.StatsEvery
+		if every == 0 {
+			every = 2 * time.Second
+		}
+		if now.Sub(r.lastStats) >= every {
+			r.lastStats = now
+			st := e.stats(r, now)
+			e.later(func(context.Context) {
+				e.publish(Event{Type: "dialer.campaign.stats_updated", Subject: "campaign/" + st.CampaignID, Corr: st.CampaignID, Data: st, CoreOnly: true})
+			})
+		}
+	}
+	e.unlock(ctx)
+	for _, j := range jobs {
+		e.launch(ctx, j.c, j.n, now)
+	}
+}
+
+func (e *Engine) publish(ev Event) {
+	if e.Pub != nil {
+		e.Pub.Publish(e.TID, ev)
+	}
+}
+
+func (r *run) count(now time.Time, key string, n int) {
+	day := now.Format("2006-01-02")
+	if r.day != day {
+		r.day, r.today = day, map[string]int{}
+	}
+	r.today[key] += n
+}
+
+// rulesFor returns the effective rules for a number.
+func (e *Engine) rulesFor(ctx context.Context, c Campaign, number string) (compliance.Rules, error) {
+	country := ""
+	if ctry, ok := phone.Lookup(number); ok {
+		country = ctry.ISO
+	}
+	pack, err := e.Store.PackFor(ctx, e.TID, country, c.DefaultCountry)
+	if err != nil {
+		return compliance.Rules{}, err
+	}
+	return compliance.Merge(pack, c.Restrictions), nil
+}
+
+// check runs every compliance rule for one record.
+func (e *Engine) check(ctx context.Context, c Campaign, rec *Record, mode string, now time.Time) (compliance.Decision, compliance.Rules, error) {
+	rules, err := e.rulesFor(ctx, c, rec.Phone)
+	if err != nil {
+		return compliance.Decision{}, rules, err
+	}
+	hist, err := e.Store.NumberHistory(ctx, e.TID, rec.Phone, now)
+	if err != nil {
+		return compliance.Decision{}, rules, err
+	}
+	dnc, err := e.Store.IsDNC(ctx, e.TID, rec.Phone, append([]string{InternalDNC}, c.DNCLists...), now)
+	if err != nil {
+		return compliance.Decision{}, rules, err
+	}
+	d := compliance.Check(rules, compliance.Callee{E164: rec.Phone, Timezone: rec.Timezone, Consent: rec.Consent},
+		hist, mode, c.AIVoice, dnc, c.CallerIDNumber, now)
+	if d.OK && mode != compliance.ModePreview && rules.AbandonMessageRequired && c.AbandonPrompt == "" {
+		d = compliance.Decision{Reason: ReasonNoAbandonMsg, RetryAt: now.Add(time.Hour)}
+	}
+	return d, rules, nil
+}
+
+// refuse records a compliance refusal on a claimed record.
+func (e *Engine) refuse(ctx context.Context, c Campaign, rec *Record, d compliance.Decision, rules compliance.Rules, now time.Time) {
+	rec.BlockReason = d.Reason
+	if d.RetryAt.IsZero() {
+		rec.Status = RecBlocked
+		a := &Attempt{ID: NewID(), CampaignID: c.ID, RecordID: rec.ID, ListID: rec.ListID, Mode: c.Mode, Phone: rec.Phone,
+			AttemptNo: rec.Attempts, CreatedAt: now, EndedAt: &now, Outcome: OutBlocked, BlockReason: d.Reason,
+			PackID: rules.PackID, PackStatus: rules.PackStatus}
+		if err := e.Store.SaveAttempt(ctx, e.TID, a); err != nil {
+			e.log().Error("save blocked attempt", "err", err)
+		}
+	} else {
+		rec.Status = RecPending
+		rec.NextAttemptAt = d.RetryAt
+	}
+	if err := e.Store.SaveRecord(ctx, e.TID, rec); err != nil {
+		e.log().Error("save record", "err", err)
+	}
+	e.lock()
+	if r := e.runs[c.ID]; r != nil {
+		r.count(now, "blocked_"+d.Reason, 1)
+	}
+	e.unlock(ctx)
+}
+
+// launch claims up to n records and dials the ones compliance allows.
+func (e *Engine) launch(ctx context.Context, c Campaign, n int, now time.Time) {
+	recs, err := e.Store.ClaimRecords(ctx, e.TID, c.ID, now, n, "")
+	if err != nil {
+		e.log().Error("claim records", "campaign", c.ID, "err", err)
+		return
+	}
+	for i := range recs {
+		rec := &recs[i]
+		d, rules, err := e.check(ctx, c, rec, c.Mode, now)
+		if err != nil {
+			e.log().Error("compliance check", "err", err)
+			rec.Status, rec.NextAttemptAt = RecPending, now.Add(time.Minute)
+			_ = e.Store.SaveRecord(ctx, e.TID, rec)
+			continue
+		}
+		if !d.OK {
+			e.refuse(ctx, c, rec, d, rules, now)
+			continue
+		}
+		ring := c.RingTimeoutSeconds
+		if rules.MinRingSeconds > 0 && ring < rules.MinRingSeconds {
+			ring = rules.MinRingSeconds
+		}
+		if rules.MaxRingSeconds > 0 && ring > rules.MaxRingSeconds {
+			ring = rules.MaxRingSeconds
+		}
+		rec.Attempts++
+		rec.LastAttemptAt = &now
+		rec.BlockReason = ""
+		a := &Attempt{ID: NewID(), CampaignID: c.ID, RecordID: rec.ID, ListID: rec.ListID, Mode: c.Mode, CallID: NewID(),
+			Phone: rec.Phone, AttemptNo: rec.Attempts, CreatedAt: now, DialedAt: &now,
+			PackID: rules.PackID, PackStatus: rules.PackStatus, lastChange: now}
+		if err := e.Store.SaveRecord(ctx, e.TID, rec); err != nil {
+			e.log().Error("save record", "err", err)
+			continue
+		}
+		if err := e.Store.SaveAttempt(ctx, e.TID, a); err != nil {
+			e.log().Error("save attempt", "err", err)
+			continue
+		}
+		amd := c.AMD
+		if !rules.AMDAllowed {
+			amd.Enabled = false
+		}
+		onAnswer := OnAnswer{Type: "queue", Value: c.QueueNumber, Priority: c.Priority, MaxWaitSeconds: rules.AbandonConnectSeconds}
+		if c.AbandonPrompt != "" {
+			onAnswer.OnTimeout = &Target{Type: "play", Value: c.AbandonPrompt}
+		} else {
+			onAnswer.OnTimeout = &Target{Type: "hangup"}
+		}
+		if rec.CallbackExtension != "" {
+			onAnswer.PreferredExtension, onAnswer.StickySeconds = rec.CallbackExtension, rules.AbandonConnectSeconds
+		}
+		req := DialRequest{CallID: a.CallID, ToNumber: rec.Phone, CallerIDNumber: c.CallerIDNumber, CallerIDName: c.CallerIDName,
+			RingTimeoutSeconds: ring, AMD: amd, OnAnswer: onAnswer, Origin: Origin{Connector: "dialer", RecordID: a.ID}}
+		e.lock()
+		e.attempts[a.ID] = a
+		e.byCall[a.CallID] = a
+		if r := e.runs[c.ID]; r != nil {
+			r.count(now, "dials", 1)
+		}
+		e.unlock(ctx)
+		id := a.ID
+		e.goFn(func() {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			e.onDialReply(rctx, id, e.Placer.Dial(rctx, e.TID, req))
+		})
+	}
+}
+
+func (e *Engine) onDialReply(ctx context.Context, attemptID string, rep Reply) {
+	if rep.OK {
+		return
+	}
+	now := e.now()
+	e.lock()
+	a := e.attempts[attemptID]
+	if a == nil || !a.Open() {
+		e.unlock(ctx)
+		return
+	}
+	a.HangupCause = rep.Code
+	outcome := OutFailed
+	switch rep.Code {
+	case "no_route":
+		outcome = OutNoRoute
+	case "capacity", "backlog_full", "timeout":
+		// Our side (or pbx-control) is full: not an attempt on the number.
+		outcome = OutSkipped
+	case "invalid_caller_id":
+		if r := e.runs[a.CampaignID]; r != nil && r.c.Status == StatusRunning {
+			r.c.Status, r.c.StatusReason = StatusPaused, "invalid_caller_id"
+			id := r.c.ID
+			e.later(func(ctx context.Context) {
+				_ = e.Store.SetCampaignStatus(ctx, e.TID, id, StatusPaused, "invalid_caller_id")
+				e.publish(Event{Type: "dialer.campaign.state_changed", Subject: "campaign/" + id, Corr: id,
+					Data: map[string]any{"campaign_id": id, "status": StatusPaused, "previous_status": StatusRunning, "reason": "invalid_caller_id", "by": "system"}})
+			})
+		}
+	}
+	e.finalize(a, outcome, now)
+	e.unlock(ctx)
+}
+
+// OnCall handles a call or queue event.
+func (e *Engine) OnCall(ctx context.Context, ev CallEvent) {
+	e.lock()
+	defer e.unlock(ctx)
+	a := e.byCall[ev.CallID]
+	if a == nil && ev.AttemptID != "" {
+		if a = e.attempts[ev.AttemptID]; a != nil && a.CallID == "" && ev.CallID != "" {
+			a.CallID = ev.CallID
+			e.byCall[ev.CallID] = a
+		}
+	}
+	if a == nil || !a.Open() {
+		return
+	}
+	at := ev.At
+	if at.IsZero() {
+		at = e.now()
+	}
+	a.lastChange = at
+	r := e.runs[a.CampaignID]
+	preview := a.Mode == compliance.ModePreview
+	switch ev.Kind {
+	case "answered":
+		if a.AnsweredAt == nil {
+			a.AnsweredAt = &at
+		}
+		if !preview && (r == nil || !r.c.AMD.Enabled) {
+			e.markLive(a, r)
+		}
+	case "amd":
+		a.AMDResult = ev.AMD
+		if a.AnsweredAt == nil {
+			a.AnsweredAt = &at
+		}
+		if ev.AMD != "machine" && !preview {
+			e.markLive(a, r)
+		}
+	case "enqueued":
+		if a.EnqueuedAt == nil {
+			a.EnqueuedAt = &at
+		}
+		if a.AnsweredAt == nil {
+			a.AnsweredAt = &at
+		}
+		e.markLive(a, r)
+	case "connected":
+		if a.ConnectedAt != nil {
+			return
+		}
+		a.ConnectedAt = &at
+		a.AgentExtension = ev.Extension
+		if a.AnsweredAt == nil {
+			a.AnsweredAt = &at
+		}
+		e.markLive(a, r)
+		wait := at.Sub(*a.AnsweredAt).Milliseconds()
+		a.WaitToConnectMS = &wait
+		limit := 2
+		if r != nil && r.connectS > 0 {
+			limit = r.connectS
+		}
+		e.liveOutcome(a, r, wait > int64(limit)*1000, at)
+		if r != nil {
+			if q := e.queues[r.c.QueueID]; q != nil {
+				q.connectsSince++
+			}
+		}
+	case "queue_gave_up":
+		if a.ConnectedAt == nil {
+			e.markLive(a, r)
+			e.liveOutcome(a, r, true, at)
+		}
+	case "ended":
+		a.HangupCause = ev.HangupCause
+		e.finalize(a, e.classify(a, r, ev, at), at)
+	}
+}
+
+// markLive records that a dial became a live answer (once).
+func (e *Engine) markLive(a *Attempt, r *run) {
+	if a.live {
+		return
+	}
+	a.live = true
+	if r != nil && a.DialedAt != nil && a.AnsweredAt != nil {
+		r.pacer.ObserveDial(true, a.AnsweredAt.Sub(*a.DialedAt))
+		r.count(*a.AnsweredAt, "live", 1)
+	}
+}
+
+// liveOutcome records whether a live answer was abandoned (once).
+func (e *Engine) liveOutcome(a *Attempt, r *run, abandoned bool, at time.Time) {
+	if a.finalized {
+		return
+	}
+	a.finalized = true
+	a.Abandoned = abandoned
+	if r != nil {
+		when := at
+		if a.AnsweredAt != nil {
+			when = *a.AnsweredAt
+		}
+		r.pacer.ObserveLive(when, abandoned)
+		if abandoned {
+			r.count(at, "abandoned", 1)
+		}
+	}
+}
+
+func (e *Engine) classify(a *Attempt, r *run, ev CallEvent, at time.Time) string {
+	if a.Mode == compliance.ModePreview {
+		if a.AnsweredAt == nil && ev.Billsec == 0 {
+			// The agent's own leg never answered: not an attempt on the number.
+			return OutSkipped
+		}
+		return OutPreviewEnded
+	}
+	if a.ConnectedAt != nil {
+		return OutConnected
+	}
+	if a.AMDResult == "machine" {
+		return OutMachine
+	}
+	if a.live || a.AnsweredAt != nil {
+		if !a.finalized {
+			limit := 2
+			if r != nil && r.connectS > 0 {
+				limit = r.connectS
+			}
+			e.markLive(a, r)
+			e.liveOutcome(a, r, at.Sub(*a.AnsweredAt) > time.Duration(limit)*time.Second, at)
+		}
+		if a.Abandoned {
+			return OutAbandoned
+		}
+		return OutCallerHungUp
+	}
+	switch ev.HangupCause {
+	case "NO_ANSWER", "NO_USER_RESPONSE", "ALLOTTED_TIMEOUT", "RECOVERY_ON_TIMER_EXPIRE", "ORIGINATOR_CANCEL", "":
+		return OutNoAnswer
+	case "USER_BUSY", "CALL_REJECTED", "NORMAL_CIRCUIT_CONGESTION", "SWITCH_CONGESTION", "USER_CHALLENGE":
+		return OutBusy
+	case "UNALLOCATED_NUMBER", "NO_ROUTE_DESTINATION", "INVALID_NUMBER_FORMAT", "NUMBER_CHANGED", "INCOMPATIBLE_DESTINATION":
+		return OutInvalidNumber
+	}
+	return OutFailed
+}
+
+// finalize closes an attempt (lock held) and queues the store writes.
+func (e *Engine) finalize(a *Attempt, outcome string, at time.Time) {
+	if !a.Open() {
+		return
+	}
+	a.Outcome = outcome
+	if a.EndedAt == nil {
+		a.EndedAt = &at
+	}
+	if a.ConnectedAt != nil {
+		talk := int(a.EndedAt.Sub(*a.ConnectedAt).Seconds())
+		a.TalkSeconds = &talk
+	}
+	delete(e.attempts, a.ID)
+	if a.CallID != "" {
+		delete(e.byCall, a.CallID)
+	}
+	r := e.runs[a.CampaignID]
+	var c Campaign
+	if r != nil {
+		c = r.c
+		if !a.live && a.Mode != compliance.ModePreview && outcome != OutSkipped {
+			r.pacer.ObserveDial(false, 0)
+		}
+		r.count(at, outcome, 1)
+	}
+	snap := *a
+	e.later(func(ctx context.Context) {
+		if err := e.Store.SaveAttempt(ctx, e.TID, &snap); err != nil {
+			e.log().Error("save attempt", "err", err)
+		}
+		if c.ID != "" && snap.Disposition == "" {
+			e.updateRecordAfter(ctx, c, &snap, at)
+		}
+		e.publish(Event{Type: "dialer.attempt.completed", Subject: "attempt/" + snap.ID, Corr: snap.CallID, Data: completedData(&snap)})
+	})
+}
+
+// updateRecordAfter applies the outcome to the record (retry rules).
+func (e *Engine) updateRecordAfter(ctx context.Context, c Campaign, a *Attempt, now time.Time) {
+	rec, err := e.Store.GetRecord(ctx, e.TID, a.RecordID)
+	if err != nil {
+		e.log().Error("get record", "err", err)
+		return
+	}
+	if rec.Status != RecDialing {
+		return // changed meanwhile (disposition, cancel)
+	}
+	applyOutcome(c, rec, a.Outcome, a.DialedAt != nil, now)
+	if err := e.Store.SaveRecord(ctx, e.TID, rec); err != nil {
+		e.log().Error("save record", "err", err)
+	}
+}
+
+// applyOutcome moves a record on after an outcome. dialed says whether the
+// attempt was counted against the record when it was placed.
+func applyOutcome(c Campaign, rec *Record, outcome string, dialed bool, now time.Time) {
+	rec.LastOutcome = outcome
+	switch outcome {
+	case OutConnected, OutPreviewEnded, OutInvalidNumber:
+		rec.Status = RecDone
+		return
+	case OutSkipped:
+		if dialed && rec.Attempts > 0 {
+			rec.Attempts--
+		}
+		rec.Status, rec.NextAttemptAt = RecPending, now.Add(time.Minute)
+		return
+	}
+	if rec.OutcomeCounts == nil {
+		rec.OutcomeCounts = map[string]int{}
+	}
+	rec.OutcomeCounts[outcome]++
+	rule, ok := c.Retry[outcome]
+	if !ok {
+		rule = DefaultRetry()[outcome]
+	}
+	if rule.Max == 0 || rec.OutcomeCounts[outcome] > rule.Max || rec.Attempts >= c.MaxAttempts {
+		rec.Status = RecDone
+		return
+	}
+	rec.Status, rec.NextAttemptAt = RecPending, now.Add(time.Duration(rule.AfterMinutes)*time.Minute)
+}
+
+// sweep closes attempts whose events never came (lock held).
+func (e *Engine) sweep(now time.Time) {
+	for _, a := range e.attempts {
+		r := e.runs[a.CampaignID]
+		ring := 60 * time.Second
+		if r != nil {
+			ring = time.Duration(r.c.RingTimeoutSeconds) * time.Second
+		}
+		switch {
+		case a.Mode == compliance.ModePreview && a.DialedAt == nil:
+			if a.PreviewUntil != nil && now.After(*a.PreviewUntil) {
+				if r != nil && r.c.PreviewAutoDial && r.c.Status == StatusRunning {
+					id, ext := a.ID, a.PreviewAgent
+					a.PreviewUntil = nil
+					e.later(func(ctx context.Context) {
+						if err := e.PreviewDial(ctx, id, ext); err != nil {
+							e.log().Warn("preview auto-dial", "attempt", id, "err", err)
+						}
+					})
+				} else {
+					a.BlockReason = "preview_timeout"
+					e.finalize(a, OutSkipped, now)
+				}
+			}
+		case a.AnsweredAt == nil && now.Sub(a.lastChange) > ring+60*time.Second:
+			e.finalize(a, OutLost, now)
+		case a.AnsweredAt != nil && a.ConnectedAt == nil && now.Sub(a.lastChange) > 10*time.Minute:
+			if a.live && !a.finalized {
+				e.liveOutcome(a, r, true, now)
+			}
+			e.finalize(a, OutLost, now)
+		case now.Sub(a.lastChange) > 4*time.Hour:
+			out := OutLost
+			if a.ConnectedAt != nil {
+				out = OutConnected
+			}
+			e.finalize(a, out, now)
+		}
+	}
+}
+
+// PreviewNext gives the agent at extension the next record of a preview
+// campaign, holding it for the campaign's preview_seconds. If the agent
+// already holds one, that one is returned.
+func (e *Engine) PreviewNext(ctx context.Context, campaignID, ext string) (*Attempt, *Record, error) {
+	now := e.now()
+	e.lock()
+	r := e.runs[campaignID]
+	if r == nil || r.c.Status != StatusRunning {
+		e.unlock(ctx)
+		return nil, nil, ErrNotRunning
+	}
+	if r.c.Mode != compliance.ModePreview {
+		e.unlock(ctx)
+		return nil, nil, ErrWrongMode
+	}
+	c := r.c
+	for _, a := range e.attempts {
+		if a.CampaignID == campaignID && a.PreviewAgent == ext {
+			cp := *a
+			e.unlock(ctx)
+			rec, err := e.Store.GetRecord(ctx, e.TID, cp.RecordID)
+			return &cp, rec, err
+		}
+	}
+	e.unlock(ctx)
+	for tries := 0; tries < 20; tries++ {
+		recs, err := e.Store.ClaimRecords(ctx, e.TID, campaignID, now, 1, ext)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(recs) == 0 {
+			return nil, nil, ErrNoRecords
+		}
+		rec := &recs[0]
+		d, rules, err := e.check(ctx, c, rec, compliance.ModePreview, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !d.OK {
+			e.refuse(ctx, c, rec, d, rules, now)
+			continue
+		}
+		until := now.Add(time.Duration(c.PreviewSeconds) * time.Second)
+		a := &Attempt{ID: NewID(), CampaignID: c.ID, RecordID: rec.ID, ListID: rec.ListID, Mode: compliance.ModePreview,
+			Phone: rec.Phone, AttemptNo: rec.Attempts + 1, CreatedAt: now, PreviewAgent: ext, PreviewUntil: &until,
+			PackID: rules.PackID, PackStatus: rules.PackStatus, lastChange: now}
+		if err := e.Store.SaveAttempt(ctx, e.TID, a); err != nil {
+			return nil, nil, err
+		}
+		e.lock()
+		e.attempts[a.ID] = a
+		cp := *a
+		e.unlock(ctx)
+		return &cp, rec, nil
+	}
+	return nil, nil, ErrNoRecords
+}
+
+// PreviewDial dials the previewed record from the agent's extension (agent
+// first), after checking compliance again.
+func (e *Engine) PreviewDial(ctx context.Context, attemptID, ext string) error {
+	now := e.now()
+	e.lock()
+	a := e.attempts[attemptID]
+	if a == nil || a.Mode != compliance.ModePreview {
+		e.unlock(ctx)
+		return ErrNotFound
+	}
+	if a.PreviewAgent != ext {
+		e.unlock(ctx)
+		return ErrNotYours
+	}
+	if a.DialedAt != nil {
+		e.unlock(ctx)
+		return ErrAlreadyDialed
+	}
+	a.DialedAt = &now // reserve against a double click
+	r := e.runs[a.CampaignID]
+	var c Campaign
+	if r != nil {
+		c = r.c
+	}
+	e.unlock(ctx)
+	if c.ID == "" || c.Status != StatusRunning {
+		e.lock()
+		e.finalize(a, OutSkipped, now)
+		e.unlock(ctx)
+		return ErrNotRunning
+	}
+	rec, err := e.Store.GetRecord(ctx, e.TID, a.RecordID)
+	if err != nil {
+		return err
+	}
+	d, rules, err := e.check(ctx, c, rec, compliance.ModePreview, now)
+	if err != nil {
+		e.lock()
+		a.DialedAt = nil
+		e.unlock(ctx)
+		return err
+	}
+	if !d.OK {
+		e.lock()
+		a.BlockReason = d.Reason
+		delete(e.attempts, a.ID)
+		a.Outcome, a.EndedAt = OutBlocked, &now
+		snap := *a
+		e.unlock(ctx)
+		_ = e.Store.SaveAttempt(ctx, e.TID, &snap)
+		e.refuse(ctx, c, rec, d, rules, now)
+		return &ComplianceError{Decision: d}
+	}
+	rec.Attempts++
+	rec.LastAttemptAt = &now
+	if err := e.Store.SaveRecord(ctx, e.TID, rec); err != nil {
+		return err
+	}
+	rep := e.Placer.Originate(ctx, e.TID, OriginateRequest{FromExtension: ext, ToNumber: rec.Phone,
+		Origin: Origin{Connector: "dialer", RecordID: a.ID}, RingTimeoutSeconds: c.RingTimeoutSeconds, CallerIDNumber: c.CallerIDNumber})
+	e.lock()
+	if r := e.runs[c.ID]; r != nil {
+		r.count(now, "dials", 1)
+	}
+	if !rep.OK {
+		a.HangupCause = rep.Code
+		out := OutFailed
+		switch rep.Code {
+		case "unknown_extension", "unregistered", "busy", "rejected", "capacity", "timeout":
+			out = OutSkipped // the agent's side failed
+		case "no_route":
+			out = OutNoRoute
+		}
+		e.finalize(a, out, now)
+		e.unlock(ctx)
+		return fmt.Errorf("%w: %s", ErrBadRequest, rep.Code)
+	}
+	if a.CallID == "" && rep.CallID != "" {
+		a.CallID = rep.CallID
+		e.byCall[rep.CallID] = a
+	}
+	a.lastChange = now
+	snap := *a
+	e.unlock(ctx)
+	return e.Store.SaveAttempt(ctx, e.TID, &snap)
+}
+
+// PreviewSkip releases a previewed record without dialing.
+func (e *Engine) PreviewSkip(ctx context.Context, attemptID, ext string) error {
+	now := e.now()
+	e.lock()
+	defer e.unlock(ctx)
+	a := e.attempts[attemptID]
+	if a == nil || a.Mode != compliance.ModePreview {
+		return ErrNotFound
+	}
+	if a.PreviewAgent != ext {
+		return ErrNotYours
+	}
+	if a.DialedAt != nil {
+		return ErrAlreadyDialed
+	}
+	e.finalize(a, OutSkipped, now)
+	return nil
+}
+
+// DispositionInput is an agent's wrap-up for an attempt.
+type DispositionInput struct {
+	Code       string
+	Note       string
+	CallbackAt *time.Time
+	Personal   bool // callback goes to the same agent
+	By         string
+}
+
+// Dispose records a disposition and moves the record on.
+func (e *Engine) Dispose(ctx context.Context, c Campaign, attemptID string, in DispositionInput) (*Attempt, error) {
+	now := e.now()
+	d, ok := c.Disposition(in.Code)
+	if !ok {
+		return nil, fmt.Errorf("%w: unknown disposition %q", ErrBadRequest, in.Code)
+	}
+	if len(in.Note) > 2000 {
+		return nil, fmt.Errorf("%w: note longer than 2000 characters", ErrBadRequest)
+	}
+	if d.Callback {
+		if in.CallbackAt == nil || !in.CallbackAt.After(now) || in.CallbackAt.After(now.AddDate(0, 0, 90)) {
+			return nil, fmt.Errorf("%w: callback_at must be in the next 90 days", ErrBadRequest)
+		}
+	}
+	e.lock()
+	live := e.attempts[attemptID]
+	var a *Attempt
+	if live != nil {
+		cp := *live
+		a = &cp
+	}
+	e.unlock(ctx)
+	if a == nil {
+		var err error
+		if a, err = e.Store.GetAttempt(ctx, e.TID, attemptID); err != nil {
+			return nil, err
+		}
+	}
+	if a.CampaignID != c.ID {
+		return nil, ErrNotFound
+	}
+	if a.Outcome == OutBlocked || a.Outcome == OutSkipped || (a.Mode == compliance.ModePreview && a.DialedAt == nil) {
+		return nil, fmt.Errorf("%w: this attempt was not dialed", ErrBadRequest)
+	}
+	if a.Mode != compliance.ModePreview && a.ConnectedAt == nil {
+		return nil, fmt.Errorf("%w: only connected calls take a disposition", ErrBadRequest)
+	}
+	if a.Disposition != "" {
+		return nil, fmt.Errorf("%w: already dispositioned", ErrAlreadyDialed)
+	}
+	a.Disposition, a.DispositionNote, a.DispositionedAt, a.DispositionedBy = d.Code, in.Note, &now, in.By
+	if d.Callback {
+		a.CallbackAt = in.CallbackAt
+	}
+	e.lock()
+	if live := e.attempts[attemptID]; live != nil {
+		live.Disposition, live.DispositionNote, live.DispositionedAt, live.DispositionedBy, live.CallbackAt =
+			a.Disposition, a.DispositionNote, a.DispositionedAt, a.DispositionedBy, a.CallbackAt
+	}
+	if r := e.runs[c.ID]; r != nil {
+		r.count(now, "disposition_"+d.Code, 1)
+		if d.Success {
+			r.count(now, "success", 1)
+		}
+	}
+	e.unlock(ctx)
+	if err := e.Store.SaveAttempt(ctx, e.TID, a); err != nil {
+		return nil, err
+	}
+	rec, err := e.Store.GetRecord(ctx, e.TID, a.RecordID)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case d.DNC:
+		if err := e.Store.AddDNC(ctx, e.TID, DNCEntry{List: InternalDNC, Phone: rec.Phone, Source: "agent", Reason: d.Code, AddedBy: in.By, CreatedAt: now}); err != nil {
+			return nil, err
+		}
+		rec.Status, rec.LastOutcome = RecDone, "dnc"
+	case d.Callback:
+		rec.Status, rec.NextAttemptAt, rec.CallbackAt = RecPending, *in.CallbackAt, in.CallbackAt
+		rec.CallbackExtension = ""
+		if in.Personal {
+			rec.CallbackExtension = a.AgentExtension
+			if rec.CallbackExtension == "" {
+				rec.CallbackExtension = a.PreviewAgent
+			}
+		}
+	case d.RetryAs != "":
+		applyOutcome(c, rec, d.RetryAs, true, now)
+	default:
+		rec.Status = RecDone
+	}
+	if !d.Callback {
+		rec.CallbackAt, rec.CallbackExtension = nil, ""
+	}
+	if err := e.Store.SaveRecord(ctx, e.TID, rec); err != nil {
+		return nil, err
+	}
+	e.publish(Event{Type: "dialer.attempt.dispositioned", Subject: "attempt/" + a.ID, Corr: a.CallID, Data: map[string]any{
+		"attempt_id": a.ID, "campaign_id": a.CampaignID, "record_id": a.RecordID, "external_ref": rec.ExternalRef,
+		"disposition": d.Code, "success": d.Success, "final": d.Final || d.DNC, "callback_at": a.CallbackAt,
+		"agent_extension": firstNonEmpty(a.AgentExtension, a.PreviewAgent), "dispositioned_by": in.By, "dispositioned_at": now,
+	}})
+	return a, nil
+}
+
+func firstNonEmpty(s ...string) string {
+	for _, x := range s {
+		if x != "" {
+			return x
+		}
+	}
+	return ""
+}
+
+func completedData(a *Attempt) map[string]any {
+	return map[string]any{
+		"attempt_id": a.ID, "campaign_id": a.CampaignID, "record_id": a.RecordID, "list_id": a.ListID, "mode": a.Mode,
+		"call_id": a.CallID, "attempt_no": a.AttemptNo, "outcome": a.Outcome, "abandoned": a.Abandoned,
+		"amd_result": a.AMDResult, "hangup_cause": a.HangupCause, "agent_extension": firstNonEmpty(a.AgentExtension, a.PreviewAgent),
+		"dialed_at": a.DialedAt, "answered_at": a.AnsweredAt, "connected_at": a.ConnectedAt, "ended_at": a.EndedAt,
+		"wait_to_connect_ms": a.WaitToConnectMS, "talk_seconds": a.TalkSeconds, "block_reason": a.BlockReason,
+		"pack_id": a.PackID, "pack_status": a.PackStatus,
+	}
+}
+
+// Stats is a campaign's live picture (REST and dialer.campaign.stats_updated).
+type Stats struct {
+	CampaignID    string         `json:"campaign_id"`
+	Name          string         `json:"name"`
+	Status        string         `json:"status"`
+	Mode          string         `json:"mode"`
+	EffectiveMode string         `json:"effective_mode"`
+	PacingNote    string         `json:"pacing_note,omitempty"`
+	InFlight      int            `json:"in_flight"`
+	WaitingLive   int            `json:"waiting_live"`
+	Previews      int            `json:"previews_open"`
+	Agents        *pacing.Agents `json:"agents"`
+	AgentsAt      *time.Time     `json:"agents_at"`
+	AnswerRate    float64        `json:"answer_rate"`
+	Aggressive    float64        `json:"aggressiveness"`
+	Abandon       AbandonStats   `json:"abandon"`
+	Today         map[string]int `json:"today"`
+	At            time.Time      `json:"at"`
+}
+
+// AbandonStats is the compliance window picture.
+type AbandonStats struct {
+	Window       string  `json:"window"`
+	LiveAnswers  int     `json:"live_answers"`
+	Abandoned    int     `json:"abandoned"`
+	RatePct      float64 `json:"rate_pct"`
+	LimitPct     float64 `json:"limit_pct"`
+	ConnectLimit int     `json:"connect_seconds"`
+}
+
+func (e *Engine) stats(r *run, now time.Time) Stats {
+	inFlight, waiting := e.counts(r.c.ID)
+	previews := 0
+	for _, a := range e.attempts {
+		if a.CampaignID == r.c.ID && a.Mode == compliance.ModePreview {
+			previews++
+		}
+	}
+	live, ab := r.pacer.Window.Counts(now)
+	st := Stats{CampaignID: r.c.ID, Name: r.c.Name, Status: r.c.Status, Mode: r.c.Mode, EffectiveMode: r.lastPlan.Mode,
+		PacingNote: r.lastPlan.Why, InFlight: inFlight, WaitingLive: waiting, Previews: previews,
+		AnswerRate: r.pacer.AnswerRate(), Aggressive: r.pacer.Aggr,
+		Abandon: AbandonStats{Window: r.pacer.Window.Span().String(), LiveAnswers: live, Abandoned: ab,
+			RatePct: r.pacer.Window.RatePct(now), LimitPct: r.limitPct, ConnectLimit: r.connectS},
+		Today: map[string]int{}, At: now}
+	if st.EffectiveMode == "" {
+		st.EffectiveMode = r.c.Mode
+	}
+	if q := e.queues[r.c.QueueID]; q != nil && q.have {
+		ag, at := q.agents, q.at
+		st.Agents, st.AgentsAt = &ag, &at
+	}
+	if r.day == now.Format("2006-01-02") {
+		for k, v := range r.today {
+			st.Today[k] = v
+		}
+	}
+	return st
+}
+
+// Stats returns a campaign's live picture.
+func (e *Engine) Stats(id string) (Stats, bool) {
+	e.lock()
+	defer e.unlock(context.Background())
+	r := e.runs[id]
+	if r == nil {
+		return Stats{}, false
+	}
+	return e.stats(r, e.now()), true
+}
+
+// OpenCount returns the number of open attempts of a campaign.
+func (e *Engine) OpenCount(id string) int {
+	e.lock()
+	defer e.unlock(context.Background())
+	n := 0
+	for _, a := range e.attempts {
+		if a.CampaignID == id {
+			n++
+		}
+	}
+	return n
+}

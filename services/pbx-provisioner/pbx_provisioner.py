@@ -49,7 +49,8 @@ RESYNC_S = float(ENV("RESYNC_S", "60"))
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(rf"^{render.EXT_RE}$")
 
-STATE = {"nats": False, "render_ok": False, "last_render": None, "tenants": {}}
+STATE = {"nats": False, "render_ok": False, "last_render": None, "tenants": {},
+         "reload_pending": True}  # reload once at start-up: FreeSWITCH may predate the files
 
 
 # ----------------------------------------------------------------------------- data
@@ -171,11 +172,15 @@ async def esl_api(cmd):
 
 async def apply(deleted=()):
     loop = asyncio.get_running_loop()
-    changed = await loop.run_in_executor(None, render_all)
-    if changed:
+    if await loop.run_in_executor(None, render_all):
+        STATE["reload_pending"] = True
+    # Reload until one succeeds: if FreeSWITCH was not reachable when the files changed (e.g. it
+    # started with an empty config dir), a later unchanged render must still load them.
+    if STATE["reload_pending"]:
         out = await esl_api("reloadxml")
         if "+OK" not in out:
             raise RuntimeError(f"reloadxml: {out[:200]}")
+        STATE["reload_pending"] = False
         log.info("FreeSWITCH reloadxml ok")
     for tid, ext in deleted:
         dom = STATE["tenants"].get(tid)
