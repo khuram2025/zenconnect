@@ -1,0 +1,399 @@
+openapi: 3.1.0
+info:
+  title: ZenConnect IVR studio
+  version: 0.1.0
+  description: |
+    Prompt-to-IVR studio: flow format zenconnect.ivr/v1, validator, simulator,
+    prompt-to-flow generation and versioned storage with publish/rollback.
+    Conventions follow ADR 0003. Flow JSON Schema: GET /api/v1/ivr/schema.
+servers:
+  - url: http://127.0.0.1:8092
+security:
+  - serviceJWT: []
+paths:
+  /healthz:
+    get:
+      summary: Process is alive
+      security: []
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
+  /readyz:
+    get:
+      summary: Store reachable
+      security: []
+      responses:
+        "200": { description: Ready, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
+        "503": { description: Not ready }
+  /api/v1/ivr/schema:
+    get:
+      summary: JSON Schema of the flow format
+      security: []
+      responses:
+        "200": { description: JSON Schema 2020-12, content: { application/schema+json: {} } }
+  /studio/:
+    get:
+      summary: Visual builder (static HTML)
+      security: []
+      responses:
+        "200": { description: HTML page }
+
+  /api/v1/tenants/{tenant_id}/ivr/validate:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: Validate a flow (roles tenant_admin, developer, platform_admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [flow]
+              properties:
+                flow: { $ref: "#/components/schemas/Flow" }
+                context: { $ref: "#/components/schemas/ValidationContext" }
+      responses:
+        "200": { description: Result, content: { application/json: { schema: { $ref: "#/components/schemas/ValidationResult" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/simulate:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: Run one scripted call through a valid flow
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [flow, scenario]
+              properties:
+                flow: { $ref: "#/components/schemas/Flow" }
+                scenario: { $ref: "#/components/schemas/SimScenario" }
+      responses:
+        "200": { description: Transcript and path, content: { application/json: { schema: { $ref: "#/components/schemas/SimResult" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/test:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: Run the flow's stored tests with path coverage
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [flow], properties: { flow: { $ref: "#/components/schemas/Flow" } } } } }
+      responses:
+        "200": { description: Test run, content: { application/json: { schema: { $ref: "#/components/schemas/TestRun" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/diff:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: Structural diff between two flows
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [from, to], properties: { from: { $ref: "#/components/schemas/Flow" }, to: { $ref: "#/components/schemas/Flow" } } }
+      responses:
+        "200": { description: Diff, content: { application/json: { schema: { $ref: "#/components/schemas/FlowDiff" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/generate:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: Draft a flow from a plain-language prompt
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                prompt: { type: string, maxLength: 4000 }
+                languages: { type: array, items: { type: string }, maxItems: 6 }
+                context:
+                  type: object
+                  properties:
+                    queues: { type: array, items: { type: string } }
+                    extensions: { type: array, items: { type: string } }
+                    agents: { type: array, items: { type: string } }
+                    timezone: { type: string, example: Asia/Dubai }
+                    emergency: { $ref: "#/components/schemas/Emergency" }
+      responses:
+        "200":
+          description: Draft
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  flow: { $ref: "#/components/schemas/Flow" }
+                  validation: { $ref: "#/components/schemas/ValidationResult" }
+                  test_run: { oneOf: [{ $ref: "#/components/schemas/TestRun" }, { type: "null" }] }
+                  generator: { type: string, example: mock-rules-v1 }
+                  attempts: { type: integer }
+                  notes: { type: array, items: { type: string } }
+                  usage: { type: object }
+        "502": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/flows:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: List flows (roles read)
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string }, description: Name contains }
+      responses:
+        "200":
+          description: Page
+          content:
+            application/json:
+              schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/FlowRecord" } }, next_cursor: { type: [string, "null"] } } }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      summary: Create a flow, optionally with version 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, maxLength: 120 }
+                description: { type: string, maxLength: 2000 }
+                definition: { $ref: "#/components/schemas/Flow" }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/FlowRecord" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/flows/{flow_id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/FlowId" }]
+    get:
+      summary: Read a flow record
+      responses:
+        "200": { description: Flow, content: { application/json: { schema: { $ref: "#/components/schemas/FlowRecord" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+    patch:
+      summary: Rename or describe a flow
+      requestBody:
+        content: { application/json: { schema: { type: object, properties: { name: { type: string }, description: { type: [string, "null"] } } } } }
+      responses:
+        "200": { description: Flow, content: { application/json: { schema: { $ref: "#/components/schemas/FlowRecord" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete a flow and its history (roles tenant_admin, platform_admin)
+      responses:
+        "204": { description: Deleted }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/flows/{flow_id}/versions:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/FlowId" }]
+    get:
+      summary: Version history, newest first (without definitions)
+      responses:
+        "200":
+          description: Versions
+          content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/FlowVersionMeta" } }, next_cursor: { type: "null" } } } } }
+    post:
+      summary: Save a new immutable version (invalid drafts are stored but cannot be published)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [definition], properties: { definition: { $ref: "#/components/schemas/Flow" } } } } }
+      responses:
+        "201":
+          description: Saved
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/FlowVersionMeta" }
+                  - { type: object, properties: { validation: { $ref: "#/components/schemas/ValidationResult" } } }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/flows/{flow_id}/versions/{version}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/FlowId" }, { $ref: "#/components/parameters/Version" }]
+    get:
+      summary: One version with its definition
+      responses:
+        "200":
+          description: Version
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/FlowVersionMeta" }
+                  - { type: object, properties: { definition: { $ref: "#/components/schemas/Flow" } } }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/flows/{flow_id}/versions/{version}/diff:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/FlowId" }, { $ref: "#/components/parameters/Version" }]
+    get:
+      summary: Diff this version against another (default the previous one)
+      parameters: [{ name: against, in: query, schema: { type: integer, minimum: 1 } }]
+      responses:
+        "200": { description: Diff, content: { application/json: { schema: { $ref: "#/components/schemas/FlowDiff" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/flows/{flow_id}/publish:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/FlowId" }]
+    post:
+      summary: Publish a version, or roll back by publishing an older one (roles tenant_admin, platform_admin)
+      description: |
+        Refused with 422 `flow_invalid` (validation errors, body has `validation`) or
+        `flow_tests_failed` (body has `test_run`). Emits zc.<tid>.ivr.flow.published.
+      requestBody:
+        content: { application/json: { schema: { type: object, properties: { version: { type: integer, description: Defaults to the latest version }, context: { $ref: "#/components/schemas/ValidationContext" } } } } }
+      responses:
+        "200": { description: Published, content: { application/json: { schema: { $ref: "#/components/schemas/FlowRecord" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+
+components:
+  securitySchemes:
+    serviceJWT:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: EdDSA JWT minted by web-admin; iss=zenconnect, aud=ivr-studio, tid, roles; lifetime <= 5 minutes.
+  parameters:
+    TenantId: { name: tenant_id, in: path, required: true, schema: { type: string, format: uuid } }
+    FlowId: { name: flow_id, in: path, required: true, schema: { type: string, format: uuid } }
+    Version: { name: version, in: path, required: true, schema: { type: integer, minimum: 1 } }
+  responses:
+    Problem:
+      description: RFC 9457 problem
+      content:
+        application/problem+json:
+          schema:
+            type: object
+            properties:
+              type: { type: string }
+              title: { type: string }
+              status: { type: integer }
+              detail: { type: string }
+              code: { type: string, example: flow_invalid }
+              validation: { $ref: "#/components/schemas/ValidationResult" }
+              test_run: { $ref: "#/components/schemas/TestRun" }
+  schemas:
+    Status: { type: object, properties: { status: { type: string } } }
+    Flow:
+      description: zenconnect.ivr/v1 flow; full schema at /api/v1/ivr/schema
+      type: object
+      required: [schema_version, name, languages, default_language, start, emergency, nodes]
+      properties:
+        schema_version: { const: zenconnect.ivr/v1 }
+        name: { type: string }
+        languages: { type: array, items: { type: string } }
+        default_language: { type: string }
+        start: { type: string }
+        emergency: { $ref: "#/components/schemas/Emergency" }
+        schedules: { type: object }
+        variables: { type: object }
+        nodes: { type: array, items: { type: object, required: [id, type] } }
+        tests: { type: array, items: { type: object } }
+        meta: { type: object }
+    Emergency:
+      type: object
+      required: [pack, numbers, destination]
+      properties:
+        pack: { type: string }
+        numbers: { type: array, items: { type: string } }
+        destination: { type: string }
+    ValidationContext:
+      type: object
+      properties:
+        queues: { type: array, items: { type: string } }
+        extensions: { type: array, items: { type: string } }
+        agents: { type: array, items: { type: string } }
+        emergency_numbers: { type: array, items: { type: string } }
+    Issue:
+      type: object
+      properties:
+        severity: { enum: [error, warning] }
+        code: { type: string, example: dead_end }
+        message: { type: string }
+        path: { type: string, example: "nodes[3].on_failure" }
+        node_id: { type: string }
+    ValidationResult:
+      type: object
+      properties:
+        ok: { type: boolean }
+        errors: { type: integer }
+        warnings: { type: integer }
+        issues: { type: array, items: { $ref: "#/components/schemas/Issue" } }
+    SimScenario:
+      type: object
+      required: [events]
+      properties:
+        caller_number: { type: string }
+        now: { type: string, format: date-time }
+        language: { type: string }
+        vars: { type: object, additionalProperties: { type: string } }
+        events: { type: array, items: { type: object } }
+    SimResult:
+      type: object
+      properties:
+        outcome: { enum: [hangup, routed, transferred, emergency, step_limit, error] }
+        end_node: { type: [string, "null"] }
+        target: { type: string }
+        language: { type: string }
+        steps: { type: array, items: { type: object, properties: { node_id: { type: string }, type: { type: string }, say: { type: string }, input: { type: string }, port: { type: string }, note: { type: string } } } }
+        visited_nodes: { type: array, items: { type: string } }
+        visited_edges: { type: array, items: { type: string } }
+        variables: { type: object }
+        error: { type: string }
+        unused_events: { type: integer }
+    TestRun:
+      type: object
+      properties:
+        passed: { type: integer }
+        failed: { type: integer }
+        results: { type: array, items: { type: object, properties: { name: { type: string }, ok: { type: boolean }, failures: { type: array, items: { type: string } }, result: { $ref: "#/components/schemas/SimResult" } } } }
+        coverage:
+          type: object
+          properties:
+            edges_total: { type: integer }
+            edges_covered: { type: integer }
+            percent: { type: number }
+            uncovered_edges: { type: array, items: { type: object } }
+            uncovered_nodes: { type: array, items: { type: string } }
+    FlowDiff:
+      type: object
+      properties:
+        nodes_added: { type: array, items: { type: string } }
+        nodes_removed: { type: array, items: { type: string } }
+        nodes_changed: { type: array, items: { type: object, properties: { id: { type: string }, fields: { type: array, items: { type: string } } } } }
+        edges_added: { type: array, items: { type: object } }
+        edges_removed: { type: array, items: { type: object } }
+        settings_changed: { type: array, items: { type: string } }
+        summary: { type: string, example: "+1 node, 2 edges changed" }
+    FlowRecord:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: [string, "null"] }
+        latest_version: { type: integer }
+        published_version: { type: [integer, "null"] }
+        published_at: { type: [string, "null"], format: date-time }
+        published_by: { type: [string, "null"] }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    FlowVersionMeta:
+      type: object
+      properties:
+        flow_id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        version: { type: integer }
+        validation_ok: { type: boolean }
+        errors: { type: integer }
+        warnings: { type: integer }
+        change_summary: { type: [string, "null"] }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }

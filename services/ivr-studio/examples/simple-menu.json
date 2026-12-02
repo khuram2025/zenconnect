@@ -1,0 +1,323 @@
+{
+  "schema_version": "zenconnect.ivr/v1",
+  "name": "IVR: Press 1 for sales, press 2 for technical",
+  "description": "Press 1 for sales, press 2 for technical support. Open Monday to Friday 9am to 5pm; after hours tell callers we are closed.",
+  "languages": [
+    "en"
+  ],
+  "default_language": "en",
+  "start": "answer",
+  "emergency": {
+    "pack": "default",
+    "numbers": [
+      "112",
+      "911",
+      "999"
+    ],
+    "destination": "112"
+  },
+  "schedules": {
+    "business_hours": {
+      "timezone": "UTC",
+      "weekly": [
+        {
+          "days": [
+            "mon",
+            "tue",
+            "wed",
+            "thu",
+            "fri"
+          ],
+          "open": "09:00",
+          "close": "17:00"
+        }
+      ]
+    }
+  },
+  "variables": {},
+  "nodes": [
+    {
+      "id": "answer",
+      "type": "answer",
+      "next": "hours_check"
+    },
+    {
+      "id": "hours_check",
+      "type": "condition",
+      "label": "Open now?",
+      "branches": [
+        {
+          "when": {
+            "schedule": "business_hours",
+            "is": "open"
+          },
+          "next": "welcome"
+        }
+      ],
+      "else": "closed"
+    },
+    {
+      "id": "welcome",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "Thank you for calling."
+        }
+      },
+      "next": "main_menu"
+    },
+    {
+      "id": "main_menu",
+      "type": "collect_dtmf",
+      "label": "Main menu",
+      "mode": "menu",
+      "prompt": {
+        "say": {
+          "en": "For sales, press 1. For technical support, press 2. To speak to someone, press 0."
+        }
+      },
+      "retry_prompt": {
+        "say": {
+          "en": "Sorry, I didn't get that."
+        }
+      },
+      "min_digits": 1,
+      "max_digits": 1,
+      "timeout_ms": 5000,
+      "max_attempts": 3,
+      "on_failure": "route_general",
+      "options": {
+        "0": {
+          "next": "route_general"
+        },
+        "1": {
+          "next": "route_sales"
+        },
+        "2": {
+          "next": "route_support"
+        }
+      }
+    },
+    {
+      "id": "busy",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "All our agents are busy right now. Please try again later. Goodbye."
+        }
+      },
+      "next": "hangup_busy"
+    },
+    {
+      "id": "hangup_busy",
+      "type": "hangup",
+      "reason": "agents_busy"
+    },
+    {
+      "id": "goodbye",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "Thank you for calling. Goodbye."
+        }
+      },
+      "next": "hangup_done"
+    },
+    {
+      "id": "hangup_done",
+      "type": "hangup",
+      "reason": "completed"
+    },
+    {
+      "id": "route_general",
+      "type": "route",
+      "label": "Any agent",
+      "target": {
+        "kind": "queue",
+        "queue": "general"
+      },
+      "timeout_s": 300,
+      "on_failure": "busy"
+    },
+    {
+      "id": "tech_error",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "Sorry, we are having a technical problem. Let me connect you to an agent."
+        }
+      },
+      "next": "route_general"
+    },
+    {
+      "id": "route_sales",
+      "type": "route",
+      "label": "sales queue",
+      "target": {
+        "kind": "queue",
+        "queue": "sales"
+      },
+      "timeout_s": 300,
+      "on_failure": "busy"
+    },
+    {
+      "id": "route_support",
+      "type": "route",
+      "label": "technical support queue",
+      "target": {
+        "kind": "queue",
+        "queue": "support"
+      },
+      "timeout_s": 300,
+      "on_failure": "busy"
+    },
+    {
+      "id": "closed",
+      "type": "play",
+      "label": "Closed message",
+      "prompt": {
+        "say": {
+          "en": "Our offices are now closed. Our opening hours are Monday to Friday, 09:00 to 17:00."
+        }
+      },
+      "next": "closed_bye"
+    },
+    {
+      "id": "closed_bye",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "Please call again during opening hours. Goodbye."
+        }
+      },
+      "next": "hangup_closed"
+    },
+    {
+      "id": "hangup_closed",
+      "type": "hangup",
+      "reason": "closed"
+    }
+  ],
+  "meta": {
+    "generated_by": "mock-rules-v1",
+    "prompt": "Press 1 for sales, press 2 for technical support. Open Monday to Friday 9am to 5pm; after hours tell callers we are closed."
+  },
+  "tests": [
+    {
+      "name": "Menu 1: sales",
+      "scenario": {
+        "now": "2026-12-07T09:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "routed",
+        "target": "queue:sales"
+      }
+    },
+    {
+      "name": "Menu 2: technical support",
+      "scenario": {
+        "now": "2026-12-07T09:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "2"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "routed",
+        "target": "queue:support"
+      }
+    },
+    {
+      "name": "Caller says nothing at the menu and reaches an agent",
+      "scenario": {
+        "now": "2026-12-07T09:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "no_input": true
+          },
+          {
+            "no_input": true
+          },
+          {
+            "no_input": true
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "routed",
+        "target": "queue:general"
+      }
+    },
+    {
+      "name": "Press 0 for a person",
+      "scenario": {
+        "now": "2026-12-07T09:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "0"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "routed",
+        "target": "queue:general"
+      }
+    },
+    {
+      "name": "Queue does not answer",
+      "scenario": {
+        "now": "2026-12-07T09:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "1"
+          },
+          {
+            "route_result": "failed"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "hangup",
+        "end_node": "hangup_busy"
+      }
+    },
+    {
+      "name": "After hours: caller hangs up",
+      "scenario": {
+        "now": "2026-12-07T23:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": []
+      },
+      "expect": {
+        "outcome": "hangup",
+        "end_node": "hangup_closed"
+      }
+    },
+    {
+      "name": "Emergency number bypasses the IVR",
+      "scenario": {
+        "now": "2026-12-07T09:30:00.000Z",
+        "caller_number": "+971501234567",
+        "events": [
+          {
+            "dtmf": "112"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "emergency"
+      }
+    }
+  ]
+}

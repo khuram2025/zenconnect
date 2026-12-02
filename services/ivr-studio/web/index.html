@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IVR Studio · ZenConnect</title>
+  <link rel="stylesheet" href="studio.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body data-dev-auth="__DEV_AUTH__">
+  <header class="topbar">
+    <div class="brand">ZenConnect <span>IVR Studio</span></div>
+    <label class="field inline">Flow
+      <select id="flow-picker"><option value="">Unsaved draft</option></select>
+    </label>
+    <input id="flow-name" class="name" placeholder="Flow name" aria-label="Flow name">
+    <div class="spacer"></div>
+    <span id="status" class="status" role="status"></span>
+    <button id="btn-new" type="button">New</button>
+    <button id="btn-save" type="button">Save version</button>
+    <button id="btn-publish" type="button" class="primary">Publish…</button>
+  </header>
+
+  <main class="layout">
+    <aside class="left">
+      <section class="card">
+        <h2>Describe the call flow</h2>
+        <textarea id="prompt" rows="7" placeholder="Greet in English and Arabic, verify the caller by account number and date of birth, let them check balance or report a lost card, send VIP customers to the premium queue, and after hours offer a callback."></textarea>
+        <div class="row">
+          <input id="prompt-langs" placeholder="Languages (optional, e.g. en, ar)" aria-label="Languages">
+        </div>
+        <button id="btn-generate" type="button" class="primary wide">Generate flow</button>
+        <ul id="gen-notes" class="notes"></ul>
+      </section>
+      <section class="card">
+        <h2>Add a node</h2>
+        <div id="palette" class="palette"></div>
+      </section>
+    </aside>
+
+    <section class="center">
+      <div class="canvas-tools">
+        <button id="btn-layout" type="button">Auto-arrange</button>
+        <button id="btn-fit" type="button">Fit</button>
+        <button id="btn-zoom-in" type="button" aria-label="Zoom in">+</button>
+        <button id="btn-zoom-out" type="button" aria-label="Zoom out">−</button>
+        <span id="validity" class="pill"></span>
+        <span class="hint">Drag to move · scroll to pan · Ctrl+scroll to zoom · dashed red = untested path</span>
+      </div>
+      <div id="canvas-wrap" class="canvas-wrap">
+        <svg id="canvas" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Flow canvas">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M0,0 L10,5 L0,10 z" class="arrowhead"></path>
+            </marker>
+          </defs>
+          <g id="viewport"><g id="edges"></g><g id="nodes"></g></g>
+        </svg>
+      </div>
+      <nav class="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="issues" class="active">Issues</button>
+        <button type="button" role="tab" data-tab="simulate">Simulate</button>
+        <button type="button" role="tab" data-tab="tests">Tests</button>
+        <button type="button" role="tab" data-tab="versions">Versions</button>
+        <button type="button" role="tab" data-tab="json">JSON</button>
+      </nav>
+      <div class="panel" id="tab-issues"><ul id="issues" class="issues"></ul></div>
+      <div class="panel hidden" id="tab-simulate">
+        <div class="sim-grid">
+          <div>
+            <label class="field">Caller does (one per line)
+              <textarea id="sim-events" rows="7" spellcheck="false">dtmf 1
+dtmf 12345678#
+dtmf 15061985
+http 200 {"verified": true, "tier": "standard"}
+dtmf 1
+agent resolved</textarea>
+            </label>
+            <p class="hint">dtmf 1 · no_input · agent resolved · agent_error · http 200 {json} · http_error timeout · route failed</p>
+            <div class="row">
+              <label class="field inline">Language <select id="sim-lang"></select></label>
+              <label class="field inline">Call time <input id="sim-now" type="datetime-local"></label>
+            </div>
+            <button id="btn-simulate" type="button" class="primary">Run call</button>
+          </div>
+          <ol id="sim-out" class="transcript"></ol>
+        </div>
+      </div>
+      <div class="panel hidden" id="tab-tests">
+        <button id="btn-tests" type="button" class="primary">Run flow tests</button>
+        <span id="coverage" class="pill"></span>
+        <ul id="test-out" class="issues"></ul>
+      </div>
+      <div class="panel hidden" id="tab-versions">
+        <ul id="versions" class="issues"></ul>
+      </div>
+      <div class="panel hidden" id="tab-json">
+        <textarea id="json" rows="16" spellcheck="false"></textarea>
+        <button id="btn-json-apply" type="button">Apply JSON</button>
+      </div>
+    </section>
+
+    <aside class="right">
+      <section class="card" id="inspector">
+        <h2>Inspector</h2>
+        <p class="hint">Select a node on the canvas.</p>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>

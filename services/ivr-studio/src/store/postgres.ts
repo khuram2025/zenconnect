@@ -1,0 +1,173 @@
+// PostgreSQL store (migration deploy/compose/migrations/004_ivr_flows.sql).
+// Connects as zen_app; every query runs in a transaction that first sets
+// app.tenant_id with set_config(..., true), so row-level security scopes it
+// and pooled connections never carry a tenant over (ADR 0003, section 6).
+
+import pg from "pg";
+import {
+  ConflictError,
+  decodeCursor,
+  encodeCursor,
+  type FlowRecord,
+  type FlowStore,
+  type FlowVersion,
+  type FlowVersionMeta,
+  type ListQuery,
+  type NewVersion,
+  type Page,
+} from "./types.js";
+
+const FLOW_COLS = `id, tenant_id, name, description, latest_version, published_version, published_at, published_by, created_by, created_at, updated_at`;
+const META_COLS = `flow_id, tenant_id, version, validation_ok, errors, warnings, change_summary, created_by, created_at`;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : (v as string | null));
+const toFlow = (r: Record<string, unknown>): FlowRecord => ({
+  ...(r as unknown as FlowRecord),
+  published_at: iso(r.published_at),
+  created_at: iso(r.created_at)!,
+  updated_at: iso(r.updated_at)!,
+});
+const toVersion = <T extends FlowVersionMeta>(r: Record<string, unknown>): T => ({ ...(r as unknown as T), created_at: iso(r.created_at)! });
+
+export class PostgresFlowStore implements FlowStore {
+  readonly kind = "postgres";
+  private pool: pg.Pool;
+
+  constructor(connectionString: string, poolSize = 5) {
+    this.pool = new pg.Pool({ connectionString, max: poolSize, idleTimeoutMillis: 30_000 });
+  }
+
+  async ping() {
+    await this.pool.query("SELECT 1");
+  }
+
+  async close() {
+    await this.pool.end();
+  }
+
+  private async tx<T>(tenant: string, fn: (c: pg.PoolClient) => Promise<T>): Promise<T> {
+    const c = await this.pool.connect();
+    try {
+      await c.query("BEGIN");
+      await c.query("SELECT set_config('app.tenant_id', $1, true)", [tenant]);
+      const out = await fn(c);
+      await c.query("COMMIT");
+      return out;
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => {});
+      const err = e as { code?: string; constraint?: string };
+      if (err.code === "23505" && err.constraint === "ivr_flows_tenant_id_name_key")
+        throw new ConflictError("A flow with that name already exists.", "flow_exists");
+      throw e;
+    } finally {
+      c.release();
+    }
+  }
+
+  async listFlows(tenant: string, q: ListQuery): Promise<Page<FlowRecord>> {
+    const after = decodeCursor(q.cursor);
+    if (after && !UUID_RE.test(after[1])) throw new RangeError("invalid cursor");
+    return this.tx(tenant, async (c) => {
+      const params: unknown[] = [q.limit + 1];
+      let where = "TRUE";
+      if (q.q) {
+        params.push(`%${q.q.replace(/[\\%_]/g, (m) => "\\" + m)}%`);
+        where += ` AND name ILIKE $${params.length}`;
+      }
+      if (after) {
+        params.push(after[0], after[1]);
+        where += ` AND (name, id) > ($${params.length - 1}, $${params.length}::uuid)`;
+      }
+      const r = await c.query(`SELECT ${FLOW_COLS} FROM ivr_flows WHERE ${where} ORDER BY name, id LIMIT $1`, params);
+      const rows = r.rows.map(toFlow);
+      const items = rows.slice(0, q.limit);
+      const last = items[items.length - 1];
+      return { items, next_cursor: rows.length > q.limit && last ? encodeCursor(last.name, last.id) : null };
+    });
+  }
+
+  async createFlow(tenant: string, input: { name: string; description?: string | null }, actor: string) {
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(
+        `INSERT INTO ivr_flows (tenant_id, name, description, created_by) VALUES ($1, $2, $3, $4) RETURNING ${FLOW_COLS}`,
+        [tenant, input.name, input.description ?? null, actor],
+      );
+      return toFlow(r.rows[0]);
+    });
+  }
+
+  async getFlow(tenant: string, id: string) {
+    if (!UUID_RE.test(id)) return null;
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(`SELECT ${FLOW_COLS} FROM ivr_flows WHERE id = $1`, [id]);
+      return r.rows[0] ? toFlow(r.rows[0]) : null;
+    });
+  }
+
+  async updateFlow(tenant: string, id: string, patch: { name?: string; description?: string | null }) {
+    if (!UUID_RE.test(id)) return null;
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(
+        `UPDATE ivr_flows SET name = COALESCE($2, name),
+                description = CASE WHEN $3::boolean THEN $4 ELSE description END,
+                updated_at = now()
+          WHERE id = $1 RETURNING ${FLOW_COLS}`,
+        [id, patch.name ?? null, patch.description !== undefined, patch.description ?? null],
+      );
+      return r.rows[0] ? toFlow(r.rows[0]) : null;
+    });
+  }
+
+  async deleteFlow(tenant: string, id: string) {
+    if (!UUID_RE.test(id)) return false;
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(`DELETE FROM ivr_flows WHERE id = $1`, [id]);
+      return (r.rowCount ?? 0) > 0;
+    });
+  }
+
+  async addVersion(tenant: string, id: string, v: NewVersion, actor: string) {
+    if (!UUID_RE.test(id)) return null;
+    return this.tx(tenant, async (c) => {
+      // The row lock on ivr_flows serialises concurrent saves of one flow.
+      const bump = await c.query(`UPDATE ivr_flows SET latest_version = latest_version + 1, updated_at = now() WHERE id = $1 RETURNING latest_version`, [id]);
+      if (!bump.rows[0]) return null;
+      const r = await c.query(
+        `INSERT INTO ivr_flow_versions (tenant_id, flow_id, version, definition, validation_ok, errors, warnings, change_summary, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ${META_COLS}, definition`,
+        [tenant, id, bump.rows[0].latest_version, JSON.stringify(v.definition), v.validation_ok, v.errors, v.warnings, v.change_summary, actor],
+      );
+      return toVersion<FlowVersion>(r.rows[0]);
+    });
+  }
+
+  async listVersions(tenant: string, id: string) {
+    if (!UUID_RE.test(id)) return [];
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(`SELECT ${META_COLS} FROM ivr_flow_versions WHERE flow_id = $1 ORDER BY version DESC`, [id]);
+      return r.rows.map((x) => toVersion<FlowVersionMeta>(x));
+    });
+  }
+
+  async getVersion(tenant: string, id: string, version: number) {
+    if (!UUID_RE.test(id)) return null;
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(`SELECT ${META_COLS}, definition FROM ivr_flow_versions WHERE flow_id = $1 AND version = $2`, [id, version]);
+      return r.rows[0] ? toVersion<FlowVersion>(r.rows[0]) : null;
+    });
+  }
+
+  async publish(tenant: string, id: string, version: number, actor: string) {
+    if (!UUID_RE.test(id)) return null;
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(
+        `UPDATE ivr_flows SET published_version = $2, published_at = now(), published_by = $3, updated_at = now()
+          WHERE id = $1 AND EXISTS (SELECT 1 FROM ivr_flow_versions v WHERE v.flow_id = $1 AND v.version = $2)
+          RETURNING ${FLOW_COLS}`,
+        [id, version, actor],
+      );
+      return r.rows[0] ? toFlow(r.rows[0]) : null;
+    });
+  }
+}
