@@ -62,6 +62,19 @@ cleanup() {
 trap cleanup EXIT
 backup_dev_files
 
+# On failure, show the logs of every container that is not running and healthy.
+dump_logs() {
+  local c
+  for c in $(docker ps -a --filter label=com.docker.compose.project=zenconnect --format '{{.Names}}'); do
+    case "$(docker inspect -f '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$c")" in
+      running/healthy|running/) continue ;;
+    esac
+    echo "::group::logs $c ($(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$c"))"
+    docker logs --tail 80 "$c" 2>&1
+    echo "::endgroup::"
+  done
+}
+
 phase_checks() { # label
   link_appliance_files
   if bash "$REPO/tests/phase0_test.sh" a b c d e >"$WORK/p0-$1.log" 2>&1; then pass "$1: phase 0 checks a-e"
@@ -88,7 +101,7 @@ docker compose -p zenconnect down -v --remove-orphans >/dev/null 2>&1 || true
 
 step "install the bundle"
 t0=$(date +%s)
-if zc install "$WORK/dist/zenconnect-$VERSION.zcb"; then pass "install ($(( $(date +%s) - t0 ))s)"; else fail "install"; exit 1; fi
+if zc install "$WORK/dist/zenconnect-$VERSION.zcb"; then pass "install ($(( $(date +%s) - t0 ))s)"; else fail "install"; dump_logs; exit 1; fi
 [ "$(sudo jq -r .current "$ROOT/state.json")" = "$VERSION" ] && pass "state shows $VERSION" || fail "state shows $VERSION"
 phase_checks installed
 
@@ -102,7 +115,7 @@ docker compose -p zenconnect down -v --remove-orphans >/dev/null 2>&1
 sudo rm -rf -- "$ROOT/stack" "$ROOT/releases" "$ROOT/state.json" "$ROOT/backups"
 t0=$(date +%s)
 zc install "$WORK/dist/zenconnect-$VERSION.zcb" >"$WORK/reinstall.log" 2>&1 || { fail "reinstall"; tail -20 "$WORK/reinstall.log"; }
-if zc restore "$WORK/site.zcbackup"; then pass "restore onto a wiped host ($(( $(date +%s) - t0 ))s including install)"; else fail "restore"; fi
+if zc restore "$WORK/site.zcbackup"; then pass "restore onto a wiped host ($(( $(date +%s) - t0 ))s including install)"; else fail "restore"; dump_logs; fi
 [ "$(sudo grep '^POSTGRES_PASSWORD=' "$ROOT/stack/.env")" = "$pw_before" ] && pass "site secrets restored" || fail "site secrets restored"
 [ "$(sudo jq -r '."acme.local"."1001".password' "$ROOT/stack/secrets/sip-credentials.json")" = "$ext_pw_before" ] \
   && pass "extension passwords restored" || fail "extension passwords restored"
