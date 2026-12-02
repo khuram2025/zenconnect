@@ -1,0 +1,87 @@
+# web-admin
+
+The ZenConnect web app and the platform's sign-in service:
+
+- **Admin console**: tenants (platform admins), extensions, users and roles, call history, audit log.
+- **Agent desktop**: status, incoming call, answer / hold / transfer / end, live transcript (Arabic
+  and English, right-to-left aware), AI suggestions, wrap-up with disposition and an AI-drafted note.
+- **Supervisor wallboard**: queues with service level, agents with live state and timers, customer
+  sentiment, AI alert feed, and listen / whisper / barge.
+- **Identity** for the other services (ADR 0003 §5): Argon2id passwords, server-side sessions in
+  Valkey, and short-lived Ed25519 JWTs with a public JWKS.
+
+![Live wallboard](docs/wallboard.png)
+
+| Agent desktop | Overview |
+|---|---|
+| ![Agent desktop](docs/agent-desktop.png) | ![Overview](docs/overview.png) |
+
+## Stack
+
+| Part | Choice |
+|------|--------|
+| API | Node 22, Fastify 5, TypeScript, `pg` (as `zen_app` under RLS), Valkey sessions, NATS |
+| Web | React 19, Vite, Tailwind CSS with design tokens (light and dark), Radix primitives, TanStack Query, cmdk |
+| Live data | Server-sent events; the browser runs the same projection code as the server (`server/src/live/projection.ts`) |
+
+One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
+
+## Data and contracts
+
+- Reads and writes the telephony tables (`tenants`, `sip_subscribers`, `cdrs`) under row-level
+  security; never creates parallel tenant or extension tables. CDRs are read-only.
+- Owns migration `deploy/compose/migrations/003_web_users.sql`: `web_users` (people who sign in,
+  FORCE RLS; platform admins have `tenant_id` NULL and are invisible to tenant sessions),
+  `audit_log` (append-only for the app), and hardened `SECURITY DEFINER` functions for sign-in and
+  cross-tenant platform work, owned by the NOLOGIN role `zen_definer` (not superuser, no BYPASSRLS).
+  Every `platform_*` function checks the actor and writes an audit row.
+- Every tenant query runs in a transaction with `set_config('app.tenant_id', $1, true)`.
+- SIP passwords are generated, shown once, and stored only as HA1/HA1b.
+- Publishes `zc.<tenant_id>.pbx.extension.created|updated|deleted` (no secrets) for the PBX
+  provisioner, and `zc.<tenant_id>.pbx.cmd.<action>` for call control once the PBX bridge consumes it.
+- Consumes `zc.<tenant_id>.call.*`, `agent.*`, `ai.*` for the wallboard and desktop.
+
+API: [`openapi.yaml`](openapi.yaml).
+
+## Simulated traffic
+
+Until the PBX publishes call and agent events, `LIVE_SIMULATOR=1` generates realistic calls for
+each tenant (three queues, English and Arabic callers, transcripts, sentiment, AI suggestions and
+alerts) on the **in-process bus only**, so nothing fake reaches NATS. Agents whose desktop is open
+are driven by the person; everyone else answers on their own. The UI shows a "Simulated traffic"
+badge while it is on.
+
+## Run locally
+
+```sh
+cd services/web-admin
+npm ci
+cp .env.example .env        # point it at Postgres/Valkey/NATS; COOKIE_SECURE=false for http
+npm run dev                 # API on :8090 (tsx watch) + Vite on :5173 with /api proxied
+# or
+npm run build && npm start  # one process on :8090
+```
+
+Set `ZC_BOOTSTRAP_ADMIN_EMAIL` and `ZC_BOOTSTRAP_ADMIN_PASSWORD` for the first start; the first
+platform admin is created only if none exists.
+
+## Tests
+
+```sh
+npm run typecheck
+TEST_PG_ADMIN_URL=postgres://postgres:pw@127.0.0.1:5432/postgres npm test
+```
+
+The database suites create a throw-away database, apply `001` + every migration, and check sign-in,
+CSRF, cookie flags, tenant isolation through the API and directly in SQL, platform-function
+authorisation, HA1-only storage, event payloads, audit, and the live projection. Without
+`TEST_PG_ADMIN_URL` only the unit tests run.
+
+## Keyboard
+
+| Keys | Action |
+|------|--------|
+| ⌘K / Ctrl+K | Command palette |
+| G then O / E / U / C / W / A / T | Overview, Extensions, Users, Calls, Wallboard, Agent desktop, Tenants |
+| A, H, T, E | Answer, hold, transfer, end (agent desktop) |
+| ⌘↵ | Finish wrap-up |

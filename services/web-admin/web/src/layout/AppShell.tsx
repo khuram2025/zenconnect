@@ -1,0 +1,244 @@
+import { useEffect, useMemo, useState } from "react";
+import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
+import {
+  Activity, Building2, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
+  Search, Shield, Sun, UserCog, Users, Menu as MenuIcon, X,
+} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
+import { Logo } from "@/components/Logo";
+import { Avatar, Kbd } from "@/components/ui/misc";
+import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
+import { Tip } from "@/components/ui/tooltip";
+import { CommandPalette } from "./CommandPalette";
+import { cn } from "@/lib/cn";
+import { isPlatform, rolesIn, useSignOut } from "@/lib/session";
+import { useTheme } from "@/lib/theme";
+import { ROLE_LABEL, type Me, type Role } from "@/lib/types";
+
+export interface NavItem { to: string; label: string; icon: LucideIcon; roles: Role[]; group: string; shortcut?: string }
+
+export function navFor(me: Me, tid: string | undefined): NavItem[] {
+  const items: NavItem[] = [];
+  if (tid) {
+    items.push(
+      { to: `/t/${tid}/agent`, label: "Agent desktop", icon: Headset, roles: ["agent"], group: "Workspace", shortcut: "G A" },
+      { to: `/t/${tid}/wallboard`, label: "Live wallboard", icon: Activity, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G W" },
+      { to: `/t/${tid}/overview`, label: "Overview", icon: LayoutDashboard, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G O" },
+      { to: `/t/${tid}/extensions`, label: "Extensions", icon: Phone, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G E" },
+      { to: `/t/${tid}/users`, label: "Users", icon: Users, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G U" },
+      { to: `/t/${tid}/calls`, label: "Call history", icon: PhoneCall, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G C" },
+      { to: `/t/${tid}/audit`, label: "Audit log", icon: FileClock, roles: ["tenant_admin"], group: "Administration" },
+    );
+  }
+  items.push(
+    { to: "/platform/tenants", label: "Tenants", icon: Building2, roles: ["platform_admin"], group: "Platform", shortcut: "G T" },
+    { to: "/platform/admins", label: "Platform admins", icon: Shield, roles: ["platform_admin"], group: "Platform" },
+  );
+  const roles = rolesIn(me);
+  return items.filter((i) => i.roles.some((r) => roles.has(r)));
+}
+
+export function AppShell({ me }: { me: Me }) {
+  const tenantMatch = useMatch("/t/:tid/*");
+  const tid = tenantMatch?.params.tid ?? (isPlatform(me) ? undefined : me.tenants[0]?.id);
+  const tenant = me.tenants.find((t) => t.id === tid);
+  const nav = useMemo(() => navFor(me, tid), [me, tid]);
+  const groups = [...new Set(nav.map((n) => n.group))];
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [mobileNav, setMobileNav] = useState(false);
+  const loc = useLocation();
+  const navigate = useNavigate();
+  const { toggle } = useTheme();
+
+  useEffect(() => setMobileNav(false), [loc.pathname]);
+
+  // ⌘K / Ctrl+K palette, and "G then X" navigation shortcuts.
+  useEffect(() => {
+    let g = 0;
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement;
+      const typing = el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable || el.getAttribute("role") === "combobox";
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key.toLowerCase() === "g") {
+        g = Date.now();
+        return;
+      }
+      if (Date.now() - g < 900) {
+        const hit = nav.find((n) => n.shortcut === `G ${e.key.toUpperCase()}`);
+        if (hit) {
+          e.preventDefault();
+          navigate(hit.to);
+        }
+        g = 0;
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [nav, navigate]);
+
+  const sidebar = (
+    <div className="flex h-full flex-col bg-sidebar text-sidebar-fg">
+      <div className="flex h-14 items-center px-4">
+        <Logo light />
+      </div>
+      <div className="px-3 pb-2">
+        <TenantSwitcher me={me} currentId={tid} />
+      </div>
+      <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-3 scroll-thin" aria-label="Main">
+        {groups.map((g) => (
+          <div key={g}>
+            <div className="px-2.5 pb-1.5 text-[11px] font-medium uppercase tracking-[0.08em] text-sidebar-muted/80">{g}</div>
+            <ul className="space-y-0.5">
+              {nav.filter((n) => n.group === g).map((n) => (
+                <li key={n.to}>
+                  <NavLink
+                    to={n.to}
+                    className={({ isActive }) =>
+                      cn(
+                        "group flex items-center gap-2.5 rounded-lg px-2.5 py-[7px] text-[13.5px] font-medium transition-colors",
+                        isActive ? "bg-sidebar-active text-white shadow-[inset_2px_0_0_hsl(var(--primary))]" : "text-sidebar-muted hover:bg-sidebar-active/60 hover:text-sidebar-fg",
+                      )
+                    }
+                  >
+                    <n.icon className="h-[17px] w-[17px] shrink-0" />
+                    {n.label}
+                  </NavLink>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </nav>
+      <div className="border-t border-white/5 p-3">
+        <Menu>
+          <MenuTrigger className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left hover:bg-sidebar-active/70">
+            <Avatar name={me.user.display_name} size={30} />
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[13px] font-medium text-white">{me.user.display_name}</div>
+              <div className="truncate text-[11.5px] text-sidebar-muted">{me.user.roles.map((r) => ROLE_LABEL[r]).join(", ")}</div>
+            </div>
+            <ChevronsUpDown className="h-4 w-4 text-sidebar-muted" />
+          </MenuTrigger>
+          <MenuContent align="start" className="w-60">
+            <MenuLabel>{me.user.email}</MenuLabel>
+            <MenuItem icon={<UserCog />} onSelect={() => navigate("/account")}>Account and password</MenuItem>
+            <MenuItem icon={<Moon />} onSelect={toggle}>Toggle dark mode</MenuItem>
+            <MenuSeparator />
+            <SignOutItem />
+          </MenuContent>
+        </Menu>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex h-screen overflow-hidden">
+      <aside className="hidden w-[248px] shrink-0 lg:block">{sidebar}</aside>
+      {mobileNav && (
+        <div className="fixed inset-0 z-40 lg:hidden">
+          <div className="absolute inset-0 bg-slate-950/50" onClick={() => setMobileNav(false)} />
+          <aside className="absolute inset-y-0 left-0 w-[264px] animate-slide-up">{sidebar}</aside>
+        </div>
+      )}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-card/80 px-4 backdrop-blur lg:px-6">
+          <button className="rounded-md p-1.5 text-muted-fg hover:bg-muted lg:hidden" onClick={() => setMobileNav(true)} aria-label="Open navigation">
+            {mobileNav ? <X className="h-5 w-5" /> : <MenuIcon className="h-5 w-5" />}
+          </button>
+          <div className="min-w-0 truncate text-[13px] text-muted-fg">
+            {tenant ? (
+              <>
+                <span className="font-medium text-fg">{tenant.name}</span>
+                {tenant.sip_domain && <span className="ml-2 hidden font-mono text-[12px] sm:inline">{tenant.sip_domain}</span>}
+              </>
+            ) : (
+              <span className="font-medium text-fg">Platform</span>
+            )}
+          </div>
+          <div className="ml-auto flex items-center gap-2">
+            <button
+              onClick={() => setPaletteOpen(true)}
+              className="hidden h-9 w-72 items-center gap-2 rounded-lg border border-border bg-subtle px-3 text-[13px] text-muted-fg transition-colors hover:border-input md:flex"
+            >
+              <Search className="h-4 w-4" />
+              Search or jump to…
+              <span className="ml-auto flex gap-1"><Kbd>⌘</Kbd><Kbd>K</Kbd></span>
+            </button>
+            <button onClick={() => setPaletteOpen(true)} className="rounded-md p-2 text-muted-fg hover:bg-muted md:hidden" aria-label="Search">
+              <Search className="h-4 w-4" />
+            </button>
+            <Tip label="Toggle theme" side="bottom">
+              <button onClick={toggle} className="rounded-lg p-2 text-muted-fg hover:bg-muted hover:text-fg" aria-label="Toggle theme">
+                <Sun className="hidden h-[18px] w-[18px] dark:block" />
+                <Moon className="h-[18px] w-[18px] dark:hidden" />
+              </button>
+            </Tip>
+          </div>
+        </header>
+        <main className="min-h-0 flex-1 overflow-y-auto scroll-thin">
+          <Outlet />
+        </main>
+      </div>
+      <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} me={me} nav={nav} />
+    </div>
+  );
+}
+
+function SignOutItem() {
+  const signOut = useSignOut();
+  return <MenuItem icon={<LogOut />} onSelect={signOut} danger>Sign out</MenuItem>;
+}
+
+function TenantSwitcher({ me, currentId }: { me: Me; currentId?: string }) {
+  const navigate = useNavigate();
+  const loc = useLocation();
+  const current = me.tenants.find((t) => t.id === currentId);
+  const canSwitch = isPlatform(me) || me.tenants.length > 1;
+  const label = current?.name ?? (isPlatform(me) ? "Choose a tenant" : "No tenant");
+
+  const body = (
+    <span className="flex w-full items-center gap-2.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-2 text-left">
+      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-white/10 text-[12px] font-semibold text-white">
+        {(current?.name ?? "P").slice(0, 1).toUpperCase()}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[13px] font-medium text-white">{label}</span>
+        <span className="block truncate text-[11.5px] text-sidebar-muted">{current?.sip_domain ?? (isPlatform(me) ? `${me.tenants.length} tenants` : "")}</span>
+      </span>
+      {canSwitch && <ChevronsUpDown className="h-4 w-4 text-sidebar-muted" />}
+    </span>
+  );
+  if (!canSwitch) return body;
+
+  return (
+    <Menu>
+      <MenuTrigger className="w-full rounded-lg hover:brightness-125">{body}</MenuTrigger>
+      <MenuContent align="start" className="w-[224px]">
+        <MenuLabel>Switch tenant</MenuLabel>
+        {me.tenants.map((t) => (
+          <MenuItem
+            key={t.id}
+            icon={t.id === currentId ? <Check className="text-primary" /> : <Building2 />}
+            onSelect={() => {
+              const section = loc.pathname.match(/^\/t\/[^/]+\/([^/]+)/)?.[1] ?? "overview";
+              navigate(`/t/${t.id}/${section}`);
+            }}
+          >
+            <span className="truncate">{t.name}</span>
+          </MenuItem>
+        ))}
+        {isPlatform(me) && (
+          <>
+            <MenuSeparator />
+            <MenuItem icon={<Building2 />} onSelect={() => navigate("/platform/tenants")}>Manage tenants</MenuItem>
+          </>
+        )}
+      </MenuContent>
+    </Menu>
+  );
+}

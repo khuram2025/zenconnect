@@ -1,0 +1,63 @@
+@import "@fontsource-variable/inter";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Design tokens. Calm neutral palette, one indigo accent, semantic agent-state colours
+   that match desk-phone BLF lights (plan: UI/UX → Design system). */
+@layer base {
+  :root {
+    --bg: 220 20% 98%;
+    --fg: 222 30% 12%;
+    --card: 0 0% 100%;
+    --muted: 220 16% 95%;
+    --muted-fg: 220 9% 44%;
+    --subtle: 220 14% 97%;
+    --border: 220 14% 90%;
+    --input: 220 13% 86%;
+    --ring: 243 75% 59%;
+    --primary: 243 75% 59%;
+    --primary-fg: 0 0% 100%;
+    --accent: 199 89% 48%;
+    --danger: 0 72% 51%;
+    --success: 152 60% 38%;
+    --warning: 35 92% 45%;
+    --info: 217 91% 55%;
+    --sidebar: 224 32% 10%;
+    --sidebar-fg: 220 20% 92%;
+    --sidebar-muted: 220 12% 62%;
+    --sidebar-active: 224 26% 18%;
+    --st-available: 152 62% 40%;
+    --st-ringing: 199 89% 48%;
+    --st-busy: 350 75% 54%;
+    --st-wrap: 38 92% 50%;
+    --st-away: 262 52% 60%;
+    --st-offline: 220 9% 60%;
+  }
+  .dark {
+    --bg: 224 28% 7%;
+    --fg: 220 20% 93%;
+    --card: 224 24% 10%;
+    --muted: 224 20% 15%;
+    --muted-fg: 220 12% 62%;
+    --subtle: 224 22% 12%;
+    --border: 224 18% 18%;
+    --input: 224 16% 24%;
+    --ring: 243 85% 70%;
+    --primary: 243 85% 66%;
+    --primary-fg: 0 0% 100%;
+    --sidebar: 225 30% 6%;
+    --sidebar-active: 224 24% 14%;
+  }
+  * { @apply border-border; }
+  html { -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+  body { @apply bg-bg text-fg font-sans text-[13.5px] leading-normal; font-feature-settings: "cv11", "ss01", "ss03"; }
+  ::selection { background: hsl(var(--primary) / 0.2); }
+  :focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
+  .tabular { font-variant-numeric: tabular-nums; }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+}
+
+@layer components {
+  .scroll-thin { scrollbar-width: thin; scrollbar-color: hsl(var(--border)) transparent; }
+}

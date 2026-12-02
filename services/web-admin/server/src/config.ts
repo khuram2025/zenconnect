@@ -1,0 +1,67 @@
+// Configuration from environment variables only (ADR 0001 / 0003).
+export interface Config {
+  port: number;
+  host: string;
+  production: boolean;
+  db: { host: string; port: number; database: string; user: string; password: string; max: number };
+  valkeyUrl: string | null;
+  nats: { url: string; user?: string; pass?: string } | null;
+  jwtPrivateKeyPem: string | null;
+  cookieSecure: boolean;
+  sessionTtlSeconds: number;
+  bootstrapAdmin: { email: string; password: string; name: string } | null;
+  liveSimulator: boolean;
+  webRoot: string | null;
+}
+
+function int(v: string | undefined, d: number): number {
+  const n = v ? Number.parseInt(v, 10) : NaN;
+  return Number.isFinite(n) ? n : d;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const production = env.NODE_ENV === "production";
+  const valkeyUrl =
+    env.VALKEY_URL ??
+    (env.VALKEY_PASSWORD
+      ? `redis://:${encodeURIComponent(env.VALKEY_PASSWORD)}@${env.VALKEY_HOST ?? "127.0.0.1"}:${env.VALKEY_PORT ?? "6379"}`
+      : null);
+  const cfg: Config = {
+    port: int(env.PORT, 8090),
+    host: env.HOST ?? "0.0.0.0",
+    production,
+    db: {
+      host: env.PGHOST ?? "127.0.0.1",
+      port: int(env.PGPORT, 5432),
+      database: env.POSTGRES_DB ?? env.PGDATABASE ?? "zenconnect",
+      user: env.APP_DB_USER ?? "zen_app",
+      password: env.APP_DB_PASSWORD ?? "",
+      max: int(env.PG_POOL_MAX, 10),
+    },
+    valkeyUrl,
+    nats: env.NATS_URL
+      ? { url: env.NATS_URL, user: env.NATS_APP_USER, pass: env.NATS_APP_PASSWORD }
+      : null,
+    jwtPrivateKeyPem: env.JWT_PRIVATE_KEY_PEM
+      ? env.JWT_PRIVATE_KEY_PEM.replace(/\\n/g, "\n")
+      : null,
+    cookieSecure: env.COOKIE_SECURE ? env.COOKIE_SECURE !== "false" : production,
+    sessionTtlSeconds: int(env.SESSION_TTL_HOURS, 12) * 3600,
+    bootstrapAdmin:
+      env.ZC_BOOTSTRAP_ADMIN_EMAIL && env.ZC_BOOTSTRAP_ADMIN_PASSWORD
+        ? {
+            email: env.ZC_BOOTSTRAP_ADMIN_EMAIL,
+            password: env.ZC_BOOTSTRAP_ADMIN_PASSWORD,
+            name: env.ZC_BOOTSTRAP_ADMIN_NAME ?? "Platform admin",
+          }
+        : null,
+    liveSimulator: env.LIVE_SIMULATOR === "1" || env.LIVE_SIMULATOR === "true",
+    webRoot: env.WEB_ROOT ?? null,
+  };
+  if (production) {
+    if (!cfg.valkeyUrl) throw new Error("VALKEY_URL or VALKEY_PASSWORD is required in production");
+    if (!cfg.jwtPrivateKeyPem) throw new Error("JWT_PRIVATE_KEY_PEM is required in production");
+    if (!cfg.db.password) throw new Error("APP_DB_PASSWORD is required in production");
+  }
+  return cfg;
+}

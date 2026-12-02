@@ -1,0 +1,137 @@
+import Fastify, { type FastifyInstance } from "fastify";
+import cookie from "@fastify/cookie";
+import rateLimit from "@fastify/rate-limit";
+import fastifyStatic from "@fastify/static";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import type { Config } from "./config.js";
+import type { Db } from "./lib/db.js";
+import type { SessionStore } from "./auth/sessions.js";
+import type { TokenIssuer } from "./auth/jwt.js";
+import type { Bus } from "./events/bus.js";
+import type { Principal } from "./auth/principal.js";
+import { Problem, fromPg } from "./lib/problem.js";
+import { authRoutes, SESSION_COOKIE } from "./routes/auth.js";
+import { platformRoutes } from "./routes/platform.js";
+import { tenantRoutes } from "./routes/tenant.js";
+import { extensionRoutes } from "./routes/extensions.js";
+import { userRoutes } from "./routes/users.js";
+import { liveRoutes } from "./routes/live.js";
+import type { LiveHub } from "./live/hub.js";
+
+declare module "fastify" {
+  interface FastifyRequest {
+    principal: Principal | null;
+    sessionToken: string | null;
+  }
+}
+
+export interface Ctx {
+  cfg: Config;
+  db: Db;
+  sessions: SessionStore;
+  issuer: TokenIssuer;
+  bus: Bus;
+  live: LiveHub;
+}
+
+export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
+  const app = Fastify({
+    logger: ctx.cfg.production ? { level: "info" } : { level: process.env.LOG_LEVEL ?? "info" },
+    // Only trust X-Forwarded-For behind a known reverse proxy, or login rate limits can be bypassed.
+    trustProxy: process.env.TRUST_PROXY === "1",
+    bodyLimit: 256 * 1024,
+    genReqId: (req) => (req.headers["x-correlation-id"] as string) || crypto.randomUUID(),
+  });
+
+  await app.register(cookie);
+  await app.register(rateLimit, { global: false });
+
+  app.decorateRequest("principal", null);
+  app.decorateRequest("sessionToken", null);
+
+  // Security headers on every response.
+  app.addHook("onSend", async (req, reply, payload) => {
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("X-Frame-Options", "DENY");
+    reply.header("Referrer-Policy", "same-origin");
+    reply.header("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)");
+    reply.header(
+      "Content-Security-Policy",
+      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    );
+    if (ctx.cfg.cookieSecure) reply.header("Strict-Transport-Security", "max-age=31536000");
+    reply.header("X-Correlation-Id", req.id);
+    return payload;
+  });
+
+  // Load the signed-in user, and require the CSRF header on state-changing API calls.
+  app.addHook("onRequest", async (req) => {
+    if (!req.url.startsWith("/api/")) return;
+    if (!["GET", "HEAD", "OPTIONS"].includes(req.method) && req.headers["x-requested-with"] !== "zenconnect") {
+      throw new Problem(403, "csrf", "Missing X-Requested-With header");
+    }
+    const token = req.cookies[SESSION_COOKIE];
+    if (!token) return;
+    const s = await ctx.sessions.get(token);
+    if (!s) return;
+    const r = await ctx.db.platform((c) => c.query("SELECT * FROM auth_load_user($1)", [s.user_id]));
+    const u = r.rows[0];
+    if (!u || u.disabled) {
+      await ctx.sessions.destroy(token);
+      return;
+    }
+    req.sessionToken = token;
+    req.principal = {
+      id: u.id,
+      tenant_id: u.tenant_id,
+      email: u.email,
+      display_name: u.display_name,
+      roles: u.roles,
+      sip_subscriber_id: u.sip_subscriber_id,
+    };
+  });
+
+  app.setErrorHandler((err, req, reply) => {
+    let p = err instanceof Problem ? err : fromPg(err);
+    if (!p && (err as { statusCode?: number }).statusCode === 429) {
+      p = new Problem(429, "rate_limited", "Too many attempts", "Wait a minute and try again");
+    }
+    if (!p && (err as { validation?: unknown }).validation) p = new Problem(400, "bad_request", "Bad request", (err as Error).message);
+    if (!p) {
+      req.log.error(err);
+      p = new Problem(500, "internal", "Something went wrong", `Reference ${req.id}`);
+    }
+    reply.status(p.status).type("application/problem+json").send(p.body());
+  });
+
+  app.get("/healthz", async () => ({ status: "ok" }));
+  app.get("/readyz", async (_req, reply) => {
+    const [db, sess] = await Promise.all([ctx.db.ready(), ctx.sessions.ready()]);
+    const ok = db && sess && ctx.bus.connected;
+    reply.status(ok ? 200 : 503);
+    return { status: ok ? "ok" : "degraded", db, sessions: sess, events: ctx.bus.connected };
+  });
+
+  await app.register(async (api) => {
+    await authRoutes(api, ctx);
+    await platformRoutes(api, ctx);
+    await tenantRoutes(api, ctx);
+    await extensionRoutes(api, ctx);
+    await userRoutes(api, ctx);
+    await liveRoutes(api, ctx);
+  }, { prefix: "/api/v1" });
+
+  // Built single-page app, with history-API fallback.
+  // dist/server -> dist/web when built; server/src -> dist/web when run with tsx.
+  const webRoot = ctx.cfg.webRoot ?? [resolve(import.meta.dirname, "../web"), resolve(import.meta.dirname, "../../dist/web")].find((p) => existsSync(p)) ?? "";
+  if (webRoot && existsSync(webRoot)) {
+    await app.register(fastifyStatic, { root: webRoot, wildcard: false, maxAge: "1h", immutable: false });
+    app.setNotFoundHandler((req, reply) => {
+      if (req.method === "GET" && !req.url.startsWith("/api/")) return reply.type("text/html").sendFile("index.html");
+      const p = new Problem(404, "not_found", "Not found");
+      reply.status(404).type("application/problem+json").send(p.body());
+    });
+  }
+  return app;
+}
