@@ -45,7 +45,8 @@ job here.
 placeholders such as `change-me` are allowed) and prints findings redacted.
 `ci/check-forbidden-files.sh` fails if a `.env`, private key, certificate, generated SIP
 credentials file, signing key or appliance backup is tracked.
-If gitleaks flags a test fixture that is not a real secret, add a narrow `[[allowlists]]`
+Made-up credentials in `*_test.go` files and `testdata/` directories are allowed. If gitleaks
+flags another fixture that is not a real secret, add a narrow `[[allowlists]]`
 entry to `.gitleaks.toml` in the same PR and say why. If it flags a real secret, rotate it;
 removing it from the branch is not enough.
 
