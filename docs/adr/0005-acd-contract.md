@@ -53,13 +53,15 @@ gets a call.
 | `reserved` | A contact is ringing at the agent (desktop shows "Ringing") | no |
 | `on_call` | Talking to a contact from a queue | no |
 | `wrap_up` | After-call work; ends after the queue's `wrap_up_seconds` or when the agent says ready | no |
-| `away` | Logged in, not ready. `reason`: `break`, `lunch`, `meeting`, `training`, `other`, or set by the system: `no_answer` (missed an offer), `recovering` (ACD restarted mid-call) | no |
+| `away` | Logged in, not ready. `reason`: `break`, `lunch`, `meeting`, `training`, `other`, or set by the system: `no_answer` (missed an offer), `unregistered` (phone not registered when offered), `recovering` (ACD restarted mid-call) | no |
 
 Allowed changes by people (agent for self, supervisor for anyone):
 `logged_out -> available | away`, `available | away | wrap_up -> available | away | logged_out`.
 `reserved` and `on_call` are entered only by the ACD. Asking for `away` or
-`logged_out` while `reserved`, `on_call` or `wrap_up` is accepted as a
-*pending* state applied when the contact ends (reply `pending: true`).
+`logged_out` while `reserved` or `on_call` is accepted as a *pending* state,
+applied when the agent would otherwise become available again (after wrap-up,
+or at once if an offer fails); the reply says `pending: true`. Asking for
+`available` clears a pending state.
 
 ### 4. Routing rules
 
@@ -145,9 +147,10 @@ Reply:
 {"ok": false, "code": "queue_full", "message": "...", "fallback": {"type": "voicemail", "value": "1005"}}
 ```
 
-Codes: `unknown_queue`, `queue_disabled`, `queue_full`, `invalid`,
+Codes: `unknown_queue`, `queue_disabled`, `queue_full`, `no_agents` (queue
+has `overflow_when_no_agents` and nobody is logged in), `invalid`,
 `tenant_mismatch`, `internal`. `fallback` is present when the queue has an
-overflow target.
+overflow target (for `queue_full` and `no_agents`).
 
 **`zc.<tid>.queue.cmd.agent_state`** (feature codes on desk phones, later)
 
@@ -160,14 +163,16 @@ Reply `{"ok": true, "state": "away", "pending": false}`.
 ### 6. Commands the ACD sends to `pbx-control`
 
 Same envelope rules, `type` `zc.call.cmd.<action>`. Commands are idempotent
-on `(call_id, contact_id)`; a reply `{"ok": true}` means the command was
+on `(call_id, contact_id, attempt)`: a retried command is not executed twice,
+while the next offer of the same contact to another agent has a higher
+`attempt`. A new bridge for a call cancels any agent leg still ringing for it. A reply `{"ok": true}` means the command was
 started (for a bridge: the agent leg is ringing), not that it finished.
 
 **`zc.<tid>.call.cmd.bridge`**
 
 ```json
 {
-  "call_id": "6c0c1e0e-...", "contact_id": "0193a1f2-...", "queue_id": "...",
+  "call_id": "6c0c1e0e-...", "contact_id": "0193a1f2-...", "queue_id": "...", "attempt": 1,
   "target": {"type": "extension", "value": "1001"},
   "ring_timeout_seconds": 20,
   "caller_id_name": "[sales] Fatima"
@@ -178,10 +183,14 @@ started (for a bridge: the agent leg is ringing), not that it finished.
 
 ```json
 {
-  "call_id": "6c0c1e0e-...", "contact_id": "0193a1f2-...", "queue_id": "...",
+  "call_id": "6c0c1e0e-...", "contact_id": "0193a1f2-...", "queue_id": "...", "attempt": 2,
   "target": {"type": "extension | voicemail | ivr | hangup", "value": "1005"}
 }
 ```
+
+If the ringing agent leg must be dropped without a new bridge (the ACD timed
+the offer out), the ACD sends `zc.<tid>.call.cmd.cancel_bridge` `{call_id,
+contact_id, attempt}`; the caller stays on hold.
 
 Reply codes: `call_gone` (the ACD treats the contact as abandoned),
 `tenant_mismatch`, `invalid`, `internal`. `pbx-control` sets the channel

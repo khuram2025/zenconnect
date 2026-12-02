@@ -40,7 +40,10 @@ zc.<tenant_id>.<domain>.<event>
 - Commands (request/reply) use `zc.<tenant_id>.<domain>.cmd.<action>`, for
   example `zc.<tid>.ivr.cmd.validate`. Replies use the standard NATS inbox.
 - JetStream: one stream per domain, named `ZC_<DOMAIN>` (e.g. `ZC_CALL`),
-  capturing `zc.*.<domain>.>`. The publishing service creates its stream
+  capturing the domain's event subjects. A stream must never capture `cmd`
+  subjects: JetStream would answer the request with its own publish ack. Use
+  `zc.*.<domain>.*` (or explicit event subjects), not `zc.*.<domain>.>`, when a
+  domain also has commands (ADR 0005). The publishing service creates its stream
   idempotently at start-up. Consumers are durable and named `<service>-<purpose>`.
 - Subscribers filter by tenant with the subject (`zc.<tid>.>`), never by
   reading the payload first.
