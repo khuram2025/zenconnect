@@ -1,5 +1,5 @@
 import pg from "pg";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -35,8 +35,10 @@ export async function freshDatabase(): Promise<{ name: string; admin: pg.Client;
     .replace(/:"app_user"/g, "zen_app").replace(/:'app_pass'/g, `'${APP_PASS}'`).replace(/:"db_name"/g, name);
   if (roleExists) sql001 = sql001.replace(/CREATE ROLE zen_app LOGIN[^;]*;/, `ALTER ROLE zen_app PASSWORD '${APP_PASS}';`);
   await admin.query(sql001);
-  for (const f of ["002_telephony_tenants.sql", "003_web_users.sql"]) {
-    let sql = readFileSync(resolve(REPO, "deploy/compose/migrations", f), "utf8");
+  // Every migration in order, as migrate.sh applies them, so other services' changes are covered too.
+  const dir = resolve(REPO, "deploy/compose/migrations");
+  for (const f of readdirSync(dir).filter((n) => /^\d{3}_.*\.sql$/.test(n)).sort()) {
+    const sql = readFileSync(resolve(dir, f), "utf8");
     await admin.query(`BEGIN; ${sql} COMMIT;`);
   }
   return {
