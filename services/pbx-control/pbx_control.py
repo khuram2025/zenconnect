@@ -15,6 +15,8 @@ the call/extension (else tenant_mismatch):
   zc.<tid>.call.cmd.cancel_bridge  {call_id, contact_id, attempt}          drop the ringing agent leg, caller stays on hold
   zc.<tid>.call.cmd.transfer       {call_id, contact_id, attempt, target:{type: extension|voicemail|ivr|hangup, value}}
   zc.<tid>.call.cmd.originate      {from_extension, to_number, origin:{connector, record_id}, ring_timeout_seconds?, caller_id_number?}
+  zc.<tid>.call.cmd.dial           {call_id, to_number, caller_id_number, caller_id_name?, ring_timeout_seconds, amd?, on_answer, origin}
+                                    customer first (ADR 0004 section 4); events call.* (direction outbound, origin) + call.amd
   zc.<tid>.pbx.cmd.device_check_sync {extension, sip_domain, event}
 Streams never capture command subjects (ZC_CALL = zc.*.call.*), so the reply always comes from here.
 
@@ -30,6 +32,7 @@ import re
 import struct
 import threading
 import time
+import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,6 +64,15 @@ QUEUE_RE = re.compile(r"^80[0-9]{2}$")
 QNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.-]{0,63}$")  # ACD queue name (handoff by name)
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,64}$")
 NUMBER_RE = re.compile(r"^\+?[0-9]{2,20}$")
+E164_RE = re.compile(r"^\+[1-9][0-9]{6,14}$")
+CID_RE = re.compile(r"^\+?[0-9]{3,16}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9 ._'-]{0,40}$")
+# Outbound routes. No carrier trunks yet: only the lab loopback trunk (dev/CI) is a route. Numbers starting
+# with LAB_TRUNK_PREFIX go to the SIP UAS at LAB_TRUNK_TARGET (host:port); everything else is no_route.
+LAB_TRUNK_PREFIX = ENV("LAB_TRUNK_PREFIX", "")
+LAB_TRUNK_TARGET = ENV("LAB_TRUNK_TARGET", "")
+DIAL_MAX_PER_TENANT = int(ENV("DIAL_MAX_PER_TENANT", "4"))   # concurrent call.cmd.dial calls per tenant
+AMD_MAX_S = float(ENV("AMD_MAX_S", "6"))
 CHECK_SYNC_EVENTS = {"check-sync", "check-sync;reboot=false", "check-sync;reboot=true", "resync"}
 ENQUEUE_TIMEOUT = float(ENV("ENQUEUE_TIMEOUT_S", "2"))
 DIRECTORY = Path(ENV("ZEN_DIR", "/zen")) / "directory"
@@ -192,6 +204,7 @@ class Call:
         self.tid, self.direction, self.origin = tid, direction, origin
         self.extensions = []
         self.answered_by = None
+        self.dial = False        # placed by call.cmd.dial: the customer answers, not an extension
         self.started = self.answered = False
         self.lock = asyncio.Lock()
 
@@ -213,6 +226,9 @@ class Control:
         self.streams = {}        # stream_id -> {call_id, tid, mode, leg, ai}
         self.stream_legs = {}    # gateway leg uuid -> stream_id
         self.enqueue_opts = {}   # call_id -> extra queue.cmd.enqueue fields
+        self.dials = {}          # call_id -> live call.cmd.dial call {tid, to, amd, on_answer, origin, dom}
+        self.dial_ids = {}       # call_id -> time first used (duplicate_call_id), kept 24 h
+        self.dial_replies = {}   # envelope id -> first reply (idempotent retries)
 
     # --- tenant directory
     def load_tenants(self):
@@ -247,7 +263,7 @@ class Control:
             "direction": call.direction,
             "caller_id_number": e.get("Caller-Caller-ID-Number"),
             "caller_id_name": e.get("Caller-Caller-ID-Name"),
-            "destination_number": e.get("Caller-Destination-Number"),
+            "destination_number": urllib.parse.unquote(e.get("Caller-Destination-Number") or "") or None,
             "extensions": list(call.extensions),
         }
         if e.get("variable_zc_contact_id"):
@@ -273,6 +289,7 @@ class Control:
                 origin = {"connector": e["variable_zc_origin_connector"],
                           "record_id": e.get("variable_zc_origin_record_id")}
             call = Call(tid, "outbound", origin)
+            call.dial = e.get("variable_zc_dial") == "true"
             call.add_ext(e.get("variable_zc_from_extension"))
         elif e.get("Call-Direction") == "inbound":
             call = Call(tid, "internal")  # no trunks yet: every inbound A-leg comes from a tenant extension
@@ -331,9 +348,11 @@ class Control:
                 if not call.answered and (name == "CHANNEL_ANSWER" or (
                         name == "CHANNEL_HANGUP_COMPLETE" and as_int(e.get("Caller-Channel-Answered-Time")) > 0)):
                     call.answered = True
+                    if name == "CHANNEL_ANSWER" and u in self.dials:
+                        asyncio.create_task(self.dial_answered(u))
                     if name == "CHANNEL_ANSWER":
                         await asyncio.sleep(0.4)  # let CHANNEL_BRIDGE tell us which extension answered
-                    if call.direction == "outbound":
+                    if call.direction == "outbound" and not call.dial:
                         call.answered_by = call.extensions[0] if call.extensions else None
                     d = self.common(e, call)
                     d["answered_at"] = ts(e.get("Caller-Channel-Answered-Time"))
@@ -350,6 +369,8 @@ class Control:
                     })
                     await self.publish(call.tid, "ended", d, u)
                     self.calls.pop(u, None)
+                    self.dials.pop(u, None)
+                    self.enqueue_opts.pop(u, None)
             except Exception as ex:  # noqa: BLE001
                 log.error("call event %s failed: %s", name, ex)
 
@@ -420,7 +441,7 @@ class Control:
                 for key, var in (("contact_id", "zc_contact_id"), ("queue_id", "zc_queue_id")):
                     if rep.get(key) and TOKEN_RE.match(str(rep[key])):
                         await self.esl.api(f"uuid_setvar {call_id} {var} {rep[key]}")
-                log.info("queued %s in %s", call_id, req.get("queue_number") or req.get("queue_name"))
+                log.info("queued %s in %s", call_id, req.get("queue_number") or req.get("queue_name") or req.get("queue_id"))
                 return
             fallback = (rep or {}).get("fallback")
             if fallback:
@@ -803,12 +824,165 @@ class Control:
         await self.esl.api(f"uuid_transfer {call_id} zc_queue_unavailable XML {self.domain(tid)}")
         return {"ok": False, "code": "ai_unavailable", "message": reason}
 
-    async def dial(self, tid, req):
-        """Customer-first originate for the dialer: no trunks yet, so every external number is no_route."""
-        to = str(req.get("to_number", ""))
-        if NUMBER_RE.match(to) and not EXT_RE.match(to):
-            return {"ok": False, "code": "no_route", "message": "no trunks configured yet"}
-        return {"ok": False, "code": "invalid", "message": "call.cmd.dial is for external numbers; use call.cmd.originate for extensions"}
+    async def dial(self, tid, req, env_id=None):
+        """call.cmd.dial (ADR 0004 section 4): customer first, call_id chosen by the dialer."""
+        if env_id and env_id in self.dial_replies:
+            return self.dial_replies[env_id]  # retry of the same envelope: same reply
+        rep = await self.dial_place(tid, req)
+        if env_id and rep.get("code") not in ("internal",):
+            self.dial_replies[env_id] = rep
+            if len(self.dial_replies) > 10000:
+                for k in list(self.dial_replies)[:2000]:
+                    self.dial_replies.pop(k, None)
+        return rep
+
+    def clean_on_answer(self, oa):
+        if not isinstance(oa, dict) or oa.get("type") != "queue":
+            return None
+        v = str(oa.get("value", ""))
+        if not (QUEUE_RE.match(v) or UUID_RE.match(v)):
+            return None
+        out = {"queue_number" if QUEUE_RE.match(v) else "queue_id": v}
+        for k, lo, hi in (("priority", 0, 9), ("max_wait_seconds", 0, 86400), ("sticky_seconds", 0, 86400)):
+            if oa.get(k) is not None:
+                if not (isinstance(oa[k], int) and not isinstance(oa[k], bool) and lo <= oa[k] <= hi):
+                    return None
+                out[k] = oa[k]
+        if oa.get("preferred_extension"):
+            if not EXT_RE.match(str(oa["preferred_extension"])):
+                return None
+            out["preferred_extension"] = str(oa["preferred_extension"])
+        t = oa.get("on_timeout")
+        if t is not None:
+            if not isinstance(t, dict) or t.get("type") not in ("play", "hangup", "queue", "extension", "voicemail"):
+                return None
+            tv = str(t.get("value", ""))
+            if t["type"] != "hangup" and not TOKEN_RE.match(tv):
+                return None
+            out["on_timeout"] = {"type": t["type"], "value": tv} if t["type"] != "hangup" else {"type": "hangup"}
+        return out
+
+    async def dial_place(self, tid, req):
+        call_id, to = str(req.get("call_id", "")), str(req.get("to_number", ""))
+        if not UUID_RE.match(call_id):
+            return {"ok": False, "code": "invalid", "message": "call_id must be a lower-case UUID"}
+        if not E164_RE.match(to):
+            return {"ok": False, "code": "invalid", "message": "to_number must be E.164"}
+        cid, cname = str(req.get("caller_id_number") or ""), str(req.get("caller_id_name") or "")
+        if not CID_RE.match(cid):
+            return {"ok": False, "code": "invalid_caller_id", "message": "caller_id_number is not a usable number"}
+        if not NAME_RE.match(cname):
+            cname = ""
+        amd = req.get("amd") or {}
+        if not isinstance(amd, dict) or (amd.get("enabled") and (
+                amd.get("machine_action", "hangup") not in ("hangup", "play")
+                or (amd.get("machine_action") == "play" and not PROMPT_RE.match(str(amd.get("prompt", "")))))):
+            return {"ok": False, "code": "invalid", "message": "amd: machine_action hangup|play (play needs a prompt id)"}
+        on_answer = self.clean_on_answer(req.get("on_answer"))
+        if on_answer is None:
+            return {"ok": False, "code": "invalid", "message": "on_answer must be {type:queue, value:<queue number|queue_id>, ...}"}
+        origin = req.get("origin") or {}
+        conn, rec = str(origin.get("connector", "")), str(origin.get("record_id", ""))
+        if not isinstance(origin, dict) or any(v and not TOKEN_RE.match(v) for v in (conn, rec)):
+            return {"ok": False, "code": "invalid", "message": "bad origin"}
+        dom = self.domain(tid)
+        if not dom:
+            return {"ok": False, "code": "invalid", "message": "unknown tenant"}
+        now = time.time()
+        for k in [k for k, t in self.dial_ids.items() if now - t > 86400]:
+            self.dial_ids.pop(k, None)
+        if call_id in self.dial_ids or call_id in self.calls or await self.esl.api(f"uuid_exists {call_id}") == "true":
+            return {"ok": False, "code": "duplicate_call_id", "message": "call_id was used before"}
+        if not (LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET and to.startswith(LAB_TRUNK_PREFIX)):
+            return {"ok": False, "code": "no_route", "message": "no outbound route for this number (no trunks yet)"}
+        if sum(1 for d in self.dials.values() if d["tid"] == tid) >= DIAL_MAX_PER_TENANT:
+            return {"ok": False, "code": "capacity", "message": f"outbound concurrency cap ({DIAL_MAX_PER_TENANT}) reached"}
+        ring = max(5, min(as_int(req.get("ring_timeout_seconds")) or 30, 120))
+        self.dial_ids[call_id] = now
+        self.dials[call_id] = {"tid": tid, "to": to, "dom": dom, "amd": amd if amd.get("enabled") else None,
+                               "on_answer": on_answer, "origin": {"connector": conn, "record_id": rec} if conn else None}
+        vars_ = (f"origination_uuid={call_id},originate_timeout={ring},ignore_early_media=true,zc_tenant_id={tid},"
+                 f"zen_tenant_id={tid},zc_originate=true,zc_dial=true,zc_origin_connector={conn},zc_origin_record_id={rec},"
+                 f"origination_caller_id_number={cid},origination_caller_id_name='{cname or cid}',"
+                 f"zc_customer_number={to}")
+        job = await self.esl.bgapi(f"originate {{{vars_}}}sofia/internal/{to}@{LAB_TRUNK_TARGET} &park()")
+        asyncio.create_task(self.dial_job(call_id, job))
+        log.info("dial %s placed (%s, ring %ss)", call_id, "lab trunk", ring)
+        return {"ok": True, "call_id": call_id}
+
+    async def dial_job(self, call_id, job):
+        """The originate job ends at answer or failure. A failure before any channel existed leaves no
+        hangup event, so forget the call here (the dialer sees no call.* events and times the attempt out)."""
+        try:
+            res = await asyncio.wait_for(job, 180)
+        except asyncio.TimeoutError:
+            return
+        if not res.startswith("+OK"):
+            await asyncio.sleep(2)
+            if call_id not in self.calls:
+                self.dials.pop(call_id, None)
+            log.info("dial %s: %s", call_id, res.strip()[:80])
+
+    async def dial_answered(self, call_id):
+        d = self.dials.get(call_id)
+        if not d:
+            return
+        tid, dom = d["tid"], d["dom"]
+        try:
+            if d["amd"]:
+                res = await self.amd(tid, call_id)
+                await self.publish(tid, "amd", {"call_id": call_id, "result": res["result"], "detect_ms": res["detect_ms"],
+                                                "origin": d["origin"]}, call_id)
+                if call_id not in self.dials:
+                    return  # hung up during detection
+                if res["result"] == "machine":
+                    if d["amd"].get("machine_action") == "play":
+                        await self.transfer(tid, call_id, {"type": "play", "value": d["amd"]["prompt"]})
+                    else:
+                        await self.esl.api(f"uuid_kill {call_id} NORMAL_CLEARING")
+                    return
+            # live answer (human / unknown / AMD off): queue entry, as for an inbound queue call (section 5)
+            opts = dict(d["on_answer"])
+            opts["caller_number"] = d["to"]
+            opts.pop("caller_name", None)
+            self.enqueue_opts[call_id] = opts
+            dest = opts["queue_number"] if "queue_number" in opts else "zc_queue_named"
+            out = await self.esl.api(f"uuid_transfer {call_id} {dest} XML {dom}")
+            if not out.startswith("+OK"):
+                self.enqueue_opts.pop(call_id, None)
+        except Exception as ex:  # noqa: BLE001
+            log.error("dial %s after answer failed: %s", call_id, ex)
+
+    async def amd(self, tid, call_id):
+        """Energy/silence AMD in the media gateway on an eavesdrop leg (mode amd). Returns {result, detect_ms}."""
+        t0 = time.monotonic()
+        sid, leg = str(uuid.uuid4()), str(uuid.uuid4())
+        native = as_int(await self.esl.api(f"uuid_getvar {call_id} read_rate"))
+        rate = native if native in (8000, 16000) else 8000
+        status, _ = await self.gw("POST", "/streams", {"stream_id": sid, "call_id": call_id, "tenant_id": tid,
+                                                         "mode": "amd", "legs": "caller", "sample_rate": rate})
+        if status != 201:
+            return {"result": "unknown", "detect_ms": 0}
+        vars_ = (f"origination_uuid={leg},absolute_codec_string='L16@{rate}h@20i',process_cdr=false,zc_tenant_id={tid},"
+                 f"zc_stream_id={sid},eavesdrop_enable_dtmf=false,origination_caller_id_number=zc-amd")
+        out = await self.esl.api(f"originate {{{vars_}}}sofia/internal/zcgw-{sid}@{SIP_IP}:{GW_SIP_PORT} &eavesdrop({call_id})")
+        lead = int((time.monotonic() - t0) * 1000)  # audio before the leg was up is not analysed
+        result = None
+        if out.startswith("+OK"):
+            while time.monotonic() - t0 < AMD_MAX_S and call_id in self.dials:
+                await asyncio.sleep(0.1)
+                st, stats = await self.gw("GET", f"/streams/{sid}/stats")
+                if st == 200 and stats.get("amd"):
+                    result = stats["amd"]
+                    break
+        try:
+            await self.gw("DELETE", f"/streams/{sid}")
+        except Exception:  # noqa: BLE001
+            pass
+        if not result:
+            return {"result": "unknown", "detect_ms": int((time.monotonic() - t0) * 1000)}
+        log.info("amd %s: %s", call_id, result)
+        return {"result": result["result"], "detect_ms": result["detect_ms"] + lead}
 
     async def on_stream_leg_end(self, e):
         sid = self.stream_legs.pop(e.get("Unique-ID"), None)
@@ -933,7 +1107,7 @@ class Control:
             elif (area, action) == ("call", "pci_resume"):
                 reply = await self.pci(tid, req, False)
             elif (area, action) == ("call", "dial"):
-                reply = await self.dial(tid, req)
+                reply = await self.dial(tid, req, body.get("id") if "specversion" in body else None)
             elif (area, action) == ("pbx", "device_check_sync"):
                 reply = await self.device_check_sync(tid, req)
             else:
@@ -1011,7 +1185,7 @@ async def main():
     ctl.load_tenants()
     for subj in ("zc.*.call.cmd.*", "zc.*.pbx.cmd.device_check_sync"):
         await nc.subscribe(subj, queue="pbx-control", cb=ctl.on_command)
-    log.info("serving call.cmd.bridge|transfer|originate and pbx.cmd.device_check_sync")
+    log.info("serving call.cmd.* and pbx.cmd.device_check_sync; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
     await ctl.esl.run()
 
 

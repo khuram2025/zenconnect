@@ -67,9 +67,8 @@ curl -sH "$H" $T/campaigns/<id>/stats
 ```
 
 Without `NATS_URL` the dialer logs events and places no calls (every dial
-is refused as `capacity`). The appliance compose stack does not start the dialer
-yet (`deploy/compose` belongs to the telephony build). A service block for
-it would be:
+is refused as `capacity`). The compose stack runs the dialer (service `dialer`,
+127.0.0.1:8105, 64 MB limit, about 4 MiB in use idle) with this block:
 
 ```yaml
 dialer:
@@ -103,12 +102,15 @@ bash ci.sh     # gofmt, vet, a throwaway PostgreSQL 16, all tests with -race, th
 
 ## Not verified
 
-- **Nothing has dialled a real number.** There are no SIP trunks yet;
-  `pbx-control` does not implement `call.cmd.dial` yet. Everything past the
-  simulator and the fake `pbx-control` is untested.
-- **AMD.** Open-source detection in FreeSWITCH is weak, so `unknown` will be
-  common; the dialer treats it as a person. Machine detection quality is
-  unknown.
+- **Nothing has dialled a real number.** There are no SIP trunks yet.
+  `pbx-control` implements `call.cmd.dial`, tested end to end over a lab
+  loopback trunk (`+99900...` to a SIPp callee, `tests/phase1d_test.sh`):
+  answer, busy, no answer, capacity, queue entry and the abandon prompt. Real
+  carriers, ring times and answer rates have not been seen.
+- **AMD.** The media gateway's own energy/silence detector (no speech
+  recognition). It separates the lab's synthetic "hello" from a long greeting,
+  but real accuracy is unknown and `unknown` will be common; the dialer treats
+  it as a person.
 - **The packs are drafts**, written from public sources and not reviewed by
   a lawyer. National DNC registries (US National DNC, UK TPS) are not
   downloaded; tenants must load them as DNC lists (`dnc_lists`).

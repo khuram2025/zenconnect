@@ -46,8 +46,9 @@ type Target struct {
 	Value string `json:"value"`
 }
 
-// TargetTypes are the allowed Target.Type values.
-var TargetTypes = map[string]bool{"queue": true, "extension": true, "voicemail": true, "ivr": true, "hangup": true}
+// TargetTypes are the allowed Target.Type values. "play" plays a tenant prompt, then hangs up
+// (pbx-control transfer type play, ADR 0004 section 7): the dialer's abandon message (ADR 0012).
+var TargetTypes = map[string]bool{"queue": true, "extension": true, "voicemail": true, "ivr": true, "hangup": true, "play": true}
 
 // QueueConfig is a queue as configured by a tenant admin.
 type QueueConfig struct {

@@ -710,3 +710,22 @@ func TestShortMaxWaitFiresWithinOneTick(t *testing.T) {
 		t.Fatalf("2 s limit fired at %s", fired)
 	}
 }
+
+func TestOnTimeoutPlayIsSentAsTransfer(t *testing.T) {
+	e, clk, s := setup(t, Config{Queues: []QueueConfig{baseQueue("q1", "campaign")}})
+	r := e.Enqueue(EnqueueRequest{CallID: "c1", QueueName: "campaign", MaxWaitSeconds: 2, OnTimeout: &Target{Type: "play", Value: "abandon_gb"}})
+	if !r.OK {
+		t.Fatalf("enqueue with on_timeout play refused: %+v", r)
+	}
+	for i := 0; i < 12; i++ {
+		clk.Add(250 * time.Millisecond)
+		e.Tick()
+		if cmds := s.takeCommands(); len(cmds) == 1 {
+			if cmds[0].Action != "transfer" || cmds[0].Data.Target == nil || cmds[0].Data.Target.Type != "play" || cmds[0].Data.Target.Value != "abandon_gb" {
+				t.Fatalf("command = %+v", cmds[0])
+			}
+			return
+		}
+	}
+	t.Fatal("on_timeout play never fired")
+}
