@@ -24,7 +24,7 @@ import (
 // Backup archive (*.zcbackup): a gzip tar, optionally encrypted with age (passphrase), holding
 //
 //	backup.json          what was backed up and the SHA-256 of every other file
-//	config/<file>        the persistent files (.env, generated SIP credentials, ...)
+//	config/<path>        the persistent files and directories (.env, secrets/, certs/, ...)
 //	db/roles.sql         pg_dumpall --roles-only --no-role-passwords
 //	db/database.dump     pg_dump -Fc of the application database
 //	volumes/<name>.tar   each data volume (voicemail, recordings, TLS certificates, ...)
@@ -63,7 +63,7 @@ func (m *Manager) writeBackup(ctx context.Context, rt Runtime, cfg *Config, ver,
 		if _, err := os.Stat(src); os.IsNotExist(err) {
 			continue
 		}
-		if err := copyFile(src, filepath.Join(stage, "config", p), 0o600); err != nil {
+		if err := copySiteData(src, filepath.Join(stage, "config", p)); err != nil {
 			return nil, err
 		}
 	}

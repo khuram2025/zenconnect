@@ -67,3 +67,11 @@ jobs:
           SIPP_DEBUG: '1'
         run: |
           deploy/appliance/test/real-stack.sh --no-build
+      - name: SIPp output and traces
+        if: failure()
+        run: |
+          shopt -s nullglob
+          for f in tests/output/phase1-sipp/*; do
+            [ -f "$f" ] || continue
+            echo "::group::$(basename "$f")"; tail -n 80 "$f"; echo "::endgroup::"
+          done

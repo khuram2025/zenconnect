@@ -62,12 +62,25 @@
             { "provider": "mock-local", "model": "mock" }
           ],
           "attempt_timeout_ms": 120000
+        },
+        "analytics": {
+          "targets": [
+            { "provider": "claude", "model": "claude-sonnet-5-5" },
+            { "provider": "openai", "model": "gpt-5" },
+            { "provider": "vllm", "model": "Qwen/Qwen3-32B" },
+            { "provider": "mock-local", "model": "mock" }
+          ],
+          "attempt_timeout_ms": 60000
         }
       },
       "tool_policy": {
         "default_effect": "deny",
         "max_tool_calls_per_conversation": 20,
         "tools": {
+          "report_query": {
+            "effect": "allow",
+            "schema": {"$comment": "services/reporting plain-language analytics, generated from its catalog; services/reporting tests fail if this drifts.","additionalProperties":false,"properties":{"compare":{"enum":["","previous_period"],"type":"string"},"dimensions":{"items":{"enum":["interval_15m","hour","day","week","month","hour_of_day","day_of_week","queue","agent","channel","language","intent","priority","outcome","wait_band","agent_state","away_reason","offer_result","offer_failure_cause","direction","hangup_cause","answered_extension","ai_agent","ai_outcome","handoff_reason","handoff_queue","ai_profile","scorecard","evaluator","sentiment"],"type":"string"},"maxItems":3,"type":"array"},"filters":{"items":{"additionalProperties":false,"properties":{"dimension":{"enum":["queue","agent","channel","language","intent","priority","outcome","wait_band","agent_state","away_reason","offer_result","offer_failure_cause","direction","hangup_cause","answered_extension","ai_agent","ai_outcome","handoff_reason","handoff_queue","ai_profile","scorecard","evaluator","sentiment"],"type":"string"},"op":{"enum":["in","not_in"],"type":"string"},"values":{"items":{"maxLength":200,"type":"string"},"maxItems":100,"minItems":1,"type":"array"}},"required":["dimension","values"],"type":"object"},"maxItems":10,"type":"array"},"limit":{"maximum":1000,"minimum":1,"type":"integer"},"metrics":{"items":{"enum":["offered","answered","abandoned","short_abandoned","overflowed","answered_within_sla","service_level_pct","abandon_rate_pct","answer_rate_pct","asa_seconds","avg_abandon_wait_seconds","max_wait_seconds","total_wait_seconds","handled","avg_talk_seconds","total_talk_seconds","avg_acw_seconds","aht_seconds","logged_in_seconds","available_seconds","reserved_seconds","on_call_seconds","wrap_up_seconds","away_seconds","occupancy_pct","utilization_pct","offers","offers_answered","offers_missed","offers_rejected","offer_answer_rate_pct","calls","calls_answered","calls_unanswered","avg_call_duration_seconds","avg_call_talk_seconds","total_call_minutes","ai_sessions","ai_contained","ai_handoffs","ai_abandoned","ai_errors","containment_rate_pct","handoff_rate_pct","ai_avg_duration_seconds","ai_avg_turns","evaluations","avg_quality_score_pct","quality_pass_rate_pct","quality_auto_fails","negative_sentiment_pct"],"type":"string"},"maxItems":12,"minItems":1,"type":"array"},"period":{"additionalProperties":false,"properties":{"from":{"maxLength":40,"type":"string"},"preset":{"enum":["today","yesterday","this_week","last_week","this_month","last_month","last_7_days","last_30_days","last_90_days","this_year","last_year"],"type":"string"},"to":{"maxLength":40,"type":"string"}},"type":"object"},"sort":{"items":{"additionalProperties":false,"properties":{"desc":{"type":"boolean"},"field":{"maxLength":60,"type":"string"}},"required":["field"],"type":"object"},"maxItems":3,"type":"array"},"time_zone":{"maxLength":64,"type":"string"}},"required":["metrics","period"],"type":"object"}
+          },
           "lookup_order": {
             "effect": "allow",
             "schema": {

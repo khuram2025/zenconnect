@@ -229,22 +229,46 @@ func filterRoles(sql, superuser string) string {
 	return strings.Join(out, "\n")
 }
 
-func (c *Compose) volumeName(v string) string { return c.Cfg.Project + "_" + v }
+type composeModel struct {
+	Services map[string]struct {
+		Image string `json:"image"`
+	} `json:"services"`
+	Volumes map[string]struct {
+		Name string `json:"name"`
+	} `json:"volumes"`
+}
 
-func (c *Compose) toolImage(ctx context.Context) (string, error) {
+func (c *Compose) model(ctx context.Context) (*composeModel, error) {
 	var out bytes.Buffer
 	if err := c.docker(ctx, ioSpec{stdout: &out}, c.composeArgs("config", "--format", "json")...); err != nil {
+		return nil, err
+	}
+	m := &composeModel{}
+	if err := json.Unmarshal(out.Bytes(), m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// volumeName is the Docker volume behind compose volume v: <project>_<v>, or the name the
+// compose file gives it (e.g. a volume shared under a fixed name).
+func (c *Compose) volumeName(ctx context.Context, v string) (string, error) {
+	m, err := c.model(ctx)
+	if err != nil {
 		return "", err
 	}
-	var cfg struct {
-		Services map[string]struct {
-			Image string `json:"image"`
-		} `json:"services"`
+	if vol, ok := m.Volumes[v]; ok && vol.Name != "" {
+		return vol.Name, nil
 	}
-	if err := json.Unmarshal(out.Bytes(), &cfg); err != nil {
+	return c.Cfg.Project + "_" + v, nil
+}
+
+func (c *Compose) toolImage(ctx context.Context) (string, error) {
+	m, err := c.model(ctx)
+	if err != nil {
 		return "", err
 	}
-	img := cfg.Services[c.Cfg.ToolService].Image
+	img := m.Services[c.Cfg.ToolService].Image
 	if img == "" {
 		return "", fmt.Errorf("service %s has no image", c.Cfg.ToolService)
 	}
@@ -256,7 +280,10 @@ func (c *Compose) volumeExists(ctx context.Context, name string) bool {
 }
 
 func (c *Compose) ExportVolume(ctx context.Context, v string, w io.Writer) error {
-	name := c.volumeName(v)
+	name, err := c.volumeName(ctx, v)
+	if err != nil {
+		return err
+	}
 	if !c.volumeExists(ctx, name) {
 		return fmt.Errorf("volume %s does not exist", name)
 	}
@@ -269,7 +296,10 @@ func (c *Compose) ExportVolume(ctx context.Context, v string, w io.Writer) error
 }
 
 func (c *Compose) ImportVolume(ctx context.Context, v string, r io.Reader) error {
-	name := c.volumeName(v)
+	name, err := c.volumeName(ctx, v)
+	if err != nil {
+		return err
+	}
 	img, err := c.toolImage(ctx)
 	if err != nil {
 		return err
@@ -286,7 +316,10 @@ func (c *Compose) ImportVolume(ctx context.Context, v string, r io.Reader) error
 }
 
 func (c *Compose) RemoveVolume(ctx context.Context, v string) error {
-	name := c.volumeName(v)
+	name, err := c.volumeName(ctx, v)
+	if err != nil {
+		return err
+	}
 	if !c.volumeExists(ctx, name) {
 		return nil
 	}
