@@ -306,10 +306,10 @@ func HandleCommand(ctx context.Context, m Engines, subject string, body []byte) 
 	return CommandReply{Code: "invalid", Message: "unknown command " + action}
 }
 
+// strictDecode decodes command data. Unknown fields are ignored so that
+// producers can add optional fields without a new schema version (ADR 0003).
 func strictDecode(b []byte, v any) error {
-	d := json.NewDecoder(strings.NewReader(string(b)))
-	d.DisallowUnknownFields()
-	if err := d.Decode(v); err != nil {
+	if err := json.Unmarshal(b, v); err != nil {
 		return fmt.Errorf("data: %w", err)
 	}
 	return nil

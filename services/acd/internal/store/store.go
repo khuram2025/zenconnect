@@ -369,8 +369,10 @@ func (s *Store) SaveAgentStatus(ctx context.Context, tenantID string, r engine.A
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO acd_agent_status (tenant_id, agent_id, state, reason, pending_state, pending_reason, since, contact_id)
-		  VALUES ($1, $2, $3, nullif($4, ''), nullif($5, ''), nullif($6, ''), $7, $8)
+		// The agent may just have been deleted (its final logged_out); then there is nothing to keep.
+		tag, err := tx.Exec(ctx, `INSERT INTO acd_agent_status (tenant_id, agent_id, state, reason, pending_state, pending_reason, since, contact_id)
+		  SELECT $1, $2, $3, nullif($4, ''), nullif($5, ''), nullif($6, ''), $7, $8
+		   WHERE EXISTS (SELECT 1 FROM acd_agents WHERE id = $2)
 		  ON CONFLICT (agent_id) DO UPDATE SET state = EXCLUDED.state, reason = EXCLUDED.reason,
 		    pending_state = EXCLUDED.pending_state, pending_reason = EXCLUDED.pending_reason,
 		    since = EXCLUDED.since, contact_id = EXCLUDED.contact_id`,
@@ -378,7 +380,7 @@ func (s *Store) SaveAgentStatus(ctx context.Context, tenantID string, r engine.A
 		if err != nil {
 			return err
 		}
-		if !changed {
+		if !changed || tag.RowsAffected() == 0 {
 			return nil
 		}
 		if _, err := tx.Exec(ctx, `UPDATE acd_agent_state_log SET ended_at = $2 WHERE agent_id = $1 AND ended_at IS NULL`,
