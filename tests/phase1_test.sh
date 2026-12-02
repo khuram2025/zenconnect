@@ -220,6 +220,7 @@ check_srtp() {
   local pwf="$WORK/pw" out
   ( umask 077; pw $A 1000 > "$pwf" )
   out=$("$VENV/bin/python" "$TOOLS/srtp_call.py" --host "$IP" --user 1000 --domain "$A" --password-file "$pwf" --dest 9196 2>&1 | tail -1)
+  rm -f "$pwf"   # WORK is copied into the CI debug output on exit
   info "$out"
   if jq -e '.tls == "TLSv1.3" and .final_response == 200 and .answer_protocol == "RTP/SAVP"
             and .srtp_received_decrypted > 100 and .srtp_received_bad == 0 and .bye_response == 200' <<<"$out" >/dev/null 2>&1; then
