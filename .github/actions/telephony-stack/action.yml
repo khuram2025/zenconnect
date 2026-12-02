@@ -29,7 +29,8 @@ runs:
       uses: actions/cache@v4
       with:
         path: ~/sipp-bin
-        key: sipp-${{ inputs.sipp-version }}-ubuntu-24.04-pcap-ssl
+        # "-kw0" = built with the keyword fix below; bump it if the patch changes.
+        key: sipp-${{ inputs.sipp-version }}-ubuntu-24.04-pcap-ssl-kw0
     - name: build SIPp
       if: steps.sipp-cache.outputs.cache-hit != 'true'
       shell: bash
@@ -40,6 +41,15 @@ runs:
         curl -sSfL -o /tmp/sipp.tgz "https://github.com/SIPp/sipp/releases/download/v${SIPP_VERSION}/sipp-${SIPP_VERSION}.tar.gz"
         mkdir -p /tmp/sipp-src && tar xzf /tmp/sipp.tgz -C /tmp/sipp-src --strip-components=1
         cd /tmp/sipp-src
+        # SIPp <= 3.7.7 copies a [keyword] name into a stack buffer without ending it with NUL
+        # (src/scenario.cpp, xp_get_keyword_value), so the -key lookup for play_pcap_audio="[pcap]"
+        # reads stack garbage and fails on some runners: every call check then aborts with
+        # 'looks like a keyword value, but keyword not supplied!'. Upstream master builds a
+        # std::string of the exact length instead; add the missing NUL until a release has it.
+        if grep -q 'memcpy(keyword, ptr + 1, len - 2);' src/scenario.cpp; then
+          sed -i 's|memcpy(keyword, ptr + 1, len - 2);|memcpy(keyword, ptr + 1, len - 2); keyword[len - 2] = 0;|' src/scenario.cpp
+          grep -q 'keyword\[len - 2\] = 0;' src/scenario.cpp
+        fi
         cmake . -DUSE_PCAP=1 -DUSE_SSL=1 -DUSE_SCTP=0 -DUSE_GSL=1
         make -j"$(nproc)" sipp
         mkdir -p ~/sipp-bin && cp sipp ~/sipp-bin/
