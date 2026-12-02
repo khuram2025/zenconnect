@@ -33,9 +33,9 @@ type Database struct {
 type Config struct {
 	Project      string   `json:"project"`
 	ComposeFiles []string `json:"compose_files"`
-	// PersistentFiles live in the stack directory but belong to the site, not the release:
-	// an update never overwrites them, a release only seeds them when they are missing,
-	// and backups carry them. Mode 0600.
+	// PersistentFiles are files or directories in the stack directory that belong to the
+	// site, not the release: an update never overwrites them, a release only seeds them when
+	// they are missing, backups carry them and a restore replaces them. Mode 0600 (dirs 0700).
 	PersistentFiles []string `json:"persistent_files"`
 	// PreservePaths are generated at run time and survive a release switch.
 	PreservePaths []string   `json:"preserve_paths"`

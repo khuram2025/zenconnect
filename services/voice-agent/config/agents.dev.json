@@ -1,0 +1,93 @@
+{
+  "$comment": "Development agents. API keys never go here: providers name the environment variable that holds them. Profiles are the plan's five AI modes plus dev_sim (stand-in speech, no other services needed).",
+  "speech_providers": {
+    "conv-intel": { "type": "zc-speech", "url": "ws://127.0.0.1:8102", "locality": "local" },
+    "openai-tts": { "type": "openai-tts", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini-tts",
+                    "api_key_env": "OPENAI_API_KEY", "locality": "cloud", "voices": { "en": "alloy", "ar": "alloy" } },
+    "kokoro-local": { "type": "openai-tts", "base_url": "http://127.0.0.1:8880/v1", "model": "kokoro",
+                      "locality": "local", "voices": { "en": "af_heart" } },
+    "piper-local": { "type": "openai-tts", "base_url": "http://127.0.0.1:8881/v1", "model": "piper",
+                     "locality": "local", "response_format": "wav" },
+    "tone": { "type": "tone" },
+    "sim": { "type": "sim" },
+    "sim-s2s": { "type": "sim-s2s" }
+  },
+  "profiles": {
+    "cascade_cloud":    { "mode": "cascade", "stt": "conv-intel", "tts": "openai-tts", "route": "voice-fast" },
+    "cascade_local":    { "mode": "cascade", "stt": "conv-intel", "tts": "kokoro-local", "route": "voice-local", "local_only": true },
+    "edge_local":       { "mode": "cascade", "stt": "conv-intel", "tts": "piper-local", "route": "voice-edge", "local_only": true },
+    "dual_brain":       { "mode": "dual_brain", "stt": "conv-intel", "tts": "openai-tts", "route": "default", "fast_route": "voice-fast", "fast_after_ms": 700 },
+    "speech_to_speech": { "mode": "speech_to_speech", "s2s": "sim-s2s", "tts": "tone", "route": "voice-fast" },
+    "dev_sim":          { "mode": "cascade", "stt": "sim", "tts": "tone", "route": "voice-fast", "local_only": true }
+  },
+  "tenants": {
+    "default": {
+      "agents": {
+        "support": {
+          "name": "Zen Support",
+          "profile": "cascade_cloud",
+          "instructions": "You help callers check orders and request refunds. Verify the caller with their account number before any refund.",
+          "languages": ["en", "ar"],
+          "default_language": "en",
+          "disclosure": { "en": "You are speaking with an AI assistant. This call may be recorded.",
+                          "ar": "أنت تتحدث مع مساعد ذكي. قد يتم تسجيل هذه المكالمة." },
+          "greeting": { "en": "Hello, this is Zen Support. How can I help you today?",
+                        "ar": "مرحباً، معك دعم زن. كيف أستطيع مساعدتك اليوم؟" },
+          "tools": [
+            {
+              "name": "lookup_order",
+              "description": "Look up an order by its id (letters, digits and dashes).",
+              "parameters": { "type": "object", "properties": { "order_id": { "type": "string" } },
+                              "required": ["order_id"], "additionalProperties": false },
+              "executor": { "type": "mock", "delay_ms": 300,
+                            "result": { "status": "shipped", "delivery_date": "2026-12-05", "total": "AED 1,250.50" } }
+            },
+            {
+              "name": "verify_identity",
+              "description": "Verify the caller with the account number they typed on the keypad.",
+              "parameters": { "type": "object", "properties": { "account_number": { "type": "string" } },
+                              "required": ["account_number"], "additionalProperties": false },
+              "executor": { "type": "mock",
+                            "result": { "verified": false },
+                            "results_by_argument": { "argument": "account_number",
+                                                     "values": { "123456": { "verified": true, "name": "Fatima" } } } },
+              "facts": { "identity.verified": "verified" }
+            },
+            {
+              "name": "search_knowledge",
+              "description": "Search the company knowledge base (policies, opening hours, how-tos) before answering such questions.",
+              "parameters": { "type": "object",
+                              "properties": { "query": { "type": "string" }, "lang": { "enum": ["en", "ar"] } },
+                              "required": ["query"], "additionalProperties": false },
+              "executor": { "type": "knowledge", "url": "http://127.0.0.1:8102", "limit": 3 }
+            },
+            {
+              "name": "issue_refund",
+              "description": "Refund an order. Needs a verified caller; the caller is asked to confirm.",
+              "parameters": { "type": "object",
+                              "properties": { "amount": { "type": "number" }, "currency": { "enum": ["USD", "AED", "SAR", "PKR"] },
+                                              "order_id": { "type": "string" } },
+                              "required": ["amount"], "additionalProperties": false },
+              "executor": { "type": "mock", "result": { "ok": true, "refund_id": "RF-20261202-001" } },
+              "confirm_prompt": { "en": "I'm about to refund {amount} {currency}.", "ar": "سأقوم باسترداد {amount} {currency}." }
+            }
+          ],
+          "outcomes": { "resolved": { "type": "hangup" }, "payment": null, "emergency": null },
+          "handoff": { "queue": "support", "skills_by_language": { "ar": ["lang_ar"] }, "priority": 5,
+                       "fallback": { "type": "voicemail", "value": "1000" } },
+          "lexicon": { "en": { "Zen": "Zen" } }
+        },
+        "reception": {
+          "name": "Front Desk",
+          "profile": "dev_sim",
+          "instructions": "You are the front desk. Find out who the caller wants and transfer them to a person.",
+          "languages": ["en"],
+          "default_language": "en",
+          "greeting": { "en": "Good day, front desk speaking." },
+          "outcomes": { "resolved": { "type": "hangup" } },
+          "handoff": { "queue": "reception" }
+        }
+      }
+    }
+  }
+}

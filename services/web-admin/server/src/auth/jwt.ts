@@ -6,7 +6,7 @@ import { createHash, createPublicKey, randomUUID } from "node:crypto";
  * signed-in user (ADR 0003 §5). The browser never receives these tokens.
  */
 /** Services that accept tokens minted here (ADR 0003 §5, §7). */
-export const AUDIENCES = ["web-admin", "ai-gateway", "ivr-studio", "acd", "device-provisioning", "integrations", "pbx"] as const;
+export const AUDIENCES = ["web-admin", "ai-gateway", "ivr-studio", "acd", "device-provisioning", "integrations", "pbx", "channels", "conv-intel", "reporting", "dialer"] as const;
 export type Audience = (typeof AUDIENCES)[number];
 
 export class TokenIssuer {
@@ -31,10 +31,11 @@ export class TokenIssuer {
     return { keys: [this.jwk] };
   }
 
-  async mint(opts: { sub: string; aud: Audience; tid?: string | null; roles: string[]; ttlSeconds?: number }) {
+  /** `ext` is the user's own extension number, if any; services use it to refuse actions on other extensions. */
+  async mint(opts: { sub: string; aud: Audience; tid?: string | null; roles: string[]; ext?: string | null; ttlSeconds?: number }) {
     if (!AUDIENCES.includes(opts.aud)) throw new Error(`unknown audience ${opts.aud}`);
     const ttl = Math.min(opts.ttlSeconds ?? 300, 300);
-    return new SignJWT({ roles: opts.roles, ...(opts.tid ? { tid: opts.tid } : {}) })
+    return new SignJWT({ roles: opts.roles, ...(opts.tid ? { tid: opts.tid } : {}), ...(opts.ext ? { ext: opts.ext } : {}) })
       .setProtectedHeader({ alg: "EdDSA", kid: this.jwk.kid! })
       .setIssuer("zenconnect")
       .setSubject(opts.sub)
