@@ -1,5 +1,5 @@
-// Package itest runs the ACD against a real PostgreSQL (with migrations
-// 001-006 applied) and a real NATS server with JetStream. It is skipped unless
+// Package itest runs the ACD against a real PostgreSQL (with all migrations
+// applied) and a real NATS server with JetStream. It is skipped unless
 // ACD_IT_ADMIN_URL, ACD_IT_APP_URL and ACD_IT_NATS_URL are set; see
 // services/acd/README.md ("Integration test").
 package itest
@@ -113,6 +113,7 @@ func start(t *testing.T, ctx context.Context, priv ed25519.PrivateKey) *env {
 		t.Fatal(err)
 	}
 	bus.ConsumeCallEvents(cctx, m)
+	bus.ConsumeConversationEvents(cctx, m)
 	s := &server.Server{Store: st, Engines: m, Log: log, Verifier: &auth.Verifier{
 		Keys: auth.StaticKeys{"it": priv.Public().(ed25519.PublicKey)}, Issuer: "zenconnect", Audience: "acd"}}
 	hs := httptest.NewServer(s.Handler())
@@ -527,4 +528,146 @@ func msgData(m *nats.Msg) string {
 		return ""
 	}
 	return string(m.Data)
+}
+
+// TestACDDigitalChannels routes a chat to an agent without a phone through a
+// fake channels service, across an ACD restart.
+func TestACDDigitalChannels(t *testing.T) {
+	ctx := context.Background()
+	adminURL := need(t, "ACD_IT_ADMIN_URL")
+	need(t, "ACD_IT_APP_URL")
+	need(t, "ACD_IT_NATS_URL")
+	admin, err := pgx.Connect(ctx, adminURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(ctx)
+	sfx := make([]byte, 4)
+	_, _ = rand.Read(sfx)
+	tn := seedTenant(t, ctx, admin, "chat-"+hex.EncodeToString(sfx))
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	e := start(t, ctx, priv)
+	defer func() { e.stop() }()
+	A := "/api/v1/tenants/" + tn.id
+	adminTok := e.token(tn.id, "user-admin", "tenant_admin")
+
+	// An agent without a phone needs a user; capacity merges with the defaults.
+	e.call("POST", A+"/agents", adminTok, map[string]any{"display_name": "No phone"}, 422)
+	ag := e.call("POST", A+"/agents", adminTok, map[string]any{
+		"user_id": tn.agentUser, "display_name": "Alice web", "capacity": map[string]any{"chat": 2},
+	}, 201)
+	if ag["extension"] != nil || ag["sip_subscriber_id"] != nil {
+		t.Fatalf("agent without phone = %v", ag)
+	}
+	capa := ag["capacity"].(map[string]any)
+	if capa["chat"].(float64) != 2 || capa["email"].(float64) != 2 || capa["voice"].(float64) != 1 {
+		t.Fatalf("capacity = %v", capa)
+	}
+	e.call("PATCH", A+"/agents/"+ag["id"].(string), adminTok, map[string]any{"capacity": map[string]any{"fax": 1}}, 422)
+	e.call("PATCH", A+"/agents/"+ag["id"].(string), adminTok, map[string]any{"capacity": map[string]any{"voice": 2}}, 422)
+
+	e.call("POST", A+"/queues", adminTok, map[string]any{"name": "nonumber"}, 422) // voice needs a number
+	e.call("POST", A+"/queues", adminTok, map[string]any{"name": "badch", "channels": []string{"fax"}}, 422)
+	q := e.call("POST", A+"/queues", adminTok, map[string]any{
+		"name": "webchat", "channels": []string{"email", "chat"}, "auto_answer": true,
+		"overflow": map[string]any{"type": "play", "value": "prompt-closed"}, "members": []string{ag["id"].(string)},
+	}, 201)
+	if q["number"] != nil || fmt.Sprint(q["channels"]) != "[chat email]" || q["auto_answer"] != true {
+		t.Fatalf("queue = %v", q)
+	}
+
+	// Fake channels service.
+	cmds := make(chan natsio.Envelope, 10)
+	chs, err := e.nc.Subscribe("zc."+tn.id+".conversation.cmd.*", func(m *nats.Msg) {
+		var env natsio.Envelope
+		_ = json.Unmarshal(m.Data, &env)
+		_ = m.Respond([]byte(`{"ok":true}`))
+		cmds <- env
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chs.Unsubscribe()
+
+	agentTok := e.token(tn.id, tn.agentUser, "agent")
+	e.call("PUT", A+"/agents/me/state", agentTok, map[string]any{"state": "available"}, 200)
+	conv := "0193a1f2-0000-7000-8000-" + hex.EncodeToString(sfx) + "0001"
+	msg, err := e.nc.Request("zc."+tn.id+".queue.cmd.enqueue", envelope(tn.id, "queue.cmd.enqueue", map[string]any{
+		"channel": "chat", "conversation_id": conv, "queue_name": "webchat", "caller_name": "Fatima", "language": "ar",
+	}), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var er struct {
+		OK        bool   `json:"ok"`
+		ContactID string `json:"contact_id"`
+	}
+	_ = json.Unmarshal(msg.Data, &er)
+	if !er.OK {
+		t.Fatalf("enqueue reply = %s", msg.Data)
+	}
+	var offer natsio.Envelope
+	select {
+	case offer = <-cmds:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no offer command")
+	}
+	var od struct {
+		ConversationID string `json:"conversation_id"`
+		ContactID      string `json:"contact_id"`
+		AgentID        string `json:"agent_id"`
+		UserID         string `json:"user_id"`
+		Attempt        int    `json:"attempt"`
+		Timeout        int    `json:"offer_timeout_seconds"`
+		AutoAccept     bool   `json:"auto_accept"`
+	}
+	_ = json.Unmarshal(offer.Data, &od)
+	if offer.Type != "zc.conversation.cmd.offer" || od.ConversationID != conv || od.ContactID != er.ContactID ||
+		od.AgentID != ag["id"] || od.UserID != tn.agentUser || od.Attempt != 1 || od.Timeout != 20 || !od.AutoAccept {
+		t.Fatalf("offer = %s %+v", offer.Type, od)
+	}
+	pub := func(ev string, data map[string]any) {
+		if err := e.nc.Publish("zc."+tn.id+".conversation."+ev, envelope(tn.id, "conversation."+ev, data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pub("accepted", map[string]any{"conversation_id": conv, "contact_id": er.ContactID, "queue_id": q["id"], "attempt": 1, "agent_id": ag["id"]})
+	load := func() float64 {
+		v := e.call("GET", A+"/agents/me", agentTok, nil, 200)
+		return v["load"].(map[string]any)["chat"].(float64)
+	}
+	eventually(t, "chat accepted", func() bool {
+		cs := e.call("GET", A+"/wallboard", adminTok, nil, 200)["contacts"].([]any)
+		return len(cs) == 1 && cs[0].(map[string]any)["status"] == "connected" && load() == 1
+	})
+
+	// Restart: the open chat stays with its agent.
+	e.stop()
+	e = start(t, ctx, priv)
+	cs := e.call("GET", A+"/wallboard", adminTok, nil, 200)["contacts"].([]any)
+	if len(cs) != 1 || cs[0].(map[string]any)["status"] != "connected" || cs[0].(map[string]any)["channel"] != "chat" ||
+		cs[0].(map[string]any)["conversation_id"] != conv || cs[0].(map[string]any)["call_id"] != nil {
+		t.Fatalf("after restart contacts = %v", cs)
+	}
+	if v := e.call("GET", A+"/agents/me", agentTok, nil, 200); v["state"] != "available" || v["load"].(map[string]any)["chat"].(float64) != 1 {
+		t.Fatalf("agent after restart = %v", v)
+	}
+	if err := e.nc.Publish("zc."+tn.id+".conversation.ended", envelope(tn.id, "conversation.ended", map[string]any{
+		"conversation_id": conv, "contact_id": er.ContactID, "queue_id": q["id"], "reason": "closed_by_agent"})); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "chat completed", func() bool {
+		return len(e.call("GET", A+"/wallboard", adminTok, nil, 200)["contacts"].([]any)) == 0
+	})
+	if err := e.writer.Flush(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var channel, convID, outcome string
+	err = e.st.InTenant(e.ctx, tn.id, func(tx pgx.Tx) error {
+		return tx.QueryRow(e.ctx, `SELECT channel, conversation_id, outcome FROM acd_contacts WHERE id = $1`, er.ContactID).
+			Scan(&channel, &convID, &outcome)
+	})
+	if err != nil || channel != "chat" || convID != conv || outcome != "completed" {
+		t.Fatalf("contact row: %v %s %s %s", err, channel, convID, outcome)
+	}
 }

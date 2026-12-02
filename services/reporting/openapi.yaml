@@ -1,0 +1,745 @@
+openapi: 3.1.0
+info:
+  title: ZenConnect reporting and analytics
+  version: 1.0.0
+  description: |
+    Historical contact center reports, report builder, dashboards, exports,
+    schedules and plain-language questions (ADR 0013). Port 8104.
+
+    Every tenant route needs `Authorization: Bearer <JWT>` with audience
+    `reporting` and the path's tenant in `tid` (platform admins may use any
+    tenant). Roles: supervisor, tenant_admin, platform_admin or a service token;
+    `PUT /settings` needs tenant_admin.
+
+    A report query ("spec") names metrics and dimensions from `GET /catalog`;
+    the service compiles it. Periods use the tenant's time zone unless
+    `time_zone` is given. Results are chart-ready: `chart.labels` (the first
+    dimension's values) and `chart.series[]` (one per metric, or per metric and
+    second dimension value).
+servers:
+  - url: http://127.0.0.1:8104
+security:
+  - bearer: []
+
+paths:
+  /healthz:
+    get:
+      security: []
+      summary: Liveness
+      responses: { "200": { description: OK } }
+  /readyz:
+    get:
+      security: []
+      summary: Readiness (database reachable, NATS connected when configured)
+      responses: { "200": { description: Ready }, "503": { description: Not ready } }
+  /api/v1/reporting/ingest:
+    get:
+      summary: Event feed status (platform admins and services)
+      responses:
+        "200":
+          description: Feeds
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: { type: boolean }
+                  feeds: { type: array, items: { $ref: "#/components/schemas/FeedStatus" } }
+
+  /api/v1/tenants/{tenant_id}/reporting/catalog:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Metrics, dimensions, sources, period presets, limits and tenant report settings
+      description: Use it to build the report builder and filter pickers. `dimensions[].sources` says which metrics a dimension can split.
+      responses:
+        "200": { description: Catalog, content: { application/json: { schema: { $ref: "#/components/schemas/Catalog" } } } }
+  /api/v1/tenants/{tenant_id}/reporting/entities:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Queues and agents for filter pickers (filter queues by `name`, agents by `name` = extension)
+      responses:
+        "200":
+          description: Entities
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  queues: { type: array, items: { $ref: "#/components/schemas/Entity" } }
+                  agents: { type: array, items: { $ref: "#/components/schemas/Entity" } }
+
+  /api/v1/tenants/{tenant_id}/reporting/standard:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Standard reports
+      responses:
+        "200":
+          description: Reports
+          content:
+            application/json:
+              schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/StandardReport" } } } }
+  /api/v1/tenants/{tenant_id}/reporting/standard/{key}:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - { name: key, in: path, required: true, schema: { type: string }, example: queue_performance }
+      - $ref: "#/components/parameters/Preset"
+      - $ref: "#/components/parameters/From"
+      - $ref: "#/components/parameters/To"
+      - $ref: "#/components/parameters/TimeZone"
+      - $ref: "#/components/parameters/Filter"
+      - $ref: "#/components/parameters/Format"
+      - { name: grain, in: query, schema: { type: string }, description: "One of the report's `grains` (time reports)" }
+      - { name: compare, in: query, schema: { type: string, enum: [previous_period] }, description: "Adds <metric>_previous and <metric>_change (not with a time grain)" }
+      - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000 } }
+      - { name: cursor, in: query, schema: { type: string }, description: "List reports: next_cursor of the previous page" }
+    get:
+      summary: Run a standard report
+      description: |
+        Aggregate reports answer `{report, result}`. List reports (`list: true`:
+        call_detail, contact_detail) answer a `ListResult` page. With
+        `format=csv|xlsx` the whole report is returned as a file (up to 100,000
+        rows; aggregate files end with a Total row).
+      responses:
+        "200":
+          description: Result or file
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    properties:
+                      report: { $ref: "#/components/schemas/StandardReport" }
+                      result: { $ref: "#/components/schemas/Result" }
+                  - $ref: "#/components/schemas/ListResult"
+            text/csv: {}
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet: {}
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/Busy" }
+        "504": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/reporting/query:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Format" }]
+    post:
+      summary: Run a report builder query
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/Spec" } } }
+      responses:
+        "200":
+          description: Result or file
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Result" } }
+            text/csv: {}
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet: {}
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/Busy" }
+        "504": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/reporting/saved:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Saved reports visible to the caller (tenant-wide and their own), by name
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+        - { name: after, in: query, schema: { type: string }, description: next_after of the previous page }
+      responses:
+        "200":
+          description: Page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/SavedReport" } }
+                  next_after: { type: [string, "null"] }
+    post:
+      summary: Save a report (visibility private by default)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/SavedReportInput" } } } }
+      responses:
+        "201": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/SavedReport" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+  /api/v1/tenants/{tenant_id}/reporting/saved/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: One saved report
+      responses:
+        "200": { description: Saved report, content: { application/json: { schema: { $ref: "#/components/schemas/SavedReport" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+    put:
+      summary: Replace a saved report (owner or tenant admin)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/SavedReportInput" } } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/SavedReport" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+    delete:
+      summary: Delete (owner or tenant admin)
+      responses: { "204": { description: Deleted }, "404": { $ref: "#/components/responses/Problem" } }
+  /api/v1/tenants/{tenant_id}/reporting/saved/{id}/run:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - $ref: "#/components/parameters/Id"
+      - $ref: "#/components/parameters/Preset"
+      - $ref: "#/components/parameters/From"
+      - $ref: "#/components/parameters/To"
+      - $ref: "#/components/parameters/TimeZone"
+      - $ref: "#/components/parameters/Format"
+      - { name: compare, in: query, schema: { type: string, enum: [previous_period] } }
+    get:
+      summary: Run a saved report, optionally for another period
+      responses:
+        "200":
+          description: Result or file
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  saved: { $ref: "#/components/schemas/SavedReport" }
+                  result: { $ref: "#/components/schemas/Result" }
+
+  /api/v1/tenants/{tenant_id}/reporting/dashboards:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Prebuilt dashboards and custom dashboards visible to the caller
+      responses:
+        "200":
+          description: Dashboards
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  builtin: { type: array, items: { $ref: "#/components/schemas/Dashboard" } }
+                  custom: { type: array, items: { $ref: "#/components/schemas/CustomDashboard" } }
+    post:
+      summary: Create a custom dashboard
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/DashboardInput" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/CustomDashboard" } } } }
+        "422": { $ref: "#/components/responses/Invalid" }
+  /api/v1/tenants/{tenant_id}/reporting/dashboards/{key}:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - { name: key, in: path, required: true, schema: { type: string }, description: "Prebuilt key (contact_center, agents, ai_agents, quality) or custom dashboard id" }
+      - $ref: "#/components/parameters/Preset"
+      - $ref: "#/components/parameters/From"
+      - $ref: "#/components/parameters/To"
+      - $ref: "#/components/parameters/TimeZone"
+    get:
+      summary: A dashboard with every widget's data (period defaults to today; pinned widgets keep their own)
+      responses:
+        "200":
+          description: Dashboard data
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  dashboard: { $ref: "#/components/schemas/Dashboard" }
+                  period: { $ref: "#/components/schemas/Period" }
+                  widgets:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: "#/components/schemas/Widget"
+                        - type: object
+                          properties:
+                            result: { $ref: "#/components/schemas/Result" }
+                            error: { type: string, description: "This widget failed; the others still have data" }
+  /api/v1/tenants/{tenant_id}/reporting/dashboards/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    put:
+      summary: Replace a custom dashboard (owner or tenant admin)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/DashboardInput" } } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/CustomDashboard" } } } }
+        "422": { $ref: "#/components/responses/Invalid" }
+    delete:
+      summary: Delete a custom dashboard (owner or tenant admin)
+      responses: { "204": { description: Deleted } }
+
+  /api/v1/tenants/{tenant_id}/reporting/schedules:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Schedules
+      responses:
+        "200":
+          description: Schedules
+          content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Schedule" } } } } } }
+    post:
+      summary: Create a schedule
+      description: Recipients must be active users of the tenant or in `allowed_recipient_domains` (settings).
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ScheduleInput" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Schedule" } } } }
+        "422": { $ref: "#/components/responses/Invalid" }
+  /api/v1/tenants/{tenant_id}/reporting/schedules/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: One schedule
+      responses: { "200": { description: Schedule, content: { application/json: { schema: { $ref: "#/components/schemas/Schedule" } } } } }
+    put:
+      summary: Replace a schedule (owner or tenant admin)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ScheduleInput" } } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/Schedule" } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+    delete:
+      summary: Delete a schedule (owner or tenant admin); its runs are kept
+      responses: { "204": { description: Deleted } }
+  /api/v1/tenants/{tenant_id}/reporting/schedules/{id}/run:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Run a schedule now (its timetable is unchanged); waits for the file and the e-mail
+      responses: { "201": { description: The run, content: { application/json: { schema: { $ref: "#/components/schemas/Run" } } } } }
+
+  /api/v1/tenants/{tenant_id}/reporting/exports:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: Build a file, keep it as a run and optionally e-mail it
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [report]
+              properties:
+                report: { $ref: "#/components/schemas/ReportRef" }
+                period: { $ref: "#/components/schemas/Period" }
+                time_zone: { type: string }
+                format: { type: string, enum: [csv, xlsx], default: xlsx }
+                recipients: { type: array, items: { type: string, format: email }, maxItems: 20 }
+      responses:
+        "201": { description: The run (status succeeded or failed), content: { application/json: { schema: { $ref: "#/components/schemas/Run" } } } }
+        "422": { $ref: "#/components/responses/Invalid" }
+  /api/v1/tenants/{tenant_id}/reporting/runs:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - { name: schedule_id, in: query, schema: { type: string, format: uuid } }
+      - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      - { name: before, in: query, schema: { type: string, format: date-time }, description: next_before of the previous page }
+    get:
+      summary: Generated files, newest first (kept 30 days)
+      responses:
+        "200":
+          description: Page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Run" } }
+                  next_before: { type: [string, "null"] }
+  /api/v1/tenants/{tenant_id}/reporting/runs/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: One run
+      responses: { "200": { description: Run, content: { application/json: { schema: { $ref: "#/components/schemas/Run" } } } } }
+  /api/v1/tenants/{tenant_id}/reporting/runs/{id}/download:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: Download a run's file
+      responses:
+        "200": { description: File, content: { text/csv: {}, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet: {} } }
+        "409": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/reporting/analytics/ask:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - name: X-AI-Gateway-Token
+        in: header
+        schema: { type: string }
+        description: |
+          Service token for services/ai-gateway (sub service:reporting, aud ai-gateway, tid = this tenant),
+          minted by web-admin. Supervisors' own tokens are not accepted by the gateway's chat endpoint.
+    post:
+      summary: Answer a plain-language question
+      description: |
+        The model picks a report query through the AI gateway (tool report_query);
+        this service validates and runs it. `status`: answered (with result,
+        query, explanation, narrative), clarify (message is a question back),
+        rejected (off-topic or blocked by policy), failed (message says why;
+        the report builder still works).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question: { type: string, minLength: 1, maxLength: 500 }
+                time_zone: { type: string }
+      responses:
+        "200": { description: Answer, content: { application/json: { schema: { $ref: "#/components/schemas/Answer" } } } }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/reporting/analytics/questions:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - { name: all, in: query, schema: { type: boolean }, description: "Tenant admins: everyone's questions" }
+      - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+    get:
+      summary: Question history (own questions; all for tenant admins with all=true)
+      responses:
+        "200":
+          description: Questions
+          content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Question" } } } } } }
+
+  /api/v1/tenants/{tenant_id}/reporting/settings:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Report settings
+      responses: { "200": { description: Settings, content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } } } }
+    put:
+      summary: Change report settings (tenant admin)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } } }
+      responses:
+        "200": { description: Settings, content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    TenantId: { name: tenant_id, in: path, required: true, schema: { type: string, format: uuid } }
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    Preset: { name: preset, in: query, schema: { type: string, enum: [today, yesterday, this_week, last_week, this_month, last_month, last_7_days, last_30_days, last_90_days, this_year, last_year] } }
+    From: { name: from, in: query, schema: { type: string }, description: "YYYY-MM-DD (inclusive, tenant time zone) or RFC 3339" }
+    To: { name: to, in: query, schema: { type: string }, description: "YYYY-MM-DD (inclusive) or RFC 3339 (exclusive)" }
+    TimeZone: { name: time_zone, in: query, schema: { type: string }, description: IANA zone; default the tenant's }
+    Format: { name: format, in: query, schema: { type: string, enum: [json, csv, xlsx], default: json } }
+    Filter:
+      name: filter.<dimension>
+      in: query
+      schema: { type: string }
+      description: "Repeatable, e.g. filter.queue=sales&filter.queue=support (queues by name, agents by extension)"
+  responses:
+    Problem:
+      description: Error
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    Invalid:
+      description: Invalid input; `errors` lists each field
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    Busy:
+      description: Too many reports running; retry after the Retry-After header
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+  schemas:
+    Problem:
+      type: object
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        code: { type: string, description: "invalid, not_found, conflict, forbidden, unauthenticated, busy, report_timeout, analytics_unavailable, not_ready, too_large, internal" }
+        detail: { type: string }
+        errors:
+          type: array
+          items: { type: object, properties: { field: { type: string }, message: { type: string } } }
+    Period:
+      type: object
+      description: A preset, or from/to
+      properties:
+        preset: { type: string }
+        from: { type: string }
+        to: { type: string }
+    Filter:
+      type: object
+      required: [dimension, values]
+      properties:
+        dimension: { type: string }
+        op: { type: string, enum: [in, not_in], default: in }
+        values: { type: array, items: { type: string }, minItems: 1, maxItems: 100 }
+    Spec:
+      type: object
+      required: [metrics, period]
+      additionalProperties: false
+      properties:
+        metrics: { type: array, items: { type: string }, minItems: 1, maxItems: 12 }
+        dimensions: { type: array, items: { type: string }, maxItems: 3, description: "At most one time grain" }
+        filters: { type: array, items: { $ref: "#/components/schemas/Filter" }, maxItems: 10 }
+        period: { $ref: "#/components/schemas/Period" }
+        compare: { type: string, enum: ["", previous_period] }
+        sort: { type: array, maxItems: 3, items: { type: object, required: [field], properties: { field: { type: string }, desc: { type: boolean } } } }
+        limit: { type: integer, minimum: 1, maximum: 1000 }
+        time_zone: { type: string }
+    Column:
+      type: object
+      properties:
+        key: { type: string }
+        label: { type: string }
+        kind: { type: string, description: "dimension or metric" }
+        unit: { type: string, description: "count, seconds, percent, minutes, ..." }
+    Range:
+      type: object
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time, description: exclusive }
+        time_zone: { type: string }
+        label: { type: string }
+    Result:
+      type: object
+      properties:
+        query: { $ref: "#/components/schemas/Spec" }
+        explanation: { type: string, description: "What was measured, in words" }
+        period: { $ref: "#/components/schemas/Range" }
+        previous_period: { $ref: "#/components/schemas/Range" }
+        columns: { type: array, items: { $ref: "#/components/schemas/Column" } }
+        rows:
+          type: array
+          items: { type: object, additionalProperties: true }
+          description: "Keyed by column key. Entity dimensions also carry <dim>_id. Metrics are numbers or null. Time series are zero-filled."
+        totals: { type: object, additionalProperties: true }
+        truncated: { type: boolean }
+        chart:
+          type: [object, "null"]
+          properties:
+            type: { type: string, description: "line, bar or kpi" }
+            labels: { type: array, items: { type: string } }
+            series:
+              type: array
+              items:
+                type: object
+                properties:
+                  key: { type: string }
+                  label: { type: string }
+                  unit: { type: string }
+                  values: { type: array, items: { type: [number, "null"] } }
+        generated_at: { type: string, format: date-time }
+    ListResult:
+      type: object
+      properties:
+        report: { type: string }
+        period: { $ref: "#/components/schemas/Range" }
+        columns: { type: array, items: { $ref: "#/components/schemas/Column" } }
+        items: { type: array, items: { type: object, additionalProperties: true } }
+        next_cursor: { type: [string, "null"] }
+        filters: { type: object, additionalProperties: { type: array, items: { type: string } } }
+    StandardReport:
+      type: object
+      properties:
+        key: { type: string }
+        title: { type: string }
+        description: { type: string }
+        category: { type: string }
+        query: { $ref: "#/components/schemas/Spec" }
+        grains: { type: array, items: { type: string } }
+        list: { type: boolean }
+        chart: { type: string }
+        filters: { type: array, items: { type: string }, description: Dimensions this report can be filtered by }
+    Catalog:
+      type: object
+      properties:
+        sources: { type: array, items: { type: object } }
+        metrics:
+          type: array
+          items: { type: object, properties: { name: { type: string }, label: { type: string }, description: { type: string }, unit: { type: string }, source: { type: string } } }
+        dimensions:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              label: { type: string }
+              description: { type: string }
+              kind: { type: string, enum: [time, cyclic, attribute] }
+              entity: { type: string }
+              values: { type: [array, "null"], items: { type: string } }
+              sources: { type: array, items: { type: string } }
+              filterable: { type: boolean }
+        presets: { type: array, items: { type: object, properties: { name: { type: string }, label: { type: string } } } }
+        time_grains: { type: array, items: { type: string } }
+        wait_bands: { type: array, items: { type: string } }
+        limits: { type: object, additionalProperties: { type: integer } }
+        settings: { type: object, properties: { time_zone: { type: string }, week_start: { type: integer } } }
+        analytics_enabled: { type: boolean }
+        schedule_periods: { type: array, items: { type: string } }
+        export_formats: { type: array, items: { type: string } }
+        list_report_fields: { type: object, additionalProperties: { type: array, items: { $ref: "#/components/schemas/Column" } } }
+    Entity:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string, description: "Queue name or agent extension (use in filters)" }
+        label: { type: string }
+        extra: { type: string }
+    SavedReportInput:
+      type: object
+      required: [name, query]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: [string, "null"], maxLength: 1000 }
+        query: { $ref: "#/components/schemas/Spec" }
+        chart: { type: object, description: "Opaque chart settings for the UI (max 4 KB)" }
+        visibility: { type: string, enum: [private, tenant], default: private }
+    SavedReport:
+      allOf:
+        - $ref: "#/components/schemas/SavedReportInput"
+        - type: object
+          properties:
+            id: { type: string, format: uuid }
+            owner_id: { type: string }
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
+    Widget:
+      type: object
+      required: [key, viz, query]
+      properties:
+        key: { type: string, maxLength: 40 }
+        title: { type: string, maxLength: 120 }
+        viz: { type: string, enum: [kpi, line, bar, table] }
+        query: { $ref: "#/components/schemas/Spec" }
+        width: { type: integer, minimum: 0, maximum: 12, description: Columns of a 12-column grid }
+        pin_period: { type: boolean, description: Keep the widget's own period }
+    Dashboard:
+      type: object
+      properties:
+        key: { type: string }
+        id: { type: string }
+        title: { type: string }
+        description: { type: string }
+        builtin: { type: boolean }
+        widgets: { type: array, items: { $ref: "#/components/schemas/Widget" } }
+    DashboardInput:
+      type: object
+      required: [name, widgets]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: [string, "null"] }
+        widgets: { type: array, items: { $ref: "#/components/schemas/Widget" }, minItems: 1, maxItems: 24 }
+        visibility: { type: string, enum: [private, tenant], default: private }
+    CustomDashboard:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: [string, "null"] }
+        widgets: { type: array, items: { $ref: "#/components/schemas/Widget" } }
+        visibility: { type: string }
+        owner_id: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ReportRef:
+      type: object
+      description: Exactly one of standard or saved_id
+      properties:
+        standard: { type: string }
+        saved_id: { type: string, format: uuid }
+        filters: { type: object, additionalProperties: { type: array, items: { type: string } } }
+        grain: { type: string }
+    ScheduleInput:
+      type: object
+      required: [name, report, period, frequency, at_time]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        report: { $ref: "#/components/schemas/ReportRef" }
+        period: { type: string, enum: [yesterday, last_week, last_month, last_7_days, last_30_days, today, this_week, this_month] }
+        format: { type: string, enum: [csv, xlsx], default: xlsx }
+        frequency: { type: string, enum: [daily, weekly, monthly] }
+        at_time: { type: string, pattern: "^[0-2][0-9]:[0-5][0-9]$", description: Local HH:MM }
+        weekday: { type: [integer, "null"], minimum: 0, maximum: 6, description: "Weekly: 0 = Sunday" }
+        month_day: { type: [integer, "null"], minimum: 1, maximum: 28, description: Monthly }
+        time_zone: { type: string, description: "IANA; default the tenant's" }
+        recipients: { type: array, items: { type: string, format: email }, maxItems: 20 }
+        enabled: { type: boolean, default: true }
+    Schedule:
+      allOf:
+        - $ref: "#/components/schemas/ScheduleInput"
+        - type: object
+          properties:
+            id: { type: string, format: uuid }
+            next_run_at: { type: [string, "null"], format: date-time }
+            last_run_at: { type: [string, "null"], format: date-time }
+            last_status: { type: [string, "null"] }
+            owner_id: { type: string }
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
+    Run:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        schedule_id: { type: [string, "null"] }
+        title: { type: string }
+        report: { $ref: "#/components/schemas/ReportRef" }
+        format: { type: string }
+        status: { type: string, enum: [running, succeeded, failed] }
+        period_from: { type: [string, "null"], format: date-time }
+        period_to: { type: [string, "null"], format: date-time }
+        row_count: { type: [integer, "null"] }
+        filename: { type: [string, "null"] }
+        content_type: { type: [string, "null"] }
+        size_bytes: { type: [integer, "null"] }
+        error: { type: [string, "null"] }
+        delivered_to: { type: array, items: { type: string } }
+        delivery_error: { type: [string, "null"] }
+        requested_by: { type: string }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+    Answer:
+      type: object
+      properties:
+        id: { type: string }
+        question: { type: string }
+        status: { type: string, enum: [answered, clarify, rejected, failed] }
+        message: { type: string }
+        query: { $ref: "#/components/schemas/Spec" }
+        explanation: { type: string }
+        result: { $ref: "#/components/schemas/Result" }
+        narrative: { type: string }
+        narrative_source: { type: string, enum: [template, model] }
+        drill_down:
+          type: object
+          description: Open contact_detail with this period and these filters to see the records
+          properties:
+            report: { type: string }
+            period: { $ref: "#/components/schemas/Period" }
+            filters: { type: object, additionalProperties: { type: array, items: { type: string } } }
+        provider: { type: string }
+        model: { type: string }
+        model_calls: { type: integer }
+        latency_ms: { type: integer }
+    Question:
+      type: object
+      properties:
+        id: { type: string }
+        user_id: { type: string }
+        question: { type: string }
+        status: { type: string }
+        query: { $ref: "#/components/schemas/Spec" }
+        explanation: { type: [string, "null"] }
+        row_count: { type: [integer, "null"] }
+        narrative: { type: [string, "null"] }
+        narrative_source: { type: [string, "null"] }
+        provider: { type: [string, "null"] }
+        model: { type: [string, "null"] }
+        error: { type: [string, "null"] }
+        latency_ms: { type: [integer, "null"] }
+        created_at: { type: string, format: date-time }
+    Settings:
+      type: object
+      required: [time_zone, week_start, retention_days]
+      properties:
+        time_zone: { type: string, description: IANA zone used for periods and day boundaries }
+        week_start: { type: integer, minimum: 0, maximum: 6, description: "0 = Sunday, 1 = Monday" }
+        retention_days: { type: integer, minimum: 30, maximum: 3660 }
+        allowed_recipient_domains: { type: array, items: { type: string }, maxItems: 20 }
+        updated_at: { type: string, format: date-time, readOnly: true }
+    FeedStatus:
+      type: object
+      properties:
+        stream: { type: string }
+        consumer: { type: string }
+        subjects: { type: array, items: { type: string } }
+        owner: { type: string }
+        state: { type: string, enum: [waiting_for_stream, consuming, stopped] }
+        applied: { type: integer }
+        rejected: { type: integer }
+        retries: { type: integer }
+        pending: { type: integer }
+        last_event_at: { type: [string, "null"], format: date-time }
+        last_error: { type: string }

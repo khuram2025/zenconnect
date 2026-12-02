@@ -93,7 +93,9 @@ type Queue struct {
 	ID                   string         `json:"id"`
 	Name                 string         `json:"name"`
 	DisplayName          string         `json:"display_name"`
-	Number               string         `json:"number"`
+	Number               *string        `json:"number"` // null for queues without voice
+	Channels             []string       `json:"channels"`
+	AutoAnswer           bool           `json:"auto_answer"`
 	Strategy             string         `json:"strategy"`
 	DefaultPriority      int            `json:"default_priority"`
 	SLASeconds           int            `json:"sla_seconds"`
@@ -115,15 +117,16 @@ type Queue struct {
 
 // Agent is an agent as stored.
 type Agent struct {
-	ID              string       `json:"id"`
-	SipSubscriberID int64        `json:"sip_subscriber_id"`
-	Extension       string       `json:"extension"`
-	UserID          *string      `json:"user_id"`
-	DisplayName     string       `json:"display_name"`
-	Enabled         bool         `json:"enabled"`
-	Skills          []SkillLevel `json:"skills"`
-	CreatedAt       time.Time    `json:"created_at"`
-	UpdatedAt       time.Time    `json:"updated_at"`
+	ID              string         `json:"id"`
+	SipSubscriberID *int64         `json:"sip_subscriber_id"` // null for agents without a phone
+	Extension       *string        `json:"extension"`
+	UserID          *string        `json:"user_id"`
+	DisplayName     string         `json:"display_name"`
+	Enabled         bool           `json:"enabled"`
+	Skills          []SkillLevel   `json:"skills"`
+	Capacity        map[string]int `json:"capacity"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
 }
 
 // Errors the API maps to problems.
@@ -203,12 +206,15 @@ func (s *Store) LoadConfig(ctx context.Context, tenantID string) (engine.Config,
 // QueueToEngine converts a stored queue.
 func QueueToEngine(q Queue) engine.QueueConfig {
 	ec := engine.QueueConfig{
-		ID: q.ID, Name: q.Name, DisplayName: q.DisplayName, Number: q.Number, Strategy: engine.Strategy(q.Strategy),
+		ID: q.ID, Name: q.Name, DisplayName: q.DisplayName, Number: deref(q.Number), Strategy: engine.Strategy(q.Strategy),
 		DefaultPriority: q.DefaultPriority, SLASeconds: q.SLASeconds, ShortAbandonSeconds: q.ShortAbandonSeconds,
 		RingTimeoutSeconds: q.RingTimeoutSeconds, WrapUpSeconds: q.WrapUpSeconds, MaxWaitSeconds: q.MaxWaitSeconds,
 		MaxWaiting: q.MaxWaiting, BullseyeStepSeconds: q.BullseyeStepSeconds, NoAnswerAway: q.NoAnswerAway,
 		OverflowWhenNoAgents: q.OverflowWhenNoAgents, Overflow: q.Overflow, Enabled: q.Enabled,
-		Skills: map[string]int{}, Members: map[string]bool{},
+		AutoAnswer: q.AutoAnswer, Skills: map[string]int{}, Members: map[string]bool{}, Channels: map[string]bool{},
+	}
+	for _, ch := range q.Channels {
+		ec.Channels[ch] = true
 	}
 	for _, sk := range q.Skills {
 		ec.Skills[sk.Name] = sk.Level
@@ -221,7 +227,11 @@ func QueueToEngine(q Queue) engine.QueueConfig {
 
 // AgentToEngine converts a stored agent.
 func AgentToEngine(a Agent) engine.AgentConfig {
-	ec := engine.AgentConfig{ID: a.ID, Extension: a.Extension, DisplayName: a.DisplayName, Enabled: a.Enabled, Skills: map[string]int{}}
+	ec := engine.AgentConfig{ID: a.ID, Extension: deref(a.Extension), DisplayName: a.DisplayName, Enabled: a.Enabled,
+		Skills: map[string]int{}, Capacity: map[string]int{}}
+	for ch, n := range a.Capacity {
+		ec.Capacity[ch] = n
+	}
 	if a.UserID != nil {
 		ec.UserID = *a.UserID
 	}
@@ -260,20 +270,23 @@ func (s *Store) LoadLive(ctx context.Context, tenantID string, dayStart time.Tim
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		rows, err = tx.Query(ctx, `SELECT id::text, coalesce(queue_id::text, ''), call_id, coalesce(caller_number, ''),
+		rows, err = tx.Query(ctx, `SELECT id::text, coalesce(queue_id::text, ''), channel, coalesce(call_id, ''),
+		        coalesce(conversation_id, ''), coalesce(caller_number, ''),
 		        coalesce(caller_name, ''), coalesce(language, ''), coalesce(intent, ''), priority, required_skills,
-		        max_wait_seconds, on_timeout, coalesce(preferred_extension, ''), sticky_until, status, attempts, hops,
-		        enqueued_at, queue_entered_at
-		   FROM acd_contacts WHERE status IN ('waiting', 'offered') ORDER BY enqueued_at`)
+		        max_wait_seconds, on_timeout, coalesce(preferred_extension, ''), coalesce(preferred_agent_id::text, ''),
+		        sticky_until, status, attempts, hops, enqueued_at, queue_entered_at, coalesce(agent_id::text, ''), answered_at
+		   FROM acd_contacts WHERE status IN ('waiting', 'offered') OR (status = 'connected' AND channel <> 'voice')
+		  ORDER BY enqueued_at`)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
 			var r engine.ContactRecord
 			var onTimeout []byte
-			if err := rows.Scan(&r.ID, &r.QueueID, &r.CallID, &r.CallerNumber, &r.CallerName, &r.Language, &r.Intent,
-				&r.Priority, &r.RequiredSkills, &r.MaxWaitSeconds, &onTimeout, &r.PreferredExtension, &r.StickyUntil,
-				&r.Status, &r.Attempts, &r.Hops, &r.EnqueuedAt, &r.QueueEnteredAt); err != nil {
+			if err := rows.Scan(&r.ID, &r.QueueID, &r.Channel, &r.CallID, &r.ConversationID, &r.CallerNumber,
+				&r.CallerName, &r.Language, &r.Intent, &r.Priority, &r.RequiredSkills, &r.MaxWaitSeconds, &onTimeout,
+				&r.PreferredExtension, &r.PreferredAgentID, &r.StickyUntil, &r.Status, &r.Attempts, &r.Hops,
+				&r.EnqueuedAt, &r.QueueEnteredAt, &r.AgentID, &r.AnsweredAt); err != nil {
 				return err
 			}
 			if len(onTimeout) > 0 {
@@ -337,12 +350,18 @@ func (s *Store) LoadLive(ctx context.Context, tenantID string, dayStart time.Tim
 // SaveContact upserts a contact row.
 func (s *Store) SaveContact(ctx context.Context, tenantID string, r engine.ContactRecord) error {
 	return s.InTenant(ctx, tenantID, func(tx pgx.Tx) error {
+		ch := r.Channel
+		if ch == "" {
+			ch = engine.ChannelVoice
+		}
 		_, err := tx.Exec(ctx, `INSERT INTO acd_contacts (id, tenant_id, queue_id, call_id, caller_number, caller_name,
 		    language, intent, priority, required_skills, max_wait_seconds, on_timeout, preferred_extension, sticky_until,
 		    status, outcome, agent_id, attempts, hops, enqueued_at, queue_entered_at, answered_at, ended_at, wait_seconds,
-		    talk_seconds, within_sla, short_abandon, overflow_target, updated_at)
-		  VALUES ($1, $2, $3, $4, nullif($5, ''), nullif($6, ''), nullif($7, ''), nullif($8, ''), $9, $10, $11, $12,
-		    nullif($13, ''), $14, $15, nullif($16, ''), $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, now())
+		    talk_seconds, within_sla, short_abandon, overflow_target, channel, conversation_id, preferred_agent_id,
+		    updated_at)
+		  VALUES ($1, $2, $3, nullif($4, ''), nullif($5, ''), nullif($6, ''), nullif($7, ''), nullif($8, ''), $9, $10,
+		    $11, $12, nullif($13, ''), $14, $15, nullif($16, ''), $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
+		    $28, $29, nullif($30, ''), $31, now())
 		  ON CONFLICT (id) DO UPDATE SET queue_id = EXCLUDED.queue_id, priority = EXCLUDED.priority,
 		    max_wait_seconds = EXCLUDED.max_wait_seconds, on_timeout = EXCLUDED.on_timeout, status = EXCLUDED.status,
 		    outcome = EXCLUDED.outcome, agent_id = coalesce(EXCLUDED.agent_id, acd_contacts.agent_id),
@@ -353,7 +372,8 @@ func (s *Store) SaveContact(ctx context.Context, tenantID string, r engine.Conta
 			r.ID, tenantID, nullUUID(r.QueueID), r.CallID, r.CallerNumber, r.CallerName, r.Language, r.Intent, r.Priority,
 			nonNil(r.RequiredSkills), r.MaxWaitSeconds, jsonOrNil(r.OnTimeout), r.PreferredExtension, r.StickyUntil,
 			r.Status, r.Outcome, nullUUID(r.AgentID), r.Attempts, r.Hops, r.EnqueuedAt, r.QueueEnteredAt, r.AnsweredAt,
-			r.EndedAt, r.WaitSeconds, r.TalkSeconds, r.WithinSLA, r.ShortAbandon, jsonOrNil(r.OverflowTarget))
+			r.EndedAt, r.WaitSeconds, r.TalkSeconds, r.WithinSLA, r.ShortAbandon, jsonOrNil(r.OverflowTarget),
+			ch, r.ConversationID, nullUUID(r.PreferredAgentID))
 		return err
 	})
 }
