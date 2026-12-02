@@ -156,6 +156,9 @@ structured mode, plus two extension attributes:
 | web-admin | 8090 |
 | ai-gateway | 8091 |
 | ivr-studio | 8092 |
+| acd | 8093 |
+| device-provisioning | 8094 |
+| integrations | 8095 |
 
 Dev data stores stay on `127.0.0.1` (ADR 0001).
 
