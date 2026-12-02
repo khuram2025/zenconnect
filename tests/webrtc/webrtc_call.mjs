@@ -5,12 +5,14 @@ import { chromium } from 'playwright-core';
 const env = (k, d) => process.env[k] || d;
 const out = { registered: false, callState: null };
 const browser = await chromium.launch({
-  executablePath: '/usr/bin/chromium-browser',
+  executablePath: process.env.CHROMIUM_PATH || undefined,
   args: ['--no-sandbox', '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream',
          '--ignore-certificate-errors', '--disable-gpu', '--disable-dev-shm-usage'],
 });
 try {
-  const ctx = await browser.newContext({ ignoreHTTPSErrors: true, permissions: ['microphone'] });
+  // bypassCSP: Playwright's waitForFunction evaluates strings, which the page's strict CSP
+  // (no unsafe-eval) rightly blocks for real users. Test harness only.
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true, permissions: ['microphone'], bypassCSP: true });
   const page = await ctx.newPage();
   page.on('pageerror', (e) => { out.pageError = String(e); });
   await page.goto(env('URL'), { waitUntil: 'load', timeout: 20000 });
