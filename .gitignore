@@ -4,6 +4,9 @@
 !.env.example
 *.pem
 *.key
+# generated SIP passwords / voicemail PINs, and FreeSWITCH config rendered from them
+.sip-credentials*
+deploy/compose/telephony/freeswitch/zen-generated/
 
 # Python
 .venv/

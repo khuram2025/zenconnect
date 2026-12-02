@@ -16,7 +16,7 @@ while IFS= read -r line; do
   value=${line#*=}
   grep -q "^${key}=" .env && continue
   case "$value" in
-    change-me) value=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))') ;;
+    change-me) value=$(python3 -c 'import secrets; print(secrets.token_hex(24))') ;;
     auto)      value=$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}') ;;
   esac
   printf '%s=%s\n' "$key" "$value" >> .env

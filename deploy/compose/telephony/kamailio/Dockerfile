@@ -4,9 +4,11 @@ FROM ubuntu:26.04
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      kamailio kamailio-tls-modules kamailio-extra-modules openssl tini ca-certificates \
+      kamailio kamailio-tls-modules kamailio-extra-modules kamailio-postgres-modules \
+      kamailio-websocket-modules openssl tini ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
- && for m in htable pike path tls sanity tmx nathelper; do \
+ && for m in htable pike path tls sanity tmx nathelper db_postgres auth auth_db rtpengine sdpops \
+             xhttp websocket topoh textopsx; do \
       test -f /usr/lib/x86_64-linux-gnu/kamailio/modules/$m.so || { echo "missing module $m"; exit 1; }; \
     done
 

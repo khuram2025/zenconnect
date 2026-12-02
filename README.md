@@ -6,8 +6,12 @@ This repository currently holds:
 
 - **Phase 0 — engineering foundations**: a reproducible development stack and
   acceptance tests for the data plane that everything else builds on.
-- **Phase 1 (dev scale) — telephony core**: Kamailio SIP edge in front of a
-  FreeSWITCH PBX, with SIPp acceptance tests. See
+- **Phase 1 (dev scale) — telephony core**: multi-tenant Kamailio SIP edge
+  (PostgreSQL auth, TLS, WSS, topology hiding, flood bans) and RTPEngine
+  (RTP / SDES-SRTP / WebRTC DTLS-SRTP) in front of a FreeSWITCH PBX with
+  per-tenant dial plans, transfers, park/pickup, groups, time conditions,
+  recording, voicemail/MWI and CDRs in PostgreSQL; a WebRTC web phone; SIPp,
+  libsrtp and headless-Chromium acceptance tests. See
   `docs/adr/0002-telephony-core-dev.md` for scope and what is deferred.
 
 ## Layout
@@ -15,38 +19,89 @@ This repository currently holds:
 | Path | Purpose |
 |------|---------|
 | `docs/adr/` | Architecture Decision Records |
-| `deploy/compose/` | Docker Compose dev stack (PostgreSQL 17, Valkey 8, NATS 2 + JetStream) |
-| `services/` | Application services (empty until Phase 1) |
-| `tests/` | Acceptance / integration tests |
-| `Makefile` | Entry points: `make up`, `make down`, `make test` |
+| `deploy/compose/` | Docker Compose dev stack, migrations, tenant provisioning |
+| `deploy/compose/telephony/` | Kamailio, FreeSWITCH, RTPEngine images and config |
+| `deploy/compose/webphone/` | Dev WebRTC web phone (JsSIP) |
+| `services/` | Application services (later phases) |
+| `tests/` | Acceptance tests (`phase0_test.sh`, `phase1_test.sh`, SIPp scenarios, tools) |
+| `Makefile` | Entry points: `make up`, `make down`, `make test`, `make provision` |
 
 ## Quick start (dev VM)
 
 ```sh
-make up      # fills in deploy/compose/.env (random secrets, SIP_IP), builds images, starts, waits for healthy
+make up      # .env (random secrets, SIP_IP) -> data plane -> migrations -> tenants -> telephony, waits for healthy
 make test    # Phase 0 checks (a-g) + Phase 1 checks; PASS/FAIL per check
-make test-phase0 CHECKS="b d"        # rerun selected Phase 0 checks
-make test-phase1 P1_CHECKS="flood"   # rerun selected Phase 1 checks
+make test-phase0 CHECKS="b d"             # rerun selected Phase 0 checks
+make test-phase1 P1_CHECKS="srtp webrtc"  # rerun selected Phase 1 checks
+make provision   # after editing deploy/compose/tenants.json (keeps existing passwords)
 make down    # stops the stack (volumes are kept)
 ```
 
-Phase 1 tests need `sip-tester` (SIPp) on the host and passwordless sudo
-(SIPp needs raw sockets to play RTP).
+Phase 1 tests need `sip-tester` (SIPp) and `jq` on the host and passwordless
+sudo (SIPp needs raw sockets to play RTP). The SRTP check creates
+`tests/.venv` with `pylibsrtp`; the WebRTC check builds a headless-Chromium
+image (`tests/webrtc`).
 
 ## Phase 1 telephony
 
 | Service | Image | Listens | Memory limit |
 |---------|-------|---------|--------------|
-| Kamailio 6.0 (SIP edge) | built from `ubuntu:26.04` | `SIP_IP` udp/tcp 5060, tls 5061 | 160 MiB |
-| FreeSWITCH 1.10 (PBX) | built from `alpine:3.22` | `SIP_IP`:5070 (not opened in ufw), RTP 16384-16584/udp | 384 MiB |
+| Kamailio 6.0 (SIP edge) | built from `ubuntu:26.04` | `SIP_IP` udp/tcp 5060, tls 5061, wss 8443 | 160 MiB |
+| RTPEngine 12.2 (media relay) | built from `alpine:3.22` | `SIP_IP` 16384-16584/udp; control on 127.0.0.1 | 128 MiB |
+| FreeSWITCH 1.10 (PBX) | built from `alpine:3.22` | `SIP_IP`:5070 (not opened in ufw); RTP on 127.0.0.1 only | 384 MiB |
+| Web phone (nginx + JsSIP) | built from `nginx:1.28-alpine` | `https://SIP_IP:8080` | 32 MiB |
 
-Dial plan (FreeSWITCH sample): extensions 1000-1019 (password
-`FS_DEFAULT_PASSWORD` in `.env`), 9196 echo, 3000-3099 conference rooms,
-unanswered/unregistered extensions go to voicemail, `*98` voicemail menu.
-Register a softphone to `SIP_IP:5060` (or TLS on 5061) as `1000@SIP_IP`.
+### Tenants and credentials
 
-Secrets live only in `deploy/compose/.env` (git-ignored, mode 600).
-`deploy/compose/.env.example` documents the variables.
+Dev tenants are `acme.local` (1000-1005, 1023) and `globex.local` (1000-1003),
+defined in `deploy/compose/tenants.json`. Every extension has its own random
+SIP password and voicemail PIN in `deploy/compose/.sip-credentials.json` on
+the VM (mode 600, never committed). The database stores only HA1 hashes. To
+read one password on the VM:
+
+```sh
+jq -r '."acme.local"."1001".password' deploy/compose/.sip-credentials.json
+```
+
+### Register a softphone (Zoiper, Linphone, MicroSIP, a desk phone)
+
+| Setting | Value |
+|---------|-------|
+| Username / auth user | extension, e.g. `1001` |
+| Domain / realm | tenant domain, e.g. `acme.local` |
+| Password | from `.sip-credentials.json` |
+| Proxy / outbound proxy | `SIP_IP:5060` (UDP or TCP), or `SIP_IP:5061` with TLS + SRTP (SDES) |
+
+The domain is the tenant name, not the IP. Set the server/proxy to the VM's
+address and the domain to `acme.local`. Then try 9196 (echo), another
+extension, 3000 (conference) or `*98` (voicemail).
+
+### Use the web phone
+
+1. Open `https://SIP_IP:8443` once and accept the dev certificate (WSS uses it).
+2. Open `https://SIP_IP:8080`, accept the certificate again.
+3. Enter extension, domain (`acme.local`) and password, click Register, then call 9196.
+
+### Dial plan (per tenant)
+
+| Number | Feature |
+|--------|---------|
+| extension | call it (unanswered/unregistered → voicemail) |
+| 9196 | echo test |
+| `*98` / `*99<ext>` | voicemail menu / leave a message for `<ext>` |
+| 3000-3099 | conference rooms (scoped to the tenant) |
+| `*70`, then 7001-7099 | park (slot announced) / retrieve |
+| `**<ext>` | directed pickup of a call ringing at `<ext>` |
+| `*4` in a call | attended transfer: enter the 4-digit target, hang up to complete |
+| SIP REFER | blind transfer from the phone's transfer button |
+| 6000 / 6001 | acme ring group (1001+1002 together) / hunt group (1001 then 1002) |
+| 6100 | acme time condition: 09-17 → echo, otherwise → voicemail 1005 |
+| calls to acme 1003 | recorded; path in the CDR |
+
+CDRs land in PostgreSQL table `cdrs` with `tenant_id` under row-level security.
+
+Secrets live only in `deploy/compose/.env` and `.sip-credentials.json`
+(git-ignored, mode 600). `deploy/compose/.env.example` documents the variables.
 
 ## Phase 0 services
 
@@ -54,7 +109,7 @@ Secrets live only in `deploy/compose/.env` (git-ignored, mode 600).
 |---------|-------|--------------|--------------|
 | PostgreSQL | `postgres:17` | 512 MiB | `127.0.0.1:5432` |
 | Valkey | `valkey/valkey:8` | 160 MiB | `127.0.0.1:6379` |
-| NATS + JetStream | `nats:2-alpine` | 256 MiB | `127.0.0.1:4222`, `127.0.0.1:8222` |
+| NATS + JetStream | `nats:2-alpine` (user/password from `.env`) | 256 MiB | `127.0.0.1:4222`, `127.0.0.1:8222` |
 
 Data-store ports are bound to loopback on purpose: Docker-published ports
 bypass `ufw`, so binding to `0.0.0.0` would expose them to the LAN.

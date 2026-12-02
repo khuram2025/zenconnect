@@ -30,7 +30,9 @@ info() { echo "     $*"; }
 admin_psql() { "${DC[@]}" exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -qtAX "$@"; }
 app_psql()   { "${DC[@]}" exec -T -e PGPASSWORD="$APP_DB_PASSWORD" postgres \
                  psql -h 127.0.0.1 -U "$APP_DB_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -qtAX "$@"; }
-nats_cli()   { docker run --rm -i --network "$NETWORK" "$NATS_BOX_IMAGE" nats --server nats://nats:4222 "$@"; }
+nats_cli()   { docker run --rm -i --network "$NETWORK" -e NATS_USER="$NATS_APP_USER" -e NATS_PASSWORD="$NATS_APP_PASSWORD" \
+                 "$NATS_BOX_IMAGE" nats --server nats://nats:4222 "$@"; }
+nats_anon()  { docker run --rm -i --network "$NETWORK" "$NATS_BOX_IMAGE" nats --server nats://nats:4222 "$@"; }
 
 wait_healthy() { # service timeout_s
   local cid status i
@@ -204,10 +206,14 @@ check_d() {
   info "messages after restart=$after consumed=$consumed"
   nats_cli stream rm -f "$stream" >/dev/null 2>&1
 
-  if [ "$storage" = file ] && [ "$before" = 1000 ] && [ "$after" = 1000 ] && [ "$consumed" = 1000 ]; then
-    pass d "JetStream file stream: 1000 published, 1000 present and consumed after nats restart"
+  local anon=open
+  nats_anon account info >/dev/null 2>&1 || anon=refused
+  info "unauthenticated NATS client: $anon"
+
+  if [ "$storage" = file ] && [ "$before" = 1000 ] && [ "$after" = 1000 ] && [ "$consumed" = 1000 ] && [ "$anon" = refused ]; then
+    pass d "JetStream file stream: 1000 published, 1000 present and consumed after nats restart; anonymous clients refused"
   else
-    fail d "JetStream: storage=$storage before=$before after=$after consumed=$consumed (want file/1000/1000/1000)"
+    fail d "JetStream: storage=$storage before=$before after=$after consumed=$consumed anon=$anon (want file/1000/1000/1000/refused)"
   fi
 }
 
@@ -241,7 +247,8 @@ check_e() {
 check_f() {
   local status rules expected exposed
   status=$(sudo -n ufw status 2>&1)
-  expected=$'16384:16584/udp\n22/tcp\n5060/tcp\n5060/udp\n5061/tcp\n8080/tcp'
+  # 8443/tcp added in Phase 1 for WebRTC (SIP over secure WebSocket).
+  expected=$'16384:16584/udp\n22/tcp\n5060/tcp\n5060/udp\n5061/tcp\n8080/tcp\n8443/tcp'
   rules=$(awk '/ALLOW/ && !/\(v6\)/ {print $1}' <<<"$status" | sort -u)
   info "ufw allows (v4): $(tr '\n' ' ' <<<"$rules")"
   # Docker-published ports bypass ufw; data stores must listen on loopback only.
@@ -255,7 +262,7 @@ check_f() {
   elif [ -n "$exposed" ]; then
     fail f "data-store ports exposed beyond loopback: $exposed"
   else
-    pass f "ufw active, default deny in, only 22/tcp 5060/udp+tcp 5061/tcp 16384-16584/udp 8080/tcp open; data stores on loopback"
+    pass f "ufw active, default deny in, only 22/tcp 5060/udp+tcp 5061/tcp 8443/tcp 16384-16584/udp 8080/tcp open; data stores on loopback"
   fi
 }
 

@@ -2,29 +2,60 @@
 FROM alpine:3.22
 
 RUN apk add --no-cache \
-      freeswitch freeswitch-sample-config freeswitch-sounds-en-us-callie-8000 \
-      tini \
- && cd /etc/freeswitch \
+      freeswitch freeswitch-sample-config freeswitch-sounds-en-us-callie-8000 freeswitch-sounds-music-8000 freeswitch-pgsql \
+      tini
+
+COPY conf/ /tmp/zen-conf/
+
+RUN cd /etc/freeswitch \
  # Kamailio is the only SIP edge: drop the external and IPv6 profiles.
  && rm -rf sip_profiles/external sip_profiles/external.xml \
            sip_profiles/external-ipv6 sip_profiles/external-ipv6.xml sip_profiles/internal-ipv6.xml \
- # Internal profile listens on 5070 (not opened in ufw); Kamailio owns 5060/5061.
+ # No sample users and no shared password: tenants come from provision.py.
+ && rm -rf directory/default \
+ && cp /tmp/zen-conf/directory_default.xml directory/default.xml \
+ && cp /tmp/zen-conf/public.xml dialplan/public.xml \
+ && rm -rf dialplan/public \
+ && cp /tmp/zen-conf/dialplan_zen_tenants.xml dialplan/zen_tenants.xml \
+ && cp /tmp/zen-conf/cdr_pg_csv.conf.xml.tpl autoload_configs/cdr_pg_csv.conf.xml.tpl \
+ # Internal profile listens on 5070 (not opened in ufw); Kamailio owns 5060/5061/8443.
  && sed -i -E 's|data="internal_sip_port=[0-9]+"|data="internal_sip_port=5070"|' vars.xml \
- # No STUN lookups: media and signalling use the host's LAN address.
  && sed -i -E 's|stun:stun.freeswitch.org|$${local_ip_v4}|g' vars.xml \
- # RTP range must match the ufw rule 16384-16584/udp.
- && sed -i -E 's|<!-- *<param name="rtp-start-port" value="[0-9]+"/> *-->|<param name="rtp-start-port" value="16384"/>|; s|<!-- *<param name="rtp-end-port" value="[0-9]+"/> *-->|<param name="rtp-end-port" value="16584"/>|' \
+ # Trust only the edge (ACL zen_edge, filled in at start): its calls and REGISTERs skip auth here,
+ # because the edge already authenticated them against PostgreSQL. Everyone else must auth,
+ # and no directory user has a SIP password, so they cannot.
+ && P=sip_profiles/internal.xml \
+ && sed -i -E 's|<param name="apply-inbound-acl" value="domains"/>|<param name="apply-inbound-acl" value="zen_edge"/>|' $P \
+ && sed -i -E 's|<!--<param name="apply-register-acl" value="domains"/>-->|<param name="apply-register-acl" value="zen_edge"/>|' $P \
+ # Multi-tenant: keep the domain from the request (no forced single domain).
+ && sed -i -E '/name="force-(register|subscription|register-db)-domain"/d' $P \
+ # Media stays on loopback; RTPEngine relays it to the outside.
+ && sed -i -E 's|<param name="rtp-ip" value="[^"]*"/>|<param name="rtp-ip" value="127.0.0.1"/>|' $P \
+ && sed -i -E 's|<param name="ext-rtp-ip" value="[^"]*"/>|<param name="ext-rtp-ip" value="127.0.0.1"/>|' $P \
+ # Topology hiding: no product name in SIP headers (the edge rewrites it in SDP o=/s= lines).
+ && sed -i -E 's|<!-- *<param name="user-agent-string" value="[^"]*"/> *-->|<param name="user-agent-string" value="ZenConnect-PBX"/>|' $P \
+ # Accept DTMF however it arrives (RFC 2833 or SIP INFO).
+ && sed -i -E 's|(<param name="context" value="public"/>)|\1\n    <param name="liberal-dtmf" value="true"/>|' $P \
+ && grep -q 'apply-register-acl" value="zen_edge"' $P \
+ && grep -q 'apply-inbound-acl" value="zen_edge"' $P \
+ && ! grep -q 'force-register-domain' $P \
+ && grep -q 'rtp-ip" value="127.0.0.1"' $P \
+ && grep -q 'user-agent-string" value="ZenConnect-PBX"' $P \
+ # FreeSWITCH RTP on loopback, outside the RTPEngine range.
+ && sed -i -E 's|<!-- *<param name="rtp-start-port" value="[0-9]+"/> *-->|<param name="rtp-start-port" value="20000"/>|; s|<!-- *<param name="rtp-end-port" value="[0-9]+"/> *-->|<param name="rtp-end-port" value="20999"/>|' \
       autoload_configs/switch.conf.xml \
+ && grep -q 'rtp-start-port" value="20000"' autoload_configs/switch.conf.xml \
  # Modules listed in the sample config but not packaged by Alpine.
  && sed -i -E 's#^( *)(<load module="mod_(fsv|av)"/>)#\1<!-- \2 -->#' autoload_configs/modules.conf.xml \
- # XML CDRs carry per-call RTP stats and MOS (used by the Phase 1 tests).
+ # XML CDRs (RTP stats/MOS for tests) and PostgreSQL CDRs.
  && sed -i -E 's#<!-- *(<load module="mod_xml_cdr"/>) *-->#\1#' autoload_configs/modules.conf.xml \
+ && sed -i -E 's#(<load module="mod_cdr_csv"/>)#\1\n    <load module="mod_cdr_pg_csv"/>#' autoload_configs/modules.conf.xml \
  && grep -q '^ *<load module="mod_xml_cdr"/>' autoload_configs/modules.conf.xml \
+ && grep -q '<load module="mod_cdr_pg_csv"/>' autoload_configs/modules.conf.xml \
  # Event socket only on loopback.
  && sed -i -E 's|<param name="listen-ip" value="[^"]*"/>|<param name="listen-ip" value="127.0.0.1"/>|' autoload_configs/event_socket.conf.xml \
- && grep -q 'rtp-start-port" value="16384"' autoload_configs/switch.conf.xml \
- && grep -q 'rtp-end-port" value="16584"' autoload_configs/switch.conf.xml \
- && grep -q 'internal_sip_port=5070' vars.xml
+ && grep -q 'internal_sip_port=5070' vars.xml \
+ && rm -rf /tmp/zen-conf
 
 COPY entrypoint.sh /usr/local/bin/zen-freeswitch-entrypoint
 RUN chmod 755 /usr/local/bin/zen-freeswitch-entrypoint

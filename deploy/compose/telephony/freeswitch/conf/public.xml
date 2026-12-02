@@ -1,0 +1,13 @@
+<!-- ZenConnect public context: every call arrives here from the SIP edge (ACL-trusted)
+     and is sent to its tenant's context by R-URI domain. Generated per-tenant routes
+     live in /etc/freeswitch/zen/public (provision.py). Unknown domains get 404. -->
+<include>
+  <context name="public">
+    <X-PRE-PROCESS cmd="include" data="/etc/freeswitch/zen/public/*.xml"/>
+    <extension name="zen_unknown_domain">
+      <condition field="destination_number" expression="^.*$">
+        <action application="respond" data="404"/>
+      </condition>
+    </extension>
+  </context>
+</include>

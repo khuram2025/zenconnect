@@ -1,22 +1,28 @@
 #!KAMAILIO
 # ZenConnect SIP edge (Phase 1, dev).
-#  - Only SIP entry point: UDP/TCP 5060 and TLS 5061 on the host address.
-#  - Floods (pike) and known scanner user agents are banned for 5 minutes (htable ipban).
-#  - Everything is relayed to FreeSWITCH on __SIP_IP__:__FS_PORT__ (not reachable from the LAN: ufw).
+#  - Only SIP entry point: UDP/TCP 5060, TLS 5061, WSS 8443 (WebRTC) on the host address.
+#  - Authenticates every REGISTER and new request against PostgreSQL (sip_subscribers, HA1 only).
+#  - Tenant boundary: a caller may only reach its own SIP domain.
+#  - Floods, scanners and password guessing are banned for 5 minutes (htable ipban).
+#  - Media is relayed by RTPEngine: phones talk to the edge address only; FreeSWITCH media stays
+#    on loopback. WebRTC (DTLS-SRTP) and TLS phones (SDES-SRTP) are bridged to plain RTP inside.
+#  - Topology hiding (topoh) on everything sent towards endpoints.
 #  - REGISTERs get a Path header, so FreeSWITCH reaches phones back through this edge.
-# __SIP_IP__ / __FS_PORT__ are filled in by the container entrypoint.
+# __PLACEHOLDERS__ are filled in by the container entrypoint.
 
 ####### Global parameters #########
 debug=2
 log_stderror=yes
 log_facility=LOG_LOCAL0
 children=4
-tcp_children=2
+tcp_children=4
 auto_aliases=no
 listen=udp:__SIP_IP__:5060
 listen=tcp:__SIP_IP__:5060
 listen=tls:__SIP_IP__:5061
+listen=tls:__SIP_IP__:8443
 enable_tls=yes
+tcp_accept_no_cl=yes
 tcp_connection_lifetime=3605
 server_signature=no
 server_header="Server: ZenConnect-Edge"
@@ -32,6 +38,7 @@ loadmodule "rr.so"
 loadmodule "pv.so"
 loadmodule "maxfwd.so"
 loadmodule "textops.so"
+loadmodule "textopsx.so"
 loadmodule "siputils.so"
 loadmodule "xlog.so"
 loadmodule "sanity.so"
@@ -42,6 +49,14 @@ loadmodule "htable.so"
 loadmodule "path.so"
 loadmodule "nathelper.so"
 loadmodule "tls.so"
+loadmodule "db_postgres.so"
+loadmodule "auth.so"
+loadmodule "auth_db.so"
+loadmodule "rtpengine.so"
+loadmodule "sdpops.so"
+loadmodule "xhttp.so"
+loadmodule "websocket.so"
+loadmodule "topoh.so"
 
 modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio_ctl")
 modparam("tls", "config", "/etc/kamailio/tls.cfg")
@@ -55,13 +70,47 @@ modparam("pike", "sampling_time_unit", 2)
 modparam("pike", "reqs_density_per_unit", 30)
 modparam("pike", "remove_latency", 4)
 modparam("htable", "htable", "ipban=>size=8;autoexpire=300;")
+modparam("htable", "htable", "authfail=>size=8;autoexpire=600;")
+
+# Digest auth against PostgreSQL (role zen_kamailio, read-only, RLS policy edge_auth_read).
+modparam("auth", "secret", "__AUTH_SECRET__")
+modparam("auth", "nonce_expire", 300)
+modparam("auth_db", "db_url", "__DB_URL__")
+modparam("auth_db", "version_table", 0)
+modparam("auth_db", "calculate_ha1", 0)
+modparam("auth_db", "user_column", "username")
+modparam("auth_db", "domain_column", "domain")
+modparam("auth_db", "password_column", "ha1")
+modparam("auth_db", "password_column_2", "ha1b")
+modparam("auth_db", "use_domain", 1)
+modparam("auth_db", "load_credentials", "")
+
+# Media relay.
+modparam("rtpengine", "rtpengine_sock", "udp:127.0.0.1:2223")
+
+# WebRTC signalling.
+modparam("websocket", "keepalive_mechanism", 1)
+modparam("websocket", "keepalive_timeout", 30)
+
+# Topology hiding: Via/Record-Route/Contact of the inside are encoded towards endpoints.
+modparam("topoh", "mask_key", "__TOPOH_KEY__")
+modparam("topoh", "mask_ip", "__SIP_IP__")
+modparam("topoh", "mask_callid", 0)
+modparam("topoh", "event_mode", 1)
 
 ####### Routing #########
 request_route {
 	route(REQINIT);
 
+	if (proto == WS || proto == WSS) {
+		force_rport();
+	}
+
 	if (is_method("CANCEL")) {
-		if (t_check_trans()) route(RELAY);
+		if (t_check_trans()) {
+			rtpengine_delete();
+			route(RELAY);
+		}
 		exit;
 	}
 
@@ -82,13 +131,15 @@ request_route {
 	if (is_method("INVITE|SUBSCRIBE|REFER")) record_route();
 
 	# FreeSWITCH -> endpoint: follow the Route built from the Path header.
-	if (src_ip == __SIP_IP__ && src_port == __FS_PORT__) {
+	if (route(FROM_PBX)) {
 		loose_route();
+		if (is_method("INVITE")) route(RTP_FROM_PBX);
 		route(RELAY);
 		exit;
 	}
 
-	# Endpoint -> FreeSWITCH.
+	# Endpoint -> edge. Endpoints never get to set internal headers.
+	remove_hf_re("^X-Zen-");
 	remove_hf("Route");
 	force_rport();
 
@@ -97,12 +148,30 @@ request_route {
 		exit;
 	}
 
+	route(AUTH);
+
 	if (is_method("REGISTER")) {
 		add_path_received();
+		$du = "sip:__SIP_IP__:__FS_PORT__";
+		route(RELAY);
+		exit;
 	}
 
+	# Tenant boundary: authenticated user of domain X may only address domain X.
+	if ($rd != $fd) {
+		xlog("L_NOTICE", "ZEN-XTENANT refused $fu -> $ru from $si\n");
+		sl_send_reply("403", "Cross-tenant call refused");
+		exit;
+	}
+
+	if (is_method("INVITE")) route(RTP_TO_PBX);
 	$du = "sip:__SIP_IP__:__FS_PORT__";
 	route(RELAY);
+}
+
+route[FROM_PBX] {
+	if (src_ip == __SIP_IP__ && src_port == __FS_PORT__) return 1;
+	return -1;
 }
 
 route[REQINIT] {
@@ -137,8 +206,34 @@ route[REQINIT] {
 	}
 }
 
+route[AUTH] {
+	$var(rc) = auth_check("$fd", "sip_subscribers", "1");
+	if ($var(rc) == 1) {
+		consume_credentials();
+		return;
+	}
+	if ($var(rc) == -2) {
+		# wrong password: 10 failures from one IP within 10 minutes => ban
+		$sht(authfail=>$si) = $sht(authfail=>$si) + 1;
+		xlog("L_NOTICE", "ZEN-AUTHFAIL $fu from $si ($sht(authfail=>$si))\n");
+		if ($sht(authfail=>$si) >= 10 && src_ip != __SIP_IP__) {
+			xlog("L_ALERT", "ZEN-BAN password guessing from $si\n");
+			$sht(ipban=>$si) = 1;
+			exit;
+		}
+	}
+	auth_challenge("$fd", "1");
+	exit;
+}
+
 route[WITHINDLG] {
 	if (loose_route()) {
+		if (is_method("BYE")) {
+			rtpengine_delete();
+		} else if (is_method("INVITE|UPDATE") && has_body("application/sdp")) {
+			if (route(FROM_PBX)) route(RTP_FROM_PBX);
+			else route(RTP_TO_PBX);
+		}
 		route(RELAY);
 		exit;
 	}
@@ -150,9 +245,74 @@ route[WITHINDLG] {
 	exit;
 }
 
+# Endpoint -> FreeSWITCH offer: whatever the endpoint speaks (RTP, SDES-SRTP, WebRTC DTLS-SRTP + ICE),
+# FreeSWITCH gets plain RTP from RTPEngine on loopback.
+# Note: RTPEngine wants the answer's direction= pair in the reverse order of the offer's.
+route[RTP_TO_PBX] {
+	if (!has_body("application/sdp")) return;
+	$avp(rtpcommon) = "trust-address replace-origin replace-session-connection";
+	$avp(rtpanswer) = "direction=priv direction=pub " + $avp(rtpcommon);
+	rtpengine_offer("direction=pub direction=priv $avp(rtpcommon) ICE=remove rtcp-mux-demux transport-protocol=RTP/AVP");
+	t_on_reply("RTP_REPLY");
+}
+
+# FreeSWITCH -> endpoint offer: match what the endpoint registered with.
+route[RTP_FROM_PBX] {
+	if (!has_body("application/sdp")) return;
+	$avp(rtpcommon) = "trust-address replace-origin replace-session-connection";
+	$avp(rtpanswer) = "direction=pub direction=priv " + $avp(rtpcommon);
+	if ($ru =~ "transport=wss?") {
+		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=UDP/TLS/RTP/SAVPF ICE=force rtcp-mux-offer generate-mid SDES-off");
+	} else if ($ru =~ "transport=tls") {
+		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/SAVP");
+	} else {
+		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/AVP");
+	}
+	route(HIDE_SDP);
+	t_on_reply("RTP_REPLY");
+}
+
+# Topology hiding for SDP towards endpoints: no product name in o=/s= lines.
+route[HIDE_SDP] {
+	if (msg_apply_changes()) {
+		replace_body_all("FreeSWITCH", "ZenConnect");
+	}
+}
+
+onreply_route[RTP_REPLY] {
+	if (has_body("application/sdp") && status =~ "^(18[0-9]|2[0-9][0-9])$") {
+		rtpengine_answer("$avp(rtpanswer)");
+		# replies coming from FreeSWITCH go to an endpoint
+		if (route(FROM_PBX)) route(HIDE_SDP);
+	} else if (status =~ "^[3-6][0-9][0-9]$") {
+		rtpengine_delete();
+	}
+}
+
 route[RELAY] {
 	if (!t_relay()) {
 		sl_reply_error();
 	}
 	exit;
+}
+
+# Topology hiding applies only to what goes to endpoints, not to FreeSWITCH.
+event_route[topoh:msg-outgoing] {
+	if ($sndto(ip) == "__SIP_IP__" && $sndto(port) == __FS_PORT__) {
+		drop;
+	}
+}
+
+# WebSocket upgrade for WebRTC clients (WSS on 8443 only).
+event_route[xhttp:request] {
+	set_reply_close();
+	set_reply_no_connect();
+	if ($Rp != 8443) {
+		xhttp_reply("403", "Forbidden", "", "");
+		exit;
+	}
+	if ($hdr(Upgrade) =~ "websocket" && $hdr(Connection) =~ "Upgrade" && $rm =~ "GET") {
+		if (ws_handle_handshake()) exit;
+	}
+	xhttp_reply("404", "Not Found", "", "");
 }

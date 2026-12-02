@@ -3,14 +3,25 @@ COMPOSE     := docker compose -f $(COMPOSE_DIR)/docker-compose.yml
 CHECKS      ?=
 P1_CHECKS   ?=
 
-.PHONY: up down test test-phase0 test-phase1 ps logs env
+.PHONY: up down test test-phase0 test-phase1 ps logs env migrate provision
 
 env:
 	bash $(COMPOSE_DIR)/gen-env.sh
 
+# Data plane first, then schema + tenants, then telephony (which needs both).
 up: env
+	$(COMPOSE) up -d --build --wait --wait-timeout 240 postgres valkey nats
+	bash $(COMPOSE_DIR)/migrate.sh
+	python3 $(COMPOSE_DIR)/provision.py
 	$(COMPOSE) up -d --build --wait --wait-timeout 240
 	$(COMPOSE) ps
+
+migrate:
+	bash $(COMPOSE_DIR)/migrate.sh
+
+# Re-run after editing deploy/compose/tenants.json (keeps existing passwords).
+provision:
+	python3 $(COMPOSE_DIR)/provision.py
 
 down:
 	$(COMPOSE) down

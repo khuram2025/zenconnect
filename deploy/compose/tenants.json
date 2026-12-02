@@ -1,0 +1,39 @@
+{
+  "_comment": "Dev tenants. provision.py turns this into DB rows (tenants, sip_subscribers) and FreeSWITCH directory/dialplan. Passwords are generated, never stored here.",
+  "tenants": [
+    {
+      "slug": "acme",
+      "name": "Acme Corp",
+      "sip_domain": "acme.local",
+      "extensions": [
+        {"ext": "1000", "name": "Reception"},
+        {"ext": "1001", "name": "Alice"},
+        {"ext": "1002", "name": "Bob"},
+        {"ext": "1003", "name": "Carol (recorded)", "record_calls": true},
+        {"ext": "1004", "name": "Dave"},
+        {"ext": "1005", "name": "Erin"},
+        {"ext": "1023", "name": "Grace"}
+      ],
+      "ring_groups": [
+        {"number": "6000", "name": "Sales (ring all)", "strategy": "simultaneous", "members": ["1001", "1002"], "ring_seconds": 20},
+        {"number": "6001", "name": "Support (hunt)", "strategy": "sequential", "members": ["1001", "1002"], "ring_seconds": 5}
+      ],
+      "time_conditions": [
+        {"number": "6100", "name": "Main line", "open_hours": [9, 17], "open_target": "9196", "closed_target": "*991005"}
+      ]
+    },
+    {
+      "slug": "globex",
+      "name": "Globex Inc",
+      "sip_domain": "globex.local",
+      "extensions": [
+        {"ext": "1000", "name": "Front desk"},
+        {"ext": "1001", "name": "Hank"},
+        {"ext": "1002", "name": "Iris"},
+        {"ext": "1003", "name": "Jules"}
+      ],
+      "ring_groups": [],
+      "time_conditions": []
+    }
+  ]
+}

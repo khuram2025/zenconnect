@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZenConnect Web Phone</title>
+  <style>
+    :root { --bg: #f6f7f9; --fg: #1d2330; --muted: #5d6677; --card: #fff; --line: #d9dde5; --accent: #2457d6; --ok: #1a7f37; --bad: #b42318; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #11141a; --fg: #e6e9ef; --muted: #9aa3b2; --card: #1a1f27; --line: #2c3340; --accent: #6d95ff; --ok: #4ac26b; --bad: #ff7b72; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+    main { max-width: 440px; margin: 32px auto; padding: 0 16px; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    p.sub { color: var(--muted); margin: 0 0 20px; font-size: 13px; }
+    section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+    input { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg); font-size: 15px; }
+    .row { display: flex; gap: 8px; margin-top: 12px; }
+    button { flex: 1; padding: 9px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font-size: 14px; cursor: pointer; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button:disabled { opacity: .5; cursor: default; }
+    #status { font-weight: 600; }
+    #status.ok { color: var(--ok); } #status.bad { color: var(--bad); }
+    pre { font-size: 12px; color: var(--muted); white-space: pre-wrap; margin: 8px 0 0; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>ZenConnect Web Phone</h1>
+  <p class="sub">Dev softphone (WebRTC, DTLS-SRTP via the SIP edge). Accept the dev certificate on this page and on <span id="wss-hint">wss port 8443</span> first.</p>
+
+  <section>
+    <label for="ext">Extension</label>
+    <input id="ext" autocomplete="username" placeholder="1000">
+    <label for="domain">Tenant domain</label>
+    <input id="domain" placeholder="acme.local">
+    <label for="password">SIP password</label>
+    <input id="password" type="password" autocomplete="current-password">
+    <label for="wss">Edge WebSocket URL</label>
+    <input id="wss">
+    <div class="row">
+      <button id="register" class="primary">Register</button>
+      <button id="unregister" disabled>Unregister</button>
+    </div>
+  </section>
+
+  <section>
+    <label for="dest">Call</label>
+    <input id="dest" placeholder="9196 (echo), 1001, 3000 (conference)">
+    <div class="row">
+      <button id="call" class="primary" disabled>Call</button>
+      <button id="hangup" disabled>Hang up</button>
+    </div>
+    <p>Status: <span id="status">idle</span></p>
+    <pre id="info"></pre>
+    <audio id="remote" autoplay></audio>
+  </section>
+</main>
+<script src="vendor/jssip.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
