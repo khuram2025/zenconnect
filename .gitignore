@@ -1,0 +1,14 @@
+# Secrets
+.env
+*.env
+!.env.example
+*.pem
+*.key
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Test output
+tests/output/

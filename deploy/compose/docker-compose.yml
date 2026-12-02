@@ -1,0 +1,87 @@
+# ZenConnect Phase 0 development stack.
+# Total memory limits: 512 + 160 + 256 = 928 MiB (budget: < 1.2 GB).
+# Data-store ports bind to 127.0.0.1 only: Docker-published ports bypass ufw.
+name: zenconnect
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-zenconnect}
+      POSTGRES_USER: ${POSTGRES_USER:-zen_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      APP_DB_USER: ${APP_DB_USER:-zen_app}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - effective_cache_size=256MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - max_connections=50
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    mem_limit: 512m
+    shm_size: 128m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\" -h 127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  valkey:
+    image: valkey/valkey:8
+    restart: unless-stopped
+    environment:
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD:?VALKEY_PASSWORD must be set in .env}
+    command:
+      - sh
+      - -c
+      - exec valkey-server --appendonly yes --maxmemory 96mb --maxmemory-policy allkeys-lru --requirepass "$$VALKEY_PASSWORD"
+    volumes:
+      - valkeydata:/data
+    ports:
+      - "127.0.0.1:6379:6379"
+    mem_limit: 160m
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli --no-auth-warning -a \"$$VALKEY_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  nats:
+    # Alpine variant of nats:2 so the healthcheck has a shell and wget.
+    image: nats:2-alpine
+    restart: unless-stopped
+    command: ["nats-server", "-c", "/etc/nats/zenconnect.conf"]
+    environment:
+      GOMEMLIMIT: 200MiB
+    volumes:
+      - ./nats/zenconnect.conf:/etc/nats/zenconnect.conf:ro
+      - natsdata:/data
+    ports:
+      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:8222:8222"
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- 'http://127.0.0.1:8222/healthz?js-enabled-only=true' | grep -q ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+volumes:
+  pgdata:
+  valkeydata:
+  natsdata:
