@@ -53,7 +53,7 @@ gets a call.
 | `reserved` | A contact is ringing at the agent (desktop shows "Ringing") | no |
 | `on_call` | Talking to a contact from a queue | no |
 | `wrap_up` | After-call work; ends after the queue's `wrap_up_seconds` or when the agent says ready | no |
-| `away` | Logged in, not ready. `reason`: `break`, `lunch`, `meeting`, `training`, `other`, or set by the system: `no_answer` (missed an offer), `unregistered` (phone not registered when offered), `recovering` (ACD restarted mid-call) | no |
+| `away` | Logged in, not ready. `reason`: `break`, `lunch`, `meeting`, `training`, `outbound` (working a dialer preview or manual outbound record), `other`, or set by the system: `no_answer` (missed an offer), `unregistered` (phone not registered when offered), `recovering` (ACD restarted mid-call) | no |
 
 Allowed changes by people (agent for self, supervisor for anyone):
 `logged_out -> available | away`, `available | away | wrap_up -> available | away | logged_out`.
@@ -100,6 +100,11 @@ or at once if an offer fails); the reply says `pending: true`. Asking for
    contact to the overflow target: another ACD queue (internal move) or, via
    `call.cmd.transfer`, an extension, voicemail box, IVR node or hangup.
    A queue with no overflow target keeps the caller waiting.
+   Timers run every 250 ms, so a limit fires at most 250 ms late (plus one
+   NATS round trip for the transfer). The limit applies while the contact
+   waits, not while it is ringing at an agent: a contact offered at 1.9 s of
+   a 2 s limit is not pulled back. Outbound campaign agents should therefore
+   auto-answer (a header `pbx-control` adds on the bridge for campaign queues).
 9. **Full queue**: when `max_waiting` contacts are already waiting, enqueue
    replies `queue_full` with the overflow target as `fallback`.
 10. **Wrap-up**: when the call ends the agent goes `wrap_up` for
@@ -151,6 +156,17 @@ Codes: `unknown_queue`, `queue_disabled`, `queue_full`, `no_agents` (queue
 has `overflow_when_no_agents` and nobody is logged in), `invalid`,
 `tenant_mismatch`, `internal`. `fallback` is present when the queue has an
 overflow target (for `queue_full` and `no_agents`).
+
+**`zc.<tid>.queue.cmd.stats`** (pacing for the outbound dialer, or any
+service that needs numbers right after it starts)
+
+```json
+{"queue_id": "..."}
+```
+
+`queue_id` may be omitted for every queue of the tenant. Reply
+`{"ok": true, "queues": [<queue.stats_updated data>, ...]}`, or `ok: false`
+with `unknown_queue`.
 
 **`zc.<tid>.queue.cmd.agent_state`** (feature codes on desk phones, later)
 

@@ -35,7 +35,9 @@ const (
 
 // Away reasons a person may set. The engine also sets no_answer,
 // unregistered and recovering.
-var AwayReasons = map[string]bool{"break": true, "lunch": true, "meeting": true, "training": true, "other": true}
+// "outbound" keeps an agent who is working a preview or manual outbound
+// record away from inbound offers.
+var AwayReasons = map[string]bool{"break": true, "lunch": true, "meeting": true, "training": true, "outbound": true, "other": true}
 
 // Target is where a call goes when it leaves a queue: another queue (Value =
 // queue id), an extension, a voicemail box, an IVR node or hangup.
