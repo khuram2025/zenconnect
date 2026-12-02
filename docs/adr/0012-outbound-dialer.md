@@ -1,4 +1,4 @@
-# ADR 0010: Outbound dialer and campaigns
+# ADR 0012: Outbound dialer and campaigns
 
 - Status: Accepted
 - Date: 2026-12-02
@@ -230,7 +230,7 @@ Schema: `services/dialer/openapi.yaml`.
 
 ### 9. Data
 
-Migration `011_dialer.sql` creates:
+Migration `012_dialer.sql` creates:
 - `dialer_country_packs`;
 - `dialer_campaigns` (settings in jsonb, a unique running queue per tenant);
 - `dialer_lists`;

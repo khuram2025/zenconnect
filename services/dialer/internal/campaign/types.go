@@ -425,7 +425,7 @@ type Store interface {
 	SetCampaignStatus(ctx context.Context, tid, id, status, reason string) error
 }
 
-// Event is something the engine publishes (ADR 0010).
+// Event is something the engine publishes (ADR 0012).
 type Event struct {
 	Type     string // e.g. "dialer.attempt.completed"
 	Subject  string

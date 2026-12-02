@@ -1,5 +1,5 @@
 -- 011: outbound dialer: country packs, campaigns, contact lists, records,
--- attempts and do-not-call lists. See docs/adr/0010-outbound-dialer.md.
+-- attempts and do-not-call lists. See docs/adr/0012-outbound-dialer.md.
 -- Owner: services/dialer. Applied by deploy/compose/migrate.sh inside a transaction.
 -- Depends on 001 (app_current_tenant), 002 (tenants) and 003 (zen_definer).
 -- Campaigns point at an ACD queue by id and number without a foreign key: the

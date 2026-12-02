@@ -6,7 +6,7 @@ windows, retries, callbacks and dispositions. Compliance limits come from
 **country packs** (JSON), so nothing is hard-coded to one country. The
 dialer decides **who to call and when**; `pbx-control` places the calls and
 the ACD connects answered calls to agents. The contract is
-[ADR 0010](../../docs/adr/0010-outbound-dialer.md); the dial command is in
+[ADR 0012](../../docs/adr/0012-outbound-dialer.md); the dial command is in
 [ADR 0004 section 4](../../docs/adr/0004-pbx-events.md).
 
 Go 1.26, one static binary. Dev port 8105 (ADR 0003).
@@ -25,7 +25,7 @@ Go 1.26, one static binary. Dev port 8105 (ADR 0003).
 | Dispositions | Per campaign (defaults: success, not_interested, callback, do_not_call, wrong_number, no_answer, busy, answering_machine). Final, success, callback (with time, optionally to the same agent), DNC (adds to the internal list), or retry as an outcome. |
 | Callbacks | Scheduled campaign callbacks are the dialer's: the record is due at `callback_at` and the dial asks the ACD for the same agent (`preferred_extension`). The ACD owns callback-in-queue for inbound callers. |
 | Events | `zc.<tid>.dialer.attempt.completed`, `dialer.attempt.dispositioned` and `dialer.campaign.state_changed` (stream `ZC_DIALER`), and `dialer.campaign.stats_updated` on core NATS every 2 s per loaded campaign. No phone numbers in events. |
-| Data | Migration `deploy/compose/migrations/011_dialer.sql`: six `dialer_*` tables, all with `tenant_id` and FORCE row-level security. `zen_report_reader` gets read access without `phone_e164`. |
+| Data | Migration `deploy/compose/migrations/012_dialer.sql`: six `dialer_*` tables, all with `tenant_id` and FORCE row-level security. `zen_report_reader` gets read access without `phone_e164`. |
 | Restart | Records caught mid-dial go back to the list; open attempts are closed as `lost` when no events arrive; abandon counts are rebuilt from the database. |
 
 ## Pacing results (simulator)

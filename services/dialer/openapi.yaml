@@ -6,7 +6,7 @@ info:
     Outbound campaigns: contact lists, preview / progressive / power /
     predictive dialing, do-not-call lists, compliance country packs,
     retries, callbacks and dispositions. NATS commands and events are in
-    docs/adr/0010-outbound-dialer.md (and ADR 0004 section 4 for
+    docs/adr/0012-outbound-dialer.md (and ADR 0004 section 4 for
     `call.cmd.dial`).
 
     Every call needs `Authorization: Bearer <JWT>` (EdDSA, `aud` = `dialer`,

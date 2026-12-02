@@ -1,4 +1,4 @@
-// Package natsio connects the dialer to NATS (ADR 0003, ADR 0010): it sends
+// Package natsio connects the dialer to NATS (ADR 0003, ADR 0012): it sends
 // call.cmd.dial and call.cmd.originate to pbx-control, reads call.* and
 // queue.contact.* events and queue.stats_updated, asks the ACD for queue
 // stats, and publishes dialer.* events.

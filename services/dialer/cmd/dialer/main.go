@@ -1,6 +1,6 @@
 // Command dialer runs ZenConnect's outbound campaigns: preview, progressive,
 // power and predictive dialing with per-country compliance packs. See
-// services/dialer/README.md and ADR 0010.
+// services/dialer/README.md and ADR 0012.
 package main
 
 import (

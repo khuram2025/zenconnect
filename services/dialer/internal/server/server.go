@@ -1,4 +1,4 @@
-// Package server is the dialer's REST API (ADR 0003 section 4, ADR 0010).
+// Package server is the dialer's REST API (ADR 0003 section 4, ADR 0012).
 package server
 
 import (

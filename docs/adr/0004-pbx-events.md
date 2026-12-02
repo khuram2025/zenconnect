@@ -177,7 +177,7 @@ Request fields: `from_extension`, `to_number`,
   - `unregistered` / `busy` / `rejected`: the first leg failed.
 - The call's events have `direction: "outbound"` and echo `origin`.
 
-**`zc.<tid>.call.cmd.dial`** (outbound campaigns, customer first; ADR 0010)
+**`zc.<tid>.call.cmd.dial`** (outbound campaigns, customer first; ADR 0012)
 
 Request fields:
 

@@ -1,4 +1,4 @@
-// Package store is the dialer's PostgreSQL access (migration 011_dialer.sql).
+// Package store is the dialer's PostgreSQL access (migration 012_dialer.sql).
 // Every tenant query runs in a transaction that first sets app.tenant_id
 // (ADR 0003 section 6), so row-level security scopes it to one tenant.
 package store

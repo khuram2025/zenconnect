@@ -34,7 +34,7 @@ zc.<tenant_id>.<domain>.<event>
   Events that belong to no tenant use the literal `_platform`.
 - `domain` is one lower-case word naming the owning area: `pbx`, `call`,
   `agent`, `queue`, `ivr`, `ai`, `admin`, `audit`, `integration` (ADR 0006),
-  `dialer` (ADR 0010).
+  `dialer` (ADR 0012).
 - `event` is one or more lower-case, dot-separated tokens, past tense for
   facts: `call.answered`, `extension.created`, `flow.published`,
   `agent.state_changed`. Use `snake_case` inside a token.
