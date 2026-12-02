@@ -1,4 +1,4 @@
-// Package server is conv-intel's REST API (ADR 0003 section 4, ADR 0009).
+// Package server is conv-intel's REST API (ADR 0003 section 4, ADR 0010).
 package server
 
 import (

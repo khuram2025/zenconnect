@@ -5,15 +5,15 @@ info:
   description: |
     Live transcripts and agent copilot, after-call summaries, automatic QA
     scoring, knowledge search, and the shared streaming speech-to-text
-    endpoint. Conventions follow ADR 0003; the contract is ADR 0009.
+    endpoint. Conventions follow ADR 0003; the contract is ADR 0010.
     All transcript and summary text is already card-redacted.
 
     WebSocket endpoints (not described by OpenAPI):
     - `GET /media/v1/streams`: the phone system's media gateway streams a
-      call's audio (ADR 0009 section 2). Auth: per-call HMAC token from
+      call's audio (ADR 0010 section 2). Auth: per-call HMAC token from
       `call.cmd.media_stream_start`.
     - `GET /api/v1/tenants/{tenant_id}/speech/stt`: streaming STT for other
-      services (ADR 0009 section 3). Auth: Bearer JWT or `?access_token=`;
+      services (ADR 0010 section 3). Auth: Bearer JWT or `?access_token=`;
       services, tenant_admin, developer.
 servers:
   - url: http://127.0.0.1:8102

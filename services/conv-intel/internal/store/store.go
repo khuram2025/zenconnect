@@ -1,5 +1,5 @@
 // Package store keeps conversation-intelligence data in PostgreSQL
-// (migration 010_insight.sql). Every tenant query runs in a transaction that
+// (migration 011_insight.sql). Every tenant query runs in a transaction that
 // starts with set_config('app.tenant_id', ..., true) (ADR 0003 section 6),
 // so row-level security scopes it.
 package store

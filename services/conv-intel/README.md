@@ -6,8 +6,8 @@ and automatic QA scoring of every call against the tenant's scorecard. It is
 also ZenConnect's one speech-to-text layer: the AI voice agent runtime uses
 its streaming STT endpoint instead of building its own.
 
-Go 1.26, one static binary. Dev port 8102 (ADR 0003). Contract: [ADR 0009](../../docs/adr/0009-conversation-intelligence.md).
-Schema: `deploy/compose/migrations/010_insight.sql`. HTTP API: [`openapi.yaml`](openapi.yaml).
+Go 1.26, one static binary. Dev port 8102 (ADR 0003). Contract: [ADR 0010](../../docs/adr/0010-conversation-intelligence.md).
+Schema: `deploy/compose/migrations/011_insight.sql`. HTTP API: [`openapi.yaml`](openapi.yaml).
 
 ## How a call flows
 

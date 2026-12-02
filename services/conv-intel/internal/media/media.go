@@ -6,7 +6,7 @@
 //     stereo interleaved (ch0 caller, ch1 agent) or mono mixed, plus
 //     JSON dtmf / pause / resume / stop frames.
 //   - /api/v1/tenants/{tid}/speech/stt: streaming speech-to-text for other
-//     services (the AI voice agent runtime), ADR 0009 section 3.
+//     services (the AI voice agent runtime), ADR 0010 section 3.
 package media
 
 import (

@@ -1,4 +1,4 @@
-# ADR 0009: Conversation intelligence (transcripts, copilot, summaries, QA) and the shared speech-to-text layer
+# ADR 0010: Conversation intelligence (transcripts, copilot, summaries, QA) and the shared speech-to-text layer
 
 - Status: Accepted
 - Date: 2026-12-02
@@ -117,7 +117,7 @@ can set `qa_requires_review` so AI answers stay provisional until reviewed.
 
 ### 8. Data
 
-Migration `010_insight.sql` (tables `insight_*`, all `FORCE` RLS). Scorecard
+Migration `011_insight.sql` (tables `insight_*`, all `FORCE` RLS). Scorecard
 versions and the oversight trail are append-only for the app. Cross-tenant work
 (due post-call jobs, live-call recovery, retention) uses `SECURITY DEFINER`
 functions owned by `zen_definer` that return ids only.

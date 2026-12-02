@@ -1,6 +1,6 @@
--- 010: conversation intelligence: transcripts, copilot suggestions and alerts, after-call
+-- 011: conversation intelligence: transcripts, copilot suggestions and alerts, after-call
 -- summaries, knowledge articles, QA scorecards and evaluations.
--- Owner: services/conv-intel (see docs/adr/0009-conversation-intelligence.md).
+-- Owner: services/conv-intel (see docs/adr/0010-conversation-intelligence.md).
 -- Applied by deploy/compose/migrate.sh inside a transaction.
 --
 -- Design:

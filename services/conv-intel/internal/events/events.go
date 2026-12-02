@@ -1,5 +1,5 @@
 // Package events publishes insight events and consumes call events over NATS
-// (ADR 0003 subjects and CloudEvents envelope, ADR 0004 call facts, ADR 0009).
+// (ADR 0003 subjects and CloudEvents envelope, ADR 0004 call facts, ADR 0010).
 package events
 
 import (

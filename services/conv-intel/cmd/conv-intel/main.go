@@ -53,7 +53,7 @@ func run(log *slog.Logger) error {
 
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
-		return errors.New("DATABASE_URL is required (PostgreSQL with migration 010_insight applied)")
+		return errors.New("DATABASE_URL is required (PostgreSQL with migration 011_insight applied)")
 	}
 	st, err := store.Open(ctx, dbURL)
 	if err != nil {
