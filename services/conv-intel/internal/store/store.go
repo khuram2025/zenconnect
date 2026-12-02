@@ -150,6 +150,7 @@ func scanConv(r pgx.Row) (Conversation, error) {
 type NewConversation struct {
 	CallID, Channel, Source            string
 	AgentExtension, QueueID, ContactID string
+	AgentID                            string // acd_agents.id, when known without an extension (digital)
 	Direction                          string
 	StartedAt                          time.Time
 }
@@ -178,6 +179,11 @@ func (s *Store) UpsertConversation(ctx context.Context, tid string, n NewConvers
 		var agentID *string
 		if n.AgentExtension != "" {
 			agentID = agentForExtension(ctx, tx, n.AgentExtension)
+		} else if n.AgentID != "" {
+			agentID = &n.AgentID
+			if ext := extensionForAgent(ctx, tx, n.AgentID); ext != nil {
+				n.AgentExtension = *ext
+			}
 		}
 		var err error
 		c, err = scanConv(tx.QueryRow(ctx, `INSERT INTO insight_conversations
@@ -214,6 +220,37 @@ func agentForExtension(ctx context.Context, tx pgx.Tx, ext string) *string {
 	}
 	_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT agent_lookup")
 	return &id
+}
+
+// extensionForAgent maps an ACD agent id to the agent's extension, nil when
+// there is none (agents see their own conversations by extension).
+func extensionForAgent(ctx context.Context, tx pgx.Tx, agentID string) *string {
+	var ext string
+	if _, err := tx.Exec(ctx, "SAVEPOINT ext_lookup"); err != nil {
+		return nil
+	}
+	err := tx.QueryRow(ctx, `SELECT s.username FROM acd_agents a JOIN sip_subscribers s ON s.id = a.sip_subscriber_id
+		WHERE a.id::text = $1 LIMIT 1`, agentID).Scan(&ext)
+	if err != nil {
+		_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT ext_lookup")
+		return nil
+	}
+	_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT ext_lookup")
+	return &ext
+}
+
+// SetAgent records the agent now handling a digital conversation (the last
+// agent to accept it is the one its QA evaluation is about).
+func (s *Store) SetAgent(ctx context.Context, tid, convID, agentID string) (Conversation, error) {
+	var c Conversation
+	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
+		ext := extensionForAgent(ctx, tx, agentID)
+		var err error
+		c, err = scanConv(tx.QueryRow(ctx, `UPDATE insight_conversations SET agent_id = $2, agent_extension = $3,
+			updated_at = now() WHERE id = $1 RETURNING `+convCols, convID, agentID, ext))
+		return err
+	})
+	return c, mapErr(err)
 }
 
 // ExtensionsForUser returns the extensions an ACD agent with this web user

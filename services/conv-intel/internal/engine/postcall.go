@@ -249,7 +249,7 @@ func (e *Engine) evaluate(ctx context.Context, tid string, conv store.Conversati
 	if err != nil {
 		return err
 	}
-	in := qa.Input{CustomerSentiment: conv.CustomerSentiment}
+	in := qa.Input{CustomerSentiment: conv.CustomerSentiment, Channel: conv.Channel}
 	mixed := false
 	for _, s := range segs {
 		in.Segments = append(in.Segments, qa.Segment{Seq: s.Seq, Speaker: s.Speaker, Text: s.Text, StartMS: s.StartMS, EndMS: s.EndMS})

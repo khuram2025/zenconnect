@@ -201,6 +201,12 @@ func start(t *testing.T, realTenant string, dbURL string, recDir string) *env {
 	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{Name: "ZC_CALL", Subjects: []string{"zc.*.call.*"}}); err != nil {
 		t.Fatal(err)
 	}
+	// channels owns ZC_CONVERSATION (ADR 0009).
+	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{Name: "ZC_CONVERSATION", Subjects: []string{
+		"zc.*.conversation.message_received", "zc.*.conversation.message_sent", "zc.*.conversation.accepted",
+		"zc.*.conversation.ended"}}); err != nil {
+		t.Fatal(err)
+	}
 	st, err := store.Open(ctx, dbURL)
 	if err != nil {
 		t.Fatal(err)
@@ -232,6 +238,7 @@ func start(t *testing.T, realTenant string, dbURL string, recDir string) *env {
 	eng.MediaURL = "ws" + strings.TrimPrefix(e.srv.URL, "http") + "/media/v1/streams"
 	eng.Media = testMedia{bus: bus}
 	bus.ConsumeCalls(ctx, func(ev events.CallEvent) bool { return eng.OnCallEvent(ctx, ev) })
+	bus.ConsumeConversations(ctx, func(ev events.ConversationEvent) bool { return eng.OnConversationEvent(ctx, ev) })
 	go eng.Run(ctx)
 	if _, err := nc.ChanSubscribe("zc.*.insight.>", e.events); err != nil {
 		t.Fatal(err)
@@ -263,6 +270,17 @@ func (e *env) publishCall(tid, name string, data map[string]any) {
 		"dataschema": "zc.call." + name + "/v1", "data": data}
 	b, _ := json.Marshal(env)
 	if _, err := e.js.Publish(e.ctx, "zc."+tid+".call."+name, b); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) publishConversation(tid, name string, data map[string]any) {
+	e.t.Helper()
+	env := map[string]any{"specversion": "1.0", "id": events.UUIDv7(), "type": "zc.conversation." + name, "source": "service/channels",
+		"time": time.Now().UTC(), "tenantid": tid, "correlationid": data["conversation_id"], "datacontenttype": "application/json",
+		"dataschema": "zc.conversation." + name + "/v1", "data": data}
+	b, _ := json.Marshal(env)
+	if _, err := e.js.Publish(e.ctx, "zc."+tid+".conversation."+name, b); err != nil {
 		e.t.Fatal(err)
 	}
 }
@@ -720,6 +738,90 @@ func TestConversationIntelligence(t *testing.T) {
 		}
 		if code, _ := e.do("GET", "/api/v1/tenants/"+a.id+"/conversations/"+callID, adminA, nil); code != 404 {
 			t.Fatalf("tenant A sees tenant B's chat: %d", code)
+		}
+	})
+
+	t.Run("chat and WhatsApp from the channels service", func(t *testing.T) {
+		supB := e.token(b.id, "sup-b", "supervisor")
+		agentB1002 := e.token(b.id, b.users["1002"], "agent")
+		agentB1001 := e.token(b.id, b.users["1001"], "agent")
+		var agentID string
+		if err := admin.QueryRow(ctx, `SELECT a.id::text FROM acd_agents a JOIN sip_subscribers s ON s.id = a.sip_subscriber_id
+			WHERE a.tenant_id = $1 AND s.username = '1002'`, b.id).Scan(&agentID); err != nil {
+			t.Fatal(err)
+		}
+		convID := events.UUIDv7()
+		t0 := time.Now().UTC().Add(-10 * time.Minute)
+		at := func(d time.Duration) string { return t0.Add(d).Format(time.RFC3339Nano) }
+		first := map[string]any{"conversation_id": convID, "message_id": "m1", "channel": "whatsapp", "author": "customer",
+			"text": "Hi, my card 4111 1111 1111 1111 was charged twice for the same order", "sent_at": at(0), "customer_id": "cu-1"}
+		e.publishConversation(b.id, "message_received", first)
+		e.publishConversation(b.id, "message_received", first) // redelivered: stored once
+		e.publishConversation(b.id, "accepted", map[string]any{"conversation_id": convID, "contact_id": "ct-9", "queue_id": "billing",
+			"attempt": 1, "agent_id": agentID})
+		e.publishConversation(b.id, "message_sent", map[string]any{"conversation_id": convID, "message_id": "m2", "channel": "whatsapp",
+			"author": "agent", "agent_id": agentID, "text": "Sorry about that. I will refund the duplicate charge today.", "sent_at": at(40 * time.Second)})
+		e.publishConversation(b.id, "message_sent", map[string]any{"conversation_id": convID, "message_id": "m3", "channel": "whatsapp",
+			"author": "bot", "text": "Was this helpful?", "sent_at": at(41 * time.Second)})
+		e.publishConversation(b.id, "message_received", map[string]any{"conversation_id": convID, "message_id": "m4", "channel": "whatsapp",
+			"author": "customer", "text": "great, thank you", "sent_at": at(6 * time.Minute)})
+		e.publishConversation(b.id, "ended", map[string]any{"conversation_id": convID, "contact_id": "ct-9", "queue_id": "billing", "reason": "transferred"})
+
+		var conv map[string]any
+		e.waitFor("four chat lines", 20*time.Second, func() bool {
+			_, conv = e.do("GET", "/api/v1/tenants/"+b.id+"/conversations/"+convID, supB, nil)
+			segs, _ := conv["segments"].([]any)
+			return len(segs) == 4
+		})
+		c := conv["conversation"].(map[string]any)
+		if c["channel"] != "chat" || c["status"] != "live" || c["agent_extension"] != "1002" || c["agent_id"] != agentID {
+			t.Fatalf("conversation after transfer end: %+v", c)
+		}
+		segs := conv["segments"].([]any)
+		wantSpeakers := []string{"customer", "agent", "system", "customer"}
+		for i, sg := range segs {
+			m := sg.(map[string]any)
+			if m["speaker"] != wantSpeakers[i] {
+				t.Fatalf("segment %d speaker %v", i, m["speaker"])
+			}
+			if strings.Contains(m["text"].(string), "4111") || strings.Contains(m["text"].(string), "1111") {
+				t.Fatalf("card digits stored: %v", m["text"])
+			}
+		}
+		if ms := segs[3].(map[string]any)["start_ms"].(float64); ms != 360000 {
+			t.Fatalf("start_ms from sent_at: %v", ms)
+		}
+
+		e.publishConversation(b.id, "ended", map[string]any{"conversation_id": convID, "contact_id": "ct-9", "queue_id": "billing", "reason": "closed_by_agent"})
+		e.waitFor("chat summary and evaluation", 30*time.Second, func() bool {
+			_, conv = e.do("GET", "/api/v1/tenants/"+b.id+"/conversations/"+convID, supB, nil)
+			evs, _ := conv["evaluations"].([]any)
+			return conv["summary"] != nil && len(evs) == 1
+		})
+		if !strings.Contains(conv["summary"].(map[string]any)["summary"].(string), "charged twice") {
+			t.Fatalf("summary %+v", conv["summary"])
+		}
+		evID := conv["evaluations"].([]any)[0].(map[string]any)["id"].(string)
+		code, ev := e.do("GET", "/api/v1/tenants/"+b.id+"/evaluations/"+evID, agentB1002, nil)
+		if code != 200 || ev["agent_id"] != agentID {
+			t.Fatalf("agent 1002 reads own chat evaluation: %d %+v", code, ev)
+		}
+		for _, an := range ev["answers"].([]any) {
+			a := an.(map[string]any)
+			if a["criterion_id"] == "no_long_silence" && a["value"] != "na" {
+				t.Fatalf("silence rule on a chat: %+v", a)
+			}
+		}
+		if code, _ := e.do("GET", "/api/v1/tenants/"+b.id+"/evaluations/"+evID, agentB1001, nil); code != 404 && code != 403 {
+			t.Fatalf("agent 1001 reads 1002's chat evaluation: %d", code)
+		}
+		// A message after the end is dropped, not stored.
+		e.publishConversation(b.id, "message_received", map[string]any{"conversation_id": convID, "message_id": "m5", "channel": "whatsapp",
+			"author": "customer", "text": "one more thing", "sent_at": at(20 * time.Minute)})
+		time.Sleep(300 * time.Millisecond)
+		_, conv = e.do("GET", "/api/v1/tenants/"+b.id+"/conversations/"+convID, supB, nil)
+		if n := len(conv["segments"].([]any)); n != 4 {
+			t.Fatalf("segments after end: %d", n)
 		}
 	})
 

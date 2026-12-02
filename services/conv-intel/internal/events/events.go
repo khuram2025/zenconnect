@@ -255,27 +255,39 @@ var CallSubjects = []string{"zc.*.call.bridged", "zc.*.call.ended", "zc.*.call.r
 // JetStream) from a plain queue subscription. handle returns false to have
 // the message redelivered.
 func (b *Bus) ConsumeCalls(ctx context.Context, handle func(CallEvent) bool) {
+	consume(ctx, b, "ZC_CALL", "conv-intel-calls", CallSubjects, ParseCallEvent, handle)
+}
+
+// ConsumeConversations delivers digital conversation events (ADR 0009) from
+// ZC_CONVERSATION with durable consumer "conv-intel-conversations", the
+// same way as ConsumeCalls.
+func (b *Bus) ConsumeConversations(ctx context.Context, handle func(ConversationEvent) bool) {
+	consume(ctx, b, "ZC_CONVERSATION", "conv-intel-conversations", ConversationSubjects, ParseConversationEvent, handle)
+}
+
+func consume[T any](ctx context.Context, b *Bus, stream, durable string, subjects []string,
+	parse func(string, []byte) (T, bool), handle func(T) bool) {
 	var subs []*nats.Subscription
-	for _, s := range CallSubjects {
-		sub, err := b.NC.QueueSubscribe(s, "conv-intel-calls", func(msg *nats.Msg) {
-			if ev, ok := ParseCallEvent(msg.Subject, msg.Data); ok {
+	for _, s := range subjects {
+		sub, err := b.NC.QueueSubscribe(s, durable, func(msg *nats.Msg) {
+			if ev, ok := parse(msg.Subject, msg.Data); ok {
 				handle(ev)
 			}
 		})
 		if err != nil {
-			b.Log.Error("subscribe call events", "err", err)
+			b.Log.Error("subscribe", "subject", s, "err", err)
 		}
 		subs = append(subs, sub)
 	}
 	go func() {
 		for {
-			cons, err := b.JS.CreateOrUpdateConsumer(ctx, "ZC_CALL", jetstream.ConsumerConfig{
-				Durable: "conv-intel-calls", FilterSubjects: CallSubjects, AckPolicy: jetstream.AckExplicitPolicy,
+			cons, err := b.JS.CreateOrUpdateConsumer(ctx, stream, jetstream.ConsumerConfig{
+				Durable: durable, FilterSubjects: subjects, AckPolicy: jetstream.AckExplicitPolicy,
 				DeliverPolicy: jetstream.DeliverNewPolicy, MaxDeliver: 5, AckWait: 30 * time.Second,
 			})
 			if err == nil {
 				cc, err := cons.Consume(func(msg jetstream.Msg) {
-					ev, ok := ParseCallEvent(msg.Subject(), msg.Data())
+					ev, ok := parse(msg.Subject(), msg.Data())
 					if !ok {
 						_ = msg.Term()
 						return
@@ -292,7 +304,7 @@ func (b *Bus) ConsumeCalls(ctx context.Context, handle func(CallEvent) bool) {
 							_ = s.Unsubscribe()
 						}
 					}
-					b.Log.Info("consuming call events from stream ZC_CALL")
+					b.Log.Info("consuming events from stream", "stream", stream, "durable", durable)
 					<-ctx.Done()
 					cc.Stop()
 					return
@@ -305,6 +317,54 @@ func (b *Bus) ConsumeCalls(ctx context.Context, handle func(CallEvent) bool) {
 			}
 		}
 	}()
+}
+
+// ---------- digital conversation events in (ADR 0009) ----------
+
+// ConversationEvent is the part of a channels event this service uses.
+type ConversationEvent struct {
+	TenantID string
+	Name     string // message_received, message_sent, accepted, ended
+	EventID  string
+	Time     time.Time
+	Data     ConversationData
+}
+
+// ConversationData holds the fields of conversation.* events used here.
+type ConversationData struct {
+	ConversationID string `json:"conversation_id"`
+	MessageID      string `json:"message_id"`
+	Channel        string `json:"channel"`
+	Author         string `json:"author"`
+	Text           string `json:"text"`
+	Subject        string `json:"subject"`
+	SentAt         string `json:"sent_at"`
+	ContactID      string `json:"contact_id"`
+	QueueID        string `json:"queue_id"`
+	AgentID        string `json:"agent_id"`
+	Reason         string `json:"reason"`
+}
+
+// ConversationSubjects are the conversation events consumed.
+var ConversationSubjects = []string{"zc.*.conversation.message_received", "zc.*.conversation.message_sent",
+	"zc.*.conversation.accepted", "zc.*.conversation.ended"}
+
+// ParseConversationEvent checks the envelope and decodes it like
+// ParseCallEvent.
+func ParseConversationEvent(subject string, body []byte) (ConversationEvent, bool) {
+	parts := strings.Split(subject, ".")
+	if len(parts) != 4 || parts[0] != "zc" || parts[2] != "conversation" || !tidRe.MatchString(parts[1]) {
+		return ConversationEvent{}, false
+	}
+	var env Envelope
+	if err := json.Unmarshal(body, &env); err != nil || env.TenantID != parts[1] || env.Type != "zc.conversation."+parts[3] {
+		return ConversationEvent{}, false
+	}
+	var d ConversationData
+	if err := json.Unmarshal(env.Data, &d); err != nil || d.ConversationID == "" || len(d.ConversationID) > 100 {
+		return ConversationEvent{}, false
+	}
+	return ConversationEvent{TenantID: parts[1], Name: parts[3], EventID: env.ID, Time: env.Time, Data: d}, true
 }
 
 // Request sends a command (CloudEvents envelope) and decodes the reply.

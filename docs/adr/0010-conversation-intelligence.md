@@ -48,6 +48,14 @@ for calls conv-intel does not follow are refused. On `call.ended` it sends
 is transcribed instead. Call events are consumed from `ZC_CALL` with durable
 consumer `conv-intel-calls`.
 
+Digital conversations (ADR 0009) are consumed from `ZC_CONVERSATION` with
+durable consumer `conv-intel-conversations`: `message_received` /
+`message_sent` become transcript lines keyed by `conversation_id` (as
+`call_id`; `whatsapp` is stored as channel `chat`; bot and system messages as
+speaker `system`; `start_ms` from `sent_at`), `accepted` sets the evaluated
+agent, and `ended` with any reason but `transferred` runs the summary and QA.
+Silence and talk-ratio QA rules are N/A for text.
+
 ### 3. Streaming STT for other services
 
 `GET /api/v1/tenants/{tid}/speech/stt` (WebSocket; `Authorization: Bearer` or

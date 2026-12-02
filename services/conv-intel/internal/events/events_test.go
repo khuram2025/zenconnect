@@ -31,6 +31,25 @@ func TestParseCallEvent(t *testing.T) {
 	}
 }
 
+func TestParseConversationEvent(t *testing.T) {
+	ev, ok := ParseConversationEvent("zc."+tid+".conversation.message_received", body(t, "zc.conversation.message_received", tid,
+		map[string]any{"conversation_id": "cv1", "message_id": "m1", "channel": "email", "author": "customer", "text": "hi", "subject": "Bill"}))
+	if !ok || ev.Name != "message_received" || ev.Data.Subject != "Bill" || ev.Data.Channel != "email" || ev.TenantID != tid {
+		t.Fatalf("%+v %v", ev, ok)
+	}
+	bad := [][2]string{
+		{"zc." + tid + ".conversation.ended", string(body(t, "zc.conversation.ended", tid, map[string]any{}))},
+		{"zc." + tid + ".conversation.ended", string(body(t, "zc.call.ended", tid, map[string]any{"conversation_id": "cv1"}))},
+		{"zc." + tid + ".call.ended", string(body(t, "zc.call.ended", tid, map[string]any{"conversation_id": "cv1"}))},
+		{"zc." + tid + ".conversation.cmd.offer", "{}"},
+	}
+	for i, b := range bad {
+		if _, ok := ParseConversationEvent(b[0], []byte(b[1])); ok {
+			t.Fatalf("case %d accepted", i)
+		}
+	}
+}
+
 func TestEnvelope(t *testing.T) {
 	e := Event{Name: "segment_transcribed", CallID: "c1", Data: map[string]any{"x": 1}}
 	env, b, err := e.Envelope(tid)
