@@ -33,7 +33,8 @@ zc.<tenant_id>.<domain>.<event>
 - `tenant_id` is the tenant's UUID from `tenants.id` (lower case, with dashes).
   Events that belong to no tenant use the literal `_platform`.
 - `domain` is one lower-case word naming the owning area: `pbx`, `call`,
-  `agent`, `queue`, `ivr`, `ai`, `admin`, `audit`, `integration` (ADR 0006).
+  `agent`, `queue`, `ivr`, `ai`, `admin`, `audit`, `integration` (ADR 0006),
+  `conversation` (ADR 0009).
 - `event` is one or more lower-case, dot-separated tokens, past tense for
   facts: `call.answered`, `extension.created`, `flow.published`,
   `agent.state_changed`. Use `snake_case` inside a token.
@@ -82,8 +83,9 @@ structured mode, plus two extension attributes:
   version; removing or changing a field needs `/v2`, and the producer publishes
   both versions until consumers move.
 - Never put secrets, passwords, HA1 hashes or full card numbers in an event.
-  Personal data (caller numbers, transcripts) is allowed only in the `call`,
-  `ai`, `ivr` and `integration` domains, which have retention limits.
+  Personal data (caller numbers, transcripts, message text) is allowed only in
+  the `call`, `ai`, `ivr`, `integration` and `conversation` domains, which have
+  retention limits.
 
 ### 4. REST style
 
