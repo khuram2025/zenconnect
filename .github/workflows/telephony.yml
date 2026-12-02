@@ -75,6 +75,14 @@ jobs:
             echo "::group::$svc"; $COMPOSE logs --no-color --tail=200 "$svc"; echo "::endgroup::"
           done
           $COMPOSE logs --no-color --tail=100 postgres nats webphone
+      - name: SIPp output and traces
+        if: failure()
+        run: |
+          shopt -s nullglob
+          for f in tests/output/phase1-sipp/*; do
+            [ -f "$f" ] || continue
+            echo "::group::$(basename "$f")"; tail -n 80 "$f"; echo "::endgroup::"
+          done
       - name: upload SIPp traces
         if: failure()
         uses: actions/upload-artifact@v4
