@@ -122,6 +122,8 @@ structured mode, plus two extension attributes:
   - claims: `iss` = `zenconnect`, `sub` = user id or `service:<name>`,
     `aud` = target service name, `tid` = tenant UUID (absent for platform-only
     calls), `roles` = array, `exp` at most 5 minutes after `iat`, `jti`;
+    optional `ext` = the user's own extension number when they have one, so a
+    service can refuse agent actions for any other extension;
   - the browser never holds these tokens; `web-admin` mints one per
     downstream call on behalf of the signed-in user (backend-for-frontend).
 - **Roles** (one set across services):
