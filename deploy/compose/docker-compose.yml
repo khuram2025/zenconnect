@@ -164,6 +164,8 @@ services:
     build: ../../services/pbx-provisioner
     image: zenconnect/pbx-provisioner:dev
     restart: unless-stopped
+    # Same owner as the host files it writes (zen-generated/, secrets/), which make env records in .env.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     network_mode: host
     environment:
       NATS_URL: nats://127.0.0.1:4222

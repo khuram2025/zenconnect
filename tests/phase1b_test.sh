@@ -8,6 +8,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 COMPOSE_DIR="$ROOT/deploy/compose"
 DC=(docker compose -f "$COMPOSE_DIR/docker-compose.yml")
 SC="$ROOT/tests/sipp"
+TOOLS="$ROOT/tests/tools"
 VENV="$ROOT/tests/.venv"
 ZC="$ROOT/tests/tools/zc_nats.py"
 CREDS="$COMPOSE_DIR/secrets/sip-credentials.json"
@@ -40,13 +41,13 @@ app_tx() {  # tenant sql  -- transaction-local tenant, as ADR 0003 requires
 }
 tenant_id() { admin_sql "SELECT id FROM tenants WHERE sip_domain = '$1'"; }
 TA=$(tenant_id "$A"); TG=$(tenant_id "$G")
-sipp_() { sudo timeout 120 sipp "$IP:5060" -nostdin -timeout 90s -timeout_error "$@" >/dev/null 2>&1; }
+sipp_() { sudo timeout 120 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -timeout 90s -timeout_error "$@" >/dev/null 2>&1; }
 register() { sipp_ -sf "$SC/register.xml" -s "$1" -au "$1" -ap "$3" -key domain "$2" -m 1 -p "$4" -recv_timeout 5000; }
-absorb_mwi() { sudo timeout 15 sipp "$IP:5060" -nostdin -sf "$SC/uas_notify.xml" -m 1 -p "$1" -timeout 8s >/dev/null 2>&1; }
+absorb_mwi() { sudo timeout 15 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/uas_notify.xml" -m 1 -p "$1" -timeout 8s >/dev/null 2>&1; }
 reg_ready() { register "$1" "$A" "$(pw $A "$1")" "$2" || return 1; absorb_mwi "$2"; return 0; }
 uas() {  # scenario port mport name [extra...] (background)
   local sf=$1 port=$2 mport=$3 name=$4; shift 4
-  sudo timeout 90 sipp "$IP:5060" -nostdin -sf "$SC/$sf" -m 1 -p "$port" -mp "$mport" -rtp_echo -aa \
+  sudo timeout 90 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/$sf" -m 1 -p "$port" -mp "$mport" -rtp_echo -aa \
     -key domain "$A" -key pcap "$PCAP" -timeout 60s -timeout_error -trace_msg -message_file "$WORK/$name.msg" "$@" >/dev/null 2>&1 &
 }
 uac() {  # domain from dest port mport hold [scenario]
@@ -121,7 +122,7 @@ check_provision_create() {
   if ms=$(wait_user $TEST_EXT $A true); then info "FreeSWITCH knows $TEST_EXT@$A ${ms} ms after extension.created"
   else ok=0; note+=("not known after ${ms} ms"); fi
   register "$TEST_EXT" "$A" "$pwt" 25080 || { ok=0; note+=("register failed"); }
-  sudo timeout 60 sipp "$IP:5060" -nostdin -sf "$SC/uas_answer.xml" -m 1 -p 25080 -mp 27080 -rtp_echo -aa \
+  sudo timeout 60 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/uas_answer.xml" -m 1 -p 25080 -mp 27080 -rtp_echo -aa \
       -timeout 40s -timeout_error >/dev/null 2>&1 & local u=$!
   sleep 0.5
   uac "$A" 1000 "$TEST_EXT" 25062 26000 3000; local rc=$?
@@ -355,7 +356,7 @@ check_check_sync() {
   local r1 r2 ev1 ev2 bad=()
   reg_ready 1004 25074 || { fail check_sync "1004 could not register"; return; }
   # 1) idle phone: NOTIFY right away
-  sudo timeout 30 sipp "$IP:5060" -nostdin -sf "$SC/uas_notify.xml" -m 1 -p 25074 -timeout 20s \
+  sudo timeout 30 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/uas_notify.xml" -m 1 -p 25074 -timeout 20s \
      -trace_msg -message_file "$WORK/cs1.msg" >/dev/null 2>&1 & local n1=$!
   sleep 0.5
   r1=$(cmd "zc.$TA.pbx.cmd.device_check_sync" '{"extension":"1004","sip_domain":"acme.local","event":"check-sync;reboot=false"}')
@@ -368,7 +369,7 @@ check_check_sync() {
   sleep 2.5
   r2=$(cmd "zc.$TA.pbx.cmd.device_check_sync" '{"extension":"1004","sip_domain":"acme.local","event":"resync"}')
   wait $a; wait $u
-  sudo timeout 40 sipp "$IP:5060" -nostdin -sf "$SC/uas_notify.xml" -m 1 -p 25074 -timeout 30s \
+  sudo timeout 40 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/uas_notify.xml" -m 1 -p 25074 -timeout 30s \
      -trace_msg -message_file "$WORK/cs2.msg" >/dev/null 2>&1; local rn2=$?
   ev2=$(sudo grep -m1 -E '^Event:' "$WORK/cs2.msg" 2>/dev/null | tr -d '\r')
   local rx; rx=$(cmd "zc.$TG.pbx.cmd.device_check_sync" '{"extension":"1004","sip_domain":"acme.local","event":"resync"}')
