@@ -168,6 +168,7 @@ structured mode, plus two extension attributes:
 | pbx-control (health only, 127.0.0.1) | 8099 |
 | channels (chat, WhatsApp, email) | 8100 |
 | conv-intel (copilot, QA) | 8102 |
+| reporting | 8104 |
 
 Dev data stores stay on `127.0.0.1` (ADR 0001).
 

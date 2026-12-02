@@ -36,10 +36,15 @@ export async function freshDatabase(): Promise<{ name: string; admin: pg.Client;
   if (roleExists) sql001 = sql001.replace(/CREATE ROLE zen_app LOGIN[^;]*;/, `ALTER ROLE zen_app PASSWORD '${APP_PASS}';`);
   await admin.query(sql001);
   // Every migration in order, as migrate.sh applies them, so other services' changes are covered too.
+  // Same bookkeeping table as migrate.sh, since some migrations read or tidy it.
+  await admin.query(
+    "CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())",
+  );
   const dir = resolve(REPO, "deploy/compose/migrations");
   for (const f of readdirSync(dir).filter((n) => /^\d{3}_.*\.sql$/.test(n)).sort()) {
     const sql = readFileSync(resolve(dir, f), "utf8");
-    await admin.query(`BEGIN; ${sql} COMMIT;`);
+    const version = f.replace(/\.sql$/, "");
+    await admin.query(`BEGIN; ${sql}; INSERT INTO schema_migrations (version) VALUES ('${version}'); COMMIT;`);
   }
   return {
     name,
