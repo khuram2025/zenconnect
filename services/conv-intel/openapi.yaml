@@ -1,0 +1,661 @@
+openapi: 3.1.0
+info:
+  title: ZenConnect conversation intelligence (conv-intel)
+  version: 0.1.0
+  description: |
+    Live transcripts and agent copilot, after-call summaries, automatic QA
+    scoring, knowledge search, and the shared streaming speech-to-text
+    endpoint. Conventions follow ADR 0003; the contract is ADR 0009.
+    All transcript and summary text is already card-redacted.
+
+    WebSocket endpoints (not described by OpenAPI):
+    - `GET /media/v1/streams`: the phone system's media gateway streams a
+      call's audio (ADR 0009 section 2). Auth: per-call HMAC token from
+      `call.cmd.media_stream_start`.
+    - `GET /api/v1/tenants/{tenant_id}/speech/stt`: streaming STT for other
+      services (ADR 0009 section 3). Auth: Bearer JWT or `?access_token=`;
+      services, tenant_admin, developer.
+servers:
+  - url: http://127.0.0.1:8102
+security:
+  - serviceJWT: []
+paths:
+  /healthz:
+    get:
+      summary: Process is alive
+      security: []
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
+  /readyz:
+    get:
+      summary: Database and NATS reachable
+      security: []
+      responses:
+        "200": { description: Ready, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
+        "503": { description: Not ready }
+  /api/v1/scorecards/template:
+    get:
+      summary: The starter scorecard (English and Arabic phrases)
+      security: []
+      responses:
+        "200": { description: Scorecard definition, content: { application/json: { schema: { $ref: "#/components/schemas/ScorecardDefinition" } } } }
+
+  /api/v1/tenants/{tenant_id}/settings:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Tenant settings (supervisor, tenant_admin)
+      responses:
+        "200": { description: Settings, content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } } }
+    put:
+      summary: Replace tenant settings (tenant_admin); missing fields take defaults
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/conversations:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: List conversations, newest first
+      description: Agents see only conversations on their own extensions.
+      parameters:
+        - { name: agent_extension, in: query, schema: { type: string } }
+        - { name: queue_id, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, enum: [live, ended] } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Conversation" } }
+                  next_cursor: { type: [string, "null"] }
+    post:
+      summary: Open a conversation fed through the API (services, tenant_admin, developer)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/NewConversation" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/conversations/{call_id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }]
+    get:
+      summary: Everything about a conversation (agent desktop bootstrap)
+      responses:
+        "200":
+          description: Conversation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversation: { $ref: "#/components/schemas/Conversation" }
+                  segments: { type: array, items: { $ref: "#/components/schemas/Segment" } }
+                  suggestions: { type: array, items: { $ref: "#/components/schemas/Suggestion" } }
+                  alerts: { type: array, items: { $ref: "#/components/schemas/Alert" } }
+                  sentiment:
+                    type: [object, "null"]
+                    properties:
+                      speaker: { type: string, const: customer }
+                      score: { type: number }
+                      label: { type: string, enum: [negative, neutral, positive] }
+                  summary: { oneOf: [{ $ref: "#/components/schemas/Summary" }, { type: "null" }] }
+                  evaluations:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        scorecard_name: { type: string }
+                        score_pct: { type: number }
+                        passed: { type: boolean }
+                        status: { type: string }
+                        needs_review: { type: boolean }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/conversations/{call_id}/transcript:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }]
+    get:
+      summary: Transcript in order
+      responses:
+        "200":
+          description: Transcript
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  call_id: { type: string }
+                  items: { type: array, items: { $ref: "#/components/schemas/Segment" } }
+
+  /api/v1/tenants/{tenant_id}/conversations/{call_id}/segments:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }]
+    post:
+      summary: Add a final transcript line (services, tenant_admin, developer)
+      description: Runs redaction and the live copilot. With `conversation`, opens the conversation if it does not exist.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [speaker, text]
+              properties:
+                speaker: { type: string, enum: [customer, agent, system] }
+                text: { type: string, maxLength: 8000 }
+                lang: { type: string, description: BCP-47 }
+                start_ms: { type: integer, minimum: 0 }
+                end_ms: { type: integer, minimum: 0 }
+                confidence: { type: number }
+                conversation: { $ref: "#/components/schemas/NewConversation" }
+      responses:
+        "201": { description: Stored (text redacted), content: { application/json: { schema: { $ref: "#/components/schemas/Segment" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/conversations/{call_id}/end:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }]
+    post:
+      summary: End an API-fed conversation; queues summary and QA
+      responses:
+        "204": { description: Ended }
+        "409": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/conversations/{call_id}/summary:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }]
+    patch:
+      summary: Edit or confirm the wrap-up (the agent of the call, supervisor, tenant_admin)
+      description: status "confirmed" publishes insight.summary_confirmed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                summary: { type: string, maxLength: 4000 }
+                disposition: { type: string, description: One of the tenant's disposition codes }
+                fields: { type: object, additionalProperties: { type: string } }
+                status: { type: string, enum: [draft, confirmed] }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/Summary" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/conversations/{call_id}/suggestions/{id}/feedback:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Mark a suggestion useful or not
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [useful], properties: { useful: { type: boolean } } } } } }
+      responses:
+        "204": { description: Recorded }
+
+  /api/v1/tenants/{tenant_id}/conversations/{call_id}/evaluations:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }]
+    post:
+      summary: Re-run summary and QA now (supervisor, tenant_admin)
+      responses:
+        "200":
+          description: Evaluations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Evaluation" } }
+                  next_cursor: { type: "null" }
+        "409": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/evaluations:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: List QA evaluations (agents see their own)
+      parameters:
+        - { name: agent_extension, in: query, schema: { type: string } }
+        - { name: call_id, in: query, schema: { type: string } }
+        - { name: scorecard_id, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, enum: [auto, reviewed, disputed, resolved] } }
+        - { name: needs_review, in: query, schema: { type: boolean } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Evaluation" } }
+                  next_cursor: { type: [string, "null"] }
+
+  /api/v1/tenants/{tenant_id}/evaluations/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: One evaluation with its oversight history
+      responses:
+        "200": { description: Evaluation, content: { application/json: { schema: { $ref: "#/components/schemas/Evaluation" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/evaluations/{id}/reviews:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Review (supervisor, tenant_admin); overrides replace answers
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/HumanAction" } } } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Evaluation" } } } }
+        "409": { description: Disputed evaluations are closed with a resolution }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/evaluations/{id}/disputes:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Dispute (the evaluated agent, supervisor, tenant_admin); comment required, no overrides
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/HumanAction" } } } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Evaluation" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/evaluations/{id}/resolutions:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Resolve a dispute (supervisor, tenant_admin)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/HumanAction" } } } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Evaluation" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/scorecards:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: List scorecards (supervisor, tenant_admin)
+      responses:
+        "200":
+          description: Scorecards
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Scorecard" } }
+                  next_cursor: { type: "null" }
+    post:
+      summary: Create a scorecard (version 1)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ScorecardInput" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Scorecard" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/scorecards/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: Scorecard with its current definition
+      responses:
+        "200": { description: Scorecard, content: { application/json: { schema: { $ref: "#/components/schemas/Scorecard" } } } }
+    patch:
+      summary: Change flags; a new definition creates a new version (old evaluations keep theirs)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ScorecardInput" } } } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Scorecard" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/scorecards/{id}/calibration:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: How often reviewers changed each automatic answer
+      responses:
+        "200":
+          description: Calibration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  scorecard_id: { type: string }
+                  reviewed_evaluations: { type: integer }
+                  criteria:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        criterion_id: { type: string }
+                        reviewed: { type: integer }
+                        changed: { type: integer }
+                        agreement_pct: { type: number }
+
+  /api/v1/tenants/{tenant_id}/knowledge/articles:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: List articles
+      parameters:
+        - { name: q, in: query, schema: { type: string }, description: Title contains }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Article" } }
+                  next_cursor: { type: [string, "null"] }
+    post:
+      summary: Create an article (tenant_admin)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ArticleInput" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Article" } } } }
+
+  /api/v1/tenants/{tenant_id}/knowledge/articles/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: One article
+      responses:
+        "200": { description: Article, content: { application/json: { schema: { $ref: "#/components/schemas/Article" } } } }
+    put:
+      summary: Replace an article (tenant_admin)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ArticleInput" } } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/Article" } } } }
+    delete:
+      summary: Delete an article (tenant_admin)
+      responses:
+        "204": { description: Deleted }
+
+  /api/v1/tenants/{tenant_id}/knowledge/search:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Full-text search over enabled articles (copilot, voice agents' tool)
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, maxLength: 1000 } }
+        - { name: lang, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 20, default: 5 } }
+      responses:
+        "200":
+          description: Hits
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        article_id: { type: string }
+                        title: { type: string }
+                        snippet: { type: string }
+                        score: { type: number }
+                        source_url: { type: [string, "null"] }
+                        lang: { type: string }
+
+components:
+  securitySchemes:
+    serviceJWT:
+      type: http
+      scheme: bearer
+      bearerFormat: "JWT (EdDSA, iss=zenconnect, aud=conv-intel, tid, roles; at most 5 minutes)"
+  parameters:
+    TenantId: { name: tenant_id, in: path, required: true, schema: { type: string, format: uuid } }
+    CallId: { name: call_id, in: path, required: true, schema: { type: string, pattern: "^[A-Za-z0-9._:-]{1,100}$" } }
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+    Cursor: { name: cursor, in: query, schema: { type: string } }
+  responses:
+    Problem:
+      description: RFC 9457 problem
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+  schemas:
+    Status: { type: object, properties: { status: { type: string } } }
+    Problem:
+      type: object
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code: { type: string }
+    Settings:
+      type: object
+      properties:
+        mode: { type: string, enum: [live, post_call, off], default: live }
+        languages: { type: array, items: { type: string }, default: [en, ar] }
+        retention_days: { type: integer, default: 90 }
+        on_prem_only: { type: boolean, description: Never send audio to cloud speech providers }
+        model_suggestions: { type: boolean, default: true }
+        dispositions:
+          type: array
+          items:
+            type: object
+            required: [code]
+            properties:
+              code: { type: string }
+              label: { type: string }
+              keywords: { type: array, items: { type: string } }
+        escalation_phrases: { type: array, items: { type: string } }
+        compliance_prompts:
+          type: array
+          items:
+            type: object
+            required: [id, phrases, within_seconds]
+            properties:
+              id: { type: string }
+              label: { type: string }
+              phrases: { type: array, items: { type: string } }
+              within_seconds: { type: integer }
+        qa_requires_review: { type: boolean, description: Keep AI answers provisional until a person reviews (EU tenants) }
+        negative_sentiment_at: { type: number, default: -0.5 }
+        silence_alert_seconds: { type: integer, default: 30 }
+    NewConversation:
+      type: object
+      properties:
+        call_id: { type: string }
+        channel: { type: string, enum: [voice, chat, email] }
+        agent_extension: { type: string }
+        queue_id: { type: string }
+        contact_id: { type: string }
+        direction: { type: string, enum: [inbound, outbound, internal] }
+    Conversation:
+      type: object
+      properties:
+        id: { type: string }
+        tenant_id: { type: string }
+        call_id: { type: string }
+        channel: { type: string }
+        status: { type: string, enum: [live, ended] }
+        agent_extension: { type: [string, "null"] }
+        agent_id: { type: [string, "null"], description: acd_agents.id }
+        queue_id: { type: [string, "null"] }
+        contact_id: { type: [string, "null"] }
+        direction: { type: [string, "null"] }
+        language: { type: [string, "null"] }
+        source: { type: string, enum: [live, recording, api] }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: [string, "null"], format: date-time }
+        customer_sentiment: { type: [number, "null"] }
+        redactions: { type: object, additionalProperties: { type: integer }, description: "e.g. {\"card\": 1}" }
+        post_call_status: { type: string, enum: [none, pending, done, failed] }
+    Segment:
+      type: object
+      properties:
+        seq: { type: integer }
+        speaker: { type: string, enum: [customer, agent, system, unknown] }
+        text: { type: string }
+        lang: { type: string }
+        start_ms: { type: integer }
+        end_ms: { type: integer }
+        confidence: { type: number }
+        created_at: { type: string, format: date-time }
+    Suggestion:
+      type: object
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [reply, next_action, knowledge, compliance] }
+        source: { type: string, enum: [rule, knowledge, model] }
+        title: { type: string }
+        text: { type: string }
+        citations: { type: array, items: { type: object, properties: { article_id: { type: string }, title: { type: string } } } }
+        useful: { type: [boolean, "null"] }
+        created_at: { type: string, format: date-time }
+    Alert:
+      type: object
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [negative_sentiment, escalation_risk, compliance, long_silence] }
+        severity: { type: string, enum: [info, warning, critical] }
+        message: { type: string }
+        raised_at: { type: string, format: date-time }
+        resolved_at: { type: [string, "null"], format: date-time }
+    Summary:
+      type: object
+      properties:
+        summary: { type: string }
+        disposition: { type: [string, "null"] }
+        fields: { type: object, additionalProperties: { type: string } }
+        method: { type: string, enum: [model, extractive, human] }
+        model: { type: [string, "null"] }
+        status: { type: string, enum: [draft, confirmed] }
+        confirmed_by: { type: [string, "null"] }
+        confirmed_at: { type: [string, "null"], format: date-time }
+        updated_at: { type: string, format: date-time }
+    Criterion:
+      type: object
+      required: [id, label, method, weight]
+      properties:
+        id: { type: string, pattern: "^[a-z][a-z0-9_]{0,39}$" }
+        label: { type: string }
+        method: { type: string, enum: [phrase, phrase_absent, silence, talk_ratio, sentiment_end, ai] }
+        type: { type: string, enum: [yes_no, scale], default: yes_no }
+        scale_max: { type: integer, minimum: 2, maximum: 10 }
+        weight: { type: number }
+        auto_fail: { type: boolean }
+        na_allowed: { type: boolean }
+        phrases: { type: array, items: { type: string } }
+        speaker: { type: string, enum: [agent, customer], default: agent }
+        within_seconds: { type: integer }
+        max_silence_seconds: { type: integer }
+        max_agent_talk_pct: { type: number }
+        min_sentiment: { type: number, description: Customer sentiment at the end of the call }
+        question: { type: string, description: For method ai }
+        guidance: { type: string }
+    ScorecardDefinition:
+      type: object
+      required: [name, sections]
+      properties:
+        name: { type: string }
+        description: { type: string }
+        pass_pct: { type: number, default: 80 }
+        sections:
+          type: array
+          items:
+            type: object
+            required: [id, name, weight, criteria]
+            properties:
+              id: { type: string }
+              name: { type: string }
+              weight: { type: number }
+              criteria: { type: array, items: { $ref: "#/components/schemas/Criterion" } }
+    ScorecardInput:
+      type: object
+      properties:
+        definition: { $ref: "#/components/schemas/ScorecardDefinition" }
+        active: { type: boolean }
+        is_default: { type: boolean }
+        queue_ids: { type: array, items: { type: string }, description: Queues this scorecard applies to (else the default applies) }
+    Scorecard:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        active: { type: boolean }
+        is_default: { type: boolean }
+        current_version: { type: integer }
+        queue_ids: { type: array, items: { type: string } }
+        definition: { $ref: "#/components/schemas/ScorecardDefinition" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Answer:
+      type: object
+      properties:
+        criterion_id: { type: string }
+        value: { type: string, description: "yes, no, na, or 0..scale_max" }
+        score: { type: [number, "null"] }
+        evidence: { type: array, items: { type: object, properties: { seq: { type: integer }, at_ms: { type: integer }, quote: { type: string } } } }
+        reason: { type: string }
+        source: { type: string, enum: [rule, ai, human, missing] }
+        needs_review: { type: boolean }
+    Evaluation:
+      type: object
+      properties:
+        id: { type: string }
+        conversation_id: { type: string }
+        call_id: { type: string }
+        scorecard_id: { type: string }
+        scorecard_name: { type: string }
+        scorecard_version: { type: integer }
+        agent_extension: { type: [string, "null"] }
+        agent_id: { type: [string, "null"] }
+        queue_id: { type: [string, "null"] }
+        contact_id: { type: [string, "null"] }
+        status: { type: string, enum: [auto, reviewed, disputed, resolved] }
+        evaluator: { type: string, enum: [ai, human] }
+        score_pct: { type: number }
+        passed: { type: boolean }
+        auto_fail: { type: boolean }
+        needs_review: { type: boolean }
+        answers: { type: array, items: { $ref: "#/components/schemas/Answer" } }
+        overrides: { type: array, items: { $ref: "#/components/schemas/Answer" } }
+        sections: { type: array, items: { type: object, properties: { id: { type: string }, name: { type: string }, score_pct: { type: [number, "null"] } } } }
+        model: { type: [string, "null"] }
+        customer_sentiment: { type: [number, "null"] }
+        evaluated_at: { type: string, format: date-time }
+        history:
+          type: array
+          items:
+            type: object
+            properties:
+              kind: { type: string, enum: [scored, rescored, reviewed, disputed, resolved] }
+              by_user: { type: [string, "null"] }
+              by_role: { type: [string, "null"] }
+              comment: { type: [string, "null"] }
+              overrides: { type: array, items: { $ref: "#/components/schemas/Answer" } }
+              score_pct: { type: [number, "null"] }
+              created_at: { type: string, format: date-time }
+    HumanAction:
+      type: object
+      properties:
+        comment: { type: string, maxLength: 4000 }
+        overrides:
+          type: array
+          items:
+            type: object
+            required: [criterion_id, value]
+            properties:
+              criterion_id: { type: string }
+              value: { type: string, description: "yes, no, na, or 0..scale_max" }
+              reason: { type: string }
+    ArticleInput:
+      type: object
+      required: [title, body]
+      properties:
+        title: { type: string, maxLength: 200 }
+        body: { type: string, maxLength: 20000 }
+        lang: { type: string, default: en }
+        tags: { type: array, items: { type: string } }
+        source_url: { type: [string, "null"] }
+        enabled: { type: boolean, default: true }
+    Article:
+      allOf:
+        - $ref: "#/components/schemas/ArticleInput"
+        - type: object
+          properties:
+            id: { type: string }
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
