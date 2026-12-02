@@ -120,6 +120,12 @@ campaign lacks (caller id, abandon prompt, predictive allowed). It needs
 requires a DNC registry list the campaign does not check, or when AMD is on.
 Every attempt row records the pack id and status that applied.
 
+**Lab numbers.** A test stack can set `DIALER_LAB_PREFIX` (it must start
+with `+999`, an unassigned calling code) to match `pbx-control`'s
+`LAB_TRUNK_PREFIX`. Those numbers map to the pseudo-country `ZZ` (UTC) with
+a permissive built-in pack. The pack does not exist unless the variable is
+set.
+
 ### 4. Per-record checks before every dial
 
 These checks run in this order, at claim time and again when a preview agent
