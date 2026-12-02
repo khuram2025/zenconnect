@@ -203,11 +203,13 @@ shape.
 
 | Subject | `data` fields the ACD reads |
 |---------|------------------------------|
-| `zc.<tid>.call.bridged` | `call_id`, `contact_id`, `queue_id`, `extension`, `agent_leg_id`, `ring_seconds` |
-| `zc.<tid>.call.bridge_failed` | `call_id`, `contact_id`, `queue_id`, `extension`, `cause` (`no_answer`, `busy`, `rejected`, `unregistered`, `timeout`, `call_gone`) |
+| `zc.<tid>.call.bridged` | `call_id`, `contact_id`, `queue_id`, `attempt`, `extension`, `agent_leg_id`, `ring_seconds` |
+| `zc.<tid>.call.bridge_failed` | `call_id`, `contact_id`, `queue_id`, `attempt`, `extension`, `cause` (`no_answer`, `busy`, `rejected`, `unregistered`, `timeout`, `call_gone`) |
 | `zc.<tid>.call.ended` | `call_id`, `hangup_cause`, `contact_id`, `queue_id` (when set) |
 
 `call.answered` is the A-leg answer only and is not used for agent answers.
+The ACD ignores a `call.bridged` or `call.bridge_failed` whose `attempt` is not
+the contact's current offer (a late result of a cancelled offer).
 
 ### 8. Events the ACD publishes
 
