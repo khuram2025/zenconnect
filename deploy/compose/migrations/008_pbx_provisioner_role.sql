@@ -25,4 +25,11 @@ CREATE POLICY pbx_provisioner_read ON sip_subscribers
   FOR SELECT TO zen_pbx_provisioner
   USING (true);
 
-DELETE FROM schema_migrations WHERE version IN ('003_pbx_provisioner_role', '005_pbx_provisioner_role');
+-- Forget the early dev numbers. schema_migrations exists only when migrate.sh applies this file;
+-- service tests that load migrations directly don't have it.
+DO $$
+BEGIN
+  IF to_regclass('public.schema_migrations') IS NOT NULL THEN
+    DELETE FROM schema_migrations WHERE version IN ('003_pbx_provisioner_role', '005_pbx_provisioner_role');
+  END IF;
+END $$;

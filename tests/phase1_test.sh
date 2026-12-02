@@ -59,9 +59,9 @@ tenant_id() { admin_sql "SELECT id FROM tenants WHERE sip_domain = '$1'"; }
 # sipp wrappers (sudo for raw-socket RTP). Remaining args are passed through.
 sipp_() {
   if [ "$SIPP_DEBUG" = 1 ]; then
-    (cd "$DBG" && sudo timeout 150 sipp "$IP:5060" -nostdin -timeout 120s -timeout_error -trace_err -trace_screen "$@" >>"$DBG/sipp.out" 2>&1)
+    (cd "$DBG" && sudo timeout 150 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -timeout 120s -timeout_error -trace_err -trace_screen "$@" >>"$DBG/sipp.out" 2>&1)
   else
-    sudo timeout 150 sipp "$IP:5060" -nostdin -timeout 120s -timeout_error "$@" >/dev/null 2>&1
+    sudo timeout 150 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -timeout 120s -timeout_error "$@" >/dev/null 2>&1
   fi
 }
 register() {  # ext port [domain] [password]
@@ -69,17 +69,17 @@ register() {  # ext port [domain] [password]
   [ -n "$p" ] || p=$(pw "$d" "$1")
   sipp_ -sf "$SC/register.xml" -s "$1" -au "$1" -ap "$p" -key domain "$d" -m 1 -p "$2" -recv_timeout 5000
 }
-absorb_mwi() { sudo timeout 15 sipp "$IP:5060" -nostdin -sf "$SC/uas_notify.xml" -m 1 -p "$1" -timeout 8s >/dev/null 2>&1; }
+absorb_mwi() { sudo timeout 15 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/uas_notify.xml" -m 1 -p "$1" -timeout 8s >/dev/null 2>&1; }
 # register, then answer the MWI NOTIFY FreeSWITCH may send right after (if any) so it does not
 # land in the next scenario on that port
 reg_ready() { register "$1" "$2" "${3:-$A}" || return 1; absorb_mwi "$2"; return 0; }
 uas() {  # scenario port mport name [extra...]  -> background; pid in $! ; message log in $WORK/<name>.msg
   local sf=$1 port=$2 mport=$3 name=$4; shift 4
   if [ "$SIPP_DEBUG" = 1 ]; then
-    (cd "$DBG" && exec sudo timeout 90 sipp "$IP:5060" -nostdin -sf "$SC/$sf" -m 1 -p "$port" -mp "$mport" -rtp_echo -aa \
+    (cd "$DBG" && exec sudo timeout 90 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/$sf" -m 1 -p "$port" -mp "$mport" -rtp_echo -aa \
       -key domain "$A" -timeout 60s -timeout_error -trace_msg -message_file "$WORK/$name.msg" -trace_err "$@" >>"$DBG/sipp-uas-$name.out" 2>&1) &
   else
-    sudo timeout 90 sipp "$IP:5060" -nostdin -sf "$SC/$sf" -m 1 -p "$port" -mp "$mport" -rtp_echo -aa \
+    sudo timeout 90 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/$sf" -m 1 -p "$port" -mp "$mport" -rtp_echo -aa \
       -key domain "$A" -timeout 60s -timeout_error -trace_msg -message_file "$WORK/$name.msg" "$@" >/dev/null 2>&1 &
   fi
 }
@@ -202,7 +202,7 @@ check_rtpengine() {
 
 check_topo() {
   local log="$WORK/topo.msg" leaks vias
-  sudo sipp "$IP:5060" -nostdin -sf "$SC/uac_auth.xml" -s 9196 -au 1000 -ap "$(pw $A 1000)" -key from_user 1000 \
+  sudo "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/uac_auth.xml" -s 9196 -au 1000 -ap "$(pw $A 1000)" -key from_user 1000 \
     -key domain "$A" -key pcap "$PCAP" -d 1500 -m 1 -p 25062 -mp 26000 -timeout 30s -timeout_error \
     -trace_msg -message_file "$log" >/dev/null 2>&1
   # Only what the phone RECEIVED (responses), not what it sent.
@@ -419,7 +419,7 @@ check_voicemail() {
 
 check_mwi() {
   reg_ready 1004 25074 || { fail mwi "1004 could not register"; return; }
-  sudo timeout 60 sipp "$IP:5060" -nostdin -sf "$SC/uas_notify.xml" -m 1 -p 25074 -timeout 45s \
+  sudo timeout 60 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/uas_notify.xml" -m 1 -p 25074 -timeout 45s \
      -trace_msg -message_file "$WORK/mwi.msg" >/dev/null 2>&1 & local n=$!
   vm_deposit 1004; local rc=$?
   wait $n; local rn=$?
@@ -451,7 +451,7 @@ check_load() {
   local total=200 rate=10 conc=40 rc failed ok peak cdr_ok
   cdr_mark
   sudo rm -f "$WORK/load.csv"
-  sudo timeout 300 sipp "$IP:5060" -nostdin -sf "$SC/uac_auth.xml" -s 9196 -au 1000 -ap "$(pw $A 1000)" \
+  sudo timeout 300 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/uac_auth.xml" -s 9196 -au 1000 -ap "$(pw $A 1000)" \
       -key from_user 1000 -key domain "$A" -key pcap "$PCAP" -d 4000 -m $total -r $rate -l $conc -p 25068 -mp 30000 \
       -timeout 240s -trace_stat -stf "$WORK/load.csv" -fd 1 >/dev/null 2>&1 & local p=$!
   peak=0; local peak_mem=0 swap_used

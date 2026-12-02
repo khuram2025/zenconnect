@@ -66,4 +66,4 @@ runs:
         set -a; . ./.env; set +a
         to=()
         [ "$CACHE_WRITE" = true ] && to=(--set '*.cache-to=type=gha,mode=max,scope=telephony')
-        docker buildx bake -f docker-compose.yml --set '*.cache-from=type=gha,scope=telephony' "${to[@]}" --load
+        docker buildx bake -f docker-compose.yml --allow=fs.read="$GITHUB_WORKSPACE/services" --set '*.cache-from=type=gha,scope=telephony' "${to[@]}" --load

@@ -1,0 +1,261 @@
+openapi: 3.1.0
+info:
+  title: ZenConnect voice-agent
+  version: 0.1.0
+  description: |
+    AI voice agent runtime (ADR 0011). Service tokens open sessions; tenant admins and
+    supervisors watch and act on live AI calls. Call audio uses the media WebSocket
+    (GET /media/v1/streams?token=..., see ADR 0011 section 3), not this REST API.
+    The same commands are on NATS: zc.<tid>.voice.cmd.{session_open,takeover,whisper,approve,end}.
+servers:
+  - url: http://127.0.0.1:8101
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      security: []
+      responses: { "200": { description: Process is up } }
+  /readyz:
+    get:
+      security: []
+      responses:
+        "200": { description: Ready (NATS connected or not configured) }
+        "503": { description: Not ready }
+  /metrics:
+    get:
+      security: []
+      responses: { "200": { description: Prometheus text format } }
+  /api/v1/tenants/{tid}/voice/agents:
+    parameters: [ { $ref: "#/components/parameters/tid" } ]
+    get:
+      summary: AI agents configured for the tenant (tenant_admin, supervisor)
+      responses:
+        "200":
+          description: Agents
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        name: { type: string }
+                        profile: { type: string }
+                        languages: { type: array, items: { type: string } }
+                        outcomes: { type: array, items: { type: string } }
+                  next_cursor: { type: [string, "null"] }
+  /api/v1/tenants/{tid}/voice/sessions:
+    parameters: [ { $ref: "#/components/parameters/tid" } ]
+    post:
+      summary: Open an AI session for a call (service tokens only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SessionOpen" }
+      responses:
+        "201":
+          description: Session reserved; connect the media stream within 60 s
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, session_id, url, token, sample_rate]
+                properties:
+                  ok: { const: true }
+                  session_id: { type: string }
+                  url: { type: string, description: Media WebSocket URL }
+                  token: { type: string, description: Single-use media token, 60 s }
+                  sample_rate: { enum: [8000, 16000] }
+                  fallback:
+                    type: object
+                    description: Where to send the caller if the stream closes without an end frame
+                    properties:
+                      type: { const: queue }
+                      value: { type: string }
+                      enqueue:
+                        type: object
+                        properties:
+                          queue_name: { type: string }
+                          language: { type: string }
+                          required_skills: { type: array, items: { type: string } }
+                          priority: { type: integer }
+                  last_resort:
+                    type: [object, "null"]
+                    description: Used if the fallback transfer fails (e.g. voicemail)
+                    properties:
+                      type: { type: string }
+                      value: { type: string }
+        "400": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+    get:
+      summary: Live AI sessions (tenant_admin, supervisor)
+      responses:
+        "200":
+          description: Sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Session" } }
+                  next_cursor: { type: [string, "null"] }
+  /api/v1/tenants/{tid}/voice/sessions/{sid}:
+    parameters: [ { $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/sid" } ]
+    get:
+      summary: One live session with its last 200 transcript entries
+      responses:
+        "200":
+          description: Session
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Session"
+                  - type: object
+                    properties:
+                      transcript:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            role: { type: string }
+                            text: { type: string }
+                            lang: { type: string }
+                            at: { type: string, format: date-time }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tid}/voice/sessions/{sid}/takeover:
+    parameters: [ { $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/sid" } ]
+    post:
+      summary: Supervisor takes the call; the AI stops and the call moves to the extension
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [extension]
+              properties:
+                extension: { type: string, pattern: "^[0-9]{2,6}$" }
+      responses:
+        "200": { $ref: "#/components/responses/Ok" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tid}/voice/sessions/{sid}/whisper:
+    parameters: [ { $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/sid" } ]
+    post:
+      summary: Guidance for the AI agent; not spoken to the caller
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, maxLength: 1000 }
+      responses:
+        "200": { $ref: "#/components/responses/Ok" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tid}/voice/sessions/{sid}/approvals/{aid}:
+    parameters:
+      - { $ref: "#/components/parameters/tid" }
+      - { $ref: "#/components/parameters/sid" }
+      - { name: aid, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Approve or refuse a tool call waiting for a supervisor (voice.approval_requested)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approved]
+              properties:
+                approved: { type: boolean }
+      responses:
+        "200": { $ref: "#/components/responses/Ok" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tid}/voice/sessions/{sid}/end:
+    parameters: [ { $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/sid" } ]
+    post:
+      summary: End the AI conversation politely and hang up
+      responses:
+        "200": { $ref: "#/components/responses/Ok" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    tid: { name: tid, in: path, required: true, schema: { type: string, format: uuid } }
+    sid: { name: sid, in: path, required: true, schema: { type: string } }
+  responses:
+    Ok:
+      description: Done
+      content:
+        application/json:
+          schema: { type: object, properties: { ok: { const: true } } }
+    Problem:
+      description: RFC 9457 problem
+      content:
+        application/problem+json:
+          schema:
+            type: object
+            properties:
+              type: { type: string }
+              title: { type: string }
+              status: { type: integer }
+              code: { type: string }
+              detail: { type: string }
+  schemas:
+    SessionOpen:
+      type: object
+      required: [call_id, agent_id]
+      properties:
+        call_id: { type: string }
+        agent_id: { type: string }
+        language: { type: string, examples: [en, ar] }
+        caller_number: { type: string }
+        called_number: { type: string }
+        contact_id: { type: string }
+        flow_id: { type: string }
+        sample_rate: { enum: [8000, 16000] }
+        inputs: { type: object, description: Values collected earlier in the IVR }
+        facts: { type: object, description: Trusted facts for tool authorisation, e.g. identity.verified }
+        node:
+          type: object
+          description: IVR ai_agent node overrides
+          properties:
+            instructions: { type: string }
+            language: { type: string }
+            max_turns: { type: integer }
+            timeout_s: { type: integer }
+            outcomes: { type: array, items: { type: string } }
+            outputs: { type: array, items: { type: string } }
+    Session:
+      type: object
+      properties:
+        session_id: { type: string }
+        call_id: { type: string }
+        agent_id: { type: string }
+        agent_name: { type: string }
+        state: { type: string }
+        language: { type: string }
+        ai_profile: { type: string }
+        mode: { type: string }
+        started_at: { type: [string, "null"], format: date-time }
+        turns: { type: integer }
+        barge_ins: { type: integer }
+        caller_number: { type: [string, "null"] }
+        pending_approvals: { type: array, items: { type: object } }
+        sentiment: { type: string }
+        result: { type: [object, "null"] }

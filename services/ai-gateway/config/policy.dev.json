@@ -77,6 +77,65 @@
               "additionalProperties": false
             }
           },
+          "verify_identity": {
+            "effect": "allow",
+            "schema": {
+              "type": "object",
+              "properties": { "account_number": { "type": "string", "pattern": "^[0-9]{4,16}$" } },
+              "required": ["account_number"],
+              "additionalProperties": false
+            }
+          },
+          "search_knowledge": {
+            "effect": "allow",
+            "max_calls_per_conversation": 10,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "query": { "type": "string", "minLength": 1, "maxLength": 300 },
+                "lang": { "enum": ["en", "ar"] }
+              },
+              "required": ["query"],
+              "additionalProperties": false
+            }
+          },
+          "end_call": {
+            "effect": "allow",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "outcome": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,63}$" },
+                "summary": { "type": "string", "maxLength": 500 }
+              },
+              "required": ["outcome"],
+              "additionalProperties": false
+            }
+          },
+          "transfer_to_human": {
+            "effect": "allow",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "reason": { "enum": ["caller_request", "policy", "low_confidence", "other"] },
+                "summary": { "type": "string", "maxLength": 1000 }
+              },
+              "required": ["reason"],
+              "additionalProperties": false
+            }
+          },
+          "collect_dtmf": {
+            "effect": "allow",
+            "max_calls_per_conversation": 6,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "max_digits": { "type": "integer", "minimum": 1, "maximum": 20 },
+                "purpose": { "enum": ["account_number", "menu_choice", "date_of_birth", "confirmation", "reference_number", "other"] }
+              },
+              "required": ["max_digits", "purpose"],
+              "additionalProperties": false
+            }
+          },
           "transfer_call": {
             "effect": "allow",
             "schema": {
