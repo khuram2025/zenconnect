@@ -32,22 +32,26 @@ fail() { SUMMARY+=("FAIL $1"); echo "FAIL $1"; FAILED=1; }
 step() { echo; echo "== $*"; }
 zc() { sudo "$WORK/zenctl" --root "$ROOT" --bin-dir "" "$@"; }
 
-# The phase tests read deploy/compose/.env and .sip-credentials.json; point them at the
-# appliance's copies for the duration of the test, and put the developer's files back after.
+# The phase tests read deploy/compose/.env, secrets/ (SIP credentials, ACD keys) and certs/
+# (the install CA); point them at the appliance's copies for the duration of the test, and put
+# the developer's files back after.
+SITE=(.env secrets certs)
 backup_dev_files() {
-  for f in .env .sip-credentials.json; do
+  for f in "${SITE[@]}"; do
     [ -e "$COMPOSE_DIR/$f" ] && mv "$COMPOSE_DIR/$f" "$WORK/dev$f"
   done
 }
 restore_dev_files() {
-  for f in .env .sip-credentials.json; do
-    rm -f -- "${COMPOSE_DIR:?}/$f"
+  for f in "${SITE[@]}"; do
+    sudo rm -rf -- "${COMPOSE_DIR:?}/$f"
     [ -e "$WORK/dev$f" ] && mv "$WORK/dev$f" "$COMPOSE_DIR/$f"
   done
 }
 link_appliance_files() {
-  for f in .env .sip-credentials.json; do
-    sudo install -m 600 -o "$(id -u)" -g "$(id -g)" "$ROOT/stack/$f" "$COMPOSE_DIR/$f"
+  for f in "${SITE[@]}"; do
+    sudo rm -rf -- "${COMPOSE_DIR:?}/$f"
+    sudo cp -a "$ROOT/stack/$f" "$COMPOSE_DIR/$f"
+    sudo chown -R "$(id -u):$(id -g)" "$COMPOSE_DIR/$f"
   done
 }
 cleanup() {
@@ -90,7 +94,7 @@ phase_checks installed
 
 step "backup, wipe, reinstall, restore"
 pw_before=$(sudo grep '^POSTGRES_PASSWORD=' "$ROOT/stack/.env")
-ext_pw_before=$(sudo jq -r '."acme.local"."1001".password' "$ROOT/stack/.sip-credentials.json")
+ext_pw_before=$(sudo jq -r '."acme.local"."1001".password' "$ROOT/stack/secrets/sip-credentials.json")
 docker compose -p zenconnect exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qtAX -c "SELECT count(*) FROM sip_subscribers"' >"$WORK/subs-before" 2>/dev/null
 if zc backup --out "$WORK/site.zcbackup" --no-encrypt; then pass "backup ($(sudo du -h "$WORK/site.zcbackup" | cut -f1))"; else fail "backup"; fi
 zc stop
@@ -100,7 +104,7 @@ t0=$(date +%s)
 zc install "$WORK/dist/zenconnect-$VERSION.zcb" >"$WORK/reinstall.log" 2>&1 || { fail "reinstall"; tail -20 "$WORK/reinstall.log"; }
 if zc restore "$WORK/site.zcbackup"; then pass "restore onto a wiped host ($(( $(date +%s) - t0 ))s including install)"; else fail "restore"; fi
 [ "$(sudo grep '^POSTGRES_PASSWORD=' "$ROOT/stack/.env")" = "$pw_before" ] && pass "site secrets restored" || fail "site secrets restored"
-[ "$(sudo jq -r '."acme.local"."1001".password' "$ROOT/stack/.sip-credentials.json")" = "$ext_pw_before" ] \
+[ "$(sudo jq -r '."acme.local"."1001".password' "$ROOT/stack/secrets/sip-credentials.json")" = "$ext_pw_before" ] \
   && pass "extension passwords restored" || fail "extension passwords restored"
 subs_after=$(docker compose -p zenconnect exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qtAX -c "SELECT count(*) FROM sip_subscribers"' 2>/dev/null)
 [ -n "$subs_after" ] && [ "$subs_after" = "$(cat "$WORK/subs-before")" ] && pass "subscribers restored ($subs_after)" || fail "subscribers restored ($subs_after vs $(cat "$WORK/subs-before"))"

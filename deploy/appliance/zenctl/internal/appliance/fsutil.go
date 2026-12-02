@@ -161,3 +161,59 @@ func SyncStack(release, work string, cfg *Config) error {
 		return copyFile(p, dst, info.Mode().Perm())
 	})
 }
+
+// copySiteData copies a persistent file, or a persistent directory tree, from src to dst.
+// Files get mode 0600 (0700 when the owner could run them) and directories 0700, because site
+// data holds passwords and keys. Anything that is not a regular file or directory is skipped.
+func copySiteData(src, dst string) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if info.Mode().IsRegular() {
+		return copyFile(src, dst, siteMode(info.Mode()))
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			if err := os.MkdirAll(target, 0o700); err != nil {
+				return err
+			}
+			return os.Chmod(target, 0o700)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return copyFile(p, target, siteMode(fi.Mode()))
+	})
+}
+
+func siteMode(m fs.FileMode) fs.FileMode {
+	if m&0o100 != 0 {
+		return 0o700
+	}
+	return 0o600
+}
+
+// replaceSiteData puts a persistent file or directory from a backup in place of the current
+// one, so nothing the backup did not have is left behind.
+func replaceSiteData(src, dst string) error {
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return copySiteData(src, dst)
+}

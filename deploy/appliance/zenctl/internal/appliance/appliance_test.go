@@ -120,3 +120,47 @@ func TestSafeRel(t *testing.T) {
 		t.Error("normal path rejected")
 	}
 }
+
+func TestSiteDirectories(t *testing.T) {
+	dir := t.TempDir()
+	rel, work := filepath.Join(dir, "rel"), filepath.Join(dir, "work")
+	cfg := &Config{PersistentFiles: []string{".env", "secrets"}}
+	write(t, filepath.Join(rel, "docker-compose.yml"), "v1", 0o644)
+	if err := SyncStack(rel, work, cfg); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(work, "secrets", "keys", "private.key"), "k1", 0o600)
+	write(t, filepath.Join(work, "secrets", "keys", "tool"), "bin", 0o755)
+	if err := SyncStack(rel, work, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, filepath.Join(work, "secrets", "keys", "private.key")); got != "k1" {
+		t.Fatalf("site directory lost on update: %q", got)
+	}
+
+	// Backup copy, then a restore over a directory that has changed since.
+	saved := filepath.Join(dir, "backup", "config", "secrets")
+	if err := copySiteData(filepath.Join(work, "secrets"), saved); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := os.Stat(filepath.Join(saved, "keys", "private.key")); st.Mode().Perm() != 0o600 {
+		t.Errorf("key copied with mode %v", st.Mode().Perm())
+	}
+	if st, _ := os.Stat(filepath.Join(saved, "keys", "tool")); st.Mode().Perm() != 0o700 {
+		t.Errorf("executable copied with mode %v", st.Mode().Perm())
+	}
+	if st, _ := os.Stat(filepath.Join(saved, "keys")); st.Mode().Perm() != 0o700 {
+		t.Errorf("directory copied with mode %v", st.Mode().Perm())
+	}
+	write(t, filepath.Join(work, "secrets", "keys", "private.key"), "k2", 0o600)
+	write(t, filepath.Join(work, "secrets", "stale.json"), "new install", 0o600)
+	if err := replaceSiteData(saved, filepath.Join(work, "secrets")); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, filepath.Join(work, "secrets", "keys", "private.key")); got != "k1" {
+		t.Errorf("restore did not bring the key back: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(work, "secrets", "stale.json")); !os.IsNotExist(err) {
+		t.Error("restore left a file the backup did not have")
+	}
+}
