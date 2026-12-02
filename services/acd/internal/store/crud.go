@@ -1,0 +1,752 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"regexp"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/khuram2025/zenconnect/services/acd/internal/engine"
+)
+
+var (
+	nameRe   = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
+	numberRe = regexp.MustCompile(`^80[0-9]{2}$`)
+	extRe    = regexp.MustCompile(`^[0-9]{3,6}$`)
+	uuidRe   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+)
+
+// ValidUUID reports whether s is a lower-case UUID.
+func ValidUUID(s string) bool { return uuidRe.MatchString(s) }
+
+// SkillRef names a skill and a level in API input.
+type SkillRef struct {
+	Name  string `json:"name"`
+	Level int    `json:"level"`
+}
+
+// ---------------------------------------------------------------------------
+// Skills
+// ---------------------------------------------------------------------------
+
+// SkillInput is the body of POST/PATCH skills.
+type SkillInput struct {
+	Name        *string `json:"name"`
+	Description *string `json:"description"`
+}
+
+const skillCols = `id::text, name, description, created_at`
+
+func scanSkill(row pgx.Row) (Skill, error) {
+	var s Skill
+	err := row.Scan(&s.ID, &s.Name, &s.Description, &s.CreatedAt)
+	return s, err
+}
+
+// ListSkills lists a tenant's skills by name.
+func (s *Store) ListSkills(ctx context.Context, tid string) ([]Skill, error) {
+	out := []Skill{}
+	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT `+skillCols+` FROM acd_skills ORDER BY name`)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Skill, error) { return scanSkill(r) })
+		return err
+	})
+	return out, err
+}
+
+// CreateSkill adds a skill.
+func (s *Store) CreateSkill(ctx context.Context, tid string, in SkillInput) (Skill, error) {
+	if in.Name == nil || !nameRe.MatchString(*in.Name) {
+		return Skill{}, &FieldError{"name", "required, snake_case, at most 40 characters (e.g. lang_ar)"}
+	}
+	if err := checkDescription(in.Description); err != nil {
+		return Skill{}, err
+	}
+	var out Skill
+	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		var err error
+		out, err = scanSkill(tx.QueryRow(ctx, `INSERT INTO acd_skills (tenant_id, name, description)
+		  VALUES ($1, $2, nullif($3, '')) RETURNING `+skillCols, tid, *in.Name, deref(in.Description)))
+		return err
+	})
+	return out, mapPgErr(err)
+}
+
+// UpdateSkill renames a skill or changes its description.
+func (s *Store) UpdateSkill(ctx context.Context, tid, id string, in SkillInput) (Skill, error) {
+	if in.Name != nil && !nameRe.MatchString(*in.Name) {
+		return Skill{}, &FieldError{"name", "snake_case, at most 40 characters"}
+	}
+	if err := checkDescription(in.Description); err != nil {
+		return Skill{}, err
+	}
+	var out Skill
+	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		var err error
+		out, err = scanSkill(tx.QueryRow(ctx, `UPDATE acd_skills SET name = coalesce($2, name),
+		    description = CASE WHEN $3::boolean THEN nullif($4, '') ELSE description END
+		  WHERE id = $1 RETURNING `+skillCols, id, in.Name, in.Description != nil, deref(in.Description)))
+		return err
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Skill{}, ErrNotFound
+	}
+	return out, mapPgErr(err)
+}
+
+// DeleteSkill removes a skill from the tenant, its queues and its agents.
+func (s *Store) DeleteSkill(ctx context.Context, tid, id string) error {
+	return s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM acd_skills WHERE id = $1`, id)
+		if err == nil && tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return err
+	})
+}
+
+func checkDescription(d *string) error {
+	if d != nil && len(*d) > 500 {
+		return &FieldError{"description", "at most 500 characters"}
+	}
+	return nil
+}
+
+// resolveSkills maps skill names to ids; unknown names are a field error.
+func resolveSkills(ctx context.Context, tx pgx.Tx, field string, refs []SkillRef) (map[string]string, error) {
+	ids := map[string]string{}
+	seen := map[string]bool{}
+	for i, r := range refs {
+		if r.Level < 1 || r.Level > 5 {
+			return nil, &FieldError{field, "level must be 1-5 (" + r.Name + ")"}
+		}
+		if seen[r.Name] {
+			return nil, &FieldError{field, "skill listed twice: " + r.Name}
+		}
+		seen[r.Name] = true
+		var id string
+		err := tx.QueryRow(ctx, `SELECT id::text FROM acd_skills WHERE name = $1`, r.Name).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, &FieldError{field, "unknown skill: " + r.Name + " (create it first)"}
+		}
+		if err != nil {
+			return nil, err
+		}
+		ids[r.Name] = id
+		_ = i
+	}
+	return ids, nil
+}
+
+// ---------------------------------------------------------------------------
+// Queues
+// ---------------------------------------------------------------------------
+
+// QueueInput is the body of POST/PATCH queues. Absent fields keep their value.
+type QueueInput struct {
+	Name                 *string         `json:"name"`
+	DisplayName          *string         `json:"display_name"`
+	Number               *string         `json:"number"`
+	Strategy             *string         `json:"strategy"`
+	DefaultPriority      *int            `json:"default_priority"`
+	SLASeconds           *int            `json:"sla_seconds"`
+	ShortAbandonSeconds  *int            `json:"short_abandon_seconds"`
+	RingTimeoutSeconds   *int            `json:"ring_timeout_seconds"`
+	WrapUpSeconds        *int            `json:"wrap_up_seconds"`
+	MaxWaitSeconds       *int            `json:"max_wait_seconds"`
+	MaxWaiting           *int            `json:"max_waiting"`
+	BullseyeStepSeconds  *int            `json:"bullseye_step_seconds"`
+	NoAnswerAway         *bool           `json:"no_answer_away"`
+	OverflowWhenNoAgents *bool           `json:"overflow_when_no_agents"`
+	Overflow             json.RawMessage `json:"overflow"` // object, or null to clear
+	Enabled              *bool           `json:"enabled"`
+	Skills               *[]SkillRef     `json:"skills"`  // level = minimum level
+	Members              *[]string       `json:"members"` // agent ids
+}
+
+const queueCols = `q.id::text, q.name, q.display_name, q.number, q.strategy, q.default_priority, q.sla_seconds,
+  q.short_abandon_seconds, q.ring_timeout_seconds, q.wrap_up_seconds, q.max_wait_seconds, q.max_waiting,
+  q.bullseye_step_seconds, q.no_answer_away, q.overflow_when_no_agents, q.overflow_type, q.overflow_value,
+  q.enabled, q.created_at, q.updated_at,
+  coalesce((SELECT json_agg(json_build_object('skill_id', s.id, 'name', s.name, 'level', qs.min_level) ORDER BY s.name)
+              FROM acd_queue_skills qs JOIN acd_skills s ON s.id = qs.skill_id WHERE qs.queue_id = q.id), '[]'),
+  coalesce((SELECT json_agg(m.agent_id ORDER BY m.agent_id) FROM acd_queue_members m WHERE m.queue_id = q.id), '[]')`
+
+func listQueues(ctx context.Context, tx pgx.Tx, id string) ([]Queue, error) {
+	sql := `SELECT ` + queueCols + ` FROM acd_queues q`
+	args := []any{}
+	if id != "" {
+		sql += ` WHERE q.id = $1`
+		args = append(args, id)
+	}
+	rows, err := tx.Query(ctx, sql+` ORDER BY q.name`, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Queue, error) {
+		var q Queue
+		var ot, ov *string
+		var skills, members []byte
+		err := r.Scan(&q.ID, &q.Name, &q.DisplayName, &q.Number, &q.Strategy, &q.DefaultPriority, &q.SLASeconds,
+			&q.ShortAbandonSeconds, &q.RingTimeoutSeconds, &q.WrapUpSeconds, &q.MaxWaitSeconds, &q.MaxWaiting,
+			&q.BullseyeStepSeconds, &q.NoAnswerAway, &q.OverflowWhenNoAgents, &ot, &ov, &q.Enabled, &q.CreatedAt,
+			&q.UpdatedAt, &skills, &members)
+		if err != nil {
+			return q, err
+		}
+		if ot != nil {
+			q.Overflow = &engine.Target{Type: *ot, Value: deref(ov)}
+		}
+		if err := json.Unmarshal(skills, &q.Skills); err != nil {
+			return q, err
+		}
+		return q, json.Unmarshal(members, &q.Members)
+	})
+}
+
+// ListQueues lists a tenant's queues.
+func (s *Store) ListQueues(ctx context.Context, tid string) ([]Queue, error) {
+	out := []Queue{}
+	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		var err error
+		out, err = listQueues(ctx, tx, "")
+		return err
+	})
+	return out, err
+}
+
+// GetQueue returns one queue.
+func (s *Store) GetQueue(ctx context.Context, tid, id string) (Queue, error) {
+	var out Queue
+	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		qs, err := listQueues(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if len(qs) == 0 {
+			return ErrNotFound
+		}
+		out = qs[0]
+		return nil
+	})
+	return out, err
+}
+
+func defaultQueue() Queue {
+	return Queue{
+		Strategy: string(engine.LongestIdle), SLASeconds: 20, ShortAbandonSeconds: 5, RingTimeoutSeconds: 20,
+		WrapUpSeconds: 10, NoAnswerAway: true, Enabled: true,
+	}
+}
+
+// applyQueueInput merges in into q and validates the result.
+func applyQueueInput(q *Queue, in QueueInput) error {
+	set := func(dst *int, src *int) {
+		if src != nil {
+			*dst = *src
+		}
+	}
+	if in.Name != nil {
+		q.Name = *in.Name
+	}
+	if in.DisplayName != nil {
+		q.DisplayName = strings.TrimSpace(*in.DisplayName)
+	}
+	if in.Number != nil {
+		q.Number = *in.Number
+	}
+	if in.Strategy != nil {
+		q.Strategy = *in.Strategy
+	}
+	set(&q.DefaultPriority, in.DefaultPriority)
+	set(&q.SLASeconds, in.SLASeconds)
+	set(&q.ShortAbandonSeconds, in.ShortAbandonSeconds)
+	set(&q.RingTimeoutSeconds, in.RingTimeoutSeconds)
+	set(&q.WrapUpSeconds, in.WrapUpSeconds)
+	set(&q.MaxWaitSeconds, in.MaxWaitSeconds)
+	set(&q.MaxWaiting, in.MaxWaiting)
+	set(&q.BullseyeStepSeconds, in.BullseyeStepSeconds)
+	if in.NoAnswerAway != nil {
+		q.NoAnswerAway = *in.NoAnswerAway
+	}
+	if in.OverflowWhenNoAgents != nil {
+		q.OverflowWhenNoAgents = *in.OverflowWhenNoAgents
+	}
+	if in.Enabled != nil {
+		q.Enabled = *in.Enabled
+	}
+	if len(in.Overflow) > 0 {
+		if string(in.Overflow) == "null" {
+			q.Overflow = nil
+		} else {
+			var t engine.Target
+			if err := json.Unmarshal(in.Overflow, &t); err != nil {
+				return &FieldError{"overflow", "must be {type, value} or null"}
+			}
+			q.Overflow = &t
+		}
+	}
+	if q.DisplayName == "" && q.Name != "" {
+		q.DisplayName = q.Name
+	}
+	rng := func(field string, v, lo, hi int) error {
+		if v < lo || v > hi {
+			return &FieldError{field, "must be between " + itoa(lo) + " and " + itoa(hi)}
+		}
+		return nil
+	}
+	switch {
+	case !nameRe.MatchString(q.Name):
+		return &FieldError{"name", "required, snake_case, at most 40 characters (IVR flows use it)"}
+	case len(q.DisplayName) > 120:
+		return &FieldError{"display_name", "at most 120 characters"}
+	case !numberRe.MatchString(q.Number):
+		return &FieldError{"number", "required, 8000-8099"}
+	case !engine.ValidStrategy(engine.Strategy(q.Strategy)):
+		return &FieldError{"strategy", "one of longest_idle, fewest_answered, most_skilled"}
+	}
+	for _, c := range []error{
+		rng("default_priority", q.DefaultPriority, 0, 9), rng("sla_seconds", q.SLASeconds, 1, 3600),
+		rng("short_abandon_seconds", q.ShortAbandonSeconds, 0, 120), rng("ring_timeout_seconds", q.RingTimeoutSeconds, 5, 120),
+		rng("wrap_up_seconds", q.WrapUpSeconds, 0, 3600), rng("max_wait_seconds", q.MaxWaitSeconds, 0, 86400),
+		rng("max_waiting", q.MaxWaiting, 0, 10000), rng("bullseye_step_seconds", q.BullseyeStepSeconds, 0, 3600),
+	} {
+		if c != nil {
+			return c
+		}
+	}
+	if t := q.Overflow; t != nil {
+		if !engine.TargetTypes[t.Type] {
+			return &FieldError{"overflow.type", "one of queue, extension, voicemail, ivr, hangup"}
+		}
+		switch t.Type {
+		case "queue":
+			if !ValidUUID(t.Value) {
+				return &FieldError{"overflow.value", "queue id"}
+			}
+			if t.Value == q.ID {
+				return &FieldError{"overflow.value", "a queue cannot overflow to itself"}
+			}
+		case "extension", "voicemail":
+			if !extRe.MatchString(t.Value) {
+				return &FieldError{"overflow.value", "extension number"}
+			}
+		case "ivr":
+			if t.Value == "" || len(t.Value) > 200 {
+				return &FieldError{"overflow.value", "IVR target, e.g. <flow_id>:<node_id>"}
+			}
+		case "hangup":
+			t.Value = ""
+		}
+	}
+	return nil
+}
+
+func itoa(i int) string {
+	b, _ := json.Marshal(i)
+	return string(b)
+}
+
+// CreateQueue adds a queue.
+func (s *Store) CreateQueue(ctx context.Context, tid string, in QueueInput) (Queue, error) {
+	q := defaultQueue()
+	if err := applyQueueInput(&q, in); err != nil {
+		return Queue{}, err
+	}
+	var out Queue
+	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `INSERT INTO acd_queues (tenant_id, name, display_name, number) VALUES ($1, $2, $3, $4)
+		  RETURNING id::text`, tid, q.Name, q.DisplayName, q.Number).Scan(&q.ID); err != nil {
+			return mapPgErr(err)
+		}
+		if err := writeQueue(ctx, tx, q, in); err != nil {
+			return err
+		}
+		qs, err := listQueues(ctx, tx, q.ID)
+		if err == nil {
+			out = qs[0]
+		}
+		return err
+	})
+	return out, err
+}
+
+// UpdateQueue patches a queue.
+func (s *Store) UpdateQueue(ctx context.Context, tid, id string, in QueueInput) (Queue, error) {
+	var out Queue
+	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		qs, err := listQueues(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if len(qs) == 0 {
+			return ErrNotFound
+		}
+		q := qs[0]
+		if err := applyQueueInput(&q, in); err != nil {
+			return err
+		}
+		if err := writeQueue(ctx, tx, q, in); err != nil {
+			return err
+		}
+		qs, err = listQueues(ctx, tx, id)
+		if err == nil {
+			out = qs[0]
+		}
+		return err
+	})
+	return out, err
+}
+
+func writeQueue(ctx context.Context, tx pgx.Tx, q Queue, in QueueInput) error {
+	var ot, ov any
+	if q.Overflow != nil {
+		ot = q.Overflow.Type
+		if q.Overflow.Value != "" {
+			ov = q.Overflow.Value
+		}
+		if q.Overflow.Type == "queue" {
+			var n int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM acd_queues WHERE id = $1`, q.Overflow.Value).Scan(&n); err != nil {
+				return err
+			}
+			if n == 0 {
+				return &FieldError{"overflow.value", "no such queue in this tenant"}
+			}
+		}
+	}
+	_, err := tx.Exec(ctx, `UPDATE acd_queues SET name = $2, display_name = $3, number = $4, strategy = $5,
+	    default_priority = $6, sla_seconds = $7, short_abandon_seconds = $8, ring_timeout_seconds = $9,
+	    wrap_up_seconds = $10, max_wait_seconds = $11, max_waiting = $12, bullseye_step_seconds = $13,
+	    no_answer_away = $14, overflow_when_no_agents = $15, overflow_type = $16, overflow_value = $17,
+	    enabled = $18, updated_at = now()
+	  WHERE id = $1`, q.ID, q.Name, q.DisplayName, q.Number, q.Strategy, q.DefaultPriority, q.SLASeconds,
+		q.ShortAbandonSeconds, q.RingTimeoutSeconds, q.WrapUpSeconds, q.MaxWaitSeconds, q.MaxWaiting,
+		q.BullseyeStepSeconds, q.NoAnswerAway, q.OverflowWhenNoAgents, ot, ov, q.Enabled)
+	if err != nil {
+		return mapPgErr(err)
+	}
+	if in.Skills != nil {
+		ids, err := resolveSkills(ctx, tx, "skills", *in.Skills)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM acd_queue_skills WHERE queue_id = $1`, q.ID); err != nil {
+			return err
+		}
+		for _, r := range *in.Skills {
+			if _, err := tx.Exec(ctx, `INSERT INTO acd_queue_skills (tenant_id, queue_id, skill_id, min_level)
+			  VALUES (app_current_tenant(), $1, $2, $3)`, q.ID, ids[r.Name], r.Level); err != nil {
+				return mapPgErr(err)
+			}
+		}
+	}
+	if in.Members != nil {
+		seen := map[string]bool{}
+		for _, m := range *in.Members {
+			if !ValidUUID(m) {
+				return &FieldError{"members", "agent ids (UUIDs)"}
+			}
+			if seen[m] {
+				return &FieldError{"members", "agent listed twice"}
+			}
+			seen[m] = true
+		}
+		var n int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM acd_agents WHERE id = ANY($1::uuid[])`, *in.Members).Scan(&n); err != nil {
+			return err
+		}
+		if n != len(*in.Members) {
+			return &FieldError{"members", "unknown agent id"}
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM acd_queue_members WHERE queue_id = $1`, q.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO acd_queue_members (tenant_id, queue_id, agent_id)
+		  SELECT app_current_tenant(), $1, unnest($2::uuid[])`, q.ID, *in.Members); err != nil {
+			return mapPgErr(err)
+		}
+	}
+	return nil
+}
+
+// DeleteQueue removes a queue. It refuses while another queue overflows to it.
+func (s *Store) DeleteQueue(ctx context.Context, tid, id string) error {
+	return s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		var ref string
+		err := tx.QueryRow(ctx, `SELECT name FROM acd_queues WHERE overflow_type = 'queue' AND overflow_value = $1 LIMIT 1`, id).Scan(&ref)
+		if err == nil {
+			return &ConflictError{"queue_in_use", "queue " + ref + " overflows to this queue"}
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM acd_queues WHERE id = $1`, id)
+		if err == nil && tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return err
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Agents
+// ---------------------------------------------------------------------------
+
+// AgentInput is the body of POST/PATCH agents.
+type AgentInput struct {
+	Extension       *string         `json:"extension"`
+	SipSubscriberID *int64          `json:"sip_subscriber_id"`
+	UserID          json.RawMessage `json:"user_id"` // uuid, or null to unlink
+	DisplayName     *string         `json:"display_name"`
+	Enabled         *bool           `json:"enabled"`
+	Skills          *[]SkillRef     `json:"skills"`
+}
+
+const agentCols = `a.id::text, a.sip_subscriber_id, s.username, a.user_id::text, a.display_name, a.enabled,
+  a.created_at, a.updated_at,
+  coalesce((SELECT json_agg(json_build_object('skill_id', k.id, 'name', k.name, 'level', ak.level) ORDER BY k.name)
+              FROM acd_agent_skills ak JOIN acd_skills k ON k.id = ak.skill_id WHERE ak.agent_id = a.id), '[]')`
+
+func listAgents(ctx context.Context, tx pgx.Tx, id string) ([]Agent, error) {
+	sql := `SELECT ` + agentCols + ` FROM acd_agents a JOIN sip_subscribers s ON s.id = a.sip_subscriber_id`
+	args := []any{}
+	if id != "" {
+		sql += ` WHERE a.id = $1`
+		args = append(args, id)
+	}
+	rows, err := tx.Query(ctx, sql+` ORDER BY s.username`, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Agent, error) {
+		var a Agent
+		var skills []byte
+		if err := r.Scan(&a.ID, &a.SipSubscriberID, &a.Extension, &a.UserID, &a.DisplayName, &a.Enabled,
+			&a.CreatedAt, &a.UpdatedAt, &skills); err != nil {
+			return a, err
+		}
+		return a, json.Unmarshal(skills, &a.Skills)
+	})
+}
+
+// ListAgents lists a tenant's agents.
+func (s *Store) ListAgents(ctx context.Context, tid string) ([]Agent, error) {
+	out := []Agent{}
+	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		var err error
+		out, err = listAgents(ctx, tx, "")
+		return err
+	})
+	return out, err
+}
+
+// GetAgent returns one agent.
+func (s *Store) GetAgent(ctx context.Context, tid, id string) (Agent, error) {
+	var out Agent
+	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		as, err := listAgents(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if len(as) == 0 {
+			return ErrNotFound
+		}
+		out = as[0]
+		return nil
+	})
+	return out, err
+}
+
+// CreateAgent makes an extension a contact center agent.
+func (s *Store) CreateAgent(ctx context.Context, tid string, in AgentInput) (Agent, error) {
+	var out Agent
+	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		subID, subName, err := resolveSubscriber(ctx, tx, in)
+		if err != nil {
+			return err
+		}
+		if subID == 0 {
+			return &FieldError{"extension", "extension or sip_subscriber_id is required"}
+		}
+		name := subName
+		if in.DisplayName != nil {
+			name = strings.TrimSpace(*in.DisplayName)
+		}
+		if name == "" || len(name) > 120 {
+			return &FieldError{"display_name", "1-120 characters"}
+		}
+		userID, _, err := parseUserID(ctx, tx, in.UserID)
+		if err != nil {
+			return err
+		}
+		enabled := in.Enabled == nil || *in.Enabled
+		var id string
+		if err := tx.QueryRow(ctx, `INSERT INTO acd_agents (tenant_id, sip_subscriber_id, user_id, display_name, enabled)
+		  VALUES ($1, $2, $3, $4, $5) RETURNING id::text`, tid, subID, userID, name, enabled).Scan(&id); err != nil {
+			return mapPgErr(err)
+		}
+		if err := writeAgentSkills(ctx, tx, id, in.Skills); err != nil {
+			return err
+		}
+		as, err := listAgents(ctx, tx, id)
+		if err == nil {
+			out = as[0]
+		}
+		return err
+	})
+	return out, err
+}
+
+// UpdateAgent patches an agent.
+func (s *Store) UpdateAgent(ctx context.Context, tid, id string, in AgentInput) (Agent, error) {
+	var out Agent
+	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		as, err := listAgents(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if len(as) == 0 {
+			return ErrNotFound
+		}
+		a := as[0]
+		subID, _, err := resolveSubscriber(ctx, tx, in)
+		if err != nil {
+			return err
+		}
+		if subID == 0 {
+			subID = a.SipSubscriberID
+		}
+		if in.DisplayName != nil {
+			a.DisplayName = strings.TrimSpace(*in.DisplayName)
+			if a.DisplayName == "" || len(a.DisplayName) > 120 {
+				return &FieldError{"display_name", "1-120 characters"}
+			}
+		}
+		if in.Enabled != nil {
+			a.Enabled = *in.Enabled
+		}
+		userID, given, err := parseUserID(ctx, tx, in.UserID)
+		if err != nil {
+			return err
+		}
+		if !given && a.UserID != nil {
+			userID = *a.UserID
+		}
+		if _, err := tx.Exec(ctx, `UPDATE acd_agents SET sip_subscriber_id = $2, user_id = $3, display_name = $4,
+		    enabled = $5, updated_at = now() WHERE id = $1`, id, subID, userID, a.DisplayName, a.Enabled); err != nil {
+			return mapPgErr(err)
+		}
+		if err := writeAgentSkills(ctx, tx, id, in.Skills); err != nil {
+			return err
+		}
+		as, err = listAgents(ctx, tx, id)
+		if err == nil {
+			out = as[0]
+		}
+		return err
+	})
+	return out, err
+}
+
+// DeleteAgent removes an agent.
+func (s *Store) DeleteAgent(ctx context.Context, tid, id string) error {
+	return s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM acd_agents WHERE id = $1`, id)
+		if err == nil && tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return err
+	})
+}
+
+func resolveSubscriber(ctx context.Context, tx pgx.Tx, in AgentInput) (int64, string, error) {
+	var id int64
+	var name *string
+	var username string
+	switch {
+	case in.SipSubscriberID != nil:
+		err := tx.QueryRow(ctx, `SELECT id, username, display_name FROM sip_subscribers WHERE id = $1`, *in.SipSubscriberID).
+			Scan(&id, &username, &name)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, "", &FieldError{"sip_subscriber_id", "no such extension in this tenant"}
+		}
+		if err != nil {
+			return 0, "", err
+		}
+	case in.Extension != nil:
+		if !extRe.MatchString(*in.Extension) {
+			return 0, "", &FieldError{"extension", "3-6 digits"}
+		}
+		err := tx.QueryRow(ctx, `SELECT id, username, display_name FROM sip_subscribers WHERE username = $1`, *in.Extension).
+			Scan(&id, &username, &name)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, "", &FieldError{"extension", "no such extension in this tenant"}
+		}
+		if err != nil {
+			return 0, "", err
+		}
+	default:
+		return 0, "", nil
+	}
+	if name != nil && *name != "" {
+		return id, *name, nil
+	}
+	return id, "Agent " + username, nil
+}
+
+// parseUserID reads user_id: absent (given=false), null, or a uuid that must
+// be a web user of this tenant.
+func parseUserID(ctx context.Context, tx pgx.Tx, raw json.RawMessage) (any, bool, error) {
+	if len(raw) == 0 {
+		return nil, false, nil
+	}
+	if string(raw) == "null" {
+		return nil, true, nil
+	}
+	var u string
+	if err := json.Unmarshal(raw, &u); err != nil || !ValidUUID(u) {
+		return nil, true, &FieldError{"user_id", "a web user id (UUID) or null"}
+	}
+	var n int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM web_users WHERE id = $1`, u).Scan(&n); err != nil {
+		return nil, true, err
+	}
+	if n == 0 {
+		return nil, true, &FieldError{"user_id", "no such user in this tenant"}
+	}
+	return u, true, nil
+}
+
+func writeAgentSkills(ctx context.Context, tx pgx.Tx, agentID string, refs *[]SkillRef) error {
+	if refs == nil {
+		return nil
+	}
+	ids, err := resolveSkills(ctx, tx, "skills", *refs)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM acd_agent_skills WHERE agent_id = $1`, agentID); err != nil {
+		return err
+	}
+	for _, r := range *refs {
+		if _, err := tx.Exec(ctx, `INSERT INTO acd_agent_skills (tenant_id, agent_id, skill_id, level)
+		  VALUES (app_current_tenant(), $1, $2, $3)`, agentID, ids[r.Name], r.Level); err != nil {
+			return mapPgErr(err)
+		}
+	}
+	return nil
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
