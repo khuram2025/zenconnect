@@ -1,0 +1,155 @@
+{
+  "providers": {
+    "claude":       { "type": "anthropic", "api_key_env": "ANTHROPIC_API_KEY" },
+    "openai":       { "type": "openai", "base_url": "https://api.openai.com/v1", "api_key_env": "OPENAI_API_KEY", "max_tokens_field": "max_completion_tokens" },
+    "azure-openai": { "type": "openai", "base_url": "https://example-resource.openai.azure.com/openai/deployments/example", "api_key_env": "AZURE_OPENAI_API_KEY", "auth_header": "api-key", "query": "api-version=2024-10-21" },
+    "gemini":       { "type": "gemini", "api_key_env": "GEMINI_API_KEY" },
+    "vllm":         { "type": "openai", "base_url": "http://127.0.0.1:8000/v1", "locality": "local" },
+    "ollama":       { "type": "openai", "base_url": "http://127.0.0.1:11434/v1", "locality": "local" },
+    "mock-local":   { "type": "mock", "locality": "local" },
+    "mock-cloud":   { "type": "mock", "locality": "cloud" }
+  },
+
+  "pricing": {
+    "claude/claude-opus-5-5":   { "input_per_mtok": 4.0, "output_per_mtok": 20.0 },
+    "claude/claude-sonnet-5-5": { "input_per_mtok": 2.0, "output_per_mtok": 10.0 },
+    "claude/claude-haiku-5-5":  { "input_per_mtok": 0.1, "output_per_mtok": 0.5 },
+    "mock-cloud/mock":          { "input_per_mtok": 1.0, "output_per_mtok": 2.0 },
+    "mock-local/mock":          { "input_per_mtok": 0.0, "output_per_mtok": 0.0 }
+  },
+
+  "tenants": {
+    "default": {
+      "name": "Dev default policy (applies to any tenant without its own entry)",
+      "redact_before_cloud": ["card", "iban", "national_id"],
+      "redact_before_local": ["card"],
+      "audit_content": "redacted",
+      "injection": "block",
+      "deny_topics": ["medical diagnosis", "legal advice", "تشخيص طبي"],
+      "refusal_message": "I'm sorry, I can't help with that here. Would you like me to connect you to a colleague?",
+      "limits": {
+        "monthly_budget_usd": 50,
+        "max_cost_per_conversation_usd": 0.50,
+        "max_turns_per_conversation": 60,
+        "max_output_tokens": 16000
+      },
+      "routes": {
+        "default": {
+          "targets": [
+            { "provider": "claude", "model": "claude-opus-5-5" },
+            { "provider": "openai", "model": "gpt-5" },
+            { "provider": "gemini", "model": "gemini-2.5-pro" },
+            { "provider": "vllm",   "model": "Qwen/Qwen3-32B" },
+            { "provider": "mock-local", "model": "mock" }
+          ],
+          "attempt_timeout_ms": 20000,
+          "fallback": { "action": "human_queue", "target": "support" }
+        },
+        "voice-fast": {
+          "targets": [
+            { "provider": "claude", "model": "claude-haiku-5-5", "options": { "effort": "low" } },
+            { "provider": "ollama", "model": "llama3.1:8b" },
+            { "provider": "mock-local", "model": "mock" }
+          ],
+          "attempt_timeout_ms": 4000,
+          "first_token_timeout_ms": 1500,
+          "fallback": { "action": "dtmf_menu", "target": "main" }
+        },
+        "ivr-author": {
+          "targets": [
+            { "provider": "claude", "model": "claude-opus-5-5", "options": { "effort": "high" } },
+            { "provider": "openai", "model": "gpt-5" },
+            { "provider": "mock-local", "model": "mock" }
+          ],
+          "attempt_timeout_ms": 120000
+        }
+      },
+      "tool_policy": {
+        "default_effect": "deny",
+        "max_tool_calls_per_conversation": 20,
+        "tools": {
+          "lookup_order": {
+            "effect": "allow",
+            "schema": {
+              "type": "object",
+              "properties": { "order_id": { "type": "string", "pattern": "^[A-Z0-9-]{4,32}$" } },
+              "required": ["order_id"],
+              "additionalProperties": false
+            }
+          },
+          "transfer_call": {
+            "effect": "allow",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "queue": { "enum": ["support", "billing", "sales", "premium"] },
+                "summary": { "type": "string", "maxLength": 2000 }
+              },
+              "required": ["queue"],
+              "additionalProperties": false
+            }
+          },
+          "issue_refund": {
+            "effect": "confirm",
+            "max_calls_per_conversation": 2,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "amount": { "type": "number", "exclusiveMinimum": 0, "maximum": 5000 },
+                "currency": { "enum": ["USD", "AED", "SAR", "PKR"] },
+                "order_id": { "type": "string" }
+              },
+              "required": ["amount"],
+              "additionalProperties": false
+            },
+            "rules": [
+              {
+                "name": "identity-verified",
+                "require": { "path": "facts.identity.verified", "op": "eq", "value": true },
+                "reason": "Refunds need a verified caller identity"
+              },
+              {
+                "name": "refund-over-100",
+                "when": { "path": "args.amount", "op": "gt", "value": 100 },
+                "require": { "path": "facts.identity.otp_verified", "op": "eq", "value": true },
+                "effect": "approve",
+                "approver_roles": ["supervisor"],
+                "reason": "Refunds over 100 need an OTP-verified caller and supervisor approval"
+              },
+              {
+                "name": "refund-over-1000",
+                "when": { "path": "args.amount", "op": "gt", "value": 1000 },
+                "effect": "deny",
+                "reason": "Refunds over 1000 are handled by the finance team, not the AI agent"
+              }
+            ]
+          },
+          "take_payment": {
+            "effect": "deny",
+            "rules": [
+              { "name": "pci-scope", "effect": "deny", "reason": "Card payments go through the PCI DTMF-masked payment flow, never through the AI agent" }
+            ]
+          }
+        }
+      }
+    },
+
+    "00000000-0000-4000-8000-00000000a1a1": {
+      "name": "Example sovereign tenant: prompts never leave the appliance",
+      "on_prem_only": true,
+      "redact_before_local": ["card", "iban"],
+      "limits": { "max_turns_per_conversation": 60 },
+      "routes": {
+        "default": {
+          "targets": [
+            { "provider": "claude", "model": "claude-opus-5-5" },
+            { "provider": "vllm", "model": "Qwen/Qwen3-32B" },
+            { "provider": "mock-local", "model": "mock" }
+          ],
+          "fallback": { "action": "human_queue", "target": "support" }
+        }
+      },
+      "tool_policy": { "default_effect": "deny", "tools": {} }
+    }
+  }
+}
