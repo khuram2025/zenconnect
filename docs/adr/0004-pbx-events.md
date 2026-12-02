@@ -156,6 +156,7 @@ Request fields: `call_id`, `contact_id`, `attempt`, `target {type, value}`.
 | `voicemail` | extension | Transfer to that extension's voicemail |
 | `queue` | 80xx | Transfer to the queue |
 | `hangup` | (none) | Hang up the call |
+| `play` | prompt id | Play the prompt, then hang up (dialer abandon message) |
 | `ivr` | `flow_id:node_id` | Replies `invalid` until the IVR runtime exists |
 
 Ringing agent legs for the call are cancelled.
@@ -175,6 +176,49 @@ Request fields: `from_extension`, `to_number`,
     no trunks yet);
   - `unregistered` / `busy` / `rejected`: the first leg failed.
 - The call's events have `direction: "outbound"` and echo `origin`.
+
+**`zc.<tid>.call.cmd.dial`** (outbound campaigns, customer first; ADR 0012)
+
+Request fields:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `call_id` | UUID | Chosen by the dialer and used as the A-leg uuid (`origination_uuid`), so events that arrive before the reply can be matched |
+| `to_number` | E.164 | The customer |
+| `caller_id_number`, `caller_id_name?` | string | Must be a number the tenant owns (enforced once trunks and DIDs exist) |
+| `ring_timeout_seconds` | int | No answer after this ends the call with `NO_ANSWER` |
+| `amd` | `{enabled, machine_action, prompt?}` | `machine_action`: `hangup` or `play` (play `prompt`, then hang up) |
+| `on_answer` | object | What to do with a live answer, below |
+| `origin` | `{connector:"dialer", record_id}` | `record_id` is the dialer's attempt id; echoed in this call's events |
+
+`on_answer` is `{type:"queue", value:<queue_id>, priority, max_wait_seconds,
+on_timeout?, preferred_extension?, sticky_seconds?}`. On a live answer
+(after AMD says `human` or `unknown`, or at once when AMD is off)
+pbx-control sends `queue.cmd.enqueue` with these fields passed through, as
+for an inbound queue call (section 5). The ACD owns connect-or-abandon:
+`max_wait_seconds` is the dialer's abandon timer and `on_timeout` is what
+happens when it fires. `on_timeout {type:"play", value:<prompt_id>}` plays
+the prompt and hangs up (the abandon message); `hangup` plays nothing.
+
+- Dials `to_number` in the tenant's dial plan. The reply comes once the call
+  is placed: `{ok:true, call_id}`.
+- Errors (besides the common codes):
+  - `duplicate_call_id`: the `call_id` was used before. Retrying the same
+    envelope `id` is idempotent and gets the first reply;
+  - `invalid_caller_id`: `caller_id_number` is not the tenant's;
+  - `capacity`: the tenant's outbound concurrency cap is reached;
+  - `no_route`: `to_number` cannot be routed (no trunks yet).
+- Events: `call.started`, `call.answered`, `call.ended` with
+  `direction: "outbound"` and `origin`, plus `call.amd` (below) when AMD is
+  on. Queue events for the call come from the ACD (ADR 0005).
+- A call bridged to a campaign queue's agent carries an auto-answer header,
+  set by the queue's `auto_answer` setting (ADR 0005), so a contact offered
+  near the end of a short `max_wait_seconds` is not left ringing.
+
+**`zc.<tid>.call.amd`** (event, published for `call.cmd.dial` calls with AMD
+on): `call_id`, `result` (`human` \| `machine` \| `unknown`), `detect_ms`,
+`origin`. Open-source detection in FreeSWITCH is weak, so `unknown` will be
+common at first; the dialer treats `unknown` as a live answer.
 
 **`zc.<tid>.pbx.cmd.device_check_sync`** (desk-phone config push)
 
@@ -216,6 +260,120 @@ NATS and the FreeSWITCH event socket. NATS credentials come from `.env`.
 | pbx-control | `GET 127.0.0.1:8099/healthz` and `/readyz` | 64 MiB |
 
 These loopback-only ports are registered in ADR 0003 §7.
+
+### 7. Media streams, AI routing, PCI and recordings (added 2026-12-03)
+
+The transport contract for the AI voice agent and copilot is the voice-agent
+thread's ADR (0008 draft). This section is the PBX side of it, implemented by
+`services/media-gateway` and pbx-control. No third-party FreeSWITCH modules are
+used. Measurements are in `docs/spikes/2026-12-media-gateway.md`.
+
+**`zc.<tid>.call.cmd.media_stream_start`**
+
+Request fields: `call_id`, `mode` (`listen` | `bidirectional`), `legs`
+(`caller` | `agent` | `both`), `sample_rate` (8000 | 16000), `url` (ws/wss),
+`token`.
+
+Reply: `{ok, stream_id, channels: 1, legs}` (`legs` is `mixed` for listen on both legs).
+
+- **bidirectional** (only `legs: caller`): the caller is bridged to a gateway
+  leg (dial plan `zc_media_gw`, L16 at `sample_rate`, RTP on loopback) and
+  talks to the runtime.
+- **listen:** a gateway leg eavesdrops on the call at the call's native rate,
+  and the gateway resamples. Stock FreeSWITCH eavesdrop mixes both directions,
+  so `legs: both` gives **mono mixed audio (`legs: "mixed"`, `channels: 1`)**,
+  the mono fallback allowed by ADR 0010, not 2-channel audio. `legs: agent`
+  eavesdrops on the bridged agent leg, which is also mixed. True per-leg
+  stereo needs a media-bug module, which we chose not to use.
+- The token goes on the WebSocket URL as `?token=` (ADR 0011) and also in the
+  `Authorization: Bearer` header. It is held only in gateway memory and is
+  never put in a channel variable or on NATS.
+
+**`zc.<tid>.call.cmd.media_stream_stop`**
+
+Request fields: `stream_id`. The gateway sends `{type: "stop"}`, closes the
+WebSocket and hangs up its leg.
+
+**Wire format (gateway to runtime):**
+
+- First message: `{type: "start", stream_id, call_id, tenant_id, mode, legs, sample_rate, channels: 1, encoding: "L16LE", frame_ms: 20}`.
+- Then binary 20 ms L16 little-endian frames.
+- Then JSON messages `dtmf {digit}`, `pause {reason}`, `resume`,
+  `stop {reason}` and `mark {name}` (the echo).
+
+**Runtime to gateway (bidirectional only):**
+
+- Binary L16 LE mono at `sample_rate`, in any chunk size, appended to the
+  play-out buffer. The buffer holds at most 100 ms (`PLAYOUT_MAX_MS`); the
+  runtime must send at real time, and overflow is dropped and counted.
+- `{type: "clear"}` empties the buffer at once.
+- `{type: "mark", name}` is echoed when playback reaches that point, meaning
+  when the gateway hands the preceding frame to FreeSWITCH.
+- `{type: "end", reason, outcome}` before closing ends the session in order
+  (ADR 0011). The gateway records it and shows it in `/streams/<id>/stats`.
+
+**`zc.<tid>.call.cmd.pci_pause` and `pci_resume`**
+
+Request fields: `call_id`.
+
+- If the call is being recorded, the recording is masked with
+  `uuid_record mask`, or unmasked on resume.
+- Every stream on the call gets `{type: "pause", reason: "pci"}`, or
+  `{type: "resume"}`.
+- While paused, no audio frames and no DTMF reach any stream.
+- Reply: `{ok, recording_masked, streams}`.
+
+**`call.recording_ready`**
+
+Data: `{call_id, path, duration_sec, channels}`.
+
+- `path` is relative to the named volume `zc_recordings`. FreeSWITCH writes
+  it; consumers mount it read-only at `/recordings`.
+- FreeSWITCH files are owned by gid 101 with directory mode 750, so consumers
+  must use `group_add: ["101"]`.
+
+**`call.transfer` target types (new):**
+
+- `play {value: prompt_id}`: plays `prompts/<domain>/<prompt_id>.wav`, then
+  hangs up. `prompt_id` must match `[a-z0-9][a-z0-9_-]{0,63}`.
+- `queue {value: 80xx, enqueue: {required_skills, language, intent, priority}}`:
+  the options are validated and merged into `queue.cmd.enqueue`.
+- `queue {enqueue: {queue_name, ...}}` with no `value`, or a queue name in `value`
+  (the AI handoff form, ADR 0010/0011): the caller goes to dial plan
+  `zc_queue_named`, and the enqueue request carries `queue_name` instead of `queue_number`.
+- `ai_agent {value: agent_id, language?, flow_id?, inputs?, facts?, node?, sample_rate?, voicemail?, fallback?}`:
+  1. pbx-control sends `zc.<tid>.voice.cmd.session_open` (CloudEvents envelope,
+     2 s timeout) with `{call_id, agent_id, language?, caller_number?, called_number?,
+     contact_id?, flow_id?, sample_rate (8000 | 16000, default 16000), inputs?, facts?, node?}` (ADR 0011 §2).
+  2. On `{ok: true, session_id, url, token, sample_rate, fallback?, last_resort?}`, it opens
+     a bidirectional stream (token on the URL) and publishes `call.ai_started
+     {call_id, agent_id, session_id, stream_id}`.
+  3. While the session runs, the caller waits in `zc_media_gw` with
+     `hangup_after_bridge=false` and parks when the bridge ends, so
+     pbx-control decides what happens next. When the gateway leg ends:
+     - the runtime moved the call with `call.cmd.transfer` (queue, extension or
+       hangup) during the session: nothing more is done (`reason: handoff`);
+     - the runtime sent `{type: "end"}`: the caller is hung up
+       (`reason` from the end frame);
+     - the socket closed without an end frame: fallback, in order, from the
+       session_open reply (`fallback`, then `last_resort`), the route's `fallback`, then voicemail
+       (`target.voicemail`, else the dialled extension if it is one), else
+       "not available" and hang up (`reason: no_end_frame`);
+     - the caller hung up: `reason: caller_hangup`.
+     It then publishes `call.ai_ended {call_id, agent_id, session_id,
+     stream_id, reason, outcome, next, hangup_cause}`.
+  4. With no reply, or `ok: false`, it runs `fallback` (from the reply, else
+     from the target), or else plays "not available" and hangs up. The reply
+     to the transfer is `{ok: false, code: "ai_unavailable"}`.
+
+**`call.cmd.bridge` gains `auto_answer: true`.** The agent INVITE then
+carries `Call-Info: <sip:SIP_IP>;answer-after=0` and
+`Alert-Info: <http://127.0.0.1>;info=alert-autoanswer`. Phones that ignore
+these just ring until the normal timeout.
+
+**`zc.<tid>.call.cmd.dial`** (dialer, customer first) is a stub until trunks
+exist: an external number gets `no_route`, and an internal extension gets
+`invalid` (use `originate`). The full spec will come from the dialer thread.
 
 ## Consequences
 

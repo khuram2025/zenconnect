@@ -9,6 +9,7 @@ rollback, and backs it up and restores it, all without internet access. Design a
 | `zenctl/` | the tool (Go, one static binary) |
 | `zenctl/keys/` | release public keys compiled into `zenctl` (public keys only) |
 | `stack/appliance.json` | how `zenctl` runs the stack in `deploy/compose/` |
+| `stack/hooks/` | appliance-only start steps, shipped as `stack/appliance-hooks/` (`build.sh` builds their binaries and is not shipped) |
 | `build-bundle.sh` | builds a signed bundle from `deploy/compose/` |
 | `systemd/zenconnect.service` | boot unit: recover an interrupted update, then start |
 | `test/e2e.sh` | install, update, rollback, power-loss recovery, backup, restore on a small test stack |
@@ -16,13 +17,13 @@ rollback, and backs it up and restores it, all without internet access. Design a
 
 ## Appliance host
 
-Linux with Docker Engine and the Compose v2 plugin, `python3`, `bash` and `iproute2`
+Linux with Docker Engine and the Compose v2 plugin, `python3`, `bash`, `openssl`, `jq` and `iproute2`
 (Ubuntu Server 24.04 or 26.04 LTS today; the hardened OS image comes later). Everything else
 is in the bundle. The stack lives in `/opt/zenconnect`:
 
 ```
 /opt/zenconnect/
-  stack/            the running release's files plus site files (.env, .sip-credentials.json, tenants.json; mode 600)
+  stack/            the running release's files plus site data (.env, tenants.json, secrets/, certs/; mode 600)
   releases/<v>/     current and previous release (stack/ and bin/zenctl)
   backups/          automatic pre-update backups (newest 3)
   keys/             extra trusted public keys (*.pub)

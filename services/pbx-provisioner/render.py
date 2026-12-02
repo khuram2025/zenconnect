@@ -156,6 +156,49 @@ def dialplan_xml(t):
       </condition>
     </extension>
 
+    <!-- media gateway (bidirectional stream / AI voice agent): pbx-control sets zc_stream_id, zc_gw_leg,
+         zc_gw_codec, zc_gw_host and transfers the caller here; it talks to the gateway until either side ends -->
+    <extension name="zc_media_gw">
+      <condition field="destination_number" expression="^zc_media_gw$">
+        <action application="answer"/>
+        <action application="set" data="hangup_after_bridge=false"/>
+        <action application="bridge" data="{{origination_uuid=${{zc_gw_leg}},absolute_codec_string='${{zc_gw_codec}}',process_cdr=false,ignore_early_media=true}}sofia/internal/zcgw-${{zc_stream_id}}@${{zc_gw_host}}"/>
+        <!-- stream over: wait here; pbx-control hangs up (orderly end) or runs the fallback (socket closed
+             without an end frame, ADR 0011). A transfer during the session takes the caller elsewhere first. -->
+        <action application="park"/>
+      </condition>
+    </extension>
+
+    <!-- queue by name (transfer {{type:queue, enqueue:{{queue_name}}}}): same as 80xx, the ACD resolves the name -->
+    <extension name="zc_queue_named">
+      <condition field="destination_number" expression="^zc_queue_named$">
+        <action application="answer"/>
+        <action application="set" data="zen_route=queue_named"/>
+        <action application="set" data="hangup_after_bridge=true"/>
+        <action application="event" data="Event-Subclass=zc::queue,Event-Name=CUSTOM,zc_action=enqueue"/>
+        <action application="playback" data="local_stream://moh"/>
+      </condition>
+    </extension>
+
+    <!-- transfer target {{type: play}}: tenant prompt (zc_play_file), then hang up -->
+    <extension name="zc_play">
+      <condition field="destination_number" expression="^zc_play$">
+        <action application="answer"/>
+        <action application="set" data="zen_route=play"/>
+        <action application="playback" data="${{zc_play_file}}"/>
+        <action application="hangup" data="NORMAL_CLEARING"/>
+      </condition>
+    </extension>
+
+    <!-- 9300: answered and held in silence until pbx-control does something with it (tests, AI routing) -->
+    <extension name="zc_hold">
+      <condition field="destination_number" expression="^9300$">
+        <action application="answer"/>
+        <action application="set" data="zen_route=hold"/>
+        <action application="playback" data="silence_stream://-1"/>
+      </condition>
+    </extension>
+
     <!-- attended transfer: the called party presses *4, then the 4-digit target -->
     <extension name="zen_att_xfer">
       <condition field="destination_number" expression="^zen_att_xfer$">

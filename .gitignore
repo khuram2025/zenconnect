@@ -16,4 +16,5 @@ __pycache__/
 *.pyc
 
 # Test output
+tests/output-*.json
 tests/output/
