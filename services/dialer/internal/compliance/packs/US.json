@@ -1,0 +1,36 @@
+{
+  "country": "US",
+  "name": "United States (federal rules)",
+  "status": "draft",
+  "notes": "Draft from federal rules only; needs review by US telecom counsel before use. Several states are stricter (for example Florida and Oklahoma limit calls to 8:00-20:00 and 3 calls per 24 hours on the same subject); narrow this pack or the campaign for those states. Abandon rate uses the FTC safe harbor (3% of live answered calls per campaign over 30 days). Calls placed with an artificial or AI voice need prior express consent (FCC declaratory ruling, February 2024). Scrubbing against the National Do Not Call Registry is required for telemarketing.",
+  "sources": [
+    "16 CFR 310.4(c) (calling hours 8 am to 9 pm local time)",
+    "16 CFR 310.4(b)(4) (abandoned call safe harbor: 3% per campaign per 30 days, 2 seconds, recorded message, 15 seconds or 4 rings)",
+    "47 CFR 64.1200(c)(1) (calling hours) and 64.1200(a)(7) (abandon rate)",
+    "FCC 24-17 (AI-generated voices are artificial voices under the TCPA)"
+  ],
+  "calling_hours": {
+    "mon": [{"start": "08:00", "end": "21:00"}], "tue": [{"start": "08:00", "end": "21:00"}],
+    "wed": [{"start": "08:00", "end": "21:00"}], "thu": [{"start": "08:00", "end": "21:00"}],
+    "fri": [{"start": "08:00", "end": "21:00"}], "sat": [{"start": "08:00", "end": "21:00"}],
+    "sun": [{"start": "08:00", "end": "21:00"}]
+  },
+  "holidays": [],
+  "max_abandon_rate_pct": 3,
+  "abandon_window": "30d",
+  "abandon_connect_seconds": 2,
+  "abandon_message_required": true,
+  "min_ring_seconds": 15,
+  "max_ring_seconds": 60,
+  "max_attempts_per_day": 3,
+  "max_attempts_per_week": 0,
+  "min_minutes_between_attempts": 0,
+  "abandon_redial_hours": 0,
+  "amd_redial_hours": 0,
+  "predictive_allowed": true,
+  "amd_allowed": true,
+  "caller_id_required": true,
+  "consent_required_for": ["ai_voice"],
+  "ai_disclosure_required": true,
+  "dnc_registry_required": true
+}
