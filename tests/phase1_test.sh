@@ -17,7 +17,18 @@ PCAP=/usr/share/sip-tester/g711a.pcap
 SIPP_IMAGE=zenconnect/sipp:test
 WEBRTC_IMAGE=zenconnect/webrtc-test:dev
 WORK=$(mktemp -d /tmp/zen_p1.XXXXXX); chmod 700 "$WORK"
-trap 'sudo rm -rf "$WORK"' EXIT
+# SIPP_DEBUG=1: keep SIPp stderr, error traces and screens, plus the message logs, in
+# tests/output/phase1-sipp (git-ignored; CI uploads it as an artifact).
+SIPP_DEBUG=${SIPP_DEBUG:-0}
+DBG="$ROOT/tests/output/phase1-sipp"
+[ "$SIPP_DEBUG" = 1 ] && mkdir -p "$DBG"
+save_debug() {
+  [ "$SIPP_DEBUG" = 1 ] || return 0
+  sudo cp -r "$WORK"/. "$DBG"/ 2>/dev/null
+  sudo chown -R "$(id -u):$(id -g)" "$DBG" 2>/dev/null
+  return 0
+}
+trap 'save_debug; sudo rm -rf "$WORK"' EXIT
 
 [ -f "$COMPOSE_DIR/.env" ] || { echo "missing $COMPOSE_DIR/.env - run 'make up' first" >&2; exit 2; }
 [ -f "$CREDS" ] || { echo "missing $CREDS - run 'make provision'" >&2; exit 2; }
@@ -46,7 +57,13 @@ app_sql() {  # tenant_uuid sql
 tenant_id() { admin_sql "SELECT id FROM tenants WHERE sip_domain = '$1'"; }
 
 # sipp wrappers (sudo for raw-socket RTP). Remaining args are passed through.
-sipp_() { sudo timeout 150 sipp "$IP:5060" -nostdin -timeout 120s -timeout_error "$@" >/dev/null 2>&1; }
+sipp_() {
+  if [ "$SIPP_DEBUG" = 1 ]; then
+    (cd "$DBG" && sudo timeout 150 sipp "$IP:5060" -nostdin -timeout 120s -timeout_error -trace_err -trace_screen "$@" >>"$DBG/sipp.out" 2>&1)
+  else
+    sudo timeout 150 sipp "$IP:5060" -nostdin -timeout 120s -timeout_error "$@" >/dev/null 2>&1
+  fi
+}
 register() {  # ext port [domain] [password]
   local d=${3:-$A} p=${4:-}
   [ -n "$p" ] || p=$(pw "$d" "$1")
@@ -58,8 +75,13 @@ absorb_mwi() { sudo timeout 15 sipp "$IP:5060" -nostdin -sf "$SC/uas_notify.xml"
 reg_ready() { register "$1" "$2" "${3:-$A}" || return 1; absorb_mwi "$2"; return 0; }
 uas() {  # scenario port mport name [extra...]  -> background; pid in $! ; message log in $WORK/<name>.msg
   local sf=$1 port=$2 mport=$3 name=$4; shift 4
-  sudo timeout 90 sipp "$IP:5060" -nostdin -sf "$SC/$sf" -m 1 -p "$port" -mp "$mport" -rtp_echo -aa \
-    -key domain "$A" -timeout 60s -timeout_error -trace_msg -message_file "$WORK/$name.msg" "$@" >/dev/null 2>&1 &
+  if [ "$SIPP_DEBUG" = 1 ]; then
+    (cd "$DBG" && exec sudo timeout 90 sipp "$IP:5060" -nostdin -sf "$SC/$sf" -m 1 -p "$port" -mp "$mport" -rtp_echo -aa \
+      -key domain "$A" -timeout 60s -timeout_error -trace_msg -message_file "$WORK/$name.msg" -trace_err "$@" >>"$DBG/sipp-uas-$name.out" 2>&1) &
+  else
+    sudo timeout 90 sipp "$IP:5060" -nostdin -sf "$SC/$sf" -m 1 -p "$port" -mp "$mport" -rtp_echo -aa \
+      -key domain "$A" -timeout 60s -timeout_error -trace_msg -message_file "$WORK/$name.msg" "$@" >/dev/null 2>&1 &
+  fi
 }
 uac() {  # from_ext dest port mport hold_ms [extra...]
   local from=$1 dest=$2 port=$3 mport=$4 hold=$5; shift 5

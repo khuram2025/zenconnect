@@ -110,13 +110,26 @@ jobs:
       - name: phase 1 tests
         env:
           INPUT_CHECKS: ${{ inputs.checks }}
+          SIPP_DEBUG: '1'
         run: |
           checks=${INPUT_CHECKS:-$P1_CHECKS}
           # shellcheck disable=SC2086
           bash tests/phase1_test.sh $checks
       - name: container logs
         if: failure()
-        run: $COMPOSE logs --tail=300
+        run: |
+          for svc in kamailio freeswitch rtpengine; do
+            echo "::group::$svc"; $COMPOSE logs --no-color --tail=200 "$svc"; echo "::endgroup::"
+          done
+          $COMPOSE logs --no-color --tail=100 postgres nats webphone
+      - name: upload SIPp traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase1-sipp-${{ github.run_id }}
+          path: tests/output/phase1-sipp
+          retention-days: 7
+          if-no-files-found: ignore
 
   webrtc:
     name: phase 1 webrtc (optional)
