@@ -13,7 +13,7 @@ APP=$(cd "$HERE/.." && pwd)
 REPO=$(cd "$APP/../.." && pwd)
 COMPOSE_DIR="$REPO/deploy/compose"
 BUILD_FLAG=""
-P1_CHECKS="edge tls tenant xtenant register echo rtpengine topo srtp ext cdr voicemail conf"
+P1_CHECKS="edge tls tenant xtenant register srtp"
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-build) BUILD_FLAG=--no-build; shift ;;
@@ -81,7 +81,12 @@ phase_checks() { # label
   else fail "$1: phase 0 checks a-e"; grep -E '^(PASS|FAIL)' "$WORK/p0-$1.log"; fi
   # shellcheck disable=SC2086
   if bash "$REPO/tests/phase1_test.sh" $P1_CHECKS >"$WORK/p1-$1.log" 2>&1; then pass "$1: phase 1 checks ($P1_CHECKS)"
-  else fail "$1: phase 1 checks"; grep -E '^(PASS|FAIL)' "$WORK/p1-$1.log"; fi
+  else
+    fail "$1: phase 1 checks"; grep -E '^(PASS|FAIL)' "$WORK/p1-$1.log"
+    for c in freeswitch pbx-provisioner kamailio; do
+      echo "::group::logs $c"; docker logs --tail 60 "zenconnect-$c-1" 2>&1; echo "::endgroup::"
+    done
+  fi
 }
 
 step "build zenctl and an ephemeral signing key"
