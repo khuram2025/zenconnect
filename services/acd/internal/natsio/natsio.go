@@ -1,7 +1,8 @@
 // Package natsio connects the ACD to NATS (ADR 0003, ADR 0005): it publishes
 // queue and agent events, serves zc.<tid>.queue.cmd.*, sends
-// zc.<tid>.call.cmd.* to pbx-control and consumes call.bridged,
-// call.bridge_failed and call.ended.
+// zc.<tid>.call.cmd.* to pbx-control and zc.<tid>.conversation.cmd.* to the
+// channels service, and consumes call.bridged, call.bridge_failed, call.ended,
+// conversation.accepted, conversation.offer_declined and conversation.ended.
 package natsio
 
 import (
@@ -176,10 +177,11 @@ func (b *Bus) publishLoop(ctx context.Context) {
 	}
 }
 
-// Send queues a call command. Commands for the same call stay in order.
+// Send queues a call or conversation command. Commands for the same call or
+// conversation stay in order.
 func (b *Bus) Send(tid string, c engine.Command, failed func(string)) {
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(c.Data.CallID))
+	_, _ = h.Write([]byte(c.Key()))
 	ch := b.shards[int(h.Sum32())%len(b.shards)]
 	select {
 	case ch <- outCommand{tid, c, failed}:
@@ -208,7 +210,7 @@ func (b *Bus) commandLoop(ctx context.Context, ch chan outCommand) {
 			return
 		case oc := <-ch:
 			code := b.request(ctx, oc)
-			if code != "" && oc.c.Action != "cancel_bridge" && oc.failed != nil {
+			if code != "" && oc.c.Action != "cancel_bridge" && oc.c.Action != "cancel_offer" && oc.failed != nil {
 				oc.failed(code)
 			}
 		}
@@ -216,7 +218,11 @@ func (b *Bus) commandLoop(ctx context.Context, ch chan outCommand) {
 }
 
 func (b *Bus) request(ctx context.Context, oc outCommand) string {
-	env, err := NewEnvelope(oc.tid, "call.cmd."+oc.c.Action, oc.c.Data.ContactID, "call/"+oc.c.Data.CallID, oc.c.Data)
+	domain := oc.c.Domain
+	if domain == "" {
+		domain = "call"
+	}
+	env, err := NewEnvelope(oc.tid, domain+".cmd."+oc.c.Action, oc.c.Data.ContactID, domain+"/"+oc.c.Key(), oc.c.Data)
 	if err != nil {
 		return "internal"
 	}
@@ -227,7 +233,7 @@ func (b *Bus) request(ctx context.Context, oc outCommand) string {
 	}
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	msg, err := b.NC.RequestWithContext(rctx, "zc."+oc.tid+".call.cmd."+oc.c.Action, body)
+	msg, err := b.NC.RequestWithContext(rctx, "zc."+oc.tid+"."+domain+".cmd."+oc.c.Action, body)
 	if err != nil {
 		if errors.Is(err, nats.ErrNoResponders) {
 			return "no_responders"
@@ -391,30 +397,98 @@ func HandleCallEvent(ctx context.Context, m Engines, subject string, body []byte
 
 var callSubjects = []string{"zc.*.call.bridged", "zc.*.call.bridge_failed", "zc.*.call.ended"}
 
+// ConversationEventData is the part of conversation.* event data the ACD reads.
+type ConversationEventData struct {
+	ConversationID string `json:"conversation_id"`
+	ContactID      string `json:"contact_id"`
+	QueueID        string `json:"queue_id"`
+	Attempt        int    `json:"attempt"`
+	AgentID        string `json:"agent_id"`
+	Cause          string `json:"cause"`
+	Reason         string `json:"reason"`
+}
+
+// HandleConversationEvent applies one conversation event from the channels
+// service. It returns false when the event was malformed.
+func HandleConversationEvent(ctx context.Context, m Engines, subject string, body []byte) bool {
+	tok := strings.Split(subject, ".")
+	if len(tok) != 4 || tok[0] != "zc" || tok[2] != "conversation" {
+		return false
+	}
+	tid, ev := tok[1], tok[3]
+	if !uuidRe.MatchString(tid) {
+		return false
+	}
+	var env Envelope
+	if err := json.Unmarshal(body, &env); err != nil || env.TenantID != tid || env.Type != "zc.conversation."+ev {
+		return false
+	}
+	var d ConversationEventData
+	if err := json.Unmarshal(env.Data, &d); err != nil || (d.ConversationID == "" && d.ContactID == "") {
+		return false
+	}
+	if d.ContactID == "" {
+		// Not routed by the ACD (for example a bot-only conversation).
+		return true
+	}
+	e := m.Existing(tid)
+	if e == nil {
+		var err error
+		if e, err = m.Engine(ctx, tid); err != nil {
+			return false
+		}
+	}
+	switch ev {
+	case "accepted":
+		e.ConversationAccepted(d.ConversationID, d.ContactID, d.Attempt, d.AgentID)
+	case "offer_declined":
+		e.ConversationOfferDeclined(d.ConversationID, d.ContactID, d.Attempt, d.AgentID, d.Cause)
+	case "ended":
+		e.ConversationEnded(d.ConversationID, d.ContactID, d.Reason)
+	}
+	return true
+}
+
+var conversationSubjects = []string{"zc.*.conversation.accepted", "zc.*.conversation.offer_declined", "zc.*.conversation.ended"}
+
 // ConsumeCallEvents reads call events from JetStream stream ZC_CALL with the
 // durable consumer "acd-call-events" when that stream exists, so events sent
 // while the ACD restarts are not lost; otherwise it falls back to a plain
 // subscription and retries JetStream every 30 s.
 func (b *Bus) ConsumeCallEvents(ctx context.Context, m Engines) {
+	b.consume(ctx, "ZC_CALL", "acd-call-events", callSubjects, func(subject string, data []byte) {
+		HandleCallEvent(ctx, m, subject, data)
+	})
+}
+
+// ConsumeConversationEvents does the same for the channels service's events
+// (stream ZC_CONVERSATION, durable consumer "acd-conversation-events").
+func (b *Bus) ConsumeConversationEvents(ctx context.Context, m Engines) {
+	b.consume(ctx, "ZC_CONVERSATION", "acd-conversation-events", conversationSubjects, func(subject string, data []byte) {
+		HandleConversationEvent(ctx, m, subject, data)
+	})
+}
+
+func (b *Bus) consume(ctx context.Context, stream, durable string, subjects []string, handle func(string, []byte)) {
 	var subs []*nats.Subscription
-	for _, s := range callSubjects {
-		sub, err := b.NC.QueueSubscribe(s, "acd-call-events", func(msg *nats.Msg) {
-			HandleCallEvent(ctx, m, msg.Subject, msg.Data)
+	for _, s := range subjects {
+		sub, err := b.NC.QueueSubscribe(s, durable, func(msg *nats.Msg) {
+			handle(msg.Subject, msg.Data)
 		})
 		if err != nil {
-			b.Log.Error("subscribe call events", "err", err)
+			b.Log.Error("subscribe events", "subject", s, "err", err)
 		}
 		subs = append(subs, sub)
 	}
 	go func() {
 		for {
-			cons, err := b.JS.CreateOrUpdateConsumer(ctx, "ZC_CALL", jetstream.ConsumerConfig{
-				Durable: "acd-call-events", FilterSubjects: callSubjects, AckPolicy: jetstream.AckExplicitPolicy,
+			cons, err := b.JS.CreateOrUpdateConsumer(ctx, stream, jetstream.ConsumerConfig{
+				Durable: durable, FilterSubjects: subjects, AckPolicy: jetstream.AckExplicitPolicy,
 				DeliverPolicy: jetstream.DeliverNewPolicy, MaxDeliver: 5, AckWait: 10 * time.Second,
 			})
 			if err == nil {
 				cc, err := cons.Consume(func(msg jetstream.Msg) {
-					HandleCallEvent(ctx, m, msg.Subject(), msg.Data())
+					handle(msg.Subject(), msg.Data())
 					_ = msg.Ack()
 				})
 				if err == nil {
@@ -425,7 +499,7 @@ func (b *Bus) ConsumeCallEvents(ctx context.Context, m Engines) {
 							_ = s.Unsubscribe()
 						}
 					}
-					b.Log.Info("consuming call events from stream ZC_CALL")
+					b.Log.Info("consuming events from stream", "stream", stream)
 					<-ctx.Done()
 					cc.Stop()
 					return

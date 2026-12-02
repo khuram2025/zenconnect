@@ -402,7 +402,7 @@ func (s *Server) endContact(w http.ResponseWriter, r *http.Request) {
 		s.respond(w, 0, nil, err)
 		return
 	}
-	if !e.CallEnded("", r.PathValue("id"), in.Cause) {
+	if !e.CallEnded("", r.PathValue("id"), in.Cause) && !e.ConversationEnded("", r.PathValue("id"), in.Cause) {
 		problem(w, 404, "not_found", "No live contact with this id", "")
 		return
 	}

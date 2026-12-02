@@ -84,6 +84,7 @@ func run(log *slog.Logger) error {
 			return err
 		}
 		bus.ConsumeCallEvents(ctx, m)
+		bus.ConsumeConversationEvents(ctx, m)
 	}
 
 	srv := &server.Server{
