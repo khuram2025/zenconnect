@@ -132,7 +132,12 @@ export interface RouteNode extends NodeBase {
   target: RouteTarget;
   /** How long to ring an extension or wait in queue before failing over. */
   timeout_s: number;
+  /** 0 (normal) to 9 (highest), as the ACD takes it (ADR 0005). */
   priority?: number;
+  /** ACD skills the agent must have, e.g. ["lang_ar"] (queue targets only). */
+  required_skills?: string[];
+  /** Caller intent passed to the ACD and shown to the agent, e.g. "lost_card". */
+  intent?: string;
   on_failure: string;
 }
 

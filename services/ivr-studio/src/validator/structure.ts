@@ -245,8 +245,14 @@ function checkNode(n: Obj, p: string, id: string, err: ErrFn) {
         if (!isStr(t.extension) || !/^[0-9]{2,8}$/.test(t.extension)) err("invalid_value", `${p}.target.extension`, "target.extension must be 2-8 digits.", id);
       } else err("invalid_value", `${p}.target.kind`, 'target.kind must be "queue" or "extension".', id);
       range("timeout_s", LIMITS.routeTimeoutS, "seconds");
-      if (n.priority !== undefined && (!isInt(n.priority) || n.priority < 0 || n.priority > 10))
-        err("out_of_range", `${p}.priority`, "priority must be 0-10.", id);
+      if (n.priority !== undefined && (!isInt(n.priority) || n.priority < 0 || n.priority > 9))
+        err("out_of_range", `${p}.priority`, "priority must be 0-9.", id);
+      if (n.required_skills !== undefined && (!Array.isArray(n.required_skills) || n.required_skills.length > 10 || !n.required_skills.every((s) => isStr(s) && /^[a-z][a-z0-9_]{0,63}$/.test(s))))
+        err("invalid_value", `${p}.required_skills`, "required_skills must be up to 10 snake_case skill names, e.g. lang_ar.", id);
+      if (n.required_skills !== undefined && isObj(t) && t.kind !== "queue")
+        err("invalid_value", `${p}.required_skills`, "required_skills only applies to queue targets.", id);
+      if (n.intent !== undefined && (!isStr(n.intent) || !/^[a-z][a-z0-9_]{0,63}$/.test(n.intent)))
+        err("invalid_value", `${p}.intent`, "intent must be a snake_case name, e.g. lost_card.", id);
       ref("on_failure");
       break;
     }

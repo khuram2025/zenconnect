@@ -185,6 +185,14 @@ describe("validator", () => {
     assert.ok(c.includes("warning:undefined_variable"));
   });
 
+  it("checks route fields the ACD takes", () => {
+    const f = menuFlow();
+    Object.assign(node(f, "sales"), { priority: 10, required_skills: ["lang_ar"], intent: "sales" });
+    Object.assign(node(f, "operator"), { required_skills: ["lang_ar"] });
+    const e = errors(f).map((i) => i.path);
+    assert.deepEqual(e.sort(), ["nodes[4].priority", "nodes[6].required_skills"]);
+  });
+
   it("warns about unknown queues when the tenant's queues are given", () => {
     assert.ok(codes(menuFlow(), { queues: ["sales"] }).includes("warning:unknown_queue"));
   });
