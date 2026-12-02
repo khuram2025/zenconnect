@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zenconnect-voice-agent"
+version = "0.1.0"
+description = "ZenConnect AI voice agent runtime: speech in, reasoning, speech out, with barge-in, handoff and supervisor takeover"
+requires-python = ">=3.12"
+dependencies = [
+  "aiohttp==3.12.15",
+  "nats-py==2.11.0",
+  "cryptography==45.0.7",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest==8.4.2",
+  "pytest-asyncio==1.2.0",
+]
+
+[project.scripts]
+voice-agent = "voice_agent.main:main"
+
+[tool.setuptools.packages.find]
+include = ["voice_agent*"]
+
+[tool.setuptools.package-data]
+voice_agent = ["py.typed"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003", "E501", "ASYNC109", "ASYNC110"]
