@@ -1,0 +1,69 @@
+# Appliance packaging: zenctl unit tests, the end-to-end test with the small test stack
+# (install, update, rollback, power-loss recovery, backup, restore), and a full run that
+# packages the real stack, installs it, runs the phase checks, then backs up and restores it.
+name: appliance
+
+on:
+  pull_request:
+    paths:
+      - deploy/**
+      - tests/**
+      - .github/workflows/appliance.yml
+      - .github/actions/telephony-stack/**
+  push:
+    branches: [main]
+    paths:
+      - deploy/**
+      - tests/**
+      - .github/workflows/appliance.yml
+      - .github/actions/telephony-stack/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: appliance-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  zenctl:
+    name: zenctl tests and e2e (test stack)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: deploy/appliance/zenctl
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: deploy/appliance/zenctl/go.mod
+          cache-dependency-path: deploy/appliance/zenctl/go.sum
+      - name: gofmt
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test -race -count=1 ./...
+      - name: end-to-end with the test stack
+        run: ../test/e2e.sh
+
+  real-stack:
+    name: package, install, back up and restore the real stack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: deploy/appliance/zenctl/go.mod
+          cache-dependency-path: deploy/appliance/zenctl/go.sum
+      - uses: ./.github/actions/telephony-stack
+        with:
+          cache-write: 'false'
+      - name: package, install, check, back up, wipe, restore, check
+        env:
+          SIPP_DEBUG: '1'
+        run: |
+          deploy/appliance/test/real-stack.sh --no-build

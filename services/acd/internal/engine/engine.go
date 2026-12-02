@@ -777,7 +777,7 @@ func (e *Engine) setAgentState(a *agent, state AgentState, reason string) StateR
 			reason = "other"
 		}
 		if !AwayReasons[reason] {
-			return StateResult{Code: "invalid", Message: "reason must be one of break, lunch, meeting, training, other"}
+			return StateResult{Code: "invalid", Message: "reason must be one of break, lunch, meeting, training, outbound, other"}
 		}
 	default:
 		return StateResult{Code: "invalid", Message: "state must be available, away or logged_out"}
@@ -1078,6 +1078,30 @@ func (e *Engine) stats(q *queue, now time.Time) QueueStats {
 		s.AvgTalkSeconds = &v
 	}
 	return s
+}
+
+// Stats returns current statistics for one queue, or for every queue when
+// queueID is empty. ok is false when the queue does not exist.
+func (e *Engine) Stats(queueID string) ([]QueueStats, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.clock.Now()
+	e.rollDay(now)
+	out := []QueueStats{}
+	if queueID != "" {
+		q := e.queues[queueID]
+		if q == nil || q.removed {
+			return nil, false
+		}
+		return append(out, e.stats(q, now)), true
+	}
+	for _, q := range e.queues {
+		if !q.removed {
+			out = append(out, e.stats(q, now))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, true
 }
 
 // AgentView is an agent in a snapshot.

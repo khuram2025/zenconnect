@@ -294,7 +294,7 @@ components:
       additionalProperties: false
       properties:
         state: {type: string, enum: [available, away, logged_out]}
-        reason: {type: string, enum: [break, lunch, meeting, training, other], description: "for away; default other"}
+        reason: {type: string, enum: [break, lunch, meeting, training, outbound, other], description: "for away; default other"}
     StateResult:
       type: object
       properties:

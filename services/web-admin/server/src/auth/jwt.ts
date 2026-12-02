@@ -6,7 +6,7 @@ import { createHash, createPublicKey, randomUUID } from "node:crypto";
  * signed-in user (ADR 0003 §5). The browser never receives these tokens.
  */
 /** Services that accept tokens minted here (ADR 0003 §5, §7). */
-export const AUDIENCES = ["web-admin", "ai-gateway", "ivr-studio", "acd", "device-provisioning", "integrations", "pbx"] as const;
+export const AUDIENCES = ["web-admin", "ai-gateway", "ivr-studio", "acd", "device-provisioning", "integrations", "pbx", "channels", "conv-intel", "reporting"] as const;
 export type Audience = (typeof AUDIENCES)[number];
 
 export class TokenIssuer {
