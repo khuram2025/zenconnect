@@ -1,0 +1,31 @@
+{
+  "country": "*",
+  "name": "Conservative default",
+  "status": "draft",
+  "notes": "Used when no pack exists for the callee's country. Deliberately strict. Not legal advice: an administrator must confirm the rules for every country they call.",
+  "sources": [],
+  "calling_hours": {
+    "mon": [{"start": "09:00", "end": "20:00"}], "tue": [{"start": "09:00", "end": "20:00"}],
+    "wed": [{"start": "09:00", "end": "20:00"}], "thu": [{"start": "09:00", "end": "20:00"}],
+    "fri": [{"start": "09:00", "end": "20:00"}], "sat": [{"start": "09:00", "end": "20:00"}],
+    "sun": [{"start": "09:00", "end": "20:00"}]
+  },
+  "holidays": [],
+  "max_abandon_rate_pct": 3,
+  "abandon_window": "24h",
+  "abandon_connect_seconds": 2,
+  "abandon_message_required": true,
+  "min_ring_seconds": 15,
+  "max_ring_seconds": 60,
+  "max_attempts_per_day": 3,
+  "max_attempts_per_week": 10,
+  "min_minutes_between_attempts": 60,
+  "abandon_redial_hours": 72,
+  "amd_redial_hours": 24,
+  "predictive_allowed": true,
+  "amd_allowed": true,
+  "caller_id_required": true,
+  "consent_required_for": ["ai_voice"],
+  "ai_disclosure_required": true,
+  "dnc_registry_required": false
+}

@@ -1,6 +1,6 @@
 # ADR 0011: AI voice agent runtime and media streams
 
-Status: accepted (wire section pending the media-gateway latency spike)
+Status: accepted
 Date: 2026-12-02
 
 ## Context
@@ -71,10 +71,17 @@ The media side connects to `url?token=…` (or `Authorization: Bearer`), within 
   - `{"type":"end","reason","outcome"}` before it closes. pbx-control then follows the
     transfer command it already received, or hangs up.
 
-Pending the media-gateway spike: the end-to-end latency budget (target under 800 ms from
-the caller's last word to the first agent audio) and the choice between FreeSWITCH
-mod_audio_stream and a separate media gateway. The frame format above does not depend on
-that choice.
+The media side is the media gateway (PR #23, ADR 0004), the WebSocket client. Measured on
+the 2 GB dev VM through Kamailio and RTPEngine (2026-12-02): play-out buffer p99 80 ms
+(capped at 100 ms); `clear` to silence 35-58 ms; marks echoed 20-41 ms before the caller
+hears that point; 7-29 ms added round trip compared with a FreeSWITCH echo; 40 concurrent
+streams. The end-to-end target stays under 800 ms from the caller's last word to the first
+agent audio; it has not been measured with real speech providers yet.
+
+After an `end` frame, pbx-control follows the `call.cmd.transfer` the runtime sent during
+the session (handoff, takeover, or `hangup` after `end_call`); with none, it hangs up. A
+socket that closes without `end` runs `fallback`, then `last_resort`, then the route's
+fallback, then voicemail (section 2).
 
 ### 4. Domain `voice` on NATS
 
