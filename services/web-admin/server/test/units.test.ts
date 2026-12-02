@@ -54,7 +54,15 @@ describe("JWT issuer", () => {
     expect(protectedHeader.alg).toBe("EdDSA");
     expect(payload).toMatchObject({ sub: "u1", tid: T, roles: ["agent"] });
     expect(payload.exp! - payload.iat!).toBeLessThanOrEqual(300);
+    expect(payload.ext).toBeUndefined();
     await expect(issuer.mint({ sub: "u1", aud: "nope" as any, roles: [] })).rejects.toThrow();
+  });
+
+  it("adds the agent's own extension as the optional ext claim", async () => {
+    const { issuer } = await TokenIssuer.create(null);
+    const token = await issuer.mint({ sub: "u1", aud: "dialer", tid: T, roles: ["agent"], ext: "1001" });
+    const { payload } = await jwtVerify(token, createLocalJWKSet(issuer.jwks() as any), { audience: "dialer" });
+    expect(payload.ext).toBe("1001");
   });
 });
 
