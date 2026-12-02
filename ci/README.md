@@ -52,8 +52,8 @@ removing it from the branch is not enough.
 ## Phase tests in CI
 
 Phase 0 runs checks a-e on the runner (f and g check the dev VM host: ufw and
-unattended-upgrades). Phase 1 runs the checks that pass on a runner today
-(`edge tls tenant register srtp`, list in `P1_CHECKS` in `telephony.yml`) with `SIP_IP`
-set to the runner's address. Calls through the edge (`xtenant echo rtpengine topo ext cdr
-voicemail conf`) still fail on runners and join the list once fixed. Run other checks by hand from the Actions tab
+unattended-upgrades). Phase 1 runs `P1_CHECKS` from `telephony.yml`
+(`edge tls tenant xtenant register echo rtpengine topo srtp ext cdr voicemail conf`) with
+`SIP_IP` set to the runner's address and SIPp 3.7.7 built from source (cached), the same
+version as the dev VM. Run other checks by hand from the Actions tab
 ("telephony" -> Run workflow -> checks).
