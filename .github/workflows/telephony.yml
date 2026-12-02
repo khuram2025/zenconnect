@@ -69,8 +69,10 @@ jobs:
           grep '^SIP_IP=' deploy/compose/.env
       - name: build telephony images (cached; FreeSWITCH builds from source)
         run: |
-          set -a; . deploy/compose/.env; set +a
-          docker buildx bake -f deploy/compose/docker-compose.yml \
+          cd deploy/compose
+          set -a; . ./.env; set +a
+          # bake resolves build contexts from the working directory, so run it next to the compose file
+          docker buildx bake -f docker-compose.yml \
             --set '*.cache-from=type=gha,scope=telephony' \
             --set '*.cache-to=type=gha,mode=max,scope=telephony' \
             --load freeswitch kamailio rtpengine webphone
@@ -110,8 +112,10 @@ jobs:
       - name: build images
         run: |
           make env
-          set -a; . deploy/compose/.env; set +a
-          docker buildx bake -f deploy/compose/docker-compose.yml \
+          cd deploy/compose
+          set -a; . ./.env; set +a
+          # bake resolves build contexts from the working directory, so run it next to the compose file
+          docker buildx bake -f docker-compose.yml \
             --set '*.cache-from=type=gha,scope=telephony' \
             --load freeswitch kamailio rtpengine webphone
       - name: start stack
