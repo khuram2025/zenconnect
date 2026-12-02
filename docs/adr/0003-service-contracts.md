@@ -33,7 +33,8 @@ zc.<tenant_id>.<domain>.<event>
 - `tenant_id` is the tenant's UUID from `tenants.id` (lower case, with dashes).
   Events that belong to no tenant use the literal `_platform`.
 - `domain` is one lower-case word naming the owning area: `pbx`, `call`,
-  `agent`, `queue`, `ivr`, `ai`, `admin`, `audit`, `integration` (ADR 0006).
+  `agent`, `queue`, `ivr`, `ai`, `admin`, `audit`, `integration` (ADR 0006),
+  `voice` (AI voice agent sessions, ADR 0011).
 - `event` is one or more lower-case, dot-separated tokens, past tense for
   facts: `call.answered`, `extension.created`, `flow.published`,
   `agent.state_changed`. Use `snake_case` inside a token.
@@ -83,7 +84,7 @@ structured mode, plus two extension attributes:
   both versions until consumers move.
 - Never put secrets, passwords, HA1 hashes or full card numbers in an event.
   Personal data (caller numbers, transcripts) is allowed only in the `call`,
-  `ai`, `ivr` and `integration` domains, which have retention limits.
+  `ai`, `ivr`, `integration` and `voice` domains, which have retention limits.
 
 ### 4. REST style
 
@@ -120,6 +121,8 @@ structured mode, plus two extension attributes:
   - claims: `iss` = `zenconnect`, `sub` = user id or `service:<name>`,
     `aud` = target service name, `tid` = tenant UUID (absent for platform-only
     calls), `roles` = array, `exp` at most 5 minutes after `iat`, `jti`;
+    optional `ext` = the user's own extension number when they have one, so a
+    service can refuse agent actions for any other extension;
   - the browser never holds these tokens; `web-admin` mints one per
     downstream call on behalf of the signed-in user (backend-for-frontend).
 - **Roles** (one set across services):
@@ -167,8 +170,10 @@ structured mode, plus two extension attributes:
 | pbx-provisioner (health only, 127.0.0.1) | 8098 |
 | pbx-control (health only, 127.0.0.1) | 8099 |
 | channels (chat, WhatsApp, email) | 8100 |
+| voice-agent (AI calls, media WebSocket) | 8101 |
 | conv-intel (copilot, QA) | 8102 |
 | reporting | 8104 |
+| dialer | 8105 |
 
 Dev data stores stay on `127.0.0.1` (ADR 0001).
 

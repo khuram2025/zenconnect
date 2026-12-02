@@ -26,6 +26,10 @@ SPEC = HERE / "tenants.json"
 SECRETS = HERE / "secrets"
 CREDS = SECRETS / "sip-credentials.json"
 OLD_CREDS = HERE / ".sip-credentials.json"
+# Rendered by services/pbx-provisioner and bind-mounted into it and FreeSWITCH. Create it here, as
+# the host user, before compose starts: a missing bind-mount source is created by Docker as root,
+# and the provisioner (running as HOST_UID) could then not write into it.
+GENERATED = HERE / "telephony" / "freeswitch" / "zen-generated"
 COMPOSE = ["docker", "compose", "-f", str(HERE / "docker-compose.yml")]
 
 
@@ -56,6 +60,7 @@ def md5(s):
 
 
 def load_creds():
+    GENERATED.mkdir(parents=True, exist_ok=True)
     SECRETS.mkdir(mode=0o700, exist_ok=True)
     os.chmod(SECRETS, 0o700)
     if OLD_CREDS.exists() and not CREDS.exists():
