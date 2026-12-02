@@ -164,6 +164,8 @@ structured mode, plus two extension attributes:
 | integrations | 8095 |
 | device-provisioning (phones, HTTPS configs) | 8096 |
 | device-provisioning (phones, plain HTTP bootstrap, never secrets) | 8097 |
+| channels (chat, WhatsApp, email) | 8100 |
+| conv-intel (copilot, QA) | 8102 |
 
 Dev data stores stay on `127.0.0.1` (ADR 0001).
 
