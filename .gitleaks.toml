@@ -4,8 +4,12 @@ title = "zenconnect"
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "Documented placeholders, not secrets"
 # .env.example files hold only dummy values such as change-me (ADR 0003 section 1).
 paths = ['''(^|/)\.env\.example$''']
 regexes = ['''change-me''']
+
+[[allowlists]]
+description = "Test fixtures: made-up credentials in Go tests and testdata/ golden files"
+paths = ['''(^|/)testdata/''', '''_test\.go$''']

@@ -164,6 +164,8 @@ structured mode, plus two extension attributes:
 | integrations | 8095 |
 | device-provisioning (phones, HTTPS configs) | 8096 |
 | device-provisioning (phones, plain HTTP bootstrap, never secrets) | 8097 |
+| pbx-provisioner (health only, 127.0.0.1) | 8098 |
+| pbx-control (health only, 127.0.0.1) | 8099 |
 | channels (chat, WhatsApp, email) | 8100 |
 | conv-intel (copilot, QA) | 8102 |
 

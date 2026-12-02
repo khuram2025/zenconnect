@@ -40,11 +40,12 @@ phones / browsers ──SIP UDP/TCP 5060, TLS 5061, WSS 8443──▶ Kamailio (
   domain by a composite foreign key, under row-level security
   (`zen_app` sees its own tenant; the edge role `zen_kamailio` has a read-only
   policy across tenants).
-- `deploy/compose/tenants.json` is the source of truth for dev tenants
-  (acme.local, globex.local). `provision.py` generates per-extension random
-  passwords and voicemail PINs into `deploy/compose/.sip-credentials.json`
-  (mode 600, git-ignored), upserts the DB rows, and renders FreeSWITCH
-  directory and dial plan per tenant (no SIP passwords in FreeSWITCH).
+- `deploy/compose/tenants.json` seeds the dev tenants (acme.local,
+  globex.local). `provision.py` upserts the DB rows and generates per-extension
+  random passwords and voicemail PINs into
+  `deploy/compose/secrets/sip-credentials.json` (mode 600, git-ignored).
+  `services/pbx-provisioner` renders the FreeSWITCH directory and dial plan
+  per tenant from PostgreSQL, with no SIP passwords in FreeSWITCH (ADR 0004).
 - The edge authenticates every REGISTER and new request with `auth_db`
   against PostgreSQL. It then:
   - refuses any request whose target domain differs from the caller's domain

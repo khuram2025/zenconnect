@@ -125,7 +125,8 @@ services:
       KAM_AUTH_SECRET: ${KAM_AUTH_SECRET:?KAM_AUTH_SECRET must be set in .env}
       KAM_TOPOH_KEY: ${KAM_TOPOH_KEY:?KAM_TOPOH_KEY must be set in .env}
     volumes:
-      - kamcerts:/etc/kamailio/certs
+      # TLS/WSS certificate signed by this install's CA (certs.sh)
+      - ./certs:/etc/kamailio/certs:ro
     mem_limit: 160m
     depends_on:
       freeswitch:
@@ -155,6 +156,92 @@ services:
       retries: 6
       start_period: 5s
 
+  # ---- PBX services (ADR 0003 / 0004) -----------------------------------------
+  # Host networking: they talk to PostgreSQL, NATS and the FreeSWITCH event socket on loopback.
+  pbx-provisioner:
+    build: ../../services/pbx-provisioner
+    image: zenconnect/pbx-provisioner:dev
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NATS_URL: nats://127.0.0.1:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      PGHOST: 127.0.0.1
+      PGDATABASE: ${POSTGRES_DB:-zenconnect}
+      PGUSER: zen_pbx_provisioner
+      PGPASSWORD: ${PBX_PROVISIONER_DB_PASSWORD:?PBX_PROVISIONER_DB_PASSWORD must be set in .env}
+      FS_ESL_PASSWORD: ${FS_ESL_PASSWORD:?FS_ESL_PASSWORD must be set in .env}
+      HEALTH_PORT: "8098"
+    volumes:
+      - ./telephony/freeswitch/zen-generated:/zen-generated
+      - ./secrets:/secrets
+      - ./tenants.json:/config/tenants.json:ro
+    mem_limit: 96m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8098/readyz | grep -q ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  pbx-control:
+    build: ../../services/pbx-control
+    image: zenconnect/pbx-control:dev
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NATS_URL: nats://127.0.0.1:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      FS_ESL_PASSWORD: ${FS_ESL_PASSWORD:?FS_ESL_PASSWORD must be set in .env}
+      HEALTH_PORT: "8099"
+    volumes:
+      # tenant id -> SIP domain map (generated directory, read-only)
+      - ./telephony/freeswitch/zen-generated:/zen:ro
+    mem_limit: 64m
+    depends_on:
+      nats:
+        condition: service_healthy
+      freeswitch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8099/readyz | grep -q ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # ---- Contact center routing (services/acd, ADR 0005) -------------------------
+  acd:
+    build: ../../services/acd
+    image: zenconnect/acd:dev
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      AUTH_ISSUER: zenconnect
+      AUTH_AUDIENCE: acd
+      # dev keys (acd-dev-keys.sh) until web-admin's JWKS (http://web-admin:8090/api/v1/auth/jwks.json) is in the stack
+      AUTH_JWKS_FILE: /keys/jwks.json
+    volumes:
+      - ./secrets/acd-dev-keys/jwks.json:/keys/jwks.json:ro
+    ports:
+      - "127.0.0.1:8093:8093"
+    mem_limit: 64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
   # Dev web phone (JsSIP) over HTTPS on 8080 (open in ufw), using the edge's dev certificate.
   webphone:
     build: ./webphone
@@ -163,7 +250,7 @@ services:
     ports:
       - "${SIP_IP}:8080:8080"
     volumes:
-      - kamcerts:/certs:ro
+      - ./certs:/certs:ro
     mem_limit: 32m
     depends_on:
       kamailio:
@@ -176,7 +263,6 @@ services:
 
 volumes:
   fsdata:
-  kamcerts:
   pgdata:
   valkeydata:
   natsdata:
