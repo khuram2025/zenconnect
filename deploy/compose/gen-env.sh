@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
-# Create deploy/compose/.env from .env.example, replacing every "change-me" with a random secret.
+# Create or complete deploy/compose/.env from .env.example:
+#  - "change-me" values become random secrets
+#  - "auto" for SIP_IP becomes the host's primary IPv4 address
+# Existing keys in .env are never changed; missing keys are appended.
 set -euo pipefail
 cd "$(dirname "$0")"
-if [ -f .env ]; then
-  echo ".env already exists; leaving it unchanged"
-  exit 0
-fi
 umask 077
-while IFS= read -r line; do
-  if [[ "$line" == *=change-me ]]; then
-    secret=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
-    printf '%s=%s\n' "${line%%=*}" "$secret"
-  else
-    printf '%s\n' "$line"
-  fi
-done < .env.example > .env
+touch .env
 chmod 600 .env
-echo "generated deploy/compose/.env with random secrets"
+
+added=0
+while IFS= read -r line; do
+  [[ "$line" =~ ^[A-Z_]+= ]] || continue
+  key=${line%%=*}
+  value=${line#*=}
+  grep -q "^${key}=" .env && continue
+  case "$value" in
+    change-me) value=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))') ;;
+    auto)      value=$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}') ;;
+  esac
+  printf '%s=%s\n' "$key" "$value" >> .env
+  added=$((added + 1))
+done < .env.example
+echo "deploy/compose/.env: $added variable(s) added"

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- One OPTIONS keepalive to the edge, expecting 200. Used for flood and legitimate-traffic checks. -->
+<scenario name="ZenConnect OPTIONS ping">
+  <send>
+    <![CDATA[
+      OPTIONS sip:[remote_ip]:[remote_port] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      From: <sip:probe@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+      To: <sip:[remote_ip]>
+      Call-ID: [call_id]
+      CSeq: 1 OPTIONS
+      Max-Forwards: 70
+      User-Agent: ZenConnect-Phase1-Test
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <recv response="200" timeout="1000"/>
+</scenario>

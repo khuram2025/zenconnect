@@ -2,9 +2,13 @@
 
 AI-first IP-PBX and contact center, shipped as an on-site appliance.
 
-This repository currently holds **Phase 0 — engineering foundations**: a
-reproducible development stack and acceptance tests for the data plane that
-everything else builds on.
+This repository currently holds:
+
+- **Phase 0 — engineering foundations**: a reproducible development stack and
+  acceptance tests for the data plane that everything else builds on.
+- **Phase 1 (dev scale) — telephony core**: Kamailio SIP edge in front of a
+  FreeSWITCH PBX, with SIPp acceptance tests. See
+  `docs/adr/0002-telephony-core-dev.md` for scope and what is deferred.
 
 ## Layout
 
@@ -19,11 +23,27 @@ everything else builds on.
 ## Quick start (dev VM)
 
 ```sh
-make up      # creates deploy/compose/.env with random secrets on first run, starts the stack, waits for healthy
-make test    # runs all Phase 0 checks (a-g) and prints PASS/FAIL per check
-make test CHECKS="b d"   # rerun only selected checks
+make up      # fills in deploy/compose/.env (random secrets, SIP_IP), builds images, starts, waits for healthy
+make test    # Phase 0 checks (a-g) + Phase 1 checks; PASS/FAIL per check
+make test-phase0 CHECKS="b d"        # rerun selected Phase 0 checks
+make test-phase1 P1_CHECKS="flood"   # rerun selected Phase 1 checks
 make down    # stops the stack (volumes are kept)
 ```
+
+Phase 1 tests need `sip-tester` (SIPp) on the host and passwordless sudo
+(SIPp needs raw sockets to play RTP).
+
+## Phase 1 telephony
+
+| Service | Image | Listens | Memory limit |
+|---------|-------|---------|--------------|
+| Kamailio 6.0 (SIP edge) | built from `ubuntu:26.04` | `SIP_IP` udp/tcp 5060, tls 5061 | 160 MiB |
+| FreeSWITCH 1.10 (PBX) | built from `alpine:3.22` | `SIP_IP`:5070 (not opened in ufw), RTP 16384-16584/udp | 384 MiB |
+
+Dial plan (FreeSWITCH sample): extensions 1000-1019 (password
+`FS_DEFAULT_PASSWORD` in `.env`), 9196 echo, 3000-3099 conference rooms,
+unanswered/unregistered extensions go to voicemail, `*98` voicemail menu.
+Register a softphone to `SIP_IP:5060` (or TLS on 5061) as `1000@SIP_IP`.
 
 Secrets live only in `deploy/compose/.env` (git-ignored, mode 600).
 `deploy/compose/.env.example` documents the variables.

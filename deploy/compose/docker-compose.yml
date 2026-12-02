@@ -1,5 +1,6 @@
 # ZenConnect Phase 0 development stack.
-# Total memory limits: 512 + 160 + 256 = 928 MiB (budget: < 1.2 GB).
+# Memory limits: data plane 512 + 160 + 256 = 928 MiB; telephony 384 + 160 = 544 MiB.
+# Limits are ceilings; the Phase 0/1 budget check is on actual usage (< 1.2 GB).
 # Data-store ports bind to 127.0.0.1 only: Docker-published ports bypass ufw.
 name: zenconnect
 
@@ -81,7 +82,52 @@ services:
       retries: 20
       start_period: 5s
 
+  # ---- Phase 1: telephony core ------------------------------------------------
+  # Host networking: SIP/RTP need the real LAN address and the 16384-16584 RTP range.
+  # ufw protects these (only 5060/5061 and RTP are open; FreeSWITCH's 5070 is not).
+  freeswitch:
+    build: ./telephony/freeswitch
+    image: zenconnect/freeswitch:dev
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      SIP_IP: ${SIP_IP:?SIP_IP must be set in .env}
+      FS_DEFAULT_PASSWORD: ${FS_DEFAULT_PASSWORD:?FS_DEFAULT_PASSWORD must be set in .env}
+      FS_ESL_PASSWORD: ${FS_ESL_PASSWORD:?FS_ESL_PASSWORD must be set in .env}
+    volumes:
+      - fsdata:/var/lib/freeswitch
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD-SHELL", "fs_cli -x 'sofia status' | grep -qE 'internal.*RUNNING'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  kamailio:
+    build: ./telephony/kamailio
+    image: zenconnect/kamailio:dev
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      SIP_IP: ${SIP_IP:?SIP_IP must be set in .env}
+      FS_PORT: "5070"
+    volumes:
+      - kamcerts:/etc/kamailio/certs
+    mem_limit: 160m
+    depends_on:
+      freeswitch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "kamcmd -s unix:/run/kamailio/kamailio_ctl core.uptime | grep -q uptime"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
 volumes:
+  fsdata:
+  kamcerts:
   pgdata:
   valkeydata:
   natsdata:
