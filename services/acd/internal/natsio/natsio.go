@@ -188,6 +188,12 @@ func (b *Bus) Send(tid string, c engine.Command, failed func(string)) {
 	}
 }
 
+// StatsReply answers queue.cmd.stats; each item has the queue.stats_updated data shape.
+type StatsReply struct {
+	OK     bool                `json:"ok"`
+	Queues []engine.QueueStats `json:"queues"`
+}
+
 // CommandReply is the reply shape of commands in both directions.
 type CommandReply struct {
 	OK      bool   `json:"ok"`
@@ -302,6 +308,18 @@ func HandleCommand(ctx context.Context, m Engines, subject string, body []byte) 
 			return CommandReply{Code: "invalid", Message: err.Error()}
 		}
 		return e.SetAgentStateByExtension(req.Extension, engine.AgentState(req.State), req.Reason)
+	case "stats":
+		var req struct {
+			QueueID string `json:"queue_id"`
+		}
+		if err := strictDecode(env.Data, &req); err != nil {
+			return CommandReply{Code: "invalid", Message: err.Error()}
+		}
+		qs, ok := e.Stats(req.QueueID)
+		if !ok {
+			return CommandReply{Code: "unknown_queue", Message: "no such queue"}
+		}
+		return StatsReply{OK: true, Queues: qs}
 	}
 	return CommandReply{Code: "invalid", Message: "unknown command " + action}
 }
