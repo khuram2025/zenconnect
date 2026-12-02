@@ -1,0 +1,463 @@
+openapi: 3.1.0
+info:
+  title: ZenConnect integrations
+  version: 0.1.0
+  description: |
+    Connector framework for CRM and third-party integrations: screen-pop
+    lookups, call logging, click-to-dial and presence. Follows ADR 0003
+    (REST style, problem+json errors, EdDSA service JWTs with aud
+    "integrations") and ADR 0006 (connector framework).
+
+    Roles: tenant_admin manages connections; agent, supervisor and
+    tenant_admin use lookup, screen-pop, presence and click-to-dial;
+    supervisors read sync errors; platform_admin may act on any tenant.
+    Service tokens (sub "service:<name>") of the tenant may use lookup,
+    screen-pop, presence, click-to-dial and tools.
+servers:
+  - url: http://127.0.0.1:8095
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      summary: Process alive
+      security: []
+      responses: { "200": { $ref: "#/components/responses/Status" } }
+  /readyz:
+    get:
+      summary: Database and NATS reachable
+      security: []
+      responses:
+        "200": { $ref: "#/components/responses/Status" }
+        "503": { $ref: "#/components/responses/Status" }
+
+  /api/v1/integrations/connectors:
+    get:
+      summary: Connector catalogue (generate settings forms from it)
+      responses:
+        "200":
+          description: Connectors
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Manifest" } }
+                  next_cursor: { type: "null" }
+  /api/v1/integrations/connectors/{connector}:
+    get:
+      summary: One connector's manifest
+      parameters: [{ name: connector, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200": { description: Manifest, content: { application/json: { schema: { $ref: "#/components/schemas/Manifest" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/integrations/connections:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: List connections (tenant_admin)
+      parameters: [{ $ref: "#/components/parameters/Limit" }, { $ref: "#/components/parameters/Cursor" }]
+      responses:
+        "200":
+          description: Page of connections
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Connection" } }
+                  next_cursor: { type: [string, "null"] }
+    post:
+      summary: Create a connection (tenant_admin)
+      description: |
+        `config` holds the connector's non-secret fields and `secrets` its
+        secret fields (both described by the manifest). Secrets are encrypted
+        at rest and never returned; responses list their names in `secrets_set`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [connector, name]
+              additionalProperties: false
+              properties:
+                connector: { type: string, examples: [salesforce] }
+                name: { type: string, maxLength: 100 }
+                enabled: { type: boolean, default: true }
+                config: { type: object }
+                secrets: { type: object, additionalProperties: { type: string } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Connection" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "503": { description: "No encryption key configured (code secrets_unavailable)", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+
+  /api/v1/tenants/{tenant_id}/integrations/connections/{connection_id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/ConnectionId" }]
+    get:
+      summary: Get a connection (tenant_admin)
+      responses:
+        "200": { description: Connection, content: { application/json: { schema: { $ref: "#/components/schemas/Connection" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+    patch:
+      summary: Update a connection (tenant_admin), JSON merge semantics
+      description: |
+        `config` keys set to null are cleared. `secrets` keys set to a value
+        replace that secret, null removes it, and omitted secrets are kept.
+        Any change resets `status` to `unchecked`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string }
+                enabled: { type: boolean }
+                config: { type: object }
+                secrets: { type: object, additionalProperties: { type: [string, "null"] } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Connection" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete a connection, its user links and its queued call logs (tenant_admin)
+      responses:
+        "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/integrations/connections/{connection_id}/test:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/ConnectionId" }]
+    post:
+      summary: Check credentials and reachability now and store the status (tenant_admin)
+      responses:
+        "200":
+          description: Result (a failed check is still 200; see status)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { $ref: "#/components/schemas/ConnectionStatus" }
+                  detail: { type: string }
+                  latency_ms: { type: integer }
+
+  /api/v1/tenants/{tenant_id}/integrations/connections/{connection_id}/user_links:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/ConnectionId" }]
+    get:
+      summary: Extension to remote user links (tenant_admin)
+      responses:
+        "200": { $ref: "#/components/responses/UserLinks" }
+    put:
+      summary: Replace all user links (tenant_admin)
+      description: Give `extension`, or `web_user_id` to use that user's linked extension.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items: { type: array, maxItems: 5000, items: { $ref: "#/components/schemas/UserLink" } }
+      responses:
+        "200": { $ref: "#/components/responses/UserLinks" }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/integrations/lookup:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Find CRM records by phone number across all lookup connections
+      description: |
+        Fans out in parallel and answers within about 900 ms with whatever
+        arrived; `sources` says which connections answered, timed out, or were
+        skipped as unreachable (no internet).
+      parameters:
+        - { name: phone, in: query, required: true, schema: { type: string }, examples: { e164: { value: "+966501234567" } } }
+      responses:
+        "200": { description: Matches, content: { application/json: { schema: { $ref: "#/components/schemas/LookupResult" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/integrations/calls/{call_id}/screen_pop:
+    parameters:
+      - { $ref: "#/components/parameters/TenantId" }
+      - { name: call_id, in: path, required: true, schema: { type: string }, description: FreeSWITCH A-leg call uuid }
+    get:
+      summary: The screen-pop computed when the call started (kept 4 hours)
+      responses:
+        "200": { description: Screen-pop, content: { application/json: { schema: { $ref: "#/components/schemas/ScreenPop" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/integrations/click_to_dial:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CorrelationId" }]
+    post:
+      summary: Ring the agent's extension, then dial the number (zc.<tid>.call.cmd.originate)
+      description: |
+        A person may dial only from the extension linked to their web_users
+        row (checked from the JWT sub); service tokens may dial for any
+        extension of the tenant.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from_extension, to_number]
+              additionalProperties: false
+              properties:
+                from_extension: { type: string, pattern: "^[0-9]{2,8}$" }
+                to_number: { type: string, description: "E.164, a national number (default country), or an extension" }
+                connection_id: { type: string, format: uuid, description: "The CRM connection the click came from" }
+                record_id: { type: string, maxLength: 255, description: "The CRM record the click came from" }
+      responses:
+        "201":
+          description: Call started
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  call_id: { type: string }
+                  to_number: { type: string }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { description: "Telephony refused (code from telephony, e.g. no_route)", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+        "503": { description: "Telephony not answering (code telephony_unavailable)", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+
+  /api/v1/tenants/{tenant_id}/integrations/presence:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Remote presence (e.g. Teams) of linked extensions
+      responses:
+        "200":
+          description: Presence
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/PresenceEntry" } }
+                  next_cursor: { type: "null" }
+
+  /api/v1/tenants/{tenant_id}/integrations/call_logs:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Call-log outbox, newest first (tenant_admin, supervisor), for a sync-errors screen
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/CallLogStatus" } }
+        - { name: connection_id, in: query, schema: { type: string, format: uuid } }
+        - { name: call_id, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Page of call logs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/CallLog" } }
+                  next_cursor: { type: [string, "null"] }
+  /api/v1/tenants/{tenant_id}/integrations/call_logs/{call_log_id}/retry:
+    parameters:
+      - { $ref: "#/components/parameters/TenantId" }
+      - { name: call_log_id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Retry a failed or skipped call log now (tenant_admin)
+      responses:
+        "200": { description: Re-queued, content: { application/json: { schema: { $ref: "#/components/schemas/CallLog" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/integrations/tools:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Tools AI agents may call (JSON Schema inputs)
+      responses: { "200": { description: Tools } }
+  /api/v1/tenants/{tenant_id}/integrations/tools/{tool}/invoke:
+    parameters:
+      - { $ref: "#/components/parameters/TenantId" }
+      - { name: tool, in: path, required: true, schema: { type: string, enum: [crm_lookup_contact] } }
+    post:
+      summary: Run a tool (service tokens only)
+      description: |
+        The agent runtime calls this only after the AI gateway's
+        tool_authorizations returned allow, passing the gateway's canonical
+        arguments. Results are trimmed for the model (no internal ids).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                arguments: { type: object }
+                authorization_id: { type: string }
+      responses:
+        "200": { description: Result }
+        "403": { $ref: "#/components/responses/Problem" }
+
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    TenantId: { name: tenant_id, in: path, required: true, schema: { type: string, format: uuid } }
+    ConnectionId: { name: connection_id, in: path, required: true, schema: { type: string, format: uuid } }
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+    Cursor: { name: cursor, in: query, schema: { type: string } }
+    CorrelationId: { name: X-Correlation-Id, in: header, schema: { type: string } }
+  responses:
+    Status:
+      description: Status
+      content: { application/json: { schema: { type: object, properties: { status: { type: string } } } } }
+    Problem:
+      description: RFC 9457 problem
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    UserLinks:
+      description: User links
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              items: { type: array, items: { $ref: "#/components/schemas/UserLink" } }
+              next_cursor: { type: "null" }
+  schemas:
+    Problem:
+      type: object
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code: { type: string }
+        errors:
+          type: array
+          items: { type: object, properties: { field: { type: string }, message: { type: string } } }
+    Capability:
+      type: string
+      enum: [contact_lookup, call_logging, click_to_dial, presence_publish, presence_read, call_events, missed_call_notify]
+    Field:
+      type: object
+      properties:
+        name: { type: string }
+        label: { type: string }
+        type: { type: string, enum: [string, url, bool, int, enum, text] }
+        required: { type: boolean }
+        required_when: { type: object, additionalProperties: { type: string } }
+        secret: { type: boolean }
+        default: {}
+        enum: { type: array, items: { type: string } }
+        help: { type: string }
+        https_only: { type: boolean }
+    Manifest:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        category: { type: string }
+        description: { type: string }
+        capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+        fields: { type: array, items: { $ref: "#/components/schemas/Field" } }
+        user_links: { type: string }
+        egress: { type: array, items: { type: string } }
+        docs: { type: string }
+    ConnectionStatus:
+      type: string
+      enum: [unchecked, ok, unreachable, auth_failed, error]
+    Connection:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        connector: { type: string }
+        name: { type: string }
+        enabled: { type: boolean }
+        config: { type: object }
+        secrets_set: { type: array, items: { type: string } }
+        status: { $ref: "#/components/schemas/ConnectionStatus" }
+        status_detail: { type: string }
+        last_checked_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    UserLink:
+      type: object
+      required: [external_user_id]
+      properties:
+        extension: { type: string, pattern: "^[0-9]{2,8}$" }
+        web_user_id: { type: string, format: uuid }
+        external_user_id: { type: string, maxLength: 255 }
+        display_name: { type: string, maxLength: 200 }
+    Contact:
+      type: object
+      properties:
+        connection_id: { type: string }
+        connector: { type: string }
+        external_id: { type: string }
+        type: { type: string, examples: [contact, lead, account] }
+        display_name: { type: string }
+        company: { type: string }
+        email: { type: string }
+        phone: { type: string }
+        owner_external_id: { type: string }
+        url: { type: string, description: Opens the record in the remote system }
+    SourceStatus:
+      type: object
+      properties:
+        connection_id: { type: string }
+        connector: { type: string }
+        name: { type: string }
+        status: { type: string, enum: [ok, unreachable, timeout, error, auth_failed] }
+        error: { type: string }
+        latency_ms: { type: integer }
+        matches: { type: integer }
+    LookupResult:
+      type: object
+      properties:
+        phone: { type: string, description: E.164 }
+        matches: { type: array, items: { $ref: "#/components/schemas/Contact" } }
+        sources: { type: array, items: { $ref: "#/components/schemas/SourceStatus" } }
+        cached: { type: boolean }
+    ScreenPop:
+      description: Also the data of event zc.<tid>.integration.contact.matched
+      type: object
+      properties:
+        call_id: { type: string }
+        direction: { type: string, enum: [inbound, outbound] }
+        phone: { type: string }
+        extensions: { type: array, items: { type: string } }
+        extension: { type: string, description: The agent who answered (set on the re-sent event) }
+        queue_id: { type: string }
+        matches: { type: array, items: { $ref: "#/components/schemas/Contact" } }
+        sources: { type: array, items: { $ref: "#/components/schemas/SourceStatus" } }
+    PresenceEntry:
+      type: object
+      properties:
+        extension: { type: string }
+        connection_id: { type: string }
+        connector: { type: string }
+        external_user_id: { type: string }
+        availability: { type: string, enum: [available, busy, away, do_not_disturb, offline, unknown] }
+        activity: { type: string }
+        updated_at: { type: string, format: date-time }
+    CallLogStatus:
+      type: string
+      enum: [pending, in_flight, done, failed, skipped]
+    CallLog:
+      type: object
+      properties:
+        id: { type: string }
+        connection_id: { type: string }
+        call_id: { type: string }
+        status: { $ref: "#/components/schemas/CallLogStatus" }
+        attempts: { type: integer }
+        next_attempt_at: { type: [string, "null"], format: date-time }
+        last_error: { type: string }
+        external_id: { type: string, description: The record created remotely (Task id, Call id) }
+        record: { type: object }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
