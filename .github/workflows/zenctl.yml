@@ -1,0 +1,43 @@
+# zenctl (appliance tool): gofmt, vet, unit tests and the end-to-end test on a small test stack
+# (install, update, rollback, power-loss recovery, backup, restore). Runs when zenctl, its tests
+# or the bundle script change.
+name: zenctl
+
+on:
+  pull_request:
+    paths:
+      - deploy/appliance/zenctl/**
+      - deploy/appliance/test/**
+      - deploy/appliance/build-bundle.sh
+      - .github/workflows/zenctl.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zenctl-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  zenctl:
+    name: zenctl tests and e2e (test stack)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: deploy/appliance/zenctl
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: deploy/appliance/zenctl/go.mod
+          cache-dependency-path: deploy/appliance/zenctl/go.sum
+      - name: gofmt
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test -race -count=1 ./...
+      - name: end-to-end with the test stack
+        run: ../test/e2e.sh
