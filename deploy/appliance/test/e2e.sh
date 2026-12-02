@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# End-to-end test of appliance packaging with the small test stack (test/ministack): signed
+# bundles, offline install, update, automatic rollback, crash recovery, backup and restore
+# onto a wiped host. Needs Docker with Compose v2, Go, jq. Takes a few minutes.
+#
+#   deploy/appliance/test/e2e.sh
+#
+# Prints PASS/FAIL per check and exits non-zero if any check fails.
+set -uo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+APP=$(cd "$HERE/.." && pwd)
+WORK=$(mktemp -d /tmp/zc-e2e.XXXXXX)
+ROOT1="$WORK/root1"   # the appliance
+ROOT2="$WORK/root2"   # "new hardware" for the restore test
+DIST="$WORK/dist"
+PROJECT=zcmini
+FAILED=0
+declare -a SUMMARY=()
+
+pass() { SUMMARY+=("PASS $1"); echo "PASS $1"; }
+fail() { SUMMARY+=("FAIL $1"); echo "FAIL $1"; FAILED=1; }
+step() { echo; echo "== $*"; }
+
+cleanup() {
+  docker compose -p "$PROJECT" down -v --remove-orphans >/dev/null 2>&1 || true
+  docker images -q --filter "reference=zenconnect-appliance/*" | xargs -r docker rmi -f >/dev/null 2>&1 || true
+  [ -n "$WORK" ] && [ -d "$WORK" ] && rm -rf -- "$WORK"
+}
+trap cleanup EXIT
+
+step "build zenctl and a test signing key"
+(cd "$APP/zenctl" && CGO_ENABLED=0 go build -o "$WORK/zenctl" ./cmd/zenctl) || { echo "go build failed"; exit 1; }
+"$WORK/zenctl" keygen --out "$WORK/test-release-key" --comment e2e-test >/dev/null
+for r in "$ROOT1" "$ROOT2"; do mkdir -p "$r/keys" && cp "$WORK/test-release-key.pub" "$r/keys/"; done
+zc()  { "$WORK/zenctl" --root "$ROOT1" --bin-dir "" "$@"; }
+zc2() { "$WORK/zenctl" --root "$ROOT2" --bin-dir "" "$@"; }
+for img in postgres:17 alpine:3.22; do docker image inspect "$img" >/dev/null 2>&1 || docker pull -q "$img" >/dev/null; done
+
+# Release variants of the test stack.
+variant() { # version, then commands run inside the copy
+  local v=$1 d="$WORK/src-$1"; shift
+  cp -a "$HERE/ministack" "$d"
+  (cd "$d" && eval "$*")
+  "$APP/build-bundle.sh" --version "$v" --key "$WORK/test-release-key" --out "$DIST" \
+    --compose-dir "$d" --appliance-json "$d/appliance.json" --no-build >"$WORK/build-$v.log" 2>&1 \
+    || { cat "$WORK/build-$v.log"; echo "bundle $v failed"; exit 1; }
+}
+step "build bundles 1.0.0, 1.1.0, 1.2.0 (broken), 1.3.0 (hangs)"
+variant 1.0.0 true
+variant 1.1.0 "echo 'ALTER TABLE notes ADD COLUMN tag text;' > migrations/002_tag.sql"
+# 1.2.0 deletes data in a migration, then its app never becomes healthy: rollback must undo both.
+variant 1.2.0 "cp ../src-1.1.0/migrations/002_tag.sql migrations/ && echo 'DELETE FROM notes;' > migrations/003_wipe.sql && sed -i 's#\"/data/started\"#\"/data/never\"#' docker-compose.yml"
+variant 1.3.0 "cp ../src-1.1.0/migrations/002_tag.sql migrations/ && sed -i 's/^set -euo pipefail$/set -euo pipefail; sleep 600/' migrate.sh"
+grep -q never "$WORK/src-1.2.0/docker-compose.yml" || { echo "1.2.0 variant not broken as intended"; exit 1; }
+ls -lh "$DIST"
+
+psql1() { docker compose -p "$PROJECT" exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qtAX' <<<"$1"; }
+state() { jq -r "$1" "$2/state.json"; }
+
+step "corrupted and untrusted bundles are refused before anything is installed"
+cp "$DIST/zenconnect-1.0.0.zcb" "$WORK/corrupt.zcb"
+size=$(stat -c %s "$WORK/corrupt.zcb")
+printf '\xff\xff\xff\xff' | dd of="$WORK/corrupt.zcb" bs=1 seek=$((size / 2)) conv=notrunc status=none
+if zc verify "$WORK/corrupt.zcb" >/dev/null 2>&1; then fail "verify rejects a corrupted bundle"; else pass "verify rejects a corrupted bundle"; fi
+if "$WORK/zenctl" --root "$WORK/empty" --bin-dir "" verify "$DIST/zenconnect-1.0.0.zcb" >/dev/null 2>&1; then
+  fail "a bundle signed with an untrusted key is refused"; else pass "a bundle signed with an untrusted key is refused"; fi
+
+step "offline install of 1.0.0"
+t0=$(date +%s)
+if zc install "$DIST/zenconnect-1.0.0.zcb" --set SITE_ADDR=192.0.2.10 && [ "$(state .current "$ROOT1")" = 1.0.0 ]; then
+  pass "install 1.0.0 ($(( $(date +%s) - t0 ))s)"
+else
+  fail "install 1.0.0"; exit 1
+fi
+grep -q '^SITE_ADDR=192.0.2.10$' "$ROOT1/stack/.env" && pass "--set value kept in .env" || fail "--set value kept in .env"
+[ "$(stat -c %a "$ROOT1/stack/.env")" = 600 ] && pass ".env is mode 600" || fail ".env is mode 600"
+psql1 "INSERT INTO notes (body) VALUES ('alpha'), ('beta'), ('gamma');"
+docker compose -p "$PROJECT" exec -T app sh -c 'echo voicemail-1 > /data/vm.txt'
+pw_before=$(grep '^POSTGRES_PASSWORD=' "$ROOT1/stack/.env")
+
+step "update with a corrupted bundle changes nothing"
+cp "$DIST/zenconnect-1.1.0.zcb" "$WORK/corrupt-1.1.0.zcb"
+size=$(stat -c %s "$WORK/corrupt-1.1.0.zcb")
+printf '\x00\x01\x02\x03' | dd of="$WORK/corrupt-1.1.0.zcb" bs=1 seek=$((size / 2)) conv=notrunc status=none
+if zc update "$WORK/corrupt-1.1.0.zcb"; then fail "corrupted update refused"; else pass "corrupted update refused"; fi
+[ "$(state .current "$ROOT1")" = 1.0.0 ] && [ "$(state .phase "$ROOT1")" = idle ] && [ "$(psql1 'SELECT count(*) FROM notes')" = 3 ] \
+  && pass "still 1.0.0, idle, data intact" || fail "still 1.0.0, idle, data intact"
+
+step "update 1.0.0 -> 1.1.0"
+if zc update "$DIST/zenconnect-1.1.0.zcb" && [ "$(state .current "$ROOT1")" = 1.1.0 ] && [ "$(state .previous "$ROOT1")" = 1.0.0 ]; then
+  pass "update to 1.1.0"; else fail "update to 1.1.0"; fi
+[ "$(psql1 "SELECT count(*) FROM information_schema.columns WHERE table_name = 'notes' AND column_name = 'tag'")" = 1 ] \
+  && pass "1.1.0 migration applied" || fail "1.1.0 migration applied"
+[ "$(grep '^POSTGRES_PASSWORD=' "$ROOT1/stack/.env")" = "$pw_before" ] && pass "site secrets kept across update" || fail "site secrets kept across update"
+psql1 "UPDATE notes SET tag = 'kept' WHERE body = 'alpha';"
+if zc update "$DIST/zenconnect-1.0.0.zcb" >/dev/null 2>&1; then fail "downgrade refused"; else pass "downgrade refused without --allow-downgrade"; fi
+
+step "update 1.1.0 -> 1.2.0 (deletes data, never healthy) rolls back automatically"
+zc update "$DIST/zenconnect-1.2.0.zcb"; rc=$?
+[ $rc -eq 3 ] && pass "update to broken 1.2.0 exits 3 (rolled back)" || fail "update to broken 1.2.0 exits 3 (got $rc)"
+[ "$(state .current "$ROOT1")" = 1.1.0 ] && [ "$(state .phase "$ROOT1")" = idle ] && pass "back on 1.1.0, idle" || fail "back on 1.1.0, idle"
+[ "$(psql1 "SELECT count(*) FROM notes WHERE body IN ('alpha','beta','gamma')")" = 3 ] && [ "$(psql1 "SELECT tag FROM notes WHERE body = 'alpha'")" = kept ] \
+  && pass "rows deleted by 1.2.0's migration are back" || fail "rows deleted by 1.2.0's migration are back"
+[ -z "$(psql1 "SELECT 1 FROM schema_migrations WHERE version = '003_wipe'")" ] && pass "1.2.0 migration undone" || fail "1.2.0 migration undone"
+[ "$(docker compose -p "$PROJECT" exec -T app cat /data/vm.txt 2>/dev/null)" = voicemail-1 ] && pass "volume data intact" || fail "volume data intact"
+[ "$(grep '^POSTGRES_PASSWORD=' "$ROOT1/stack/.env")" = "$pw_before" ] && pass "no configuration loss" || fail "no configuration loss"
+state .last_error "$ROOT1" | grep -q "rolled back" && pass "state records why" || fail "state records why"
+st=$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose -p "$PROJECT" ps -q app)")
+[ "$st" = healthy ] && pass "app healthy after rollback" || fail "app healthy after rollback ($st)"
+
+step "power loss during an update: recover rolls back"
+psql1 "INSERT INTO notes (body) VALUES ('delta');"
+# Run zenctl itself in the background (not the zc function) so kill -9 hits zenctl.
+"$WORK/zenctl" --root "$ROOT1" --bin-dir "" update "$DIST/zenconnect-1.3.0.zcb" >"$WORK/hang.log" 2>&1 &
+upd=$!
+for _ in $(seq 1 120); do grep -q 'start 2/3: bash migrate.sh' "$WORK/hang.log" && break; sleep 1; done
+sleep 2
+kill -9 "$upd" 2>/dev/null; wait "$upd" 2>/dev/null
+pkill -9 -f 'sleep 600' 2>/dev/null || true
+sleep 1
+[ "$(state .phase "$ROOT1")" = updating ] && pass "interrupted update left phase=updating" || fail "interrupted update left phase=updating ($(state .phase "$ROOT1"))"
+if zc recover && [ "$(state .current "$ROOT1")" = 1.1.0 ] && [ "$(state .phase "$ROOT1")" = idle ] \
+   && [ "$(psql1 "SELECT count(*) FROM notes")" = 4 ]; then pass "recover rolled back to 1.1.0 with data"; else fail "recover rolled back to 1.1.0 with data"; fi
+
+step "backup (encrypted), then restore onto new hardware"
+printf 'correct horse battery staple\n' > "$WORK/pass"
+chmod 600 "$WORK/pass"
+zc backup --out "$WORK/site.zcbackup" --passphrase-file "$WORK/pass" && pass "encrypted backup written" || fail "encrypted backup written"
+head -c 21 "$WORK/site.zcbackup" | grep -q 'age-encryption.org/v1' && pass "backup is encrypted" || fail "backup is encrypted"
+if zc backup --out "$WORK/plain.zcbackup" >/dev/null 2>&1; then fail "unencrypted backup needs --no-encrypt"; else pass "unencrypted backup needs --no-encrypt"; fi
+# The old box is gone: stop it, delete its containers, volumes and files.
+zc stop
+docker compose -p "$PROJECT" down -v --remove-orphans >/dev/null 2>&1
+rm -rf -- "$ROOT1"
+t0=$(date +%s)
+zc2 install "$DIST/zenconnect-1.1.0.zcb" >/dev/null 2>&1 || fail "install 1.1.0 on new hardware"
+if ZC_BACKUP_PASSPHRASE=wrong zc2 restore "$WORK/site.zcbackup" >/dev/null 2>&1; then fail "wrong passphrase refused"; else pass "wrong passphrase refused"; fi
+if zc2 restore "$WORK/site.zcbackup" --passphrase-file "$WORK/pass"; then
+  pass "restore on new hardware ($(( $(date +%s) - t0 ))s including install)"; else fail "restore on new hardware"; fi
+[ "$(psql1 "SELECT count(*) FROM notes")" = 4 ] && [ "$(psql1 "SELECT tag FROM notes WHERE body = 'alpha'")" = kept ] \
+  && pass "database restored" || fail "database restored"
+[ "$(psql1 "SELECT count(*) FROM pg_roles WHERE rolname = 'zc_reader'")" = 1 ] && [ "$(psql1 "SELECT has_table_privilege('zc_reader', 'notes', 'SELECT')")" = t ] \
+  && pass "roles and grants restored" || fail "roles and grants restored"
+[ "$(docker compose -p "$PROJECT" exec -T app cat /data/vm.txt 2>/dev/null)" = voicemail-1 ] && pass "volume restored" || fail "volume restored"
+[ "$(grep '^POSTGRES_PASSWORD=' "$ROOT2/stack/.env")" = "$pw_before" ] && pass "site secrets restored" || fail "site secrets restored"
+addr=$(grep '^SITE_ADDR=' "$ROOT2/stack/.env" | cut -d= -f2)
+[ "$addr" != 192.0.2.10 ] && pass "old host address replaced (now $addr)" || fail "old host address replaced"
+[ "$(state .phase "$ROOT2")" = idle ] && pass "new appliance idle" || fail "new appliance idle"
+
+echo
+echo "================ appliance e2e summary ================"
+printf '%s\n' "${SUMMARY[@]}"
+[ $FAILED -eq 0 ] && echo "RESULT: ALL PASSED" || echo "RESULT: FAILURES"
+exit $FAILED

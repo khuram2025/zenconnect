@@ -1,0 +1,19 @@
+# Installed by `zenctl install` docs: copy to /etc/systemd/system/ and `systemctl enable zenconnect`.
+# At boot it finishes or rolls back an update a power cut interrupted, then starts the stack.
+[Unit]
+Description=ZenConnect appliance
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=ZC_ROOT=/opt/zenconnect
+ExecStart=/usr/local/sbin/zenctl start
+ExecStop=/usr/local/sbin/zenctl stop
+TimeoutStartSec=30min
+TimeoutStopSec=5min
+
+[Install]
+WantedBy=multi-user.target
