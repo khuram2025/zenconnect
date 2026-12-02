@@ -668,3 +668,45 @@ func TestStatsThrottle(t *testing.T) {
 		t.Fatalf("stats = %+v", st)
 	}
 }
+
+func TestStatsQueryAndOutboundReason(t *testing.T) {
+	e, clk, s := setup(t, Config{
+		Queues: []QueueConfig{baseQueue("q1", "sales", "a1"), baseQueue("q2", "campaign", "a1")},
+		Agents: []AgentConfig{agentCfg("a1", "1001", nil)},
+	})
+	login(t, e, clk, "a1")
+	if r := e.SetAgentState("a1", Away, "outbound"); !r.OK {
+		t.Fatalf("outbound reason refused: %+v", r)
+	}
+	enqueue(t, e, "c1", "sales")
+	if len(s.takeCommands()) != 0 {
+		t.Fatal("agent away/outbound was offered a call")
+	}
+	all, ok := e.Stats("")
+	if !ok || len(all) != 2 || all[0].Name != "campaign" || all[1].Waiting != 1 || all[1].Agents.Away != 1 {
+		t.Fatalf("stats = %+v", all)
+	}
+	if one, ok := e.Stats("q1"); !ok || len(one) != 1 || one[0].QueueID != "q1" {
+		t.Fatalf("one = %+v", one)
+	}
+	if _, ok := e.Stats("nope"); ok {
+		t.Fatal("unknown queue")
+	}
+}
+
+func TestShortMaxWaitFiresWithinOneTick(t *testing.T) {
+	e, clk, s := setup(t, Config{Queues: []QueueConfig{baseQueue("q1", "campaign")}})
+	e.Enqueue(EnqueueRequest{CallID: "c1", QueueName: "campaign", MaxWaitSeconds: 2, OnTimeout: &Target{Type: "hangup"}})
+	fired := time.Duration(0)
+	for el := time.Duration(0); el < 3*time.Second; el += 250 * time.Millisecond {
+		clk.Add(250 * time.Millisecond)
+		e.Tick()
+		if cmds := s.takeCommands(); len(cmds) == 1 && cmds[0].Action == "transfer" {
+			fired = el + 250*time.Millisecond
+			break
+		}
+	}
+	if fired < 2*time.Second || fired > 2250*time.Millisecond {
+		t.Fatalf("2 s limit fired at %s", fired)
+	}
+}
