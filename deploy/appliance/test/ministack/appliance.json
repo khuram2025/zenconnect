@@ -1,0 +1,18 @@
+{
+  "project": "zcmini",
+  "compose_files": ["docker-compose.yml", "docker-compose.appliance.yml"],
+  "persistent_files": [".env"],
+  "preserve_paths": [],
+  "first_install": [["bash", "gen-env.sh"]],
+  "start": [
+    {"up": ["postgres"]},
+    {"run": ["bash", "migrate.sh"]},
+    {"up": []}
+  ],
+  "health": [],
+  "wait_timeout_seconds": 60,
+  "database": {"service": "postgres", "user_env": "POSTGRES_USER", "db_env": "POSTGRES_DB", "volume": "pgdata"},
+  "volumes": ["appdata"],
+  "address_keys": ["SITE_ADDR"],
+  "tool_service": "postgres"
+}

@@ -1,0 +1,36 @@
+# Small stand-in for the ZenConnect stack, used by deploy/appliance/test/e2e.sh to exercise
+# install, update, rollback, backup and restore in a few minutes.
+name: zcmini
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-zcmini}
+      POSTGRES_USER: ${POSTGRES_USER:-zc_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\" -h 127.0.0.1"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  app:
+    image: alpine:3.22
+    command: ["sh", "-c", "echo started > /data/started; exec sleep infinity"]
+    volumes:
+      - appdata:/data
+    healthcheck:
+      test: ["CMD", "test", "-f", "/data/started"]
+      interval: 2s
+      timeout: 2s
+      retries: 5
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  appdata:
