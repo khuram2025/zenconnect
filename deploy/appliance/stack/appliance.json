@@ -1,19 +1,22 @@
 {
   "project": "zenconnect",
   "compose_files": ["docker-compose.yml", "docker-compose.appliance.yml"],
-  "persistent_files": [".env", ".sip-credentials.json", "tenants.json"],
+  "persistent_files": [".env", ".sip-credentials.json", "tenants.json", "secrets", "certs"],
   "preserve_paths": ["telephony/freeswitch/zen-generated"],
   "first_install": [["bash", "gen-env.sh"]],
   "start": [
     {"up": ["postgres", "valkey", "nats"]},
     {"run": ["bash", "migrate.sh"]},
     {"run": ["python3", "provision.py"]},
+    {"run": ["bash", "certs.sh"]},
+    {"run": ["bash", "appliance-hooks/acd-keys.sh"]},
+    {"run": ["bash", "appliance-hooks/owners.sh"]},
     {"up": []}
   ],
   "health": [],
   "wait_timeout_seconds": 300,
   "database": {"service": "postgres", "user_env": "POSTGRES_USER", "db_env": "POSTGRES_DB", "volume": "pgdata"},
-  "volumes": ["fsdata", "kamcerts", "natsdata", "valkeydata"],
+  "volumes": ["fsdata", "natsdata", "valkeydata", "zc_recordings"],
   "address_keys": ["SIP_IP"],
   "tool_service": "postgres"
 }
