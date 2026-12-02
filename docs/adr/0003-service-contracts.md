@@ -157,6 +157,7 @@ structured mode, plus two extension attributes:
 | ai-gateway | 8091 |
 | ivr-studio | 8092 |
 | acd | 8093 |
+| acd | 8093 |
 | device-provisioning (admin API) | 8094 |
 | integrations | 8095 |
 | device-provisioning (phones, HTTPS configs) | 8096 |
