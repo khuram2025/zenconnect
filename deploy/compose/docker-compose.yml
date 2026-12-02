@@ -297,6 +297,8 @@ services:
       NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
       AUTH_ISSUER: zenconnect
       AUTH_AUDIENCE: dialer
+      # Test-only lab numbers (pseudo-country ZZ), tied to pbx-control's lab trunk; empty on a real install.
+      DIALER_LAB_PREFIX: ${LAB_TRUNK_PREFIX-+99900}
       # dev keys (acd-dev-keys.sh) until the web-admin JWKS is in the stack
       AUTH_JWKS_FILE: /keys/jwks.json
     volumes:
