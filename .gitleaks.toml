@@ -1,0 +1,11 @@
+# Secrets scan used by CI (.github/workflows/ci.yml). Extends gitleaks' default rules.
+title = "zenconnect"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Documented placeholders, not secrets"
+# .env.example files hold only dummy values such as change-me (ADR 0003 section 1).
+paths = ['''(^|/)\.env\.example$''']
+regexes = ['''change-me''']

@@ -1,0 +1,172 @@
+# Checks that run on every pull request and on every push to main.
+# How a service hooks in: see ci/README.md. The single job to require in branch protection is "ci-ok".
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  GITLEAKS_VERSION: 8.28.0
+  GITLEAKS_SHA256: a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb
+  SHELLCHECK_VERSION: 0.11.0
+  SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+  ACTIONLINT_VERSION: 1.7.8
+  ACTIONLINT_SHA256: be92c2652ab7b6d08425428797ceabeb16e31a781c07bc388456b4e592f3e36a
+
+jobs:
+  discover:
+    name: discover services
+    runs-on: ubuntu-24.04
+    outputs:
+      services: ${{ steps.list.outputs.services }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: list
+        name: list services to check
+        env:
+          # PRs check the services they touch (all of them when ci/ or .github/ change); main checks all.
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+        run: |
+          services=$(ci/discover-services.sh "$BASE")
+          echo "services=$services" >> "$GITHUB_OUTPUT"
+          echo "services to check: $services"
+
+  service:
+    name: service ${{ matrix.service }}
+    needs: discover
+    if: needs.discover.outputs.services != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.discover.outputs.services) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: detect toolchains
+        id: tc
+        env:
+          SVC: services/${{ matrix.service }}
+        run: |
+          [ -f "$SVC/go.mod" ] && echo go=true >> "$GITHUB_OUTPUT"
+          [ -f "$SVC/package.json" ] && echo node=true >> "$GITHUB_OUTPUT"
+          { [ -f "$SVC/pyproject.toml" ] || compgen -G "$SVC/requirements*.txt" >/dev/null; } && echo python=true >> "$GITHUB_OUTPUT"
+          [ -f "$SVC/Dockerfile" ] && echo docker=true >> "$GITHUB_OUTPUT"
+          true
+      - if: steps.tc.outputs.go == 'true'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: services/${{ matrix.service }}/go.mod
+          cache-dependency-path: services/${{ matrix.service }}/go.sum
+      - if: steps.tc.outputs.node == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - if: steps.tc.outputs.python == 'true'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: tests
+        run: ci/check-service.sh "${{ matrix.service }}"
+      - if: steps.tc.outputs.docker == 'true'
+        uses: docker/setup-buildx-action@v3
+      - if: steps.tc.outputs.docker == 'true'
+        name: docker build
+        uses: docker/build-push-action@v6
+        with:
+          context: services/${{ matrix.service }}
+          push: false
+          tags: zenconnect/${{ matrix.service }}:ci
+          cache-from: type=gha,scope=svc-${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=svc-${{ matrix.service }}
+
+  secrets:
+    name: secrets scan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: forbidden files
+        run: ci/check-forbidden-files.sh
+      - name: install gitleaks
+        run: |
+          curl -sSfL -o /tmp/gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
+          tar xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks
+      - name: gitleaks (full history, findings redacted)
+        run: gitleaks git . --config .gitleaks.toml --redact=100 --no-banner --verbose
+
+  lint:
+    name: lint (shell, workflows, compose)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: install shellcheck and actionlint
+        run: |
+          curl -sSfL -o /tmp/sc.txz \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "${SHELLCHECK_SHA256}  /tmp/sc.txz" | sha256sum -c -
+          tar xJf /tmp/sc.txz -C /tmp && sudo install /tmp/shellcheck-v${SHELLCHECK_VERSION}/shellcheck /usr/local/bin/
+          curl -sSfL -o /tmp/al.tgz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  /tmp/al.tgz" | sha256sum -c -
+          sudo tar xzf /tmp/al.tgz -C /usr/local/bin actionlint
+      - name: shellcheck (errors block; warnings are annotations)
+        run: |
+          git ls-files -z '*.sh' | xargs -0 shellcheck -S warning -f gcc || true
+          git ls-files -z '*.sh' | xargs -0 shellcheck -S error
+      - name: actionlint
+        run: actionlint -shellcheck=
+      - name: compose file is valid
+        run: |
+          bash deploy/compose/gen-env.sh
+          docker compose -f deploy/compose/docker-compose.yml config -q
+          rm -f deploy/compose/.env
+
+  phase0:
+    name: phase 0 data plane (checks a-e)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: start data plane and apply migrations
+        run: |
+          make env
+          docker compose -f deploy/compose/docker-compose.yml up -d --wait --wait-timeout 240 postgres valkey nats
+          bash deploy/compose/migrate.sh
+      # f (ufw) and g (unattended-upgrades) check the dev VM host, not the product.
+      - name: phase 0 tests
+        run: bash tests/phase0_test.sh a b c d e
+      - name: container logs
+        if: failure()
+        run: docker compose -f deploy/compose/docker-compose.yml logs --tail=200
+
+  ci-ok:
+    name: ci-ok
+    needs: [discover, service, secrets, lint, phase0]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: all required jobs passed or were skipped
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' >/dev/null
