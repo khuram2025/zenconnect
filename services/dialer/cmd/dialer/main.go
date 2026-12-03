@@ -15,7 +15,9 @@ import (
 	_ "time/tzdata" // calling hours need time zones even in a distroless image
 
 	"github.com/khuram2025/zenconnect/services/dialer/internal/auth"
+	"github.com/khuram2025/zenconnect/services/dialer/internal/compliance"
 	"github.com/khuram2025/zenconnect/services/dialer/internal/natsio"
+	"github.com/khuram2025/zenconnect/services/dialer/internal/phone"
 	"github.com/khuram2025/zenconnect/services/dialer/internal/runtime"
 	"github.com/khuram2025/zenconnect/services/dialer/internal/server"
 	"github.com/khuram2025/zenconnect/services/dialer/internal/store"
@@ -39,6 +41,16 @@ func main() {
 func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if p := os.Getenv("DIALER_LAB_PREFIX"); p != "" {
+		if err := phone.EnableLab(p); err != nil {
+			return err
+		}
+		if err := compliance.EnableLab(); err != nil {
+			return err
+		}
+		log.Warn("lab numbers enabled: test-only country ZZ with a permissive pack; unset DIALER_LAB_PREFIX on a real install", "prefix", p)
+	}
 
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {

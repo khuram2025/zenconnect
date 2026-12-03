@@ -2,7 +2,7 @@
   "country": "US",
   "name": "United States (federal rules)",
   "status": "draft",
-  "notes": "Draft from federal rules only; needs review by US telecom counsel before use. Several states are stricter (for example Florida and Oklahoma limit calls to 8:00-20:00 and 3 calls per 24 hours on the same subject); narrow this pack or the campaign for those states. Abandon rate uses the FTC safe harbor (3% of live answered calls per campaign over 30 days). Calls placed with an artificial or AI voice need prior express consent (FCC declaratory ruling, February 2024). Scrubbing against the National Do Not Call Registry is required for telemarketing.",
+  "notes": "Draft from federal rules only; needs review by US telecom counsel before use. Several states are stricter (for example Florida and Oklahoma limit calls to 8:00-20:00 and 3 calls per 24 hours on the same subject); narrow this pack or the campaign for those states. Abandon rate uses the FTC safe harbor (3% of live answered calls per campaign over 30 days). Calls placed with an artificial or AI voice need prior express consent (FCC declaratory ruling, February 2024). Scrubbing against the National Do Not Call Registry is required for telemarketing. The 2 s connect limit counts from the called person's completed greeting (64.1200(a)(7)(i)); with AMD on the dialer starts it when AMD hears the greeting end, otherwise at answer.",
   "sources": [
     "16 CFR 310.4(c) (calling hours 8 am to 9 pm local time)",
     "16 CFR 310.4(b)(4) (abandoned call safe harbor: 3% per campaign per 30 days, 2 seconds, recorded message, 15 seconds or 4 rings)",
@@ -19,6 +19,7 @@
   "max_abandon_rate_pct": 3,
   "abandon_window": "30d",
   "abandon_connect_seconds": 2,
+  "abandon_clock_start": "greeting_end",
   "abandon_message_required": true,
   "min_ring_seconds": 15,
   "max_ring_seconds": 60,

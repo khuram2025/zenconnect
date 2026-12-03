@@ -7,6 +7,9 @@ and copilot (listen). Contract: `docs/adr/0004-pbx-events.md` §7; measurements:
 - pbx-control registers a stream (`POST 127.0.0.1:8100/streams`), then FreeSWITCH
   dials `zcgw-<stream_id>@SIP_IP:5098` (bridge for bidirectional, `eavesdrop` for listen).
 - Media: RTP on 127.0.0.1 (L16 8/16 kHz preferred, PCMU/PCMA accepted, RFC 2833 DTMF).
+- AMD (`mode: "amd"`, no WebSocket): an eavesdrop leg on a `call.cmd.dial` call feeds an
+  energy/silence detector (human / machine / unknown, ADR 0004 section 4); the result is in
+  `GET /streams/<id>/stats` (`amd`) and pbx-control publishes `call.amd`.
 - Runtime side: WebSocket client to `url?token=<token>` (also `Authorization: Bearer`); first message
   `{type:"start",...}`, then 20 ms L16 LE frames; JSON dtmf/pause/resume/stop/mark.
   The runtime ends a session with `{type:"end", reason, outcome}`; a close without it

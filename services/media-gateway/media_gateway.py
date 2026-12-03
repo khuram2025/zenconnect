@@ -16,8 +16,12 @@ Play-out: one RTP frame every 20 ms from a monotonic clock; silence when the buf
 holds at most PLAYOUT_MAX_MS (default 100 ms) of audio ahead of the playhead; the runtime should send
 audio at real time (anything beyond the cap is dropped and counted).
 
+AMD (mode "amd", no WebSocket): the gateway leg eavesdrops on a dialled call and an energy/silence
+detector classifies the first seconds after answer as human | machine | unknown (see Amd below); the
+result is in GET /streams/<id>/stats ("amd") and pbx-control publishes call.amd.
+
 Control API (127.0.0.1:GW_HTTP_PORT, JSON):
-  POST /streams {stream_id, call_id, tenant_id, mode, legs, sample_rate, url, token}
+  POST /streams {stream_id, call_id, tenant_id, mode (listen|bidirectional|amd), legs, sample_rate, url, token, amd?}
   POST /streams/<id>/pause {reason}   POST /streams/<id>/resume   DELETE /streams/<id>
   GET  /streams/<id>/stats            GET /healthz   GET /stats
 Standard library + websockets only.
@@ -154,6 +158,76 @@ def energy(samples):
     return math.sqrt(sum(s * s for s in samples) / max(1, len(samples)))
 
 
+# ----------------------------------------------------------------------------- AMD
+class Amd:
+    """Answering-machine detection from energy and silence only (no speech recognition).
+
+    Classic rules (like Asterisk's app_amd): a person says a short greeting ("Hello?") and waits; a
+    machine talks on (a long greeting, many words) or the line stays silent. Per 20 ms frame a frame is
+    voiced when its RMS is above max(min_energy, 4 x the noise floor). Decisions:
+      - no voice within initial_silence_ms                     -> unknown (could be either)
+      - voice that runs past greeting_ms without a pause of
+        after_greeting_silence_ms, or more than max_words words -> machine
+      - a greeting shorter than greeting_ms, then after_greeting_silence_ms of silence -> human
+      - nothing decided by total_ms                              -> unknown
+    """
+    DEFAULTS = {"initial_silence_ms": 2500, "greeting_ms": 1500, "after_greeting_silence_ms": 800,
+                "total_ms": 5000, "min_word_ms": 100, "between_words_ms": 50, "max_words": 4, "min_energy": 300}
+
+    def __init__(self, cfg):
+        self.p = dict(self.DEFAULTS)
+        for k, v in (cfg or {}).items():
+            if k in self.p and isinstance(v, (int, float)) and 0 <= v <= 60000:
+                self.p[k] = v
+        self.t = 0                 # ms of audio analysed
+        self.noise = 100.0
+        self.run = 0               # ms of the current voiced run
+        self.silence = 0           # ms of the current silence
+        self.in_word = False
+        self.words = 0
+        self.first_voice = None    # ms when the first word started
+        self.result = None
+
+    def decide(self, result, reason):
+        self.result = {"result": result, "detect_ms": self.t, "reason": reason, "words": self.words,
+                       "greeting_ms": (self.t - self.silence - self.first_voice) if self.first_voice is not None else 0}
+
+    def feed(self, samples):
+        """One 20 ms frame (any rate)."""
+        if self.result:
+            return
+        p = self.p
+        self.t += 20
+        e = energy(samples)
+        voiced = e > max(p["min_energy"], 4 * self.noise)
+        if voiced:
+            self.silence = 0
+            self.run += 20
+            if not self.in_word and self.run >= p["min_word_ms"]:
+                self.in_word = True
+                self.words += 1
+                if self.first_voice is None:
+                    self.first_voice = self.t - self.run
+                if self.words > p["max_words"]:
+                    return self.decide("machine", "max_words")
+            if self.first_voice is not None and self.t - self.first_voice >= p["greeting_ms"]:
+                return self.decide("machine", "long_greeting")
+        else:
+            self.noise = 0.95 * self.noise + 0.05 * min(e, 4 * self.noise)
+            self.run = 0
+            self.silence += 20
+            if self.in_word and self.silence >= p["between_words_ms"]:
+                self.in_word = False
+            if self.first_voice is None and self.t >= p["initial_silence_ms"]:
+                return self.decide("unknown", "initial_silence")
+            if self.first_voice is not None and self.silence >= p["after_greeting_silence_ms"]:
+                return self.decide("human", "short_greeting")
+            if self.first_voice is not None and self.t - self.silence - self.first_voice >= p["greeting_ms"]:
+                return self.decide("machine", "long_greeting")
+        if self.t >= p["total_ms"]:
+            self.decide("unknown", "max_time")
+
+
 # ----------------------------------------------------------------------------- stream
 class Stream:
     def __init__(self, cfg):
@@ -168,6 +242,7 @@ class Stream:
         self.paused = False
         self.closed = False
         self.end = None              # {"reason","outcome"} once the runtime sent {type:"end"}
+        self.amd = Amd(cfg.get("amd")) if self.mode == "amd" else None
         self.playout = deque()       # items: 20 ms L16 LE frames (bytes, stream rate) or ("mark", name)
         self.pending = b""           # partial frame from the runtime (L16 LE bytes)
         self.stats = {"frames_to_ws": 0, "frames_played": 0, "frames_silence": 0, "overflow_frames": 0,
@@ -221,6 +296,12 @@ class Leg(asyncio.DatagramProtocol):
         if self.last_rx is not None:
             st.stats["rx_gaps_ms"].append(round((now - self.last_rx) * 1000, 2))
         self.last_rx = now
+        if st.amd is not None:
+            if st.amd.result is None:
+                st.amd.feed(decode(payload, self.codec, self.order))
+                if st.amd.result:
+                    log.info("stream %s: amd %s", st.id, st.amd.result)
+            return
         if st.ws is None or st.paused:
             return
         if self.codec == "L16" and self.crate == st.rate:
@@ -352,11 +433,11 @@ class Gateway:
     # --- control
     def register(self, cfg):
         sid = cfg.get("stream_id", "")
-        if not re.fullmatch(r"[0-9a-f-]{36}", sid) or cfg.get("mode") not in ("listen", "bidirectional"):
+        if not re.fullmatch(r"[0-9a-f-]{36}", sid) or cfg.get("mode") not in ("listen", "bidirectional", "amd"):
             raise ValueError("bad stream_id/mode")
         if int(cfg.get("sample_rate", 16000)) not in (8000, 16000):
             raise ValueError("sample_rate must be 8000 or 16000")
-        if not re.match(r"^wss?://", cfg.get("url", "")):
+        if cfg["mode"] != "amd" and not re.match(r"^wss?://", cfg.get("url", "")):
             raise ValueError("url must be ws:// or wss://")
         self.streams[sid] = Stream(cfg)
 
@@ -398,7 +479,8 @@ class Gateway:
                 "rx_gap_ms": {"p50": pct(rx, .5), "p99": pct(rx, .99), "max": max(rx) if rx else None, "n": len(rx)},
                 "tx_gap_ms": {"p50": pct(tx, .5), "p99": pct(tx, .99), "max": max(tx) if tx else None, "n": len(tx)},
                 "depth_ms": {"p50": pct(dp, .5), "p99": pct(dp, .99), "max": max(dp) if dp else None},
-                "clears": [{"dropped_ms": c["dropped_ms"]} for c in s["clears"]]}
+                "clears": [{"dropped_ms": c["dropped_ms"]} for c in s["clears"]],
+                "amd": st.amd.result if st.amd else None}
 
     # --- SIP
     async def handle_sip(self, data, addr):
@@ -490,7 +572,8 @@ class Gateway:
                              "contact": re.search(r"<([^>]+)>", h("contact")).group(1) if "<" in h("contact") else h("contact"),
                              "from": h("from"), "to": h("to") + ";tag=" + tag, "rr": hdrs.get("record-route", [])}
         self.reply(addr, hdrs, 200, "OK", body=sdp, to_tag=tag)
-        asyncio.ensure_future(self.run_ws(st))
+        if st.mode != "amd":
+            asyncio.ensure_future(self.run_ws(st))
         st.leg.task = asyncio.ensure_future(st.leg.playout())
         log.info("stream %s: leg up (%s/%d), %s", st.id, codec, rate, st.mode)
 

@@ -68,6 +68,9 @@ func Normalize(raw, defaultISO string) (string, error) {
 // For +1 (NANP) it separates Canada and some Caribbean area codes from the US.
 func Lookup(e164 string) (Country, bool) {
 	d := strings.TrimPrefix(e164, "+")
+	if isLab(d) {
+		return byISO[LabISO], true
+	}
 	if strings.HasPrefix(d, "1") && len(d) >= 4 {
 		if iso, ok := nanpArea[d[1:4]]; ok {
 			return byISO[iso], true

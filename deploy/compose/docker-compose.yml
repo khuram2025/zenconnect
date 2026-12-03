@@ -208,6 +208,12 @@ services:
       SIP_IP: ${SIP_IP:?SIP_IP must be set in .env}
       MEDIA_GW_PORT: "8100"
       MEDIA_GW_SIP_PORT: "5098"
+      # call.cmd.dial: no carrier trunks yet. Lab loopback trunk (dev/CI only): numbers starting with
+      # LAB_TRUNK_PREFIX go to a test SIP UAS on SIP_IP:5094 (tests/phase1d_test.sh); all others are no_route.
+      # Set LAB_TRUNK_PREFIX to an empty value in .env on a real install.
+      LAB_TRUNK_PREFIX: ${LAB_TRUNK_PREFIX-+99900}
+      LAB_TRUNK_TARGET: ${SIP_IP}:5094
+      DIAL_MAX_PER_TENANT: ${DIAL_MAX_PER_TENANT:-4}
     volumes:
       # tenant id -> SIP domain map (generated directory, read-only)
       - ./telephony/freeswitch/zen-generated:/zen:ro
@@ -272,6 +278,33 @@ services:
       - ./secrets/acd-dev-keys/jwks.json:/keys/jwks.json:ro
     ports:
       - "127.0.0.1:8093:8093"
+    mem_limit: 64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
+  # Outbound dialer (services/dialer, ADR 0012): campaigns and pacing; places calls with call.cmd.dial.
+  dialer:
+    build: ../../services/dialer
+    image: zenconnect/dialer:dev
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      AUTH_ISSUER: zenconnect
+      AUTH_AUDIENCE: dialer
+      # Test-only lab numbers (pseudo-country ZZ), tied to pbx-control's lab trunk; empty on a real install.
+      DIALER_LAB_PREFIX: ${LAB_TRUNK_PREFIX-+99900}
+      # dev keys (acd-dev-keys.sh) until the web-admin JWKS is in the stack
+      AUTH_JWKS_FILE: /keys/jwks.json
+    volumes:
+      - ./secrets/acd-dev-keys/jwks.json:/keys/jwks.json:ro
+    ports:
+      - "127.0.0.1:8105:8105"
     mem_limit: 64m
     depends_on:
       postgres:

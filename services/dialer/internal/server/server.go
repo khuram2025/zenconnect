@@ -27,6 +27,11 @@ type Engines interface {
 	Engine(ctx context.Context, tid string) (*campaign.Engine, error)
 }
 
+// queueRefresher is optionally implemented by Engines: fetch queue stats now.
+type queueRefresher interface {
+	RefreshQueues(ctx context.Context, tid string)
+}
+
 // Server serves the API.
 type Server struct {
 	Store    *store.Store
@@ -458,6 +463,9 @@ func (s *Server) startChecks(ctx context.Context, tid string, c *campaign.Campai
 	}
 	if c.AMD.Enabled && c.Mode != compliance.ModePreview {
 		warns = append(warns, Warning{"amd_unverified", "Answering-machine detection is not yet proven on real lines; expect many 'unknown' results."})
+		if rules.AbandonClockStart != compliance.ClockGreetingEnd {
+			warns = append(warns, Warning{"amd_eats_connect_time", fmt.Sprintf("The %s pack counts the %d s connect limit from the answer, and answering-machine detection takes about 1.5-2 s of it, so calls will often count as abandoned. Turn AMD off, or use a pack whose rules count from the end of the greeting.", pack.Country, rules.AbandonConnectSeconds)})
+		}
 	}
 	return errs, warns, nil
 }
@@ -541,6 +549,9 @@ func (s *Server) statusAction(target string) http.HandlerFunc {
 		if err := e.Upsert(ctx, *c); err != nil {
 			s.fail(w, err)
 			return
+		}
+		if qr, ok := s.Engines.(queueRefresher); ok && target == campaign.StatusRunning {
+			go qr.RefreshQueues(context.WithoutCancel(ctx), tid)
 		}
 		if prev != target {
 			by := ""
