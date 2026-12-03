@@ -333,7 +333,8 @@ check_originate() {
   seq0=$(zc last-seq ZC_CALL)
   r=$(cmd "zc.$TA.call.cmd.originate" '{"from_extension":"1001","to_number":"1002","origin":{"connector":"crm-test","record_id":"R-42"},"ring_timeout_seconds":15}')
   cid=$(jq -r '.call_id // empty' <<<"$r")
-  rx=$(cmd "zc.$TA.call.cmd.originate" '{"from_extension":"1001","to_number":"+15551234567","origin":{"connector":"crm-test","record_id":"R-43"}}')
+  # external numbers need an outbound trunk (ADR 0014); globex has none, so this stays no_route
+  rx=$(cmd "zc.$TG.call.cmd.originate" '{"from_extension":"1000","to_number":"+15551234567","origin":{"connector":"crm-test","record_id":"R-43"}}')
   wait $u1; local r1=$?; wait $u2; local r2=$?
   sleep 1.5
   events_since "$seq0" > "$out"
@@ -341,7 +342,7 @@ check_originate() {
   local st; st=$(jq -c --arg c "$cid" 'select(.event.type == "zc.call.ended" and .event.data.call_id == $c) | .event.data | {direction, origin, extensions}' "$out")
   local ab; ab=$(jq -r --arg c "$cid" 'select(.event.type == "zc.call.answered" and .event.data.call_id == $c) | .event.data.answered_by_extension' "$out")
   info "originate 1001 -> 1002: $r; events: $kinds; ended: $st; answered_by: $ab; 1001 rc=$r1 1002 rc=$r2"
-  info "originate to external +15551234567: $rx"
+  info "originate to external +15551234567 (globex, no trunk): $rx"
   [ -n "$cid" ] || bad+=("no call_id")
   [ "$kinds" = "started answered ended " ] || bad+=("events '$kinds'")
   jq -e '.direction == "outbound" and .origin.connector == "crm-test" and .origin.record_id == "R-42" and (.extensions | index("1001") and index("1002"))' <<<"$st" >/dev/null || bad+=("ended data wrong")
