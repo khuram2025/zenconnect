@@ -357,6 +357,161 @@ services:
       nats:
         condition: service_healthy
 
+  # ---- optional services (web console proxies to them by service name on the compose network) ----
+  # Each verifies web-admin's service JWTs with secrets/service-jwks.json (web-admin-keys.sh), with its
+  # own audience. Loopback host ports are for debugging only.
+
+  # IVR flow editor and runtime API (services/ivr-studio)
+  ivr-studio:
+    build: ../../services/ivr-studio
+    image: zenconnect/ivr-studio:dev
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "8092"
+      DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      AUTH_JWKS_FILE: /keys/jwks.json
+    volumes:
+      - ./secrets/service-jwks.json:/keys/jwks.json:ro
+    ports:
+      - "127.0.0.1:8092:8092"
+    mem_limit: 128m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
+  # Desk-phone provisioning (services/device-provisioning): admin API 8094; phones fetch configs from
+  # SIP_IP:8096 (HTTPS, install-CA certificate) and SIP_IP:8097 (HTTP bootstrap), both open in ufw.
+  device-provisioning:
+    build: ../../services/device-provisioning
+    image: zenconnect/device-provisioning:dev
+    restart: unless-stopped
+    # host user, to read certs/server.key (600) for the phone HTTPS listener
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      PROVISION_DATABASE_URL: postgres://zen_provision:${PROVISION_DB_PASSWORD:?PROVISION_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
+      PROVISION_SECRET_KEY: ${PROVISION_SECRET_KEY:?PROVISION_SECRET_KEY must be set in .env}
+      PROVISION_SECRET_KEY_ID: ${PROVISION_SECRET_KEY_ID:?PROVISION_SECRET_KEY_ID must be set in .env}
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      PROV_JWKS_FILE: /keys/jwks.json
+      PROV_ADMIN_ADDR: ":8094"
+      PROV_PHONE_HTTPS_ADDR: ":8096"
+      PROV_PHONE_HTTP_ADDR: ":8097"
+      PROV_PUBLIC_HOST: ${SIP_IP:?SIP_IP must be set in .env}
+      PROV_PUBLIC_HTTPS_PORT: "8096"
+      PROV_PUBLIC_HTTP_PORT: "8097"
+      PROV_SIP_HOST: ${SIP_IP}
+      PROV_SIP_PORT: "5060"
+      PROV_SIP_TLS_PORT: "5061"
+      PROV_SIP_CA_CERT_FILE: /certs/ca.crt
+      PROV_TLS_CERT_FILE: /certs/server.pem
+      PROV_TLS_KEY_FILE: /certs/server.key
+    volumes:
+      - ./secrets/service-jwks.json:/keys/jwks.json:ro
+      - ./certs:/certs:ro
+    ports:
+      - "127.0.0.1:8094:8094"
+      - "${SIP_IP}:8096:8096"
+      - "${SIP_IP}:8097:8097"
+    mem_limit: 64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
+  # CRM / helpdesk connectors (services/integrations)
+  integrations:
+    build: ../../services/integrations
+    image: zenconnect/integrations:dev
+    restart: unless-stopped
+    env_file:
+      # INTEGRATIONS_SECRET_KEYS (service-keys.sh, 600, git-ignored)
+      - ./secrets/integrations.env
+    environment:
+      INTEGRATIONS_ADDR: ":8095"
+      INTEGRATIONS_DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      AUTH_ISSUER: zenconnect
+      AUTH_AUDIENCE: integrations
+      AUTH_JWKS_FILE: /keys/jwks.json
+    volumes:
+      - ./secrets/service-jwks.json:/keys/jwks.json:ro
+    ports:
+      - "127.0.0.1:8095:8095"
+    mem_limit: 64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
+  # Web chat, WhatsApp and email conversations (services/channels). Port 8100 on the compose network only:
+  # the media gateway's control API holds 127.0.0.1:8100 on the host, so the debug port is 8106.
+  channels:
+    build: ../../services/channels
+    image: zenconnect/channels:dev
+    restart: unless-stopped
+    env_file:
+      # CHANNELS_SECRET_KEYS, CHANNELS_VISITOR_KEY (service-keys.sh, 600, git-ignored)
+      - ./secrets/channels.env
+    environment:
+      CHANNELS_ADDR: ":8100"
+      CHANNELS_PUBLIC_URL: https://${SIP_IP}:9443
+      CHANNELS_TRUST_PROXY: "false"
+      CHANNELS_DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      AUTH_ISSUER: zenconnect
+      AUTH_AUDIENCE: channels
+      AUTH_JWKS_FILE: /keys/jwks.json
+    volumes:
+      - ./secrets/service-jwks.json:/keys/jwks.json:ro
+    ports:
+      - "127.0.0.1:8106:8100"
+    mem_limit: 64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
+  # Reports, scheduled e-mails and analytics (services/reporting); no SMTP or AI gateway configured yet
+  reporting:
+    build: ../../services/reporting
+    image: zenconnect/reporting:dev
+    restart: unless-stopped
+    environment:
+      REPORTING_ADDR: ":8104"
+      DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      AUTH_ISSUER: zenconnect
+      AUTH_AUDIENCE: reporting
+      AUTH_JWKS_FILE: /keys/jwks.json
+    volumes:
+      - ./secrets/service-jwks.json:/keys/jwks.json:ro
+    ports:
+      - "127.0.0.1:8104:8104"
+    mem_limit: 96m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
   # Dev web phone (JsSIP) over HTTPS on 8080 (open in ufw), using the edge's dev certificate.
   webphone:
     build: ./webphone
