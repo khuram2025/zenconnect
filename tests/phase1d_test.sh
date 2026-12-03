@@ -270,7 +270,7 @@ campaign_run() {  # name phone -> sets CAMP ATT (the attempt once it has an outc
   dialer_api POST "/campaigns/$CAMP/lists" "{\"name\":\"lab\",\"records\":[{\"phone\":\"$2\",\"external_ref\":\"$1\"}]}" >/dev/null
   dialer_api POST "/campaigns/$CAMP/start" '{"acknowledge_warnings":true}' >/dev/null
   local i; ATT=
-  for i in $(seq 1 60); do
+  for i in $(seq 1 90); do
     ATT=$(dialer_api GET "/campaigns/$CAMP/attempts" | jq -c '(.items // .)[0] // empty | select(.outcome != null)')
     [ -n "$ATT" ] && break; sleep 0.5
   done
@@ -283,7 +283,6 @@ check_campaign() {
   "${DC[@]}" logs dialer 2>/dev/null | grep -q "lab numbers enabled" || { fail campaign "dialer lab numbers off (DIALER_LAB_PREFIX)"; return; }
   acd_api PUT "/agents/$AGENT/state" '{"state":"available"}' >/dev/null
   reg_ready 1001 25081 || { fail campaign "1001 could not register"; return; }
-  sleep 31   # the dialer refreshes ACD queue stats (free agents) every 30 s
   uas uas_answer.xml 25081 27030; local agent_pid=$!
   SEQ0=$(zc last-seq ZC_CALL)
   # 1) answered by a person -> AMD human -> queue 8051 -> agent 1001
