@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 import {
   Activity, Building2, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
-  Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Menu as MenuIcon, X,
+  Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Menu as MenuIcon, X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Logo } from "@/components/Logo";
@@ -23,6 +23,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
     items.push(
       { to: `/t/${tid}/agent`, label: "Agent desktop", icon: Headset, roles: ["agent"], group: "Workspace", shortcut: "G A" },
       { to: `/t/${tid}/wallboard`, label: "Live wallboard", icon: Activity, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G W" },
+      { to: `/t/${tid}/inbox`, label: "Inbox", icon: Inbox, roles: ["agent", "supervisor", "tenant_admin"], group: "Workspace", shortcut: "G N" },
       { to: `/t/${tid}/reports`, label: "Reports", icon: BarChart3, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G R" },
       { to: `/t/${tid}/overview`, label: "Overview", icon: LayoutDashboard, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G O" },
       { to: `/t/${tid}/extensions`, label: "Extensions", icon: Phone, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G E" },
@@ -30,6 +31,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: `/t/${tid}/queues`, label: "Queues", icon: ListOrdered, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G Q" },
       { to: `/t/${tid}/ivr`, label: "IVR builder", icon: Workflow, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G I" },
       { to: `/t/${tid}/phones`, label: "Desk phones", icon: Smartphone, roles: ["tenant_admin", "supervisor"], group: "Administration" },
+      { to: `/t/${tid}/channels`, label: "Chat, WhatsApp, email", icon: MessagesSquare, roles: ["tenant_admin", "supervisor"], group: "Administration" },
       { to: `/t/${tid}/integrations`, label: "Integrations", icon: Plug, roles: ["tenant_admin", "supervisor"], group: "Administration" },
       { to: `/t/${tid}/calls`, label: "Call history", icon: PhoneCall, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G C" },
       { to: `/t/${tid}/audit`, label: "Audit log", icon: FileClock, roles: ["tenant_admin"], group: "Administration" },
