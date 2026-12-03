@@ -17,6 +17,7 @@ import { tenantRoutes } from "./routes/tenant.js";
 import { extensionRoutes } from "./routes/extensions.js";
 import { userRoutes } from "./routes/users.js";
 import { serviceRoutes } from "./routes/services.js";
+import { recordingRoutes } from "./routes/recordings.js";
 import { liveRoutes } from "./routes/live.js";
 import type { LiveHub } from "./live/hub.js";
 
@@ -124,6 +125,7 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
     await userRoutes(api, ctx);
     await liveRoutes(api, ctx);
     await serviceRoutes(api, ctx);
+    await recordingRoutes(api, ctx);
   }, { prefix: "/api/v1" });
 
   // Built single-page app, with history-API fallback.
