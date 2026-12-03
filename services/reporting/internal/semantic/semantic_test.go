@@ -1,6 +1,7 @@
 package semantic_test
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -126,5 +127,22 @@ func TestToolSchemaListsTheCatalog(t *testing.T) {
 	}
 	if s["additionalProperties"] != false {
 		t.Fatal("schema must refuse unknown fields")
+	}
+}
+
+// An empty period gives [] (not null) for rows, labels and values.
+func TestEmptyResultEncodesEmptyLists(t *testing.T) {
+	o := semantic.Options{TimeZone: "UTC", WeekStart: 1, Now: time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)}
+	for _, dims := range [][]string{{"queue"}, {"agent", "hour"}, nil} {
+		p, err := semantic.Default.Validate(semantic.Spec{Metrics: []string{"offered"}, Dimensions: dims, Period: semantic.Period{Preset: "today"}}, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(semantic.Default.Shape(p, nil, nil))
+		for _, bad := range []string{`"rows":null`, `"labels":null`, `"values":null`, `"series":null`, `"columns":null`} {
+			if strings.Contains(string(b), bad) {
+				t.Errorf("%v: %s in %s", dims, bad, b)
+			}
+		}
 	}
 }
