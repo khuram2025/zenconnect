@@ -21,7 +21,7 @@ IP=$SIP_IP; A=acme.local; G=globex.local
 TEST_EXT=1050
 
 ALL=(services provision_create provision_delete events no_puback queue_bridge queue_reoffer queue_cancel
-     queue_no_acd queue_fallback originate check_sync acd_real)
+     queue_no_acd queue_fallback originate check_sync acd_real services_more)
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 declare -a SUMMARY=(); FAILED=0
 pass() { SUMMARY+=("PASS ($1) $2"); echo "PASS ($1) $2"; }
@@ -426,6 +426,23 @@ check_acd_real() {
   if [ ${#bad[@]} -eq 0 ]; then
     pass acd_real "real ACD: 1000 dials queue 8050 -> enqueue -> ACD offers 1001 (call.cmd.bridge) -> bridged; call.bridged/ended carry the ACD contact; agent back to $after"
   else fail acd_real "${bad[*]}"; fi
+}
+
+# The optional services in compose (ivr-studio, device-provisioning, integrations, channels, reporting):
+# healthy, reachable by name from web-admin (its console proxy), and refusing requests without a token.
+check_services_more() {
+  local bad=() s port code
+  for s in ivr-studio:8092:ivr/flows device-provisioning:8094:devices integrations:8095:integrations/connections            channels:8100:conversations reporting:8104:reporting/catalog dialer:8105:campaigns acd:8093:queues; do
+    local path=${s##*:}; s=${s%:*}; port=${s#*:}; s=${s%%:*}
+    docker exec zenconnect-web-admin-1 wget -qO- -T 3 "http://$s:$port/healthz" >/dev/null 2>&1 || bad+=("$s not reachable from web-admin")
+    code=$(docker exec zenconnect-web-admin-1 sh -c "wget -S -qO- -T 3 http://$s:$port/api/v1/tenants/$TA/$path 2>&1 | grep -m1 'HTTP/' | awk '{print \$2}'")
+    [ "$code" = 401 ] || [ "$code" = 403 ] || bad+=("$s without a token answered ${code:-nothing}")
+  done
+  local mem; mem=$(docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' zenconnect-ivr-studio-1 zenconnect-device-provisioning-1 \
+                 zenconnect-integrations-1 zenconnect-channels-1 zenconnect-reporting-1 | awk '{printf "%s %s; ", $1, $2}')
+  info "memory: $mem"
+  if [ ${#bad[@]} -eq 0 ]; then pass services_more "ivr-studio, device-provisioning, integrations, channels, reporting (+ acd, dialer) healthy on the compose network; API needs a token"
+  else fail services_more "${bad[*]}"; fi
 }
 
 echo "ZenConnect Phase 1b tests - $(date -u '+%Y-%m-%dT%H:%M:%SZ') - checks: ${CHECKS[*]}"

@@ -11,6 +11,7 @@
     {"run": ["bash", "certs.sh"]},
     {"run": ["bash", "appliance-hooks/acd-keys.sh"]},
     {"run": ["bash", "web-admin-keys.sh"]},
+    {"run": ["bash", "service-keys.sh"]},
     {"run": ["bash", "appliance-hooks/owners.sh"]},
     {"up": []}
   ],
