@@ -88,7 +88,7 @@ export function WallboardPage() {
                     const qsl = q.service_level_pct != null ? Math.round(q.service_level_pct) : q.answered + q.abandoned ? Math.round((q.answered_in_sla / (q.answered + q.abandoned)) * 100) : null;
                     const wait = q.longest_wait_since ? (now - q.longest_wait_since) / 1000 : 0;
                     return (
-                      <tr key={q.name}>
+                      <tr key={q.id ?? q.name}>
                         <Td className="font-medium">{q.name}</Td>
                         <Td className="text-right tabular"><span className={cn("inline-flex min-w-7 justify-center rounded-md px-1.5 py-0.5 font-semibold", q.waiting > 2 ? "bg-danger/10 text-danger" : q.waiting > 0 ? "bg-warning/10 text-warning" : "text-muted-fg")}>{q.waiting}</span></Td>
                         <Td className={cn("text-right tabular", wait > 30 ? "font-semibold text-danger" : "text-muted-fg")}>{q.waiting ? duration(wait) : "–"}</Td>
