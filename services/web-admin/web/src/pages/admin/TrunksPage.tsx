@@ -40,16 +40,22 @@ interface Did {
 interface AcdQueue { id: string; name: string; display_name: string; number: string | null }
 interface IvrFlow { id: string; name: string }
 
-const STATE: Record<TrunkState | "pending" | "off", { label: string; tone: "success" | "neutral" | "warning" | "danger"; dot: string }> = {
+const STATE: Record<TrunkState | "pending" | "off" | "accepting", { label: string; tone: "success" | "neutral" | "warning" | "danger"; dot: string }> = {
   up: { label: "Connected", tone: "success", dot: "bg-success" },
   registering: { label: "Registering", tone: "warning", dot: "bg-warning animate-pulse" },
   down: { label: "Down", tone: "danger", dot: "bg-danger" },
   failed: { label: "Failed", tone: "danger", dot: "bg-danger" },
   unknown: { label: "Unknown", tone: "neutral", dot: "bg-muted-fg" },
   pending: { label: "Waiting for the phone system", tone: "neutral", dot: "bg-muted-fg" },
+  // IP-authenticated trunks are not pinged, so the phone system reports them as unknown by design.
+  accepting: { label: "Accepting calls from the carrier's addresses", tone: "success", dot: "bg-success/60" },
   off: { label: "Off", tone: "neutral", dot: "bg-muted-fg/60" },
 };
-const stateOf = (t: Trunk) => (!t.enabled ? "off" : t.status?.state ?? "pending");
+const stateOf = (t: Trunk) => {
+  if (!t.enabled) return "off";
+  if (t.auth_mode === "ip" && (!t.status || t.status.state === "unknown")) return "accepting";
+  return t.status?.state ?? "pending";
+};
 
 const CODECS = [
   { id: "PCMA", label: "G.711 A-law", hint: "Most carriers outside North America" },
@@ -84,7 +90,7 @@ export function TrunksPage() {
   const [editDid, setEditDid] = useState<{ did?: Did } | null>(null);
 
   const list = trunks.data?.items ?? [];
-  const up = list.filter((t) => stateOf(t) === "up").length;
+  const up = list.filter((t) => ["up", "accepting"].includes(stateOf(t))).length;
   const def = list.find((t) => t.is_default_outbound && t.enabled);
 
   return (
@@ -191,8 +197,8 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd }: {
 
               <div className="mt-4 flex items-center gap-2 text-[13px]">
                 <span className={cn("h-2 w-2 rounded-full", s.dot)} aria-hidden />
-                <span className="font-medium">{s.label}</span>
-                {t.status && t.enabled && <span className="text-muted-fg">· {relative(t.status.updated_at)}</span>}
+                <span className="min-w-0 truncate font-medium">{stateOf(t) === "accepting" ? `Accepting calls from ${t.inbound_cidrs.join(", ")}` : s.label}</span>
+                {t.status && t.enabled && stateOf(t) !== "accepting" && <span className="shrink-0 text-muted-fg">· {relative(t.status.updated_at)}</span>}
               </div>
               {t.enabled && t.status?.last_error && t.status.state !== "up" && <p className="mt-1 line-clamp-2 text-[12px] text-danger">{t.status.last_error}</p>}
 
@@ -659,6 +665,8 @@ function DidDialog({ tid, did, trunks, onClose }: { tid: string; did?: Did; trun
             <Input id="d-target" value={value} onChange={(e) => setValue(e.target.value)} className="font-mono" />
           )}
         </Field>
+
+        {type === "ivr" && <p className="rounded-lg bg-warning/10 px-3 py-2 text-[12.5px] text-warning">The phone system can't send numbers to IVR flows yet; calls to it won't get through until it can. Use a queue or extension for live numbers for now.</p>}
 
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Arrives on" htmlFor="d-trunk" error={fe(err, "trunk_id")} hint="Pick a trunk only if the number must come in on it">
