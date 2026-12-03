@@ -26,8 +26,8 @@ if (ephemeral) app.log.warn("JWT_PRIVATE_KEY_PEM not set: using an ephemeral sig
 if (cfg.liveSimulator) app.log.warn("LIVE_SIMULATOR=1: wallboard and agent desktop use simulated calls");
 
 if (cfg.nats) {
-  // Provisioning facts only; zc.<tid>.pbx.cmd.* stays core NATS (ADR 0003 §2, ADR 0004 §1).
-  await bus.ensureStream("pbx", ["zc.*.pbx.extension.*"]).catch((e) => app.log.warn({ err: e }, "could not ensure JetStream stream ZC_PBX"));
+  // Owned by pbx-provisioner; created here only if missing. Never pbx.cmd.* (ADR 0003 §2, ADR 0004 §1).
+  await bus.ensureStream("pbx", ["zc.*.pbx.extension.*", "zc.*.pbx.trunk.*", "zc.*.pbx.did.*"]).catch((e) => app.log.warn({ err: e }, "could not ensure JetStream stream ZC_PBX"));
 }
 
 if (cfg.bootstrapAdmin) {

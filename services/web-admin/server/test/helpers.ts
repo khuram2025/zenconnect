@@ -80,7 +80,7 @@ export async function makeApp(dbInfo: { name: string; host: string; port: number
   const events: Array<{ subject: string; type: string; data: any }> = [];
   bus.subscribe("zc.>", (subject, env) => events.push({ subject, type: env.type, data: env.data }));
   return {
-    app, db, bus, live, events,
+    app, db, bus, live, events, issuer,
     close: async () => { live.stop(); await app.close(); await db.close(); },
   };
 }

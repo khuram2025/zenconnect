@@ -1,0 +1,142 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { Ctx } from "../app.js";
+import { requireTenant, requireUser, isPlatformAdmin } from "../auth/principal.js";
+import type { Audience } from "../auth/jwt.js";
+import { Problem, forbidden, notFound } from "../lib/problem.js";
+import { isUuid } from "../lib/db.js";
+
+/**
+ * Backend-for-frontend proxy (ADR 0003 §5): the browser calls
+ * /api/v1/svc/<service>/<path>, and web-admin forwards it to that service's
+ * /api/v1/<path> with a token minted for the signed-in user (aud = service, 5 min max).
+ * The browser never sees service tokens or service addresses.
+ *
+ * Tenant paths (tenants/{tid}/...) need membership of that tenant; the token carries
+ * the caller's roles there and the service applies its own role rules. A few
+ * tenant-less catalogue paths are allowed for reading only.
+ */
+export interface ServiceDef {
+  aud: Audience;
+  port: number;
+  /** Tenant-less GET paths (prefixes, after /api/v1/) the console may read. */
+  publicGets?: string[];
+}
+
+export const SERVICES: Record<string, ServiceDef> = {
+  acd: { aud: "acd", port: 8093 },
+  "ivr-studio": { aud: "ivr-studio", port: 8092 },
+  "device-provisioning": { aud: "device-provisioning", port: 8094, publicGets: ["phone-models"] },
+  integrations: { aud: "integrations", port: 8095, publicGets: ["integrations/connectors"] },
+  channels: { aud: "channels", port: 8100 },
+  "conv-intel": { aud: "conv-intel", port: 8102 },
+  reporting: { aud: "reporting", port: 8104 },
+  dialer: { aud: "dialer", port: 8105 },
+};
+
+/** Base URL for a service: <NAME>_URL (e.g. IVR_STUDIO_URL), else http://<name>:<port> in production. */
+export function serviceUrl(name: string, env: NodeJS.ProcessEnv = process.env, production = env.NODE_ENV === "production"): string | null {
+  const def = SERVICES[name];
+  if (!def) return null;
+  const key = `${name.toUpperCase().replace(/-/g, "_")}_URL`;
+  const v = env[key];
+  if (v !== undefined) return v ? v.replace(/\/$/, "") : null;
+  return production ? `http://${name}:${def.port}` : null;
+}
+
+const FORWARD_REQ = ["content-type", "accept", "idempotency-key", "x-correlation-id", "if-match"];
+const FORWARD_RES = ["content-type", "content-disposition", "etag", "cache-control", "retry-after"];
+
+type Req = FastifyRequest<{ Params: { service: string; "*": string }; Querystring: Record<string, string> }>;
+
+export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
+  const health = new Map<string, { at: number; ok: boolean }>();
+
+  async function available(name: string): Promise<boolean> {
+    const base = serviceUrl(name);
+    if (!base) return false;
+    const h = health.get(name);
+    if (h && Date.now() - h.at < 30_000) return h.ok;
+    let ok = false;
+    try {
+      ok = (await fetch(`${base}/healthz`, { signal: AbortSignal.timeout(1500) })).ok;
+    } catch {
+      ok = false;
+    }
+    health.set(name, { at: Date.now(), ok });
+    return ok;
+  }
+
+  // Which services this console can reach (screens show "not installed" for the rest).
+  api.get("/services", async (req) => {
+    requireUser(req);
+    const names = Object.keys(SERVICES);
+    const ok = await Promise.all(names.map(available));
+    return { items: names.map((name, i) => ({ name, available: ok[i] })) };
+  });
+
+  await api.register(async (svc) => {
+    // Pass CSV and plain-text bodies through (e.g. dialer list imports).
+    svc.addContentTypeParser(["text/csv", "text/plain"], { parseAs: "string", bodyLimit: 10 * 1024 * 1024 }, (_req, body, done) => done(null, body));
+
+    svc.all("/svc/:service/*", { bodyLimit: 10 * 1024 * 1024 }, async (req: Req, reply: FastifyReply) => {
+      const { service } = req.params;
+      const def = SERVICES[service];
+      if (!def) throw notFound("Service");
+      const path = req.params["*"].replace(/^\/+/, "");
+      if (/[?#\\]/.test(path) || path.split("/").some((seg) => seg === ".." || seg === ".")) throw notFound("Path");
+
+      const user = requireUser(req);
+      let tid: string | null = null;
+      let roles: string[];
+      const m = /^tenants\/([^/]+)(\/|$)/.exec(path);
+      if (m) {
+        tid = m[1]!;
+        if (!isUuid(tid)) throw notFound("Tenant");
+        roles = (await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor", "agent", "developer"])).roles;
+      } else {
+        const ok = req.method === "GET" && (def.publicGets ?? []).some((p) => path === p || path.startsWith(`${p}/`) || path.startsWith(`${p}?`));
+        if (!ok) throw forbidden("This service path is not available from the console");
+        roles = isPlatformAdmin(user) ? ["platform_admin"] : user.roles;
+      }
+
+      const base = serviceUrl(service);
+      if (!base) throw new Problem(503, "service_not_installed", "Not installed", `The ${service} service is not part of this installation yet.`);
+
+      let ext: string | null = null;
+      if (tid && user.sip_subscriber_id) {
+        const r = await ctx.db.tenant(tid, (c) => c.query("SELECT username FROM sip_subscribers WHERE id = $1", [user.sip_subscriber_id]));
+        ext = r.rows[0]?.username ?? null;
+      }
+      const token = await ctx.issuer.mint({ sub: user.id, aud: def.aud, tid, roles, ext });
+
+      const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+      for (const h of FORWARD_REQ) {
+        const v = req.headers[h];
+        if (typeof v === "string") headers[h] = v;
+      }
+      headers["x-correlation-id"] ??= req.id;
+      const qs = req.raw.url!.includes("?") ? req.raw.url!.slice(req.raw.url!.indexOf("?")) : "";
+      const hasBody = req.method !== "GET" && req.method !== "HEAD" && req.body !== undefined && req.body !== null;
+      let res: Response;
+      try {
+        res = await fetch(`${base}/api/v1/${path}${qs}`, {
+          method: req.method,
+          headers,
+          body: hasBody ? (typeof req.body === "string" ? req.body : JSON.stringify(req.body)) : undefined,
+          signal: AbortSignal.timeout(30_000),
+          redirect: "manual",
+        });
+      } catch {
+        health.set(service, { at: Date.now(), ok: false });
+        throw new Problem(503, "service_unavailable", "Service unavailable", `The ${service} service did not answer. Try again in a moment.`);
+      }
+      reply.status(res.status);
+      for (const h of FORWARD_RES) {
+        const v = res.headers.get(h);
+        if (v) reply.header(h, v);
+      }
+      if (res.status === 204 || res.status === 304) return reply.send();
+      return reply.send(Buffer.from(await res.arrayBuffer()));
+    });
+  });
+}
