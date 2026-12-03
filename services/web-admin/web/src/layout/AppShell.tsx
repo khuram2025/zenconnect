@@ -10,6 +10,8 @@ import { Avatar, Kbd } from "@/components/ui/misc";
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import { CommandPalette } from "./CommandPalette";
+import { IncomingCallPopup, PhoneDock } from "@/components/phone/PhoneDock";
+import { PhoneProvider } from "@/lib/phone";
 import { cn } from "@/lib/cn";
 import { isPlatform, rolesIn, useSignOut } from "@/lib/session";
 import { useTheme } from "@/lib/theme";
@@ -145,7 +147,11 @@ export function AppShell({ me }: { me: Me }) {
     </div>
   );
 
+  const roles = rolesIn(me);
+  const isAdmin = roles.has("tenant_admin") || roles.has("supervisor");
+
   return (
+    <PhoneProvider me={me} tid={tid}>
     <div className="flex h-screen overflow-hidden">
       <aside className="hidden w-[248px] shrink-0 lg:block">{sidebar}</aside>
       {mobileNav && (
@@ -181,6 +187,7 @@ export function AppShell({ me }: { me: Me }) {
             <button onClick={() => setPaletteOpen(true)} className="rounded-md p-2 text-muted-fg hover:bg-muted md:hidden" aria-label="Search">
               <Search className="h-4 w-4" />
             </button>
+            <PhoneDock tid={tid} isAdmin={isAdmin} />
             <Tip label="Toggle theme" side="bottom">
               <button onClick={toggle} className="rounded-lg p-2 text-muted-fg hover:bg-muted hover:text-fg" aria-label="Toggle theme">
                 <Sun className="hidden h-[18px] w-[18px] dark:block" />
@@ -196,7 +203,9 @@ export function AppShell({ me }: { me: Me }) {
         </main>
       </div>
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} me={me} nav={nav} />
+      <IncomingCallPopup />
     </div>
+    </PhoneProvider>
   );
 }
 

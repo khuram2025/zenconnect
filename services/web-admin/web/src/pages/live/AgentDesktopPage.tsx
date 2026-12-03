@@ -19,7 +19,8 @@ import { LANG_LABEL, LiveIndicator, SentimentBar, StateChip, STATE_META } from "
 import { cn } from "@/lib/cn";
 import { duration, phone, shortDuration } from "@/lib/format";
 import type { Envelope } from "@server/events/types";
-import { useSoftphone, type Softphone } from "@/lib/softphone";
+import type { Softphone } from "@/lib/softphone";
+import { usePhone } from "@/lib/phone";
 import { PhoneCard } from "@/components/PhoneCard";
 import { PreviewDialer } from "@/components/PreviewDialer";
 
@@ -49,8 +50,10 @@ export function AgentDesktopPage() {
     [tid, ext, me?.user.extension],
   );
   // The browser phone logs in as the user's own extension only (not when an admin practises as another).
-  const ownExt = !!me?.user.extension && ext === me.user.extension;
-  const sp = useSoftphone(tid, ownExt);
+  // It is the same phone as the top bar (one registration per browser tab).
+  const shared = usePhone().phone;
+  const ownExt = !!me?.user.extension && ext === me.user.extension && !!shared;
+  const sp = ownExt ? shared : null;
 
   if (!live) {
     return <div className="grid h-full gap-4 p-4 lg:grid-cols-[280px_1fr_320px]"><Skeleton className="h-full" /><Skeleton className="h-full" /><Skeleton className="h-full" /></div>;
@@ -94,11 +97,11 @@ export function AgentDesktopPage() {
       />
       <div className="grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[272px_minmax(0,1fr)] xl:grid-cols-[272px_minmax(0,1fr)_330px]">
         <div className="flex min-h-0 flex-col gap-4">
-          {ownExt && <PhoneCard tid={tid} sp={sp} now={now} />}
+          {sp && <PhoneCard tid={tid} sp={sp} now={now} />}
           <PreviewDialer tid={tid} ext={ext} />
           <QueueColumn live={live} now={now} />
         </div>
-        <ActiveColumn key={call?.call_uuid ?? "idle"} tid={tid} call={call} state={state} now={now} simulated={simulated} phone={ownExt ? sp : null} control={control} onEvent={onEvent} agents={[...live.agents.values()].filter((a) => a.extension !== ext)} />
+        <ActiveColumn key={call?.call_uuid ?? "idle"} tid={tid} call={call} state={state} now={now} simulated={simulated} phone={sp} control={control} onEvent={onEvent} agents={[...live.agents.values()].filter((a) => a.extension !== ext)} />
       </div>
     </div>
   );
