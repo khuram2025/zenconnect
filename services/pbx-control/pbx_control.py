@@ -654,8 +654,9 @@ class Control:
             return {"ok": False, "code": "invalid", "message": "unknown tenant"}
         if not EXT_RE.match(fr) or await self.esl.api(f"user_exists id {fr} {dom}") != "true":
             return {"ok": False, "code": "unknown_extension", "message": "from_extension is not an extension of this tenant"}
-        if not EXT_RE.match(to) or await self.esl.api(f"user_exists id {to} {dom}") != "true":
-            return {"ok": False, "code": "no_route", "message": "only internal extensions can be dialled (no trunks yet)"}
+        # anything the tenant dial plan routes internally: extensions, queues (80xx), feature codes (9196, *97...)
+        if not re.fullmatch(r"[0-9*#]{2,8}", to):
+            return {"ok": False, "code": "no_route", "message": "only internal numbers can be dialled (no trunks yet)"}
         origin = req.get("origin") or {}
         conn, rec = str(origin.get("connector", "")), str(origin.get("record_id", ""))
         for v in (conn, rec):
@@ -673,7 +674,8 @@ class Control:
                  f"zc_origin_connector={conn},zc_origin_record_id={rec},origination_caller_id_number={cid},"
                  f"origination_caller_id_name={cid}")
         job = await self.esl.bgapi(f"originate {{{vars_}}}user/{fr}@{dom} {to} XML {dom}")
-        done, _ = await asyncio.wait({fut, job}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+        # reply within 3 s even if the phone is slow to ring (the web console waits 4 s)
+        done, _ = await asyncio.wait({fut, job}, timeout=3, return_when=asyncio.FIRST_COMPLETED)
         if fut.done() and fut.result():
             return {"ok": True, "call_id": x}
         if job in done and not job.result().startswith("+OK"):

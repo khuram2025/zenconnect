@@ -233,7 +233,19 @@ class Health(BaseHTTPRequestHandler):
         pass
 
 
+def watchdog():
+    """Exit (Docker restarts the container) when the event loop stops making progress: the periodic
+    resync renders every RESYNC_S, so no render for 5 minutes means the service is stuck."""
+    while True:
+        time.sleep(15)
+        last = STATE["last_render"]
+        if last is not None and time.time() - last > max(300, 5 * RESYNC_S):
+            log.error("no render for %.0f s: event loop stuck, exiting for a restart", time.time() - last)
+            os._exit(1)
+
+
 async def main():
+    threading.Thread(target=watchdog, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", int(ENV("HEALTH_PORT", "8098"))), Health)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
@@ -252,7 +264,8 @@ async def main():
     js = nc.jetstream()
     # Only event subjects: zc.*.pbx.cmd.* (e.g. device_check_sync) must stay out of every stream,
     # or JetStream would answer those requests with a PubAck (ADR 0005 §8).
-    subjects = ["zc.*.pbx.extension.*"]
+    # telephony owns ZC_PBX: extension, trunk and DID events (ADR 0004); never pbx.cmd.*
+    subjects = ["zc.*.pbx.did.*", "zc.*.pbx.extension.*", "zc.*.pbx.trunk.*"]
     try:
         info = await js.stream_info(STREAM)
         if sorted(info.config.subjects or []) != subjects:
@@ -287,8 +300,13 @@ async def main():
             force.clear()
             last_resync = -RESYNC_S  # resync now (below)
         try:
-            msgs = await sub.fetch(20, timeout=0.5)
+            # bounded: after a NATS restart a pull request can be lost and fetch would wait forever
+            msgs = await asyncio.wait_for(sub.fetch(20, timeout=0.5), 5)
         except (asyncio.TimeoutError, nats.errors.TimeoutError):
+            msgs = []
+        except Exception as e:  # noqa: BLE001  (disconnected, consumer recreated, ...)
+            log.warning("fetch failed (%s); retrying", type(e).__name__)
+            await asyncio.sleep(1)
             msgs = []
         now = time.monotonic()
         for m in msgs:

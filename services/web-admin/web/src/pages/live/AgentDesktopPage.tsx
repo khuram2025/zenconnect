@@ -19,6 +19,8 @@ import { LANG_LABEL, LiveIndicator, SentimentBar, StateChip, STATE_META } from "
 import { cn } from "@/lib/cn";
 import { duration, phone, shortDuration } from "@/lib/format";
 import type { Envelope } from "@server/events/types";
+import { useSoftphone, type Softphone } from "@/lib/softphone";
+import { PhoneCard } from "@/components/PhoneCard";
 
 const DISPOSITIONS = ["Resolved", "Follow-up needed", "Escalated", "Sale", "Information only", "Wrong number"];
 const LANG_NAME: Record<string, string> = { en: "English", ar: "Arabic" };
@@ -45,6 +47,9 @@ export function AgentDesktopPage() {
     },
     [tid, ext, me?.user.extension],
   );
+  // The browser phone logs in as the user's own extension only (not when an admin practises as another).
+  const ownExt = !!me?.user.extension && ext === me.user.extension;
+  const sp = useSoftphone(tid, ownExt);
 
   if (!live) {
     return <div className="grid h-full gap-4 p-4 lg:grid-cols-[280px_1fr_320px]"><Skeleton className="h-full" /><Skeleton className="h-full" /><Skeleton className="h-full" /></div>;
@@ -87,8 +92,11 @@ export function AgentDesktopPage() {
         onState={(s) => control("set_state", { state: s })}
       />
       <div className="grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[272px_minmax(0,1fr)] xl:grid-cols-[272px_minmax(0,1fr)_330px]">
-        <QueueColumn live={live} now={now} />
-        <ActiveColumn key={call?.call_uuid ?? "idle"} tid={tid} call={call} state={state} now={now} simulated={simulated} control={control} onEvent={onEvent} agents={[...live.agents.values()].filter((a) => a.extension !== ext)} />
+        <div className="flex min-h-0 flex-col gap-4">
+          {ownExt && <PhoneCard tid={tid} sp={sp} now={now} />}
+          <QueueColumn live={live} now={now} />
+        </div>
+        <ActiveColumn key={call?.call_uuid ?? "idle"} tid={tid} call={call} state={state} now={now} simulated={simulated} phone={ownExt ? sp : null} control={control} onEvent={onEvent} agents={[...live.agents.values()].filter((a) => a.extension !== ext)} />
       </div>
     </div>
   );
@@ -178,13 +186,15 @@ function QueueColumn({ live, now }: { live: NonNullable<ReturnType<typeof useLiv
   );
 }
 
-function ActiveColumn({ tid, call, state, now, simulated, control, onEvent, agents }: {
+function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, onEvent, agents }: {
   tid: string;
   call?: LiveCall;
   state: string;
   now: number;
   /** Simulated calls are answered here; real calls are answered on the agent's phone. */
   simulated: boolean;
+  /** Browser softphone, when this desktop is the user's own extension. */
+  phone: Softphone | null;
   control: (action: string, extra?: Record<string, unknown>) => Promise<void>;
   onEvent: (fn: (e: Envelope) => void) => () => void;
   agents: Array<{ extension: string; name: string; state: string }>;
@@ -214,6 +224,7 @@ function ActiveColumn({ tid, call, state, now, simulated, control, onEvent, agen
   }, [segs.length]);
 
   const wrapping = state === "wrap_up";
+  const browserRinging = sp?.call?.direction === "incoming" && sp.call.state === "ringing";
   const draftSummary = useMemo(() => {
     if (!call) return "";
     const titles = sugs.filter((s) => s.kind === "next_action").map((s) => s.title.toLowerCase());
@@ -236,6 +247,7 @@ function ActiveColumn({ tid, call, state, now, simulated, control, onEvent, agen
       if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || e.metaKey || e.ctrlKey || e.altKey || !call) return;
       const k = e.key.toLowerCase();
       if (k === "a" && call.state === "ringing" && simulated) control("answer", { call_uuid: call.call_uuid });
+      else if (k === "a" && call.state === "ringing" && browserRinging) sp?.answer();
       else if (k === "h" && (call.state === "talking" || call.state === "held")) control(call.state === "held" ? "resume" : "hold", { call_uuid: call.call_uuid });
       else if (k === "e" && (call.state === "talking" || call.state === "held")) control("hangup", { call_uuid: call.call_uuid });
       else if (k === "t" && call.state === "talking") setTransferOpen(true);
@@ -316,6 +328,13 @@ function ActiveColumn({ tid, call, state, now, simulated, control, onEvent, agen
                   <Button size="lg" variant="success" className="min-w-40" onClick={() => control("answer", { call_uuid: call.call_uuid })}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
                 </div>
                 <p className="text-[12px] text-muted-fg">Unanswered calls go back to the queue after 25 seconds.</p>
+              </>
+            ) : browserRinging ? (
+              <>
+                <div className="flex gap-3">
+                  <Button size="lg" variant="success" className="min-w-40" onClick={() => sp?.answer()}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
+                </div>
+                <p className="text-[12px] text-muted-fg">Answers in this browser. Your desk phone rings too; pick up either one.</p>
               </>
             ) : (
               <>
