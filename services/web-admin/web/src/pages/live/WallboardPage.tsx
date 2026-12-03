@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { AlertTriangle, Bell, Ear, Hourglass, Megaphone, MessageSquareText, PhoneIncoming, PhoneMissed, Timer, Users, Volume2 } from "lucide-react";
 import { useTenantId } from "@/lib/session";
 import { useLive, useNow, type LiveAgent, type LiveCall, type Segment, type Suggestion } from "@/lib/live";
+import { segmentFrom, suggestionFrom } from "@server/live/projection";
 import { api, errorText, post } from "@/lib/api";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { Avatar, EmptyState, Skeleton, Table, Td, Th } from "@/components/ui/misc";
@@ -84,7 +85,7 @@ export function WallboardPage() {
                 <tbody>
                   {queues.length === 0 && <tr><Td colSpan={8} className="py-8 text-center text-muted-fg">No queue activity yet today.</Td></tr>}
                   {queues.map((q) => {
-                    const qsl = q.answered + q.abandoned ? Math.round((q.answered_in_sla / (q.answered + q.abandoned)) * 100) : null;
+                    const qsl = q.service_level_pct != null ? Math.round(q.service_level_pct) : q.answered + q.abandoned ? Math.round((q.answered_in_sla / (q.answered + q.abandoned)) * 100) : null;
                     const wait = q.longest_wait_since ? (now - q.longest_wait_since) / 1000 : 0;
                     return (
                       <tr key={q.name}>
@@ -260,10 +261,10 @@ function MonitorDialog({ tid, uuid, call, agent, onClose, onEvent }: {
     setMode(null);
     api<{ transcript: Segment[]; suggestions: Suggestion[] }>(`/tenants/${tid}/live/calls/${uuid}`).then((d) => { setSegs(d.transcript); setSugs(d.suggestions); }).catch(() => {});
     return onEvent((e) => {
-      const d = e.data as Record<string, any>;
-      if (d.call_uuid !== uuid) return;
-      if (e.type === "zc.call.transcript_segment") setSegs((s) => [...s, { at: Date.parse(e.time), speaker: d.speaker, text: d.text, lang: d.lang }]);
-      if (e.type === "zc.ai.suggestion_made") setSugs((s) => [{ id: e.id, at: Date.parse(e.time), kind: d.kind, title: d.title, text: d.text }, ...s]);
+      const seg = segmentFrom(e);
+      if (seg?.callId === uuid) setSegs((s) => [...s, seg.seg]);
+      const sug = suggestionFrom(e);
+      if (sug?.callId === uuid) setSugs((s) => [sug.sug, ...s.filter((x) => x.id !== sug.sug.id)]);
     });
   }, [uuid, tid]); // eslint-disable-line react-hooks/exhaustive-deps
 
