@@ -18,7 +18,9 @@ up: env
 	python3 $(COMPOSE_DIR)/provision.py
 	bash $(COMPOSE_DIR)/certs.sh
 	bash $(COMPOSE_DIR)/acd-dev-keys.sh
+	bash $(COMPOSE_DIR)/web-admin-keys.sh
 	$(COMPOSE) up -d --build --wait --wait-timeout 240
+	bash $(COMPOSE_DIR)/web-admin-seed.sh
 	$(COMPOSE) ps
 
 migrate:
