@@ -183,6 +183,23 @@ describe("live projection", () => {
     expect(t.agents.get("1002")).toMatchObject({ state: "available", call_uuid: null, handled: 1, talk_seconds: 10 });
   });
 
+  it("puts a logged-out agent back to offline after a direct call, not available", () => {
+    const t = new TenantLive();
+    const t0 = Date.now() - 30_000;
+    t.loadAcdWallboard({ agents: [{ extension: "1001", display_name: "Alice", state: "logged_out" }] });
+    expect(t.agents.get("1001")).toMatchObject({ state: "offline" });
+    t.apply(ev("zc.call.started", { call_id: "d2", direction: "internal", caller_id_number: "1003" }, t0));
+    t.apply(ev("zc.call.answered", { call_id: "d2", answered_by_extension: "1001" }, t0 + 2000));
+    expect(t.agents.get("1001")).toMatchObject({ state: "busy" });
+    t.apply(ev("zc.call.ended", { call_id: "d2" }, t0 + 9000));
+    expect(t.agents.get("1001")).toMatchObject({ state: "offline", call_uuid: null });
+    // An unknown extension (never reported by the ACD) is offline, too.
+    t.apply(ev("zc.call.started", { call_id: "d3", direction: "internal", caller_id_number: "1003" }, t0 + 10_000));
+    t.apply(ev("zc.call.answered", { call_id: "d3", answered_by_extension: "1009" }, t0 + 11_000));
+    t.apply(ev("zc.call.ended", { call_id: "d3" }, t0 + 15_000));
+    expect(t.agents.get("1009")).toMatchObject({ state: "offline" });
+  });
+
   it("seeds from the ACD wallboard snapshot", () => {
     const t = new TenantLive();
     const now = Date.now();

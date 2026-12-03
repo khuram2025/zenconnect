@@ -163,6 +163,9 @@ suite("live wallboard and agent desktop (simulated)", () => {
   let dbi: Awaited<ReturnType<typeof freshDatabase>>;
   let h: Awaited<ReturnType<typeof makeApp>>;
   let tid = "";
+  // Signed-in clients shared by the tests below (sign-in is rate limited to 10 a minute).
+  let alice: ReturnType<typeof client>;
+  let rootC: ReturnType<typeof client>;
 
   beforeAll(async () => {
     dbi = await freshDatabase();
@@ -176,6 +179,9 @@ suite("live wallboard and agent desktop (simulated)", () => {
     }
     const ext = (await root.get(`/tenants/${tid}/extensions`)).body.items[0];
     await root.post(`/tenants/${tid}/users`, { email: "alice@acme.test", display_name: "Alice", roles: ["agent"], sip_subscriber_id: ext.id, password: "Alice-Passw0rd!" });
+    alice = client(h.app);
+    await alice.login("alice@acme.test", "Alice-Passw0rd!");
+    rootC = root;
   });
   afterAll(async () => {
     await h?.close();
@@ -183,8 +189,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
   });
 
   it("returns a warmed-up snapshot with queues and agents", async () => {
-    const c = client(h.app);
-    await c.login("alice@acme.test", "Alice-Passw0rd!");
+    const c = alice;
     const s = await c.get(`/tenants/${tid}/live/snapshot`);
     expect(s.status).toBe(200);
     expect(s.body.simulated).toBe(true);
@@ -193,8 +198,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
   });
 
   it("lets an agent change state and only control their own calls", async () => {
-    const c = client(h.app);
-    await c.login("alice@acme.test", "Alice-Passw0rd!");
+    const c = alice;
     const busy = h.live.agent(tid, "1001");
     if (busy?.state === "busy" || busy?.state === "ringing") return; // simulator already gave Alice a call
     const r = await c.post(`/tenants/${tid}/agent/control`, { action: "set_state", state: "away" });
@@ -204,8 +208,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
   });
 
   it("gives the softphone login only for the caller's own extension, never cached", async () => {
-    const c = client(h.app);
-    await c.login("alice@acme.test", "Alice-Passw0rd!");
+    const c = alice;
     const r = await c.get(`/tenants/${tid}/agent/sip`);
     expect(r.status).toBe(200);
     expect(r.headers["cache-control"]).toBe("no-store");
@@ -213,8 +216,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
     expect(r.body).toMatchObject({ extension: "1001", sip_domain: "acme.test", ha1: String(db.ha1).trim() });
     expect(r.body.password).toBeUndefined();
     // A platform admin with no extension of their own gets nothing, even in this tenant.
-    const root = client(h.app);
-    await root.login("root@zc.test", "Root-Passw0rd!");
+    const root = rootC;
     expect((await root.get(`/tenants/${tid}/agent/sip`)).status).toBe(422);
     // Signed-out callers get nothing.
     expect((await client(h.app).get(`/tenants/${tid}/agent/sip`)).status).toBe(401);
@@ -237,8 +239,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
     process.env.ACD_URL = `http://127.0.0.1:${port}`;
     delete process.env.IVR_STUDIO_URL;
     try {
-      const c = client(h.app);
-      await c.login("alice@acme.test", "Alice-Passw0rd!");
+      const c = alice;
       const r = await c.get(`/svc/acd/tenants/${tid}/queues?limit=5`);
       expect(r.status).toBe(200);
       expect(r.body.items[0].name).toBe("sales");
@@ -275,6 +276,79 @@ suite("live wallboard and agent desktop (simulated)", () => {
     }
   });
 
+  it("serves a service's own UI same-origin, framable only by the console", async () => {
+    const fake: Server = createServer((req, res) => {
+      const seen = req.url!;
+      if (seen === "/healthz") return res.writeHead(200).end("{}");
+      if (seen === "/studio/index.html") return res.writeHead(200, { "content-type": "text/html" }).end('<html><head><script type="module" src="app.js"></script></head></html>');
+      if (seen === "/studio/app.js") return res.writeHead(200).end("console.log(1)");
+      if (seen.endsWith("/reject")) return res.writeHead(401, { "content-type": "application/json" }).end("{}");
+      if (seen.startsWith("/api/v1/tenants/")) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ url: seen }));
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((r) => fake.listen(0, "127.0.0.1", r));
+    process.env.IVR_STUDIO_URL = `http://127.0.0.1:${(fake.address() as { port: number }).port}`;
+    try {
+      const c = alice;
+      const page = await c.get("/svc-ui/ivr-studio/index.html");
+      expect(page.status).toBe(200);
+      expect(page.headers["x-frame-options"]).toBe("SAMEORIGIN");
+      expect(String(page.headers["content-security-policy"])).toContain("frame-ancestors 'self'");
+      expect(String(page.body)).toContain('<script src="zc-console.js"></script>');
+      const cfg = await c.get("/svc-ui/ivr-studio/zc-console.js");
+      expect(String(cfg.body)).toBe('window.ZC_IVR_API_BASE = "/api/v1/svc/ivr-studio";\n');
+      expect((await c.get("/svc-ui/ivr-studio/app.js")).status).toBe(200);
+      // Only the listed files, only services with a UI, only for signed-in users.
+      expect((await c.get("/svc-ui/ivr-studio/secret.json")).status).toBe(404);
+      expect((await c.get("/svc-ui/acd/index.html")).status).toBe(404);
+      expect((await client(h.app).get("/svc-ui/ivr-studio/index.html")).status).toBe(401);
+      // The rest of the console still refuses to be framed.
+      expect((await c.get("/auth/me")).headers["x-frame-options"]).toBe("DENY");
+      // The UI's own API form (<base>/api/v1/tenants/...) goes through the same proxy rules.
+      const r = await c.get(`/svc/ivr-studio/api/v1/tenants/${tid}/ivr/flows`);
+      expect(r.body.url).toBe(`/api/v1/tenants/${tid}/ivr/flows`);
+      // A service rejecting the console's token is a 502, never a 401 that would sign the user out.
+      const rej = await c.get(`/svc/ivr-studio/tenants/${tid}/ivr/reject`);
+      expect(rej.status).toBe(502);
+      expect(rej.body.code).toBe("service_auth_failed");
+      expect((await c.get(`/svc/ivr-studio/api/v1/tenants/00000000-0000-4000-8000-000000000000/ivr/flows`)).status).toBe(404);
+    } finally {
+      delete process.env.IVR_STUDIO_URL;
+      await new Promise((r) => fake.close(r));
+    }
+  });
+
+  it("adds a short AI gateway service token to report questions, for supervisors only", async () => {
+    const seen: Array<{ url: string; gw?: string }> = [];
+    const fake: Server = createServer((req, res) => {
+      if (req.url === "/healthz") return res.writeHead(200).end("{}");
+      seen.push({ url: req.url!, gw: req.headers["x-ai-gateway-token"] as string | undefined });
+      req.resume();
+      req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end('{"status":"answered"}'));
+    });
+    await new Promise<void>((r) => fake.listen(0, "127.0.0.1", r));
+    process.env.REPORTING_URL = `http://127.0.0.1:${(fake.address() as { port: number }).port}`;
+    try {
+      const ask = `/svc/reporting/tenants/${tid}/reporting/analytics/ask`;
+            // An agent's request goes through (reporting refuses it) but carries no gateway token, even if it sends one.
+      await alice.post(ask, { question: "calls today?" }, { "x-requested-with": "zenconnect", "x-ai-gateway-token": "forged" });
+      expect(seen.at(-1)!.gw).toBeUndefined();
+      const root = rootC;
+      await root.post(ask, { question: "calls today?" });
+      const gw = seen.at(-1)!.gw!;
+      const { payload } = await jwtVerify(gw, createLocalJWKSet(h.issuer.jwks() as any), { issuer: "zenconnect", audience: "ai-gateway" });
+      expect(payload).toMatchObject({ sub: "service:reporting", tid, roles: [] });
+      expect((payload as any).act.sub).toBeTruthy();
+      expect(payload.exp! - payload.iat!).toBeLessThanOrEqual(60);
+      // Other reporting paths never get one.
+      await root.get(`/svc/reporting/tenants/${tid}/reporting/standard`);
+      expect(seen.at(-1)!.gw).toBeUndefined();
+    } finally {
+      delete process.env.REPORTING_URL;
+      await new Promise((r) => fake.close(r));
+    }
+  });
+
   it("plays recordings only to the right people, from the tenant's own folder, with ranges", async () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-rec-"));
     const fsDir = "/var/lib/freeswitch/recordings";
@@ -297,9 +371,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
     const escape = await cdr(`${fsDir}/acme.test/../other.test/20261203/b.wav`, "+97150000", "1001");
     const none = await cdr(null, "+97150000", "1001");
     const url = (id: string) => `/tenants/${tid}/cdrs/${id}/recording`;
-    const alice = client(h.app);
-    await alice.login("alice@acme.test", "Alice-Passw0rd!");
-
+    
     h.cfg.recordingsDir = null;
     expect((await alice.get(url(own))).body.code).toBe("recordings_unavailable");
     h.cfg.recordingsDir = dir;
@@ -325,8 +397,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
       expect((await client(h.app).get(url(own))).status).toBe(401);
 
       // A supervisor-level user (the platform admin here) hears any call in the tenant.
-      const root = client(h.app);
-      await root.login("root@zc.test", "Root-Passw0rd!");
+      const root = rootC;
       expect((await root.get(url(others))).status).toBe(200);
       const log = await dbi.admin.query("SELECT action, target FROM audit_log WHERE tenant_id = $1 AND action LIKE 'recording.%'", [tid]);
       expect(log.rows).toEqual(expect.arrayContaining([{ action: "recording.played", target: `cdr:${own}` }, { action: "recording.played", target: `cdr:${others}` }]));
@@ -339,8 +410,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
   });
 
   it("validates click-to-call and reports a missing phone system", async () => {
-    const c = client(h.app);
-    await c.login("alice@acme.test", "Alice-Passw0rd!");
+    const c = alice;
     expect((await c.post(`/tenants/${tid}/agent/dial`, { to: "call me; rm -rf" })).status).toBe(422);
     const r = await c.post(`/tenants/${tid}/agent/dial`, { to: "+971501234567" });
     expect(r.status).toBe(503);

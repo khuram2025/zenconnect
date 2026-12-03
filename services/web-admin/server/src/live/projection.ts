@@ -23,6 +23,7 @@ const ACD_STATE: Record<string, AgentState> = {
   away: "away",
 };
 export const agentState = (s: string): AgentState => ACD_STATE[s] ?? (s as AgentState);
+const ON_CALL = new Set<AgentState>(["ringing", "busy", "wrap_up"]);
 export type CallState = "queued" | "ringing" | "talking" | "held" | "ended";
 
 export interface LiveCall {
@@ -58,6 +59,12 @@ export interface LiveAgent {
   simulated_human: boolean;
   /** Away reason from the ACD (break, lunch, no_answer, ...). */
   reason?: string | null;
+  /**
+   * The state to return to when a call the ACD does not track (a direct extension call)
+   * ends: the agent's last state off a call. The ACD stays the source of truth, so a
+   * logged-out agent who takes a direct call is logged out again afterwards.
+   */
+  off_call_state?: AgentState;
 }
 
 export interface QueueStat {
@@ -216,6 +223,7 @@ export class TenantLive {
   private seat(c: LiveCall, ext: string, state: AgentState, at: number) {
     c.agent_extension = ext;
     const a = this.agent(ext);
+    if (!ON_CALL.has(a.state)) a.off_call_state = a.state;
     if (a.state !== state) a.since = at;
     a.state = state;
     a.call_uuid = c.call_uuid;
@@ -263,6 +271,7 @@ export class TenantLive {
     const since = d.since ? Date.parse(d.since) || at : at;
     if (a.state !== state) a.since = since;
     a.state = state;
+    if (!ON_CALL.has(state)) a.off_call_state = state;
     a.reason = d.reason ?? null;
     const viaContact = d.contact_id ? this.contacts.get(d.contact_id) ?? null : null;
     const onCall = state === "ringing" || state === "busy" || state === "wrap_up";
@@ -378,7 +387,7 @@ export class TenantLive {
             a.talk_seconds += secs;
             // A direct call (no queue): nobody else will move the agent off it.
             if (!c.contact_id && a.call_uuid === c.call_uuid && a.state === "busy" && !c.queue && !c.queue_id) {
-              a.state = "available";
+              a.state = a.off_call_state ?? "offline";
               a.since = endedAt;
               a.call_uuid = null;
             }
@@ -389,7 +398,7 @@ export class TenantLive {
           if (c.agent_extension) {
             const a = this.agent(c.agent_extension);
             if (a.call_uuid === c.call_uuid && a.state === "ringing") {
-              a.state = "available";
+              a.state = a.off_call_state ?? "offline";
               a.since = endedAt;
               a.call_uuid = null;
             }
