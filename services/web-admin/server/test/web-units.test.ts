@@ -18,3 +18,23 @@ describe("dialer CSV import (web/src/lib/csv.ts)", () => {
     expect(csvToRecords(parseCsv("")).error).toMatch(/empty/);
   });
 });
+
+describe("browser phone helpers (web/src/lib/softphone.ts)", () => {
+  it("reads the new party from P-Asserted-Identity or Remote-Party-ID after a transfer", async () => {
+    const { parseIdentity } = await import("../../web/src/lib/sip-utils");
+    expect(parseIdentity('"Carol (Support)" <sip:1003@acme.zen>')).toEqual({ peer: "1003", peerName: "Carol (Support)" });
+    expect(parseIdentity("<sip:+441632960010@carrier.example;user=phone>")).toEqual({ peer: "+441632960010", peerName: null });
+    expect(parseIdentity("Bob <sip:1002@acme.zen>;party=calling;privacy=off")).toEqual({ peer: "1002", peerName: "Bob" });
+    expect(parseIdentity("<tel:+97145550000>")).toEqual({ peer: "+97145550000", peerName: null });
+    expect(parseIdentity(undefined)).toBeNull();
+    expect(parseIdentity("garbage")).toBeNull();
+  });
+
+  it("grades call quality from round trip, jitter and loss", async () => {
+    const { estimateMos, gradeOf } = await import("../../web/src/lib/sip-utils");
+    expect(estimateMos(20, 2, 0)).toBeGreaterThanOrEqual(4.3);
+    expect(gradeOf(estimateMos(20, 2, 0))).toBe("excellent");
+    expect(estimateMos(300, 40, 5)).toBeLessThan(estimateMos(20, 2, 0));
+    expect(gradeOf(estimateMos(600, 80, 15))).toBe("poor");
+  });
+});
