@@ -14,10 +14,11 @@ import { Field, Input, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
-import { Avatar, EmptyState, PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
+import { Avatar, EmptyState, PageHeader, Table, Td, Th } from "@/components/ui/misc";
 import { StateChip } from "@/components/live";
 import { agentState } from "@server/live/projection";
 import { cn } from "@/lib/cn";
+import { ConfirmDelete, TableCard, Tabs, fe } from "@/components/admin";
 
 // ---- ACD shapes (services/acd/openapi.yaml) ----
 type Channel = "voice" | "chat" | "whatsapp" | "email";
@@ -43,8 +44,6 @@ const STRATEGIES = [
   { value: "most_skilled", label: "Most skilled agent" },
 ];
 
-const fe = (e: unknown, f: string) => (e instanceof ApiError ? e.fieldError(f) : undefined);
-
 type Tab = "queues" | "agents" | "skills";
 
 export function QueuesPage() {
@@ -60,19 +59,7 @@ export function QueuesPage() {
         description="Who answers which calls and chats: queues, the agents in them, and the skills that route the right caller to the right person."
       />
       <ServiceGate service="acd">
-        <div className="mb-4 inline-flex rounded-lg bg-muted p-1" role="tablist">
-          {(["queues", "agents", "skills"] as const).map((t) => (
-            <button
-              key={t}
-              role="tab"
-              aria-selected={tab === t}
-              onClick={() => setTab(t)}
-              className={cn("rounded-md px-3.5 py-1.5 text-[13px] font-medium capitalize transition-colors", tab === t ? "bg-card text-fg shadow-sm" : "text-muted-fg hover:text-fg")}
-            >
-              {t}
-            </button>
-          ))}
-        </div>
+        <Tabs value={tab} onChange={setTab} tabs={[{ id: "queues", label: "Queues" }, { id: "agents", label: "Agents" }, { id: "skills", label: "Skills" }]} />
         {tab === "queues" && <QueuesTab tid={tid} canEdit={canEdit} />}
         {tab === "agents" && <AgentsTab tid={tid} canEdit={canEdit} />}
         {tab === "skills" && <SkillsTab tid={tid} canEdit={canEdit} />}
@@ -97,27 +84,6 @@ function RowMenu({ label, onEdit, onDelete }: { label: string; onEdit: () => voi
         <MenuItem icon={<Trash2 />} danger onSelect={onDelete}>Delete</MenuItem>
       </MenuContent>
     </Menu>
-  );
-}
-
-function ConfirmDelete({ open, title, description, onCancel, onConfirm, busy }: { open: boolean; title: string; description: string; onCancel: () => void; onConfirm: () => void; busy: boolean }) {
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(v) => !v && onCancel()}
-      title={title}
-      description={description}
-      footer={<><Button variant="secondary" onClick={onCancel}>Cancel</Button><Button variant="danger" loading={busy} onClick={onConfirm}>Delete</Button></>}
-    />
-  );
-}
-
-function TableCard({ loading, empty, children, toolbar }: { loading: boolean; empty: ReactNode; children: ReactNode; toolbar?: ReactNode }) {
-  return (
-    <Card>
-      {toolbar && <div className="flex flex-wrap items-center gap-3 border-b border-border px-5 py-3">{toolbar}</div>}
-      {loading ? <div className="space-y-2 p-5">{Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-10" />)}</div> : empty ?? children}
-    </Card>
   );
 }
 

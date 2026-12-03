@@ -166,6 +166,12 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
         health.set(service, { at: Date.now(), ok: false });
         throw new Problem(503, "service_unavailable", "Service unavailable", `The ${service} service did not answer. Try again in a moment.`);
       }
+      // A 401 from the service means it rejected web-admin's token (e.g. it has not loaded the
+      // current signing key). Passing 401 on would read as "your session ended" in the browser.
+      if (res.status === 401) {
+        req.log.warn({ service, status: 401 }, "service rejected the console's token");
+        throw new Problem(502, "service_auth_failed", "Service refused the request", `The ${service} service did not accept this console's sign-in. Check that it uses web-admin's key set (AUTH_JWKS_URL).`);
+      }
       reply.status(res.status);
       for (const h of FORWARD_RES) {
         const v = res.headers.get(h);
