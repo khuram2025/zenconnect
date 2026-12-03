@@ -1,19 +1,26 @@
 # Continuous integration
 
-Two GitHub Actions workflows run in `khuram2025/zenconnect`:
+Four GitHub Actions workflows run in `khuram2025/zenconnect`. The repository is private, so
+every runner minute counts against the account's Actions allowance: the heavy workflows run
+only when their files change.
 
 | Workflow | When | Jobs |
 |----------|------|------|
-| `.github/workflows/ci.yml` | every pull request, every push to `main` | `service <name>` per service, `secrets scan`, `lint`, `phase 0 data plane`, and `ci-ok` (passes only when all of them pass) |
-| `.github/workflows/telephony.yml` | PRs and pushes that touch `deploy/compose/`, `tests/` or `Makefile`; weekly; by hand | Phase 1 telephony checks on a full compose stack; the WebRTC check runs weekly or on request |
+| `.github/workflows/ci.yml` | every pull request, every push to `main` | `discover, secrets scan, lint` (one job), `service <name>` for each service the change touches, `phase 0 data plane` when the data plane, its tests or CI files change, and `ci-ok` (passes only when all of them pass or were skipped) |
+| `.github/workflows/telephony.yml` | PRs touching `deploy/compose/` (not migrations), `services/pbx-provisioner`, `services/pbx-control`, the phase 1 tests or SIPp tools; weekly; by hand | Phase 1 telephony checks on a full compose stack (about 8 minutes); the WebRTC check runs weekly or on request |
+| `.github/workflows/appliance.yml` | PRs touching `deploy/appliance/`, the compose file or its setup scripts; weekly; by hand | packages the real stack, installs it, runs the phase checks, backs up, wipes, restores (about 15 minutes) |
+| `.github/workflows/zenctl.yml` | PRs touching zenctl, its tests or `build-bundle.sh`; by hand | zenctl unit tests and the end-to-end test on a small test stack |
+
+Superseded runs of the same PR are cancelled. Telephony and appliance no longer run again on
+`main` after a merge; their weekly run and "Run workflow" cover `main`.
 
 `ci-ok` is the one check to require if branch protection is switched on.
 
 ## Hooking a service in
 
 Nothing to do if the service follows the usual layout. Every directory `services/<name>/` is
-picked up automatically. On a pull request CI checks only the services the PR changes (all of
-them when `ci/` or `.github/` change); on `main` it checks every service.
+picked up automatically. CI checks only the services a PR (or a push to `main`) changes, and
+every service when `ci/` or `ci.yml` changes or on a manual run.
 
 Default checks, chosen by the files in `services/<name>/`:
 

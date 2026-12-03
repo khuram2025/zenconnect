@@ -1,22 +1,21 @@
 # Phase 1 telephony acceptance tests on a GitHub-hosted runner (full compose stack, host networking, SIPp).
-# Runs when telephony, tests or this file change, on pushes to main, weekly, and by hand.
-# Not part of "ci-ok": it is slower and some checks are timing-sensitive on shared runners.
+# About 8 runner minutes, so it runs only when the phone system can change: PRs touching the
+# telephony stack, its tests or the services it builds into the stack; weekly; and by hand.
+# Not part of "ci-ok".
 name: telephony
 
 on:
   pull_request:
     paths:
       - deploy/compose/**
-      - tests/**
-      - Makefile
+      - '!deploy/compose/migrations/**'
+      - services/pbx-provisioner/**
+      - services/pbx-control/**
+      - tests/phase1_test.sh
+      - tests/sipp/**
+      - tests/tools/**
       - .github/workflows/telephony.yml
-  push:
-    branches: [main]
-    paths:
-      - deploy/compose/**
-      - tests/**
-      - Makefile
-      - .github/workflows/telephony.yml
+      - .github/actions/telephony-stack/**
   schedule:
     - cron: '17 2 * * 1'
   workflow_dispatch:
