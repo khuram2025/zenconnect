@@ -5,9 +5,12 @@ import type { RTCSessionEvent } from "jssip/lib/UA";
 import { api } from "@/lib/api";
 
 /**
- * Browser softphone (WebRTC over SIP WebSocket) for the signed-in agent's own extension.
+ * Browser softphone (WebRTC over SIP WebSocket) for the signed-in user's own extension.
  * The server hands out the extension's HA1 for this one user; JsSIP answers digest
- * challenges with it, so the plain SIP password never reaches the browser. Nothing is stored.
+ * challenges with it, so the plain SIP password never reaches the browser.
+ *
+ * One instance runs for the whole console (PhoneProvider), so calls ring on any page.
+ * Recent and missed calls are kept in this browser only (localStorage, per extension).
  */
 
 export type PhoneStatus = "off" | "connecting" | "ready" | "failed";
@@ -24,42 +27,75 @@ export interface PhoneCall {
   held: boolean;
 }
 
+export interface CallQuality {
+  codec: string | null;
+  jitterMs: number | null;
+  lossPct: number | null;
+  rttMs: number | null;
+  mos: number | null;
+  grade: "excellent" | "good" | "fair" | "poor" | null;
+}
+
+export type CallResult = "answered" | "missed" | "declined" | "no_answer" | "busy" | "failed";
+export interface CallLogEntry {
+  id: string;
+  direction: "incoming" | "outgoing";
+  peer: string;
+  peerName: string | null;
+  at: number;
+  seconds: number;
+  result: CallResult;
+  reason?: string;
+}
+
 interface SipLogin { extension: string; sip_domain: string; ha1: string; display_name: string; wss_url: string | null }
 
 const PREF_KEY = "zc.softphone.enabled";
-const readPref = () => {
-  try {
-    return localStorage.getItem(PREF_KEY) !== "0";
-  } catch {
-    return true;
-  }
-};
-const writePref = (on: boolean) => {
-  try {
-    localStorage.setItem(PREF_KEY, on ? "1" : "0");
-  } catch {
-    /* private mode */
-  }
+const store = {
+  get<T>(k: string, d: T): T {
+    try {
+      const v = localStorage.getItem(k);
+      return v === null ? d : (JSON.parse(v) as T);
+    } catch {
+      return d;
+    }
+  },
+  set(k: string, v: unknown) {
+    try {
+      localStorage.setItem(k, JSON.stringify(v));
+    } catch {
+      /* private mode or full */
+    }
+  },
 };
 
-/** A soft two-tone ring while a call is offered, made with WebAudio (no audio files). */
-function ringer() {
+// ---------------------------------------------------------------------------------------------
+// Tones (WebAudio, no audio files)
+// ---------------------------------------------------------------------------------------------
+
+type Cadence = { freqs: number[]; on: number[]; period: number; level: number };
+/** Incoming ring: two-tone burst every 3 s. */
+const RING: Cadence = { freqs: [440, 480], on: [0, 1.2], period: 3, level: 0.06 };
+/** Ringback while the other side rings: 425 Hz, 1 s on, 4 s off (ITU-T E.180, common outside North America). */
+const RINGBACK: Cadence = { freqs: [425], on: [0, 1], period: 5, level: 0.035 };
+
+function tone(c: Cadence) {
   let ctx: AudioContext | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
   const burst = () => {
     if (!ctx) return;
     const t = ctx.currentTime;
-    for (const [f, start] of [[440, 0], [480, 0]] as const) {
+    for (const f of c.freqs) {
       const o = ctx.createOscillator();
       const g = ctx.createGain();
       o.frequency.value = f;
-      g.gain.setValueAtTime(0.0001, t + start);
-      g.gain.exponentialRampToValueAtTime(0.06, t + start + 0.05);
-      g.gain.setValueAtTime(0.06, t + 1.2);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 1.4);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(c.level, t + 0.04);
+      g.gain.setValueAtTime(c.level, t + c.on[1]! - 0.05);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + c.on[1]!);
       o.connect(g).connect(ctx.destination);
-      o.start(t + start);
-      o.stop(t + 1.45);
+      o.start(t);
+      o.stop(t + c.on[1]! + 0.02);
     }
   };
   return {
@@ -68,7 +104,7 @@ function ringer() {
       try {
         ctx = new AudioContext();
         burst();
-        timer = setInterval(burst, 3000);
+        timer = setInterval(burst, c.period * 1000);
       } catch {
         /* no audio */
       }
@@ -82,31 +118,144 @@ function ringer() {
   };
 }
 
+// ---------------------------------------------------------------------------------------------
+// Call quality from WebRTC stats
+// ---------------------------------------------------------------------------------------------
+
+/** MOS from a simplified ITU-T G.107 E-model (one-way delay, jitter, loss). */
+export function estimateMos(rttMs: number, jitterMs: number, lossPct: number): number {
+  const latency = rttMs / 2 + jitterMs * 2 + 10;
+  let r = 93.2 - (latency < 160 ? latency / 40 : (latency - 120) / 10);
+  r -= lossPct * 2.5;
+  r = Math.max(0, Math.min(100, r));
+  const mos = 1 + 0.035 * r + 0.000007 * r * (r - 60) * (100 - r);
+  return Math.round(Math.max(1, Math.min(4.5, mos)) * 10) / 10;
+}
+export const gradeOf = (mos: number): CallQuality["grade"] => (mos >= 4 ? "excellent" : mos >= 3.6 ? "good" : mos >= 3.1 ? "fair" : "poor");
+
+const CODEC_NAME: Record<string, string> = { opus: "Opus", pcma: "G.711 A-law", pcmu: "G.711 µ-law", g722: "G.722", g729: "G.729" };
+
+async function readQuality(pc: RTCPeerConnection, prev: { lost: number; received: number }): Promise<CallQuality> {
+  const stats = await pc.getStats();
+  let codec: string | null = null;
+  let jitter: number | null = null;
+  let rtt: number | null = null;
+  let lost = prev.lost;
+  let received = prev.received;
+  const codecs = new Map<string, string>();
+  stats.forEach((s: Record<string, unknown>) => {
+    if (s.type === "codec" && typeof s.mimeType === "string") codecs.set(s.id as string, s.mimeType);
+  });
+  stats.forEach((s: Record<string, unknown>) => {
+    if (s.type === "inbound-rtp" && s.kind === "audio") {
+      jitter = typeof s.jitter === "number" ? s.jitter * 1000 : jitter;
+      lost = Number(s.packetsLost ?? 0);
+      received = Number(s.packetsReceived ?? 0);
+      const mime = codecs.get(s.codecId as string);
+      if (mime) codec = mime.split("/")[1] ?? null;
+    }
+    if (s.type === "remote-inbound-rtp" && s.kind === "audio" && typeof s.roundTripTime === "number") rtt = s.roundTripTime * 1000;
+    if (s.type === "candidate-pair" && (s.nominated || s.state === "succeeded") && rtt === null && typeof s.currentRoundTripTime === "number") rtt = s.currentRoundTripTime * 1000;
+  });
+  const dLost = Math.max(0, lost - prev.lost);
+  const dRecv = Math.max(0, received - prev.received);
+  prev.lost = lost;
+  prev.received = received;
+  const lossPct = dLost + dRecv > 0 ? (dLost / (dLost + dRecv)) * 100 : dRecv === 0 && received === 0 ? null : 0;
+  const mos = jitter !== null && lossPct !== null ? estimateMos(rtt ?? 40, jitter, lossPct) : null;
+  return {
+    codec: codec ? CODEC_NAME[String(codec).toLowerCase()] ?? codec : null,
+    jitterMs: jitter !== null ? Math.round(jitter) : null,
+    lossPct: lossPct !== null ? Math.round(lossPct * 10) / 10 : null,
+    rttMs: rtt !== null ? Math.round(rtt) : null,
+    mos,
+    grade: mos !== null ? gradeOf(mos) : null,
+  };
+}
+
+/** What a failed outgoing call means for the person dialling. */
+function failText(cause: string | undefined): { result: CallResult; reason: string } {
+  switch (cause) {
+    case JsSIP.C.causes.BUSY: return { result: "busy", reason: "Busy" };
+    case JsSIP.C.causes.NO_ANSWER: case JsSIP.C.causes.UNAVAILABLE: return { result: "no_answer", reason: "No answer" };
+    case JsSIP.C.causes.REJECTED: return { result: "declined", reason: "Declined" };
+    case JsSIP.C.causes.NOT_FOUND: return { result: "failed", reason: "Number not found" };
+    case JsSIP.C.causes.ADDRESS_INCOMPLETE: return { result: "failed", reason: "Incomplete number" };
+    case JsSIP.C.causes.USER_DENIED_MEDIA_ACCESS: return { result: "failed", reason: "Microphone blocked. Allow it in the browser" };
+    case JsSIP.C.causes.CANCELED: return { result: "no_answer", reason: "Cancelled" };
+    default: return { result: "failed", reason: cause ?? "Call failed" };
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+
 export function useSoftphone(tid: string, available: boolean) {
-  const [enabled, setEnabled] = useState(readPref);
+  const [enabled, setEnabledState] = useState(() => String(store.get<unknown>(PREF_KEY, 1)) !== "0");
   const [status, setStatus] = useState<PhoneStatus>("off");
   const [error, setError] = useState<string | null>(null);
   const [login, setLogin] = useState<SipLogin | null>(null);
   const [call, setCall] = useState<PhoneCall | null>(null);
+  const [quality, setQuality] = useState<CallQuality | null>(null);
+  const [log, setLog] = useState<CallLogEntry[]>([]);
+  const [seenAt, setSeenAt] = useState(0);
+  const [lastEnded, setLastEnded] = useState<CallLogEntry | null>(null);
   const ua = useRef<JsSIP.UA | null>(null);
   const session = useRef<RTCSession | null>(null);
   const audio = useRef<HTMLAudioElement | null>(null);
-  const ring = useRef(ringer());
+  const ring = useRef(tone(RING));
+  const ringback = useRef(tone(RINGBACK));
   const [attempt, setAttempt] = useState(0);
+  const logKey = login ? `zc.calls.${tid}.${login.extension}` : null;
 
   if (!audio.current && typeof document !== "undefined") {
     audio.current = document.createElement("audio");
     audio.current.autoplay = true;
   }
 
+  useEffect(() => {
+    if (!logKey) return;
+    setLog(store.get<CallLogEntry[]>(logKey, []));
+    setSeenAt(store.get<number>(`${logKey}.seen`, 0));
+  }, [logKey]);
+
+  const addLog = useCallback((e: CallLogEntry) => {
+    setLastEnded(e);
+    setLog((l) => {
+      const next = [e, ...l.filter((x) => x.id !== e.id)].slice(0, 100);
+      if (logKey) store.set(logKey, next);
+      return next;
+    });
+  }, [logKey]);
+
   const patch = useCallback((p: Partial<PhoneCall>) => setCall((c) => (c ? { ...c, ...p } : c)), []);
 
   const attach = useCallback(
-    (s: RTCSession, direction: PhoneCall["direction"]) => {
+    (s: RTCSession, direction: PhoneCall["direction"], dialled?: string) => {
       session.current = s;
-      const peer = s.remote_identity?.uri?.user ?? "unknown";
-      setCall({ id: s.id, direction, peer, peerName: s.remote_identity?.display_name || null, state: direction === "incoming" ? "ringing" : "dialing", startedAt: Date.now(), answeredAt: null, muted: false, held: false });
-      if (direction === "incoming") ring.current.start();
+      const peer = dialled ?? s.remote_identity?.uri?.user ?? "unknown";
+      const peerName = s.remote_identity?.display_name || null;
+      const startedAt = Date.now();
+      let answeredAt: number | null = null;
+      let declinedByMe = false;
+      let statsTimer: ReturnType<typeof setInterval> | null = null;
+      setQuality(null);
+      setCall({ id: s.id, direction, peer, peerName, state: direction === "incoming" ? "ringing" : "dialing", startedAt, answeredAt: null, muted: false, held: false });
+
+      if (direction === "incoming") {
+        ring.current.start();
+        if (typeof document !== "undefined" && document.hidden && "Notification" in window && Notification.permission === "granted") {
+          try {
+            const n = new Notification("Incoming call", { body: peerName ? `${peerName} (${peer})` : peer, tag: "zc-call", requireInteraction: true });
+            n.onclick = () => { window.focus(); n.close(); };
+            s.on("ended", () => n.close());
+            s.on("failed", () => n.close());
+            s.on("confirmed", () => n.close());
+          } catch {
+            /* notifications unavailable */
+          }
+        }
+      } else ringback.current.start();
+
       const playRemote = () => {
         const pc = s.connection;
         if (!pc || !audio.current) return;
@@ -116,35 +265,64 @@ export function useSoftphone(tid: string, available: boolean) {
         audio.current.play().catch(() => {});
       };
       s.on("peerconnection", (e: { peerconnection: RTCPeerConnection }) => e.peerconnection.addEventListener("track", playRemote));
-      s.on("confirmed", () => {
-        ring.current.stop();
-        playRemote();
-        patch({ state: "talking", answeredAt: Date.now() });
+      // Early media (183 with SDP): the network plays its own ringback or announcement.
+      s.on("progress", (e: { originator: string; response?: { status_code?: number; body?: string } }) => {
+        if (e.originator === "remote" && e.response?.body) {
+          ringback.current.stop();
+          playRemote();
+        }
       });
+      const startStats = () => {
+        const prev = { lost: 0, received: 0 };
+        statsTimer = setInterval(() => {
+          const pc = s.connection;
+          if (pc) readQuality(pc, prev).then(setQuality).catch(() => {});
+        }, 2000);
+      };
       s.on("accepted", () => {
         ring.current.stop();
+        ringback.current.stop();
         playRemote();
+      });
+      s.on("confirmed", () => {
+        ring.current.stop();
+        ringback.current.stop();
+        playRemote();
+        answeredAt = Date.now();
+        patch({ state: "talking", answeredAt });
+        if (!statsTimer) startStats();
       });
       s.on("hold", () => patch({ held: true }));
       s.on("unhold", () => patch({ held: false }));
       s.on("muted", () => patch({ muted: true }));
       s.on("unmuted", () => patch({ muted: false }));
-      const end = () => {
+      const end = (cause?: string) => {
         ring.current.stop();
+        ringback.current.stop();
+        if (statsTimer) clearInterval(statsTimer);
         if (session.current === s) session.current = null;
         if (audio.current) audio.current.srcObject = null;
         setCall((c) => (c?.id === s.id ? null : c));
+        const seconds = answeredAt ? Math.round((Date.now() - answeredAt) / 1000) : 0;
+        let result: CallResult;
+        let reason: string | undefined;
+        if (answeredAt) result = "answered";
+        else if (direction === "incoming") result = declinedByMe ? "declined" : "missed";
+        else ({ result, reason } = failText(cause));
+        addLog({ id: s.id, direction, peer, peerName, at: startedAt, seconds, result, reason });
       };
-      s.on("ended", end);
-      s.on("failed", end);
+      s.on("ended", () => end());
+      s.on("failed", (e: { cause?: string; originator?: string }) => end(e.originator === "local" && e.cause === JsSIP.C.causes.CANCELED ? JsSIP.C.causes.CANCELED : e.cause));
+      (s as unknown as { __decline: () => void }).__decline = () => { declinedByMe = true; };
     },
-    [patch],
+    [patch, addLog],
   );
 
-  // Fetch the SIP login for the agent's own extension.
+  // Fetch the SIP login for the user's own extension.
   useEffect(() => {
     if (!available || !enabled) {
       setLogin(null);
+      setStatus("off");
       return;
     }
     let cancelled = false;
@@ -207,8 +385,10 @@ export function useSoftphone(tid: string, available: boolean) {
     u.on("newRTCSession", (e: RTCSessionEvent) => {
       if (e.originator !== "remote") return;
       if (session.current) {
-        // One call at a time in the browser; a second caller gets busy.
-        e.session.terminate({ status_code: 486, reason_phrase: "Busy Here" });
+        // One call at a time in the browser; a second caller gets busy and shows as missed.
+        const s = e.session;
+        addLog({ id: s.id, direction: "incoming", peer: s.remote_identity?.uri?.user ?? "unknown", peerName: s.remote_identity?.display_name || null, at: Date.now(), seconds: 0, result: "missed", reason: "You were on another call" });
+        s.terminate({ status_code: 486, reason_phrase: "Busy Here" });
         return;
       }
       attach(e.session, "incoming");
@@ -216,6 +396,7 @@ export function useSoftphone(tid: string, available: boolean) {
     u.start();
     return () => {
       ring.current.stop();
+      ringback.current.stop();
       session.current?.terminate();
       session.current = null;
       u.stop();
@@ -223,9 +404,15 @@ export function useSoftphone(tid: string, available: boolean) {
       setCall(null);
       setStatus("off");
     };
-  }, [login, attach]);
+  }, [login, attach, addLog]);
 
-  const mediaOptions = { mediaConstraints: { audio: true, video: false }, pcConfig: { iceServers: [] as RTCIceServer[] }, rtcOfferConstraints: { offerToReceiveAudio: true, offerToReceiveVideo: false } };
+  const mediaOptions = {
+    mediaConstraints: { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false },
+    pcConfig: { iceServers: [] as RTCIceServer[] },
+    rtcOfferConstraints: { offerToReceiveAudio: true, offerToReceiveVideo: false },
+  };
+
+  const missed = log.filter((e) => e.result === "missed" && e.at > seenAt).length;
 
   return {
     enabled,
@@ -233,24 +420,45 @@ export function useSoftphone(tid: string, available: boolean) {
     error,
     extension: login?.extension ?? null,
     call,
+    quality,
+    log,
+    missed,
+    lastEnded,
     setEnabled: (on: boolean) => {
-      writePref(on);
-      setEnabled(on);
+      store.set(PREF_KEY, on ? 1 : 0);
+      setEnabledState(on);
     },
     retry: () => setAttempt((n) => n + 1),
+    markMissedSeen() {
+      const now = Date.now();
+      setSeenAt(now);
+      if (logKey) store.set(`${logKey}.seen`, now);
+    },
+    clearLog() {
+      setLog([]);
+      if (logKey) store.set(logKey, []);
+    },
     dial(target: string) {
       if (!ua.current || status !== "ready" || !login) throw new Error("The browser phone is not connected");
       if (session.current) throw new Error("Finish the current call first");
-      const s = ua.current.call(`sip:${target}@${login.sip_domain}`, mediaOptions);
-      attach(s, "outgoing");
-      patch({ peer: target });
+      const clean = target.replace(/[\s()-]/g, "");
+      const s = ua.current.call(`sip:${clean}@${login.sip_domain}`, mediaOptions);
+      attach(s, "outgoing", clean);
     },
     answer() {
       ring.current.stop();
       session.current?.answer(mediaOptions);
     },
+    decline() {
+      const s = session.current;
+      if (!s) return;
+      ring.current.stop();
+      (s as unknown as { __decline?: () => void }).__decline?.();
+      s.terminate({ status_code: 603, reason_phrase: "Decline" });
+    },
     hangup() {
       ring.current.stop();
+      ringback.current.stop();
       session.current?.terminate();
     },
     toggleMute() {
@@ -268,6 +476,21 @@ export function useSoftphone(tid: string, available: boolean) {
     dtmf(tone: string) {
       const s = session.current;
       if (s?.isEstablished()) s.sendDTMF(tone, { transportType: "RFC2833" } as never);
+    },
+    /** Blind transfer (SIP REFER). Resolves when the phone system accepts it; the call then ends here. */
+    transfer(target: string): Promise<void> {
+      const s = session.current;
+      if (!s || !login) return Promise.reject(new Error("No call to transfer"));
+      const clean = target.replace(/[\s()-]/g, "");
+      return new Promise((resolve, reject) => {
+        s.refer(`sip:${clean}@${login.sip_domain}`, {
+          eventHandlers: {
+            accepted: () => { resolve(); s.terminate(); },
+            failed: () => reject(new Error("The transfer was refused")),
+            requestFailed: () => reject(new Error("The transfer was refused")),
+          },
+        } as never);
+      });
     },
   };
 }
