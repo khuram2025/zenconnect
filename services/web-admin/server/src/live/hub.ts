@@ -122,11 +122,6 @@ export class LiveHub {
     const data = { agent_extension: ext, actor_user_id: actorId, ...arg, ...(arg.call_uuid ? { call_id: arg.call_uuid } : {}) };
     const ev = makeEvent({ tenantId: tid, domain: "pbx", event: `cmd.${action}`, correlationId: arg.call_uuid, data });
     await this.bus.publish(ev.subject, ev.envelope);
-    // pbx-control publishes no hold/resume facts yet, so show the change on this console's screens.
-    if ((action === "hold" || action === "resume") && arg.call_uuid) {
-      const fact = makeEvent({ tenantId: tid, domain: "call", event: action === "hold" ? "held" : "resumed", correlationId: arg.call_uuid, data: { call_id: arg.call_uuid, extension: ext } });
-      this.bus.publishLocal(fact.subject, fact.envelope);
-    }
     return true;
   }
 

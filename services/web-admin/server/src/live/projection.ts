@@ -29,7 +29,10 @@ export interface LiveCall {
   call_uuid: string;
   caller_id_number: string;
   caller_name: string | null;
+  /** Queue name shown on screens. */
   queue: string | null;
+  /** ACD queue id (ADR 0005); queues are keyed by it when known. */
+  queue_id?: string | null;
   /** ACD contact id (ADR 0005), when the call went through a queue. */
   contact_id?: string | null;
   language: string;
@@ -121,26 +124,32 @@ export class TenantLive {
   day = new Date().toDateString();
   last_event_at = 0;
 
-  private queue(name: string): QueueStat {
-    let q = this.queues.get(name);
+  /** Queue row by key: the ACD queue id when known, else the name (simulator). */
+  private queue(key: string, name?: string | null): QueueStat {
+    let q = this.queues.get(key);
+    if (q && name) q.name = name;
     if (!q) {
-      q = { name, waiting: 0, longest_wait_since: null, offered: 0, answered: 0, abandoned: 0, answered_in_sla: 0, sla_seconds: SLA_SECONDS, handle_seconds: 0 };
-      this.queues.set(name, q);
+      q = { name: name ?? key, waiting: 0, longest_wait_since: null, offered: 0, answered: 0, abandoned: 0, answered_in_sla: 0, sla_seconds: SLA_SECONDS, handle_seconds: 0 };
+      this.queues.set(key, q);
     }
     return q;
   }
 
-  private queueName(id: string | null | undefined, name?: string | null): string | null {
-    if (id && name) this.queueNames.set(id, name);
-    if (name) return name;
-    if (!id) return null;
-    return this.queueNames.get(id) ?? "Queue";
+  /**
+   * Display name for an ACD queue id. The ACD's display name (from queue.stats_updated) wins
+   * over the internal name that contact events carry.
+   */
+  private queueName(id: string | null | undefined, fallback?: string | null): string | null {
+    if (!id) return fallback ?? null;
+    if (fallback && !this.queueNames.has(id)) this.queueNames.set(id, fallback);
+    return this.queueNames.get(id) ?? fallback ?? "Queue";
   }
 
-  /** Counters for a queue we count ourselves (the simulator); null when the ACD reports it. */
-  private counted(name: string | null): QueueStat | null {
-    if (!name) return null;
-    const q = this.queue(name);
+  /** Counters for a call's queue when we count them ourselves (the simulator); null when the ACD reports it. */
+  private counted(c: LiveCall): QueueStat | null {
+    const key = c.queue_id ?? c.queue;
+    if (!key) return null;
+    const q = this.queue(key, c.queue);
     return q.external ? null : q;
   }
 
@@ -159,6 +168,7 @@ export class TenantLive {
       caller_id_number: d.caller_id_number ?? d.caller_number ?? "unknown",
       caller_name: d.caller_id_name ?? d.caller_name ?? null,
       queue: null,
+      queue_id: null,
       contact_id: null,
       language: d.language ?? "en",
       direction: d.direction ?? "inbound",
@@ -191,8 +201,9 @@ export class TenantLive {
       q.longest_wait_since = null;
     }
     for (const c of this.calls.values()) {
-      if (c.state === "queued" && c.queue) {
-        const q = this.queue(c.queue);
+      const key = c.queue_id ?? c.queue;
+      if (c.state === "queued" && key) {
+        const q = this.queue(key, c.queue);
         if (q.external) continue;
         q.waiting++;
         const since = c.queued_at ?? c.started_at;
@@ -215,7 +226,7 @@ export class TenantLive {
     c.state = "talking";
     c.answered_at ??= at;
     this.seat(c, ext, "busy", at);
-    const q = first ? this.counted(c.queue) : null;
+    const q = first ? this.counted(c) : null;
     if (q) {
       q.answered++;
       if ((at - (c.queued_at ?? c.started_at)) / 1000 <= q.sla_seconds) q.answered_in_sla++;
@@ -223,8 +234,12 @@ export class TenantLive {
   }
 
   private stats(d: Record<string, any>, at: number) {
-    const name = this.queueName(d.queue_id, d.display_name || d.name) ?? "Queue";
-    const q = this.queue(name);
+    const name = String(d.display_name || d.name || "Queue");
+    if (d.queue_id) {
+      this.queueNames.set(d.queue_id, name);
+      for (const c of this.calls.values()) if (c.queue_id === d.queue_id) c.queue = name;
+    }
+    const q = this.queue(d.queue_id ?? name, name);
     const t = d.today ?? {};
     Object.assign(q, {
       id: d.queue_id,
@@ -276,9 +291,12 @@ export class TenantLive {
         if (!id) break;
         const prev = this.calls.get(id);
         const c = this.newCall(id, Date.parse(d.started_at) || at, d);
-        if (prev) Object.assign(c, { queue: prev.queue, contact_id: prev.contact_id, state: prev.state, queued_at: prev.queued_at, agent_extension: prev.agent_extension, answered_at: prev.answered_at });
-        if (d.queue) c.queue = d.queue; // simulator
-        if (d.queue && !prev) c.state = "queued";
+        if (prev) Object.assign(c, { queue: prev.queue, queue_id: prev.queue_id, contact_id: prev.contact_id, state: prev.state, queued_at: prev.queued_at, agent_extension: prev.agent_extension, answered_at: prev.answered_at });
+        // The simulator names the queue on call.started; real calls get it from the ACD's contact events.
+        if (d.queue && !d.call_id) {
+          c.queue = d.queue;
+          if (!prev) c.state = "queued";
+        }
         this.calls.set(id, c);
         break;
       }
@@ -291,7 +309,7 @@ export class TenantLive {
         c.state = "queued";
         c.queued_at ??= at;
         c.agent_extension = null;
-        const q = first ? this.counted(c.queue) : null;
+        const q = first ? this.counted(c) : null;
         if (q) q.offered++;
         this.recomputeWaiting();
         break;
@@ -321,7 +339,10 @@ export class TenantLive {
           c.contact_id = d.contact_id;
           this.contacts.set(d.contact_id, c.call_uuid);
         }
-        c.queue ??= this.queueName(d.queue_id);
+        if (d.queue_id) {
+          c.queue_id ??= d.queue_id;
+          c.queue ??= this.queueName(d.queue_id);
+        }
         this.answered(c, String(d.extension), at);
         this.recomputeWaiting();
         break;
@@ -349,21 +370,21 @@ export class TenantLive {
         c.ended_at = endedAt;
         if (c.answered_at) {
           const secs = Math.max(0, Math.round((endedAt - c.answered_at) / 1000));
-          const q = this.counted(c.queue);
+          const q = this.counted(c);
           if (q) q.handle_seconds += secs;
           if (c.agent_extension) {
             const a = this.agent(c.agent_extension);
             a.handled++;
             a.talk_seconds += secs;
             // A direct call (no queue): nobody else will move the agent off it.
-            if (!c.contact_id && a.call_uuid === c.call_uuid && a.state === "busy" && !c.queue) {
+            if (!c.contact_id && a.call_uuid === c.call_uuid && a.state === "busy" && !c.queue && !c.queue_id) {
               a.state = "available";
               a.since = endedAt;
               a.call_uuid = null;
             }
           }
         } else if (wasWaiting) {
-          const q = this.counted(c.queue);
+          const q = this.counted(c);
           if (q) q.abandoned++;
           if (c.agent_extension) {
             const a = this.agent(c.agent_extension);
@@ -385,6 +406,7 @@ export class TenantLive {
         if (!c || c.state === "ended") break;
         c.contact_id = d.contact_id ?? c.contact_id;
         if (d.contact_id) this.contacts.set(d.contact_id, c.call_uuid);
+        c.queue_id = d.queue_id ?? c.queue_id;
         c.queue = this.queueName(d.queue_id, d.queue_name);
         c.state = "queued";
         c.queued_at ??= Date.parse(d.enqueued_at) || at;
@@ -421,6 +443,7 @@ export class TenantLive {
         const c = id ? this.calls.get(id) : undefined;
         if (!c) break;
         if (d.target?.type === "queue") {
+          c.queue_id = d.target.value;
           c.queue = this.queueName(d.target.value);
           c.state = "queued";
           c.agent_extension = null;
@@ -495,6 +518,7 @@ export class TenantLive {
       if (!c) continue;
       c.contact_id = ct.contact_id;
       this.contacts.set(ct.contact_id, c.call_uuid);
+      c.queue_id = ct.queue_id;
       c.queue = this.queueName(ct.queue_id);
       c.queued_at = Date.parse(ct.enqueued_at) || at;
       c.started_at = Math.min(c.started_at, c.queued_at);
@@ -548,7 +572,7 @@ export class TenantLive {
     });
     s.agents.forEach((a) => t.agents.set(a.extension, { ...a }));
     s.queues.forEach((q) => {
-      t.queues.set(q.name, { ...q });
+      t.queues.set(q.id ?? q.name, { ...q });
       if (q.id) t.queueNames.set(q.id, q.name);
     });
     t.alerts = [...s.alerts];

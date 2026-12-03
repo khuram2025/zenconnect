@@ -115,7 +115,8 @@ describe("live projection", () => {
     t.apply(ev("zc.queue.contact.enqueued", { contact_id: K, queue_id: Q, queue_name: "Sales", call_id: C, channel: "voice", language: "ar", intent: "billing", position: 1, enqueued_at: new Date(t0 + 300).toISOString() }, t0 + 300));
     t.apply(stats(1, 3, t0 + 400));
     expect(t.calls.get(C)).toMatchObject({ state: "queued", queue: "Sales", language: "ar", contact_id: K });
-    expect(t.queues.get("Sales")).toMatchObject({ id: Q, external: true, waiting: 1, offered: 5, answered: 3, service_level_pct: 80 });
+    expect(t.queues.get(Q)).toMatchObject({ name: "Sales", external: true, waiting: 1, offered: 5, answered: 3, service_level_pct: 80 });
+    expect(t.queues.size).toBe(1);
 
     t.apply(ev("zc.queue.contact.offered", { contact_id: K, queue_id: Q, call_id: C, agent_id: "a1", extension: "1001", attempt: 1, wait_seconds: 2 }, t0 + 2000));
     t.apply(ev("zc.agent.state_changed", { agent_id: "a1", extension: "1001", display_name: "Alice", state: "reserved", contact_id: K, queue_id: Q, since: new Date(t0 + 2000).toISOString() }, t0 + 2000));
@@ -129,7 +130,7 @@ describe("live projection", () => {
     expect(t.agents.get("1001")).toMatchObject({ state: "busy", call_uuid: C });
     expect(t.calls.get(C)).toMatchObject({ state: "talking", agent_extension: "1001", answered_at: t0 + 5000 });
     // The ACD's numbers are not counted twice.
-    expect(t.queues.get("Sales")).toMatchObject({ waiting: 0, answered: 4 });
+    expect(t.queues.get(Q)).toMatchObject({ waiting: 0, answered: 4 });
 
     t.apply(ev("zc.insight.segment_transcribed", { call_id: C, agent_extension: "1001", queue_id: Q, segment_id: "s1", seq: 1, speaker: "customer", text: "مرحبا", lang: "ar" }, t0 + 8000));
     t.apply(ev("zc.insight.sentiment_scored", { call_id: C, speaker: "customer", score: -0.6, label: "negative", trend: "falling" }, t0 + 9000));
@@ -156,6 +157,21 @@ describe("live projection", () => {
     expect(copy.queueNames.get(Q)).toBe("Sales");
   });
 
+  it("keeps one row per ACD queue, named by its display name", () => {
+    const t = new TenantLive();
+    const t0 = Date.now() - 10_000;
+    const QD = "0193a1f2-0000-7000-8000-0000000000d1";
+    // Contact events carry the queue's internal name; pbx-control's dial-plan fields must not name a queue.
+    t.apply(ev("zc.call.started", { call_id: "x1", direction: "outbound", caller_id_number: "+99900123", queue: "zc_dial" }, t0));
+    expect(t.calls.get("x1")!.queue).toBeNull();
+    t.apply(ev("zc.queue.contact.enqueued", { contact_id: "kx", queue_id: QD, queue_name: "dialer_e2e", call_id: "x1", channel: "voice", enqueued_at: new Date(t0).toISOString() }, t0));
+    t.apply(ev("zc.queue.stats_updated", { queue_id: QD, name: "dialer_e2e", display_name: "Dialer e2e", waiting: 1, longest_wait_seconds: 1, today: { offered: 1, answered: 0, abandoned: 0, answered_within_sla: 0 }, sla_seconds: 20, at: new Date(t0 + 1000).toISOString() }, t0 + 1000));
+    t.apply(ev("zc.call.bridged", { call_id: "x1", contact_id: "kx", queue_id: QD, extension: "1001" }, t0 + 3000));
+    t.apply(ev("zc.queue.contact.answered", { contact_id: "kx", queue_id: QD, call_id: "x1", extension: "1001", wait_seconds: 3 }, t0 + 3000));
+    expect([...t.queues.values()].map((q) => q.name)).toEqual(["Dialer e2e"]);
+    expect(t.calls.get("x1")).toMatchObject({ queue: "Dialer e2e", queue_id: QD, state: "talking" });
+  });
+
   it("shows a direct extension call and frees the agent when it ends", () => {
     const t = new TenantLive();
     const t0 = Date.now() - 30_000;
@@ -180,7 +196,7 @@ describe("live projection", () => {
       ],
       agents: [{ agent_id: "a2", extension: "1004", display_name: "Fay", state: "on_call", contact_id: "k2", since: new Date(now - 50_000).toISOString() }],
     });
-    expect(t.queues.get("Support")).toMatchObject({ waiting: 1, offered: 2, sla_seconds: 30 });
+    expect(t.queues.get("q1")).toMatchObject({ name: "Support", waiting: 1, offered: 2, sla_seconds: 30 });
     expect(t.calls.get("w1")).toMatchObject({ state: "queued", queue: "Support", caller_name: "Dana", caller_id_number: "+15550100" });
     expect(t.calls.get("w2")).toMatchObject({ state: "talking", agent_extension: "1004" });
     expect(t.calls.size).toBe(2);
