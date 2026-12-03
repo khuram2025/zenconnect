@@ -248,7 +248,7 @@ check_f() {
   local status rules expected exposed
   status=$(sudo -n ufw status 2>&1)
   # 8443/tcp: WebRTC (SIP over secure WebSocket). 8096-8097/tcp: desk-phone provisioning (HTTPS configs, HTTP bootstrap).
-  expected=$'16384:16584/udp\n22/tcp\n5060/tcp\n5060/udp\n5061/tcp\n8080/tcp\n8096/tcp\n8097/tcp\n8443/tcp'
+  expected=$'16384:16584/udp\n22/tcp\n5060/tcp\n5060/udp\n5061/tcp\n8080/tcp\n8096/tcp\n8097/tcp\n8443/tcp\n9443/tcp'
   rules=$(awk '/ALLOW/ && !/\(v6\)/ {print $1}' <<<"$status" | sort -u)
   info "ufw allows (v4): $(tr '\n' ' ' <<<"$rules")"
   # Docker-published ports bypass ufw; data stores must listen on loopback only.
@@ -262,7 +262,7 @@ check_f() {
   elif [ -n "$exposed" ]; then
     fail f "data-store ports exposed beyond loopback: $exposed"
   else
-    pass f "ufw active, default deny in, only 22/tcp 5060/udp+tcp 5061/tcp 8443/tcp 16384-16584/udp 8080/tcp 8096-8097/tcp open; data stores on loopback"
+    pass f "ufw active, default deny in, only 22/tcp 5060/udp+tcp 5061/tcp 8443/tcp 16384-16584/udp 8080/tcp 8096-8097/tcp 9443/tcp open; data stores on loopback"
   fi
 }
 

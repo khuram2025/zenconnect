@@ -341,6 +341,13 @@ services:
       NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
       NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
       LIVE_SIMULATOR: "0"
+    ports:
+      # only the console's TLS proxy (webphone nginx, host network) talks to it
+      - "127.0.0.1:8090:8090"
+    volumes:
+      # call recordings, read-only (FreeSWITCH writes them as gid 101, directories 750)
+      - zc_recordings:/recordings:ro
+    group_add: ["101"]
     mem_limit: 192m
     depends_on:
       postgres:
@@ -355,10 +362,11 @@ services:
     build: ./webphone
     image: zenconnect/webphone:dev
     restart: unless-stopped
-    ports:
-      - "${SIP_IP}:8080:8080"
-      # web console (web-admin) over HTTPS
-      - "${SIP_IP}:9443:9443"
+    # host network: nginx reaches web-admin (127.0.0.1:8090) and Kamailio's local WS listener
+    # (127.0.0.1:8088) on loopback. It listens on 8080 (web phone) and 9443 (web console + /sip/ws).
+    network_mode: host
+    environment:
+      SIP_IP: ${SIP_IP:?SIP_IP must be set in .env}
     volumes:
       - ./certs:/certs:ro
     mem_limit: 32m
@@ -366,7 +374,7 @@ services:
       kamailio:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -q --no-check-certificate -O /dev/null https://127.0.0.1:8080/ || exit 1"]
+      test: ["CMD-SHELL", "wget -q --no-check-certificate -O /dev/null https://$$SIP_IP:8080/ || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5

@@ -1,6 +1,9 @@
 #!KAMAILIO
 # ZenConnect SIP edge (Phase 1, dev).
 #  - Only SIP entry point: UDP/TCP 5060, TLS 5061, WSS 8443 (WebRTC) on the host address.
+#  - Plain WS on 127.0.0.1:8088 for the web console's TLS proxy (nginx, https://SIP_IP:9443/sip/ws).
+#    Loopback is exempt from pike/IP bans, so wrong passwords over it lock the account (htable
+#    acctban, 10 failures -> 10 minutes) instead of banning the shared proxy address.
 #  - Authenticates every REGISTER and new request against PostgreSQL (sip_subscribers, HA1 only).
 #  - Tenant boundary: a caller may only reach its own SIP domain.
 #  - Floods, scanners and password guessing are banned for 5 minutes (htable ipban).
@@ -21,6 +24,7 @@ listen=udp:__SIP_IP__:5060
 listen=tcp:__SIP_IP__:5060
 listen=tls:__SIP_IP__:5061
 listen=tls:__SIP_IP__:8443
+listen=tcp:127.0.0.1:8088
 enable_tls=yes
 tcp_accept_no_cl=yes
 tcp_connection_lifetime=3605
@@ -64,6 +68,9 @@ modparam("tm", "fr_timer", 5000)
 modparam("tm", "fr_inv_timer", 60000)
 modparam("rr", "append_fromtag", 0)
 modparam("path", "use_received", 1)
+# received=IP~port~proto: no ';transport=ws' inside the Path URI. FreeSWITCH unescapes fs_path, and the
+# default format turned that into a transport=ws parameter of the route itself (calls to WS clients failed 503).
+modparam("path", "received_format", 1)
 
 # Flood detection: more than 30 requests per 2 s from one IP => banned.
 modparam("pike", "sampling_time_unit", 2)
@@ -71,6 +78,7 @@ modparam("pike", "reqs_density_per_unit", 30)
 modparam("pike", "remove_latency", 4)
 modparam("htable", "htable", "ipban=>size=8;autoexpire=300;")
 modparam("htable", "htable", "authfail=>size=8;autoexpire=600;")
+modparam("htable", "htable", "acctban=>size=8;autoexpire=600;")
 
 # Digest auth against PostgreSQL (role zen_kamailio, read-only, RLS policy edge_auth_read).
 modparam("auth", "secret", "__AUTH_SECRET__")
@@ -151,6 +159,12 @@ request_route {
 	route(AUTH);
 
 	if (is_method("REGISTER")) {
+		# WebSocket clients register Contacts like sip:x@y.invalid;transport=ws. FreeSWITCH cannot send to a
+		# ws Contact itself (it fails the call at once), so it gets the Contact without the transport and
+		# reaches the client through the Path; Kamailio then uses the received ws connection.
+		if (proto == WS || proto == WSS) {
+			subst_hf("Contact", "/;transport=wss?//ig", "a");
+		}
 		add_path_received();
 		$du = "sip:__SIP_IP__:__FS_PORT__";
 		route(RELAY);
@@ -165,8 +179,15 @@ request_route {
 	}
 
 	if (is_method("INVITE")) route(RTP_TO_PBX);
+	if ((proto == WS || proto == WSS) && is_method("INVITE|SUBSCRIBE|REFER")) add_contact_alias();
 	$du = "sip:__SIP_IP__:__FS_PORT__";
 	route(RELAY);
+}
+
+# WebSocket client relayed by the web console's TLS proxy (nginx on the host, 127.0.0.1 -> :8088)
+route[VIA_PROXY] {
+	if (src_ip == 127.0.0.1 && proto == WS) return 1;
+	return -1;
 }
 
 route[FROM_PBX] {
@@ -207,6 +228,11 @@ route[REQINIT] {
 }
 
 route[AUTH] {
+	# behind the console proxy every browser shares 127.0.0.1: throttle per account instead of per IP
+	if (route(VIA_PROXY) && $sht(acctban=>$fu) != $null) {
+		sl_send_reply("403", "Too many failed sign-ins, try later");
+		exit;
+	}
 	$var(rc) = auth_check("$fd", "sip_subscribers", "1");
 	if ($var(rc) == 1) {
 		consume_credentials();
@@ -214,9 +240,21 @@ route[AUTH] {
 	}
 	if ($var(rc) == -2) {
 		# wrong password: 10 failures from one IP within 10 minutes => ban
+		if (route(VIA_PROXY)) {
+			$sht(authfail=>$fu) = $sht(authfail=>$fu) + 1;
+			xlog("L_NOTICE", "ZEN-AUTHFAIL $fu via console proxy ($sht(authfail=>$fu))\n");
+			if ($sht(authfail=>$fu) >= 10) {
+				xlog("L_ALERT", "ZEN-LOCK $fu: password guessing via console proxy\n");
+				$sht(acctban=>$fu) = 1;
+				sl_send_reply("403", "Too many failed sign-ins, try later");
+				exit;
+			}
+			auth_challenge("$fd", "1");
+			exit;
+		}
 		$sht(authfail=>$si) = $sht(authfail=>$si) + 1;
 		xlog("L_NOTICE", "ZEN-AUTHFAIL $fu from $si ($sht(authfail=>$si))\n");
-		if ($sht(authfail=>$si) >= 10 && src_ip != __SIP_IP__) {
+		if ($sht(authfail=>$si) >= 10 && src_ip != __SIP_IP__ && src_ip != 127.0.0.1) {
 			xlog("L_ALERT", "ZEN-BAN password guessing from $si\n");
 			$sht(ipban=>$si) = 1;
 			exit;
@@ -228,6 +266,14 @@ route[AUTH] {
 
 route[WITHINDLG] {
 	if (loose_route()) {
+		# FreeSWITCH -> WebSocket client (ACK, BYE, re-INVITE): the client's Contact is a .invalid host;
+		# the alias Kamailio added to it holds the ws connection (ip~port~proto)
+		if (route(FROM_PBX) && $ru =~ ";alias=") {
+			handle_ruri_alias();
+			# the console proxy's ws connections live on the loopback listener; the double Record-Route
+			# names the host address, which would make Kamailio look for the connection on the wrong socket
+			if ($du =~ "^sip:127\.0\.0\.1:") force_send_socket(tcp:127.0.0.1:8088);
+		}
 		if (is_method("BYE")) {
 			rtpengine_delete();
 		} else if (is_method("INVITE|UPDATE") && has_body("application/sdp")) {
@@ -261,7 +307,7 @@ route[RTP_FROM_PBX] {
 	if (!has_body("application/sdp")) return;
 	$avp(rtpcommon) = "trust-address replace-origin replace-session-connection";
 	$avp(rtpanswer) = "direction=pub direction=priv " + $avp(rtpcommon);
-	if ($ru =~ "transport=wss?") {
+	if ($ru =~ "transport=wss?" || $du =~ "transport=wss?") {
 		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=UDP/TLS/RTP/SAVPF ICE=force rtcp-mux-offer generate-mid SDES-off");
 	} else if ($ru =~ "transport=tls") {
 		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/SAVP");
@@ -280,6 +326,7 @@ route[HIDE_SDP] {
 }
 
 onreply_route[RTP_REPLY] {
+	if ((proto == WS || proto == WSS) && status =~ "^(18[0-9]|2[0-9][0-9])$") add_contact_alias();
 	if (has_body("application/sdp") && status =~ "^(18[0-9]|2[0-9][0-9])$") {
 		rtpengine_answer("$avp(rtpanswer)");
 		# replies coming from FreeSWITCH go to an endpoint
@@ -303,11 +350,11 @@ event_route[topoh:msg-outgoing] {
 	}
 }
 
-# WebSocket upgrade for WebRTC clients (WSS on 8443 only).
+# WebSocket upgrade for WebRTC clients: WSS on 8443, and plain WS on 127.0.0.1:8088 from the console proxy.
 event_route[xhttp:request] {
 	set_reply_close();
 	set_reply_no_connect();
-	if ($Rp != 8443) {
+	if ($Rp != 8443 && !($Rp == 8088 && $si == "127.0.0.1")) {
 		xhttp_reply("403", "Forbidden", "", "");
 		exit;
 	}
