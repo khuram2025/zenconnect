@@ -20,11 +20,13 @@ export interface ServiceDef {
   port: number;
   /** Tenant-less GET paths (prefixes, after /api/v1/) the console may read. */
   publicGets?: string[];
+  /** A browser UI the service ships, embedded in the console (files under <base>/<ui.dir>/). */
+  ui?: { dir: string; files: string[]; apiBaseVar: string };
 }
 
 export const SERVICES: Record<string, ServiceDef> = {
   acd: { aud: "acd", port: 8093 },
-  "ivr-studio": { aud: "ivr-studio", port: 8092 },
+  "ivr-studio": { aud: "ivr-studio", port: 8092, ui: { dir: "studio", files: ["index.html", "app.js", "studio.css"], apiBaseVar: "ZC_IVR_API_BASE" } },
   "device-provisioning": { aud: "device-provisioning", port: 8094, publicGets: ["phone-models"] },
   integrations: { aud: "integrations", port: 8095, publicGets: ["integrations/connectors"] },
   channels: { aud: "channels", port: 8100 },
@@ -74,6 +76,39 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
     return { items: names.map((name, i) => ({ name, available: ok[i] })) };
   });
 
+  // A service's own browser UI, served same-origin so it calls the proxy with the console's
+  // session cookie (no token in the browser). Only the listed files; index.html gets a small
+  // script that points the UI at /api/v1/svc/<service>.
+  api.get("/svc-ui/:service/*", async (req: FastifyRequest<{ Params: { service: string; "*": string } }>, reply) => {
+    requireUser(req);
+    const { service } = req.params;
+    const ui = SERVICES[service]?.ui;
+    if (!ui) throw notFound("Page");
+    const file = req.params["*"] || "index.html";
+    if (file === "zc-console.js") {
+      return reply
+        .type("text/javascript; charset=utf-8")
+        .header("cache-control", "no-cache")
+        .send(`window.${ui.apiBaseVar} = ${JSON.stringify(`/api/v1/svc/${service}`)};\n`);
+    }
+    if (!ui.files.includes(file)) throw notFound("Page");
+    const base = serviceUrl(service);
+    if (!base) throw new Problem(503, "service_not_installed", "Not installed", `The ${service} service is not part of this installation yet.`);
+    let res: Response;
+    try {
+      res = await fetch(`${base}/${ui.dir}/${file}`, { signal: AbortSignal.timeout(10_000), redirect: "manual" });
+    } catch {
+      throw new Problem(503, "service_unavailable", "Service unavailable", `The ${service} service did not answer. Try again in a moment.`);
+    }
+    if (!res.ok) throw notFound("Page");
+    const type = file.endsWith(".html") ? "text/html; charset=utf-8" : file.endsWith(".js") ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8";
+    let body = Buffer.from(await res.arrayBuffer());
+    if (file === "index.html") {
+      body = Buffer.from(body.toString("utf8").replace(/<script type="module"/, '<script src="zc-console.js"></script>\n  <script type="module"'));
+    }
+    return reply.type(type).header("cache-control", "no-cache").send(body);
+  });
+
   await api.register(async (svc) => {
     // Pass CSV and plain-text bodies through (e.g. dialer list imports).
     svc.addContentTypeParser(["text/csv", "text/plain"], { parseAs: "string", bodyLimit: 10 * 1024 * 1024 }, (_req, body, done) => done(null, body));
@@ -82,7 +117,8 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
       const { service } = req.params;
       const def = SERVICES[service];
       if (!def) throw notFound("Service");
-      const path = req.params["*"].replace(/^\/+/, "");
+      // Embedded service UIs call <api base>/api/v1/<path>; accept that form too.
+      const path = req.params["*"].replace(/^\/+/, "").replace(/^api\/v1\//, "");
       if (/[?#\\]/.test(path) || path.split("/").some((seg) => seg === ".." || seg === ".")) throw notFound("Path");
 
       const user = requireUser(req);
