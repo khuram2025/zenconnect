@@ -33,8 +33,11 @@
     --st-wrap: 38 92% 50%;
     --st-away: 262 52% 60%;
     --st-offline: 220 9% 60%;
+    /* Chart series, in fixed order (validated for colour-blind separation; see components/charts). */
+    --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600; --series-5: #ee7fac; --series-6: #008a17;
   }
   .dark {
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05; --series-5: #e24d8b; --series-6: #0aac23;
     --bg: 224 28% 7%;
     --fg: 220 20% 93%;
     --card: 224 24% 10%;

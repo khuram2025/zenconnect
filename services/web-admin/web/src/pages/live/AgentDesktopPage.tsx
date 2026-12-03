@@ -325,14 +325,14 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
             {simulated ? (
               <>
                 <div className="flex gap-3">
-                  <Button size="lg" variant="success" className="min-w-40" onClick={() => control("answer", { call_uuid: call.call_uuid })}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
+                  <Button size="lg" variant="success" className="min-w-40" data-testid="desktop-answer-simulated" onClick={() => control("answer", { call_uuid: call.call_uuid })}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
                 </div>
                 <p className="text-[12px] text-muted-fg">Unanswered calls go back to the queue after 25 seconds.</p>
               </>
             ) : browserRinging ? (
               <>
                 <div className="flex gap-3">
-                  <Button size="lg" variant="success" className="min-w-40" onClick={() => sp?.answer()}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
+                  <Button size="lg" variant="success" className="min-w-40" data-testid="desktop-answer" onClick={() => sp?.answer()}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
                 </div>
                 <p className="text-[12px] text-muted-fg">Answers in this browser. Your desk phone rings too; pick up either one.</p>
               </>
