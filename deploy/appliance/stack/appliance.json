@@ -10,6 +10,7 @@
     {"run": ["python3", "provision.py"]},
     {"run": ["bash", "certs.sh"]},
     {"run": ["bash", "appliance-hooks/acd-keys.sh"]},
+    {"run": ["bash", "web-admin-keys.sh"]},
     {"run": ["bash", "appliance-hooks/owners.sh"]},
     {"up": []}
   ],

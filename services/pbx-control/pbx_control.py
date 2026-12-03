@@ -18,6 +18,9 @@ the call/extension (else tenant_mismatch):
   zc.<tid>.call.cmd.dial           {call_id, to_number, caller_id_number, caller_id_name?, ring_timeout_seconds, amd?, on_answer, origin}
                                     customer first (ADR 0004 section 4); events call.* (direction outbound, origin) + call.amd
   zc.<tid>.pbx.cmd.device_check_sync {extension, sip_domain, event}
+Agent desktop (web-admin), fire-and-forget, no reply: zc.<tid>.pbx.cmd.set_state|hangup|hold|resume|transfer|answer
+  {agent_extension, state?, call_uuid?, target?}: set_state -> zc.<tid>.queue.cmd.agent_state at the ACD
+  (offline = logged_out); hangup/hold/resume/transfer act on the call (it must be this tenant's).
 Streams never capture command subjects (ZC_CALL = zc.*.call.*), so the reply always comes from here.
 
 Queue entry: tenant numbers 8000-8099 answer, hold on music and fire CUSTOM zc::queue; pbx-control
@@ -1079,6 +1082,51 @@ class Control:
             out["priority"] = opts["priority"]
         return out
 
+    # --- agent desktop commands from web-admin (published, not requested) -----------------------
+    DESK_STATES = {"available": "available", "away": "away", "offline": "logged_out"}
+
+    async def on_desktop(self, msg):
+        parts = msg.subject.split(".")  # zc.<tid>.pbx.cmd.<action>
+        tid, action = parts[1], parts[-1]
+        try:
+            env = json.loads(msg.data)
+            if not isinstance(env, dict) or env.get("tenantid") != tid or not UUID_RE.match(tid):
+                return
+            d = env.get("data") or {}
+            ext, call_id = str(d.get("agent_extension") or ""), d.get("call_uuid")
+            if not EXT_RE.match(ext):
+                return
+            if action == "set_state":
+                state = self.DESK_STATES.get(d.get("state"))
+                if not state:
+                    log.info("desktop %s: state %s is not an ACD state, ignored", ext, d.get("state"))
+                    return
+                body = {"specversion": "1.0", "id": uuid7(), "type": "zc.queue.cmd.agent_state", "source": SOURCE,
+                        "time": now_iso(), "tenantid": tid, "datacontenttype": "application/json",
+                        "dataschema": "zc.queue.cmd.agent_state/v1", "data": {"extension": ext, "state": state}}
+                try:
+                    m = await self.nc.request(f"zc.{tid}.queue.cmd.agent_state", json.dumps(body).encode(), timeout=2)
+                    rep = json.loads(m.data)
+                except Exception:  # noqa: BLE001
+                    rep = {"ok": False, "code": "no_acd"}
+                log.info("desktop %s set_state %s -> %s", ext, state, rep.get("state") if rep.get("ok") else rep.get("code"))
+                return
+            if action == "answer":
+                return  # the phone (or web phone) answers the offered leg
+            if await self.check_call(tid, call_id):
+                return
+            if action == "hangup":
+                out = await self.esl.api(f"uuid_kill {call_id} NORMAL_CLEARING")
+            elif action in ("hold", "resume"):
+                out = await self.esl.api(f"uuid_hold {'off ' if action == 'resume' else ''}{call_id}")
+            elif action == "transfer" and EXT_RE.match(str(d.get("target") or "")):
+                out = str(await self.transfer(tid, call_id, {"type": "extension", "value": str(d["target"])}))
+            else:
+                return
+            log.info("desktop %s %s %s -> %s", ext, action, call_id, out[:60])
+        except Exception as ex:  # noqa: BLE001
+            log.error("desktop command %s failed: %s", action, ex)
+
     async def on_command(self, msg):
         parts = msg.subject.split(".")  # zc.<tid>.<domain>.cmd.<action>
         tid, area, action = parts[1], parts[2], parts[-1]
@@ -1192,6 +1240,8 @@ async def main():
     ctl.load_tenants()
     for subj in ("zc.*.call.cmd.*", "zc.*.pbx.cmd.device_check_sync"):
         await nc.subscribe(subj, queue="pbx-control", cb=ctl.on_command)
+    for action in ("set_state", "answer", "hold", "resume", "hangup", "transfer"):
+        await nc.subscribe(f"zc.*.pbx.cmd.{action}", queue="pbx-control", cb=ctl.on_desktop)
     log.info("serving call.cmd.* and pbx.cmd.device_check_sync; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
     await ctl.esl.run()
 
