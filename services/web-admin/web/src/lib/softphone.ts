@@ -3,6 +3,7 @@ import * as JsSIP from "jssip";
 import type { RTCSession } from "jssip/lib/RTCSession";
 import type { RTCSessionEvent } from "jssip/lib/UA";
 import { api } from "@/lib/api";
+import { estimateMos, gradeOf, parseIdentity, type Grade } from "./sip-utils";
 
 /**
  * Browser softphone (WebRTC over SIP WebSocket) for the signed-in user's own extension.
@@ -33,7 +34,7 @@ export interface CallQuality {
   lossPct: number | null;
   rttMs: number | null;
   mos: number | null;
-  grade: "excellent" | "good" | "fair" | "poor" | null;
+  grade: Grade | null;
 }
 
 export type CallResult = "answered" | "missed" | "declined" | "no_answer" | "busy" | "failed";
@@ -122,16 +123,8 @@ function tone(c: Cadence) {
 // Call quality from WebRTC stats
 // ---------------------------------------------------------------------------------------------
 
-/** MOS from a simplified ITU-T G.107 E-model (one-way delay, jitter, loss). */
-export function estimateMos(rttMs: number, jitterMs: number, lossPct: number): number {
-  const latency = rttMs / 2 + jitterMs * 2 + 10;
-  let r = 93.2 - (latency < 160 ? latency / 40 : (latency - 120) / 10);
-  r -= lossPct * 2.5;
-  r = Math.max(0, Math.min(100, r));
-  const mos = 1 + 0.035 * r + 0.000007 * r * (r - 60) * (100 - r);
-  return Math.round(Math.max(1, Math.min(4.5, mos)) * 10) / 10;
-}
-export const gradeOf = (mos: number): CallQuality["grade"] => (mos >= 4 ? "excellent" : mos >= 3.6 ? "good" : mos >= 3.1 ? "fair" : "poor");
+
+export { estimateMos, gradeOf, parseIdentity } from "./sip-utils";
 
 const CODEC_NAME: Record<string, string> = { opus: "Opus", pcma: "G.711 A-law", pcmu: "G.711 µ-law", g722: "G.722", g729: "G.729" };
 
@@ -232,8 +225,8 @@ export function useSoftphone(tid: string, available: boolean) {
   const attach = useCallback(
     (s: RTCSession, direction: PhoneCall["direction"], dialled?: string) => {
       session.current = s;
-      const peer = dialled ?? s.remote_identity?.uri?.user ?? "unknown";
-      const peerName = s.remote_identity?.display_name || null;
+      let peer = dialled ?? s.remote_identity?.uri?.user ?? "unknown";
+      let peerName = s.remote_identity?.display_name || null;
       const startedAt = Date.now();
       let answeredAt: number | null = null;
       let declinedByMe = false;
@@ -296,6 +289,17 @@ export function useSoftphone(tid: string, available: boolean) {
       s.on("unhold", () => patch({ held: false }));
       s.on("muted", () => patch({ muted: true }));
       s.on("unmuted", () => patch({ muted: false }));
+      // After a transfer the phone system names the new party in an in-dialog UPDATE or
+      // re-INVITE (P-Asserted-Identity or Remote-Party-ID); show it and log it.
+      const onIdentity = (e: { request?: { getHeader(name: string): string | undefined } }) => {
+        const id = parseIdentity(e.request?.getHeader("P-Asserted-Identity") ?? e.request?.getHeader("Remote-Party-ID"));
+        if (!id || (id.peer === peer && id.peerName === peerName)) return;
+        peer = id.peer;
+        peerName = id.peerName;
+        patch({ peer, peerName });
+      };
+      s.on("update", onIdentity as never);
+      s.on("reinvite", onIdentity as never);
       const end = (cause?: string) => {
         ring.current.stop();
         ringback.current.stop();
