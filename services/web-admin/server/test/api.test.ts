@@ -276,6 +276,34 @@ suite("live wallboard and agent desktop (simulated)", () => {
     }
   });
 
+  it("lists running preview campaigns to agents, asking the dialer as itself", async () => {
+    const seen: Array<{ url: string; auth: string }> = [];
+    const fake: Server = createServer((req, res) => {
+      seen.push({ url: req.url!, auth: String(req.headers.authorization) });
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        items: [
+          { id: "c1", name: "renewals", mode: "preview", status: "running", preview_seconds: 30, dispositions: [{ code: "success", label: "Sale" }], caller_id_number: "+97142345600", pacing: { x: 1 } },
+          { id: "c2", name: "blast", mode: "predictive", status: "running" },
+        ],
+        next_cursor: null,
+      }));
+    });
+    await new Promise<void>((r) => fake.listen(0, "127.0.0.1", r));
+    process.env.DIALER_URL = `http://127.0.0.1:${(fake.address() as { port: number }).port}`;
+    try {
+      const r = await alice.get(`/tenants/${tid}/agent/preview_campaigns`);
+      expect(r.status).toBe(200);
+      expect(r.body.items).toEqual([{ id: "c1", name: "renewals", description: null, queue_number: null, preview_seconds: 30, preview_auto_dial: false, dispositions: [{ code: "success", label: "Sale" }] }]);
+      expect(seen[0]!.url).toBe(`/api/v1/tenants/${tid}/campaigns?status=running&limit=200`);
+      const { payload } = await jwtVerify(seen[0]!.auth.replace("Bearer ", ""), createLocalJWKSet(h.issuer.jwks() as any), { issuer: "zenconnect", audience: "dialer" });
+      expect(payload).toMatchObject({ sub: "service:web-admin", tid, roles: [], act: { sub: expect.any(String) } });
+      expect((await alice.get(`/tenants/00000000-0000-4000-8000-000000000000/agent/preview_campaigns`)).status).toBe(404);
+    } finally {
+      delete process.env.DIALER_URL;
+      await new Promise((r) => fake.close(r));
+    }
+  });
+
   it("serves a service's own UI same-origin, framable only by the console", async () => {
     const fake: Server = createServer((req, res) => {
       const seen = req.url!;

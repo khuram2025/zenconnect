@@ -21,6 +21,7 @@ import { duration, phone, shortDuration } from "@/lib/format";
 import type { Envelope } from "@server/events/types";
 import { useSoftphone, type Softphone } from "@/lib/softphone";
 import { PhoneCard } from "@/components/PhoneCard";
+import { PreviewDialer } from "@/components/PreviewDialer";
 
 const DISPOSITIONS = ["Resolved", "Follow-up needed", "Escalated", "Sale", "Information only", "Wrong number"];
 const LANG_NAME: Record<string, string> = { en: "English", ar: "Arabic" };
@@ -94,6 +95,7 @@ export function AgentDesktopPage() {
       <div className="grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[272px_minmax(0,1fr)] xl:grid-cols-[272px_minmax(0,1fr)_330px]">
         <div className="flex min-h-0 flex-col gap-4">
           {ownExt && <PhoneCard tid={tid} sp={sp} now={now} />}
+          <PreviewDialer tid={tid} ext={ext} />
           <QueueColumn live={live} now={now} />
         </div>
         <ActiveColumn key={call?.call_uuid ?? "idle"} tid={tid} call={call} state={state} now={now} simulated={simulated} phone={ownExt ? sp : null} control={control} onEvent={onEvent} agents={[...live.agents.values()].filter((a) => a.extension !== ext)} />
