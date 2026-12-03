@@ -280,7 +280,8 @@ campaign_run() {  # name phone -> sets CAMP ATT (the attempt once it has an outc
 check_campaign() {
   queue_setup || { fail campaign "ACD queue setup failed"; return; }
   [ "$(curl -s http://127.0.0.1:8105/readyz | jq -r .status 2>/dev/null)" = ok ] || { fail campaign "dialer not ready"; return; }
-  "${DC[@]}" logs dialer 2>/dev/null | grep -q "lab numbers enabled" || { fail campaign "dialer lab numbers off (DIALER_LAB_PREFIX)"; return; }
+  # (not "docker compose logs | grep -q": under pipefail grep -q closing the pipe early fails the pipeline)
+  [ "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' zenconnect-dialer-1 2>/dev/null | grep -c '^DIALER_LAB_PREFIX=+999')" -ge 1 ] || { fail campaign "dialer lab numbers off (DIALER_LAB_PREFIX)"; return; }
   acd_api PUT "/agents/$AGENT/state" '{"state":"available"}' >/dev/null
   reg_ready 1001 25081 || { fail campaign "1001 could not register"; return; }
   uas uas_answer.xml 25081 27030; local agent_pid=$!
