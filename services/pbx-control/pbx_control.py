@@ -82,6 +82,12 @@ CHECK_SYNC_EVENTS = {"check-sync", "check-sync;reboot=false", "check-sync;reboot
 ENQUEUE_TIMEOUT = float(ENV("ENQUEUE_TIMEOUT_S", "2"))
 DIRECTORY = Path(ENV("ZEN_DIR", "/zen")) / "directory"
 TRUNKS_FILE = Path(ENV("ZEN_DIR", "/zen")) / "trunks.json"   # written by pbx-provisioner, no secrets (ADR 0014)
+# Browser phones (the web console, JsSIP). mod_sofia sends a display update (UPDATE with
+# P-Asserted-Identity) only to user agents on its allow-list (Polycom, Yealink, ...) unless the channel
+# has update_ignore_ua, and only when the leg's sip_allow lists UPDATE; on a leg FreeSWITCH originated
+# to the browser, sip_allow and sip_user_agent are not set. JsSIP accepts UPDATE.
+BROWSER_UA_RE = re.compile(r"ZenConnect-Console|JsSIP", re.I)
+JSSIP_ALLOW = "INVITE,ACK,CANCEL,BYE,UPDATE,MESSAGE,OPTIONS,REFER,INFO,NOTIFY"
 # sofia gateway state -> sip_trunk_status.state (ADR 0014)
 GW_STATES = {"REGED": "up", "TRYING": "registering", "REGISTER": "registering", "UNREGED": "down",
              "UNREGISTER": "down", "FAILED": "failed", "FAIL_WAIT": "failed", "EXPIRED": "failed", "NOREG": "unknown"}
@@ -254,6 +260,44 @@ class Control:
         self.tenants = m
         return m
 
+    def extension_name(self, dom, ext):
+        """Display name of a tenant extension from the generated directory (effective_caller_id_name)."""
+        try:
+            text = (DIRECTORY / f"{dom}.xml").read_text()
+        except OSError:
+            return None
+        m = re.search(r'<user id="' + re.escape(ext) + r'">.*?name="effective_caller_id_name" value="([^"]*)"', text, re.S)
+        return m.group(1) if m else None
+
+    async def after_transfer_display(self, e):
+        """After a blind transfer, tell a browser phone who it is now talking to (ADR 0004 section 4: agent
+        desktop). The transferred leg is the A side of the new bridge."""
+        try:
+            # B's leg after a REFER (blind transfer) carries sip_refer_to. A browser phone's leg has an
+            # aliased .invalid contact (JsSIP); the calling side also has the console's User-Agent.
+            browser = ".invalid" in (e.get("Channel-Name") or "") or BROWSER_UA_RE.search(e.get("variable_sip_user_agent") or "")
+            if not e.get("variable_sip_refer_to") or not browser:
+                return
+            leg = e.get("Bridge-A-Unique-ID") or e.get("Unique-ID")
+            number = e.get("Other-Leg-Destination-Number") or e.get("Other-Leg-Callee-ID-Number") or ""
+            if not EXT_RE.match(number) and not NUMBER_RE.match(number):
+                return
+            tid = tenant_of(e)
+            name = (self.extension_name(self.domain(tid), number) if tid and EXT_RE.match(number) else None) \
+                or e.get("Other-Leg-Callee-ID-Name") or number
+            name = re.sub(r"[|\"<>\r\n]", "", name)[:60] or number
+            await asyncio.sleep(0.3)  # let the bridge settle (answer/ACK) before the in-dialog UPDATE
+            await self.esl.api(f"uuid_setvar {leg} update_ignore_ua true")
+            ua = (await self.esl.api(f"uuid_getvar {leg} sip_user_agent")).strip()
+            if not ua or ua == "_undef_":
+                await self.esl.api(f"uuid_setvar {leg} sip_user_agent ZenConnect-Console")
+            if "UPDATE" not in (await self.esl.api(f"uuid_getvar {leg} sip_allow")).upper():
+                await self.esl.api(f"uuid_setvar {leg} sip_allow {JSSIP_ALLOW}")
+            out = await self.esl.api(f"uuid_display {leg} {name}|{number}")
+            log.info("display update after transfer: %s -> %s <%s> (%s)", leg, name, number, out[:20])
+        except Exception as ex:  # noqa: BLE001
+            log.error("display update failed: %s", ex)
+
     def trunks(self):
         """{trunk_id: {...}} from the provisioner's trunks.json (re-read when it changes)."""
         try:
@@ -369,6 +413,7 @@ class Control:
                 asyncio.create_task(self.on_stream_leg_end(e))
             return
         if name == "CHANNEL_BRIDGE":
+            asyncio.create_task(self.after_transfer_display(e))
             a_id, b_id = e.get("Bridge-A-Unique-ID"), e.get("Bridge-B-Unique-ID")
             if a_id in self.calls:
                 self.bridged_to[a_id] = b_id
