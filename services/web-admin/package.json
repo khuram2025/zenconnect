@@ -46,6 +46,7 @@
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
     "concurrently": "^10.1.0",
+    "jssip": "^3.13.9",
     "lucide-react": "^1.86.0",
     "postcss": "^8.5.34",
     "react": "^19.3.1",

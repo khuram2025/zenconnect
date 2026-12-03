@@ -51,6 +51,8 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
   app.decorateRequest("sessionToken", null);
 
   // Security headers on every response.
+  // The softphone's SIP WebSocket is same-origin (/sip/ws) unless SIP_WSS_URL points elsewhere.
+  const connectSrc = ["'self'", ctx.cfg.sipWssUrl ? new URL(ctx.cfg.sipWssUrl).origin : null].filter(Boolean).join(" ");
   app.addHook("onSend", async (req, reply, payload) => {
     reply.header("X-Content-Type-Options", "nosniff");
     reply.header("X-Frame-Options", "DENY");
@@ -58,7 +60,7 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
     reply.header("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)");
     reply.header(
       "Content-Security-Policy",
-      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      `default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ${connectSrc}; media-src 'self' blob:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
     );
     if (ctx.cfg.cookieSecure) reply.header("Strict-Transport-Security", "max-age=31536000");
     reply.header("X-Correlation-Id", req.id);
