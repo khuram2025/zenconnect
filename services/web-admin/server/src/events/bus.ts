@@ -45,16 +45,36 @@ export class Bus {
     return bus;
   }
 
-  /** Creates stream ZC_<DOMAIN> on zc.*.<domain>.> if missing (ADR 0003 §2). */
-  async ensureStream(domain: string): Promise<void> {
+  /**
+   * Creates stream ZC_<DOMAIN> for the given event subjects when it is missing, and never
+   * changes an existing one (its owner may manage it). Subjects must never cover `cmd`
+   * subjects, or JetStream would answer requests with its own publish ack (ADR 0003 §2).
+   */
+  async ensureStream(domain: string, subjects: string[]): Promise<void> {
     if (!this.nc) return;
+    if (subjects.some((s) => s.split(".")[2] === domain && (s.split(".")[3] === ">" || s.split(".")[3] === "cmd"))) {
+      throw new Error(`stream subjects for ${domain} would capture commands`);
+    }
     const jsm = await this.nc.jetstreamManager();
     const name = `ZC_${domain.toUpperCase()}`;
     try {
       await jsm.streams.info(name);
     } catch {
-      await jsm.streams.add({ name, subjects: [`zc.*.${domain}.>`], duplicate_window: 120_000_000_000 });
+      await jsm.streams.add({ name, subjects, duplicate_window: 120_000_000_000 });
     }
+  }
+
+  /** NATS request/reply (ADR 0003 commands). Replies are plain JSON objects. */
+  async request(subject: string, env: Envelope, timeoutMs = 3000): Promise<Record<string, unknown>> {
+    if (!this.nc) throw new Error("NATS is not configured");
+    const h = headers();
+    h.set("Nats-Msg-Id", env.id);
+    const m = await this.nc.request(subject, JSON.stringify(env), { timeout: timeoutMs, headers: h });
+    return JSON.parse(m.string()) as Record<string, unknown>;
+  }
+
+  get hasNats(): boolean {
+    return this.nc !== null;
   }
 
   get connected(): boolean {

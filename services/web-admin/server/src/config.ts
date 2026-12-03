@@ -11,6 +11,14 @@ export interface Config {
   sessionTtlSeconds: number;
   bootstrapAdmin: { email: string; password: string; name: string } | null;
   liveSimulator: boolean;
+  /** ACD base URL; the live screens load its wallboard snapshot on first use. */
+  acdUrl: string | null;
+  /** Browser softphone WebSocket URL; null = wss://<console host>/sip/ws (proxied to Kamailio). */
+  sipWssUrl: string | null;
+  /** Read-only mount of the zc_recordings volume; null = playback off (dev without the volume). */
+  recordingsDir: string | null;
+  /** Where FreeSWITCH writes recordings; cdrs.recording_path starts with it. */
+  fsRecordingsDir: string;
   webRoot: string | null;
 }
 
@@ -56,6 +64,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
           }
         : null,
     liveSimulator: env.LIVE_SIMULATOR === "1" || env.LIVE_SIMULATOR === "true",
+    // In the compose stack the ACD is reachable by service name.
+    acdUrl: env.ACD_URL ? env.ACD_URL : env.ACD_URL === "" ? null : production ? "http://acd:8093" : null,
+    sipWssUrl: env.SIP_WSS_URL || null,
+    recordingsDir: env.RECORDINGS_DIR ? env.RECORDINGS_DIR.replace(/\/$/, "") : env.RECORDINGS_DIR === "" ? null : production ? "/recordings" : null,
+    fsRecordingsDir: (env.FS_RECORDINGS_DIR ?? "/var/lib/freeswitch/recordings").replace(/\/$/, ""),
     webRoot: env.WEB_ROOT ?? null,
   };
   if (production) {

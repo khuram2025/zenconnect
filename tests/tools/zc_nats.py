@@ -79,11 +79,20 @@ async def collect(stream, after):
 def envelope(subject, data, tenantid=None):
     """CloudEvents command envelope for zc.<tid>.<domain>.cmd.<action> (ADR 0003 / 0005)."""
     p = subject.split(".")
-    eid = uuid7()
+    eid = os.environ.get("ZC_ENVELOPE_ID") or uuid7()  # fixed id: idempotent-retry tests
     return {"specversion": "1.0", "id": eid, "type": f"zc.{p[2]}.cmd.{p[4]}", "source": "service/zc-test",
             "time": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "tenantid": tenantid or p[1], "correlationid": data.get("call_id") or eid,
             "datacontenttype": "application/json", "dataschema": f"zc.{p[2]}.cmd.{p[4]}/v1", "data": data}
+
+
+async def publish(subject, data_json, tenantid=None):
+    """Publish a CloudEvents envelope without waiting for a reply (fire-and-forget commands)."""
+    nc = await connect()
+    await nc.publish(subject, json.dumps(envelope(subject, json.loads(data_json), tenantid)).encode())
+    await nc.flush()
+    await nc.close()
+    print(json.dumps({"published": subject}))
 
 
 async def request(subject, data_json, tenantid=None, timeout="10"):
@@ -133,4 +142,4 @@ async def stub_acd(tid, mode, seconds, fallback_ext=""):
 if __name__ == "__main__":
     cmd, args = sys.argv[1], sys.argv[2:]
     asyncio.run({"ext-event": ext_event, "last-seq": last_seq, "collect": collect,
-                 "request": request, "stub-acd": stub_acd}[cmd](*args))
+                 "request": request, "publish": publish, "stub-acd": stub_acd}[cmd](*args))

@@ -13,7 +13,7 @@ APP=$(cd "$HERE/.." && pwd)
 REPO=$(cd "$APP/../.." && pwd)
 COMPOSE_DIR="$REPO/deploy/compose"
 BUILD_FLAG=""
-P1_CHECKS="edge tls tenant xtenant register srtp"
+P1_CHECKS="edge tls tenant xtenant register echo rtpengine topo srtp ext cdr voicemail conf"
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-build) BUILD_FLAG=--no-build; shift ;;

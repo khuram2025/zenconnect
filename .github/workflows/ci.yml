@@ -24,11 +24,14 @@ env:
   ACTIONLINT_SHA256: be92c2652ab7b6d08425428797ceabeb16e31a781c07bc388456b4e592f3e36a
 
 jobs:
-  discover:
-    name: discover services
+  # One job for discovery, the secrets scan and lint: each runner job is billed by the rounded-up
+  # minute, so small jobs cost more apart than together.
+  checks:
+    name: discover, secrets scan, lint
     runs-on: ubuntu-24.04
     outputs:
       services: ${{ steps.list.outputs.services }}
+      phase0: ${{ steps.list.outputs.phase0 }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -36,23 +39,69 @@ jobs:
       - id: list
         name: list services to check
         env:
-          # PRs check the services they touch (all of them when ci/ or .github/ change); main checks all.
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          # PRs check what they touch; a push to main checks what the push changed. Every service
+          # when ci/ or this workflow changes, and on a manual run.
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before) || '' }}
         run: |
+          case "$BASE" in 0000000000000000000000000000000000000000) BASE= ;; esac
           services=$(ci/discover-services.sh "$BASE")
           echo "services=$services" >> "$GITHUB_OUTPUT"
           echo "services to check: $services"
+          # Phase 0 (data plane) runs when the data plane, its tests or shared CI files change.
+          phase0=true
+          if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git diff --name-only "$BASE"...HEAD \
+              | grep -qvE '^(deploy/compose/(telephony|webphone)/|services/|docs/|deploy/appliance/|tests/phase1|tests/(sipp|tools|webrtc)/|\.github/(workflows/(telephony|appliance)\.yml|actions/)|.*\.md$)' \
+              || phase0=false
+          fi
+          echo "phase0=$phase0" >> "$GITHUB_OUTPUT"
+          echo "phase 0: $phase0"
+      - name: forbidden files
+        run: ci/check-forbidden-files.sh
+      - name: install gitleaks, shellcheck and actionlint
+        run: |
+          curl -sSfL -o /tmp/gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
+          sudo tar xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks
+          curl -sSfL -o /tmp/sc.txz \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "${SHELLCHECK_SHA256}  /tmp/sc.txz" | sha256sum -c -
+          tar xJf /tmp/sc.txz -C /tmp && sudo install /tmp/shellcheck-v${SHELLCHECK_VERSION}/shellcheck /usr/local/bin/
+          curl -sSfL -o /tmp/al.tgz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  /tmp/al.tgz" | sha256sum -c -
+          sudo tar xzf /tmp/al.tgz -C /usr/local/bin actionlint
+      # History reachable from this commit only: fetch-depth 0 also brings other branches,
+      # whose own PRs scan them.
+      - name: gitleaks (this commit's history, findings redacted)
+        run: gitleaks git . --log-opts=HEAD --config .gitleaks.toml --redact=100 --no-banner --verbose
+      - name: shellcheck (errors block; warnings are annotations)
+        if: ${{ !cancelled() }}
+        run: |
+          git ls-files -z '*.sh' | xargs -0 shellcheck -S warning -f gcc || true
+          git ls-files -z '*.sh' | xargs -0 shellcheck -S error
+      - name: actionlint
+        if: ${{ !cancelled() }}
+        run: actionlint -shellcheck=
+      - name: compose file is valid
+        if: ${{ !cancelled() }}
+        run: |
+          bash deploy/compose/gen-env.sh
+          docker compose -f deploy/compose/docker-compose.yml config -q
+          rm -f deploy/compose/.env
 
   service:
     name: service ${{ matrix.service }}
-    needs: discover
-    if: needs.discover.outputs.services != '[]'
+    needs: checks
+    # Runs even if the secrets scan or lint failed, as long as discovery produced a list.
+    if: ${{ !cancelled() && needs.checks.outputs.services != '' && needs.checks.outputs.services != '[]' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        service: ${{ fromJSON(needs.discover.outputs.services) }}
+        service: ${{ fromJSON(needs.checks.outputs.services) }}
     defaults:
       run:
         shell: bash
@@ -95,55 +144,10 @@ jobs:
           cache-from: type=gha,scope=svc-${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=svc-${{ matrix.service }}
 
-  secrets:
-    name: secrets scan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - name: forbidden files
-        run: ci/check-forbidden-files.sh
-      - name: install gitleaks
-        run: |
-          curl -sSfL -o /tmp/gitleaks.tgz \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
-          tar xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks
-      # History reachable from this commit only: fetch-depth 0 also brings other branches,
-      # whose own PRs scan them.
-      - name: gitleaks (this commit's history, findings redacted)
-        run: gitleaks git . --log-opts=HEAD --config .gitleaks.toml --redact=100 --no-banner --verbose
-
-  lint:
-    name: lint (shell, workflows, compose)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-      - name: install shellcheck and actionlint
-        run: |
-          curl -sSfL -o /tmp/sc.txz \
-            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
-          echo "${SHELLCHECK_SHA256}  /tmp/sc.txz" | sha256sum -c -
-          tar xJf /tmp/sc.txz -C /tmp && sudo install /tmp/shellcheck-v${SHELLCHECK_VERSION}/shellcheck /usr/local/bin/
-          curl -sSfL -o /tmp/al.tgz \
-            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          echo "${ACTIONLINT_SHA256}  /tmp/al.tgz" | sha256sum -c -
-          sudo tar xzf /tmp/al.tgz -C /usr/local/bin actionlint
-      - name: shellcheck (errors block; warnings are annotations)
-        run: |
-          git ls-files -z '*.sh' | xargs -0 shellcheck -S warning -f gcc || true
-          git ls-files -z '*.sh' | xargs -0 shellcheck -S error
-      - name: actionlint
-        run: actionlint -shellcheck=
-      - name: compose file is valid
-        run: |
-          bash deploy/compose/gen-env.sh
-          docker compose -f deploy/compose/docker-compose.yml config -q
-          rm -f deploy/compose/.env
-
   phase0:
     name: phase 0 data plane (checks a-e)
+    needs: checks
+    if: ${{ !cancelled() && needs.checks.outputs.phase0 != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -162,7 +166,7 @@ jobs:
 
   ci-ok:
     name: ci-ok
-    needs: [discover, service, secrets, lint, phase0]
+    needs: [checks, service, phase0]
     if: always()
     runs-on: ubuntu-24.04
     steps:

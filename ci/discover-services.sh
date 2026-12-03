@@ -2,7 +2,7 @@
 # Print a JSON array of the services CI should check, e.g. ["ai-gateway","web-admin"].
 #   ci/discover-services.sh            every service under services/
 #   ci/discover-services.sh <base-sha> only services changed since <base-sha>; all of them when
-#                                      shared CI files (ci/, .github/) changed
+#                                      the shared CI scripts or workflow (ci/, ci.yml) changed
 # A service is any directory services/<name>/ that holds at least one tracked file.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -14,7 +14,7 @@ if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
   selected=$all
 else
   changed=$(git diff --name-only "$base"...HEAD)
-  if grep -qE '^(ci/|\.github/)' <<<"$changed"; then
+  if grep -qE '^(ci/|\.github/workflows/ci\.yml$)' <<<"$changed"; then
     selected=$all
   else
     selected=$(awk -F/ '$1 == "services" && NF > 2 { print $2 }' <<<"$changed" | sort -u | grep -Fxf <(printf '%s\n' "$all") || true)

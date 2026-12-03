@@ -20,7 +20,7 @@ Go 1.26, one static binary. Dev port 8105 (ADR 0003).
 | Modes | **Preview**: the agent gets a card, then dials (agent first, `call.cmd.originate`). **Progressive**: one dial per free agent. **Power**: a fixed number of lines per agent. **Predictive**: dials ahead from the measured answer rate and agent free times, steered to 75% of the abandon limit, with a hard guard that falls back to progressive when the window has no room left for an abandon. |
 | Compliance | Checked before every dial: DNC lists, consent, calling hours in every zone the number may be in (or the record's own zone), holidays, daily and weekly caps, minimum gap, cool-down after an abandon or machine, mode allowed, caller ID, AMD allowed, abandon message present. Campaign `restrictions` can only tighten a pack. `GET .../check?phone=` explains a decision. |
 | Country packs | Built in: `*` (conservative default), `US` (TCPA and FCC), `GB` (Ofcom and PECR). All are **drafts** until a person who knows the law reviews them. Tenants can override a country with their own pack (`PUT /packs/{country}`). |
-| Abandon rule | A live answer that does not reach an agent within `abandon_connect_seconds` (2 s in GB) is an abandon. The ACD's `max_wait_seconds` enforces it, then plays the abandon prompt and hangs up. Rate is kept per campaign over the pack's window (24 h or 30 days). |
+| Abandon rule | A live answer that does not reach an agent within `abandon_connect_seconds` (2 s in GB) is an abandon. The clock starts at the answer, or, for packs with `abandon_clock_start: greeting_end` (US) and AMD on, when AMD hears the end of the greeting. The ACD's `max_wait_seconds` enforces it, then plays the abandon prompt and hangs up. Rate is kept per campaign over the pack's window (24 h or 30 days). |
 | Outcomes and retries | connected, abandoned, caller_hung_up, no_answer, busy, machine, invalid_number, failed, no_route, lost. Each outcome has a retry rule (after N minutes, at most M times); retries are always moved into the next allowed calling window. |
 | Dispositions | Per campaign (defaults: success, not_interested, callback, do_not_call, wrong_number, no_answer, busy, answering_machine). Final, success, callback (with time, optionally to the same agent), DNC (adds to the internal list), or retry as an outcome. |
 | Callbacks | Scheduled campaign callbacks are the dialer's: the record is due at `callback_at` and the dial asks the ACD for the same agent (`preferred_extension`). The ACD owns callback-in-queue for inbound callers. |
@@ -67,9 +67,8 @@ curl -sH "$H" $T/campaigns/<id>/stats
 ```
 
 Without `NATS_URL` the dialer logs events and places no calls (every dial
-is refused as `capacity`). The appliance compose stack does not start the dialer
-yet (`deploy/compose` belongs to the telephony build). A service block for
-it would be:
+is refused as `capacity`). The compose stack runs the dialer (service `dialer`,
+127.0.0.1:8105, 64 MB limit, about 4 MiB in use idle) with this block:
 
 ```yaml
 dialer:
@@ -84,6 +83,18 @@ dialer:
   mem_limit: 64m
   depends_on: [postgres, nats]
 ```
+
+## Lab numbers (test stacks only)
+
+`pbx-control` can send numbers that start with `LAB_TRUNK_PREFIX` (default
+`+99900`) to a test SIP endpoint instead of a carrier. Set
+`DIALER_LAB_PREFIX=+99900` on the dialer to call them through campaigns.
+Those numbers then belong to the pseudo-country `ZZ`, in UTC, with a
+permissive built-in pack: calls at any hour, no attempt caps, every mode
+allowed. DNC lists and the abandon limit still apply. The prefix must start
+with `+999`, which no country uses, so a real number can never match. The
+dialer logs a warning at start while it is on. Leave it empty on a real
+install.
 
 ## Tests
 
@@ -103,12 +114,15 @@ bash ci.sh     # gofmt, vet, a throwaway PostgreSQL 16, all tests with -race, th
 
 ## Not verified
 
-- **Nothing has dialled a real number.** There are no SIP trunks yet;
-  `pbx-control` does not implement `call.cmd.dial` yet. Everything past the
-  simulator and the fake `pbx-control` is untested.
-- **AMD.** Open-source detection in FreeSWITCH is weak, so `unknown` will be
-  common; the dialer treats it as a person. Machine detection quality is
-  unknown.
+- **Nothing has dialled a real number.** There are no SIP trunks yet.
+  `pbx-control` implements `call.cmd.dial`, tested end to end over a lab
+  loopback trunk (`+99900...` to a SIPp callee, `tests/phase1d_test.sh`):
+  answer, busy, no answer, capacity, queue entry and the abandon prompt. Real
+  carriers, ring times and answer rates have not been seen.
+- **AMD.** The media gateway's own energy/silence detector (no speech
+  recognition). It separates the lab's synthetic "hello" from a long greeting,
+  but real accuracy is unknown and `unknown` will be common; the dialer treats
+  it as a person.
 - **The packs are drafts**, written from public sources and not reviewed by
   a lawyer. National DNC registries (US National DNC, UK TPS) are not
   downloaded; tenants must load them as DNC lists (`dnc_lists`).

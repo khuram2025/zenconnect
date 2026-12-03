@@ -126,13 +126,19 @@ check_edge() {
 }
 
 check_tls() {
-  local out ca="$COMPOSE_DIR/certs/ca.crt" v5061 v8443
+  local out ca="$COMPOSE_DIR/certs/ca.crt" v5061 v8443 p i
+  # Kamailio needs a moment after a (re)start (certs.sh restarts it) before 5061/8443 accept connections
+  for p in 5061 8443; do
+    for i in $(seq 1 30); do timeout 1 bash -c "</dev/tcp/$IP/$p" 2>/dev/null && break; sleep 0.5; done
+  done
   out=$(echo | timeout 5 openssl s_client -connect "$IP:5061" -tls1_3 2>/dev/null)
-  # strict verification against this install's CA, including the IP SAN
+  # strict verification against this install's CA, including the IP SAN. TLS 1.3 servers send session
+  # tickets after the handshake and s_client prints the session block (with "Verify return code") again
+  # for each ticket it reads before closing, so keep only the first one.
   v5061=$(echo | timeout 5 openssl s_client -connect "$IP:5061" -CAfile "$ca" -verify_ip "$IP" -verify_return_error 2>/dev/null \
-          | grep -oE 'Verify return code: [0-9]+ \([^)]*\)')
+          | grep -m1 -oE 'Verify return code: [0-9]+ \([^)]*\)')
   v8443=$(echo | timeout 5 openssl s_client -connect "$IP:8443" -CAfile "$ca" -verify_ip "$IP" -verify_return_error 2>/dev/null \
-          | grep -oE 'Verify return code: [0-9]+ \([^)]*\)')
+          | grep -m1 -oE 'Verify return code: [0-9]+ \([^)]*\)')
   info "5061: $v5061; 8443: $v8443 (CA $(openssl x509 -in "$ca" -noout -subject 2>/dev/null | sed 's/^subject=//'))"
   if grep -q 'TLSv1.3' <<<"$out" && echo | timeout 5 openssl s_client -connect "$IP:8443" -tls1_3 2>/dev/null | grep -q TLSv1.3 \
      && [ "$v5061" = "Verify return code: 0 (ok)" ] && [ "$v8443" = "Verify return code: 0 (ok)" ]; then
@@ -220,6 +226,7 @@ check_srtp() {
   local pwf="$WORK/pw" out
   ( umask 077; pw $A 1000 > "$pwf" )
   out=$("$VENV/bin/python" "$TOOLS/srtp_call.py" --host "$IP" --user 1000 --domain "$A" --password-file "$pwf" --dest 9196 2>&1 | tail -1)
+  rm -f "$pwf"   # WORK is copied into the CI debug output on exit
   info "$out"
   if jq -e '.tls == "TLSv1.3" and .final_response == 200 and .answer_protocol == "RTP/SAVP"
             and .srtp_received_decrypted > 100 and .srtp_received_bad == 0 and .bye_response == 200' <<<"$out" >/dev/null 2>&1; then

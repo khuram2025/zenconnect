@@ -13,7 +13,12 @@ const sessions = cfg.valkeyUrl ? new ValkeySessions(cfg.valkeyUrl, cfg.sessionTt
 const { issuer, ephemeral } = await TokenIssuer.create(cfg.jwtPrivateKeyPem);
 const log = { info: (m: string) => console.log(m), error: (o: unknown, m: string) => console.error(m, o) };
 const bus = await Bus.create(cfg.nats, log);
-const live = new LiveHub(bus, db, cfg.liveSimulator);
+const live = new LiveHub(bus, db, {
+  simulate: cfg.liveSimulator,
+  acdUrl: cfg.acdUrl,
+  issuer,
+  log: { warn: (obj, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...obj })) },
+});
 const app = await buildApp({ cfg, db, sessions, issuer, bus, live });
 
 if (!cfg.valkeyUrl) app.log.warn("VALKEY_URL not set: sessions are in memory (dev only)");
@@ -21,7 +26,8 @@ if (ephemeral) app.log.warn("JWT_PRIVATE_KEY_PEM not set: using an ephemeral sig
 if (cfg.liveSimulator) app.log.warn("LIVE_SIMULATOR=1: wallboard and agent desktop use simulated calls");
 
 if (cfg.nats) {
-  await bus.ensureStream("pbx").catch((e) => app.log.warn({ err: e }, "could not ensure JetStream stream ZC_PBX"));
+  // Owned by pbx-provisioner; created here only if missing. Never pbx.cmd.* (ADR 0003 §2, ADR 0004 §1).
+  await bus.ensureStream("pbx", ["zc.*.pbx.extension.*", "zc.*.pbx.trunk.*", "zc.*.pbx.did.*"]).catch((e) => app.log.warn({ err: e }, "could not ensure JetStream stream ZC_PBX"));
 }
 
 if (cfg.bootstrapAdmin) {

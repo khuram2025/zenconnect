@@ -38,14 +38,36 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
 - Every tenant query runs in a transaction with `set_config('app.tenant_id', $1, true)`.
 - SIP passwords are generated, shown once, and stored only as HA1/HA1b.
 - Publishes `zc.<tenant_id>.pbx.extension.created|updated|deleted` (no secrets) for the PBX
-  provisioner, and `zc.<tenant_id>.pbx.cmd.<action>` for call control once the PBX bridge consumes it.
-- Consumes `zc.<tenant_id>.call.*`, `agent.*`, `ai.*` for the wallboard and desktop.
+  provisioner, and `zc.<tenant_id>.pbx.cmd.<action>` for desktop call control (pbx-control, ADR 0004).
+- Live screens consume `call.*` from pbx-control (ADR 0004), `queue.*` and `agent.state_changed`
+  from the ACD (ADR 0005) and `insight.*` from conv-intel (ADR 0010). When a live screen first
+  opens, the queues, agents and waiting callers are loaded from the ACD's `GET /wallboard`
+  (`ACD_URL`, `http://acd:8093` in compose).
+- **Softphone:** the agent desktop has a WebRTC phone (JsSIP) and dial pad. It registers the
+  signed-in user's own extension over `wss://<console host>/sip/ws` (or `SIP_WSS_URL`), using
+  the extension's HA1 from `GET /tenants/{tid}/agent/sip` (own extension only, `no-store`), so the
+  plain SIP password never reaches the browser. "Call from desk phone" uses
+  `POST /tenants/{tid}/agent/dial`, which asks pbx-control to ring the desk phone and then dial
+  (`call.cmd.originate`).
+- **Service proxy:** screens for other services (queues and routing on the ACD so far) call
+  `/api/v1/svc/<service>/<path>`. web-admin forwards to `<service>/api/v1/<path>` with a
+  5-minute token minted for the signed-in user (aud = the service, tenant roles, ext). Tenant
+  paths need membership; tenant-less paths are GET-only and whitelisted. `GET /api/v1/services`
+  says which services are reachable, and screens show "not installed here" for the rest.
+- **IVR builder:** the IVR studio ships its own visual editor. The console serves its files
+  same-origin at `/api/v1/svc-ui/ivr-studio/` (only listed files, signed-in users, framable only
+  by the console) with a small `zc-console.js` that points it at `/api/v1/svc/ivr-studio`, and
+  frames it on the IVR builder page. The studio's `<base>/api/v1/...` calls go through the proxy.
+- **Call recordings:** `GET /tenants/{tid}/cdrs/{id}/recording` streams the WAV (byte ranges,
+  `?download=1` for a file) from the read-only recordings mount (`RECORDINGS_DIR`). Supervisors
+  and tenant admins hear any call, agents only calls their extension was on; the file must sit
+  under the tenant's own SIP-domain folder after symlinks are resolved; each playback is audited.
 
 API: [`openapi.yaml`](openapi.yaml).
 
 ## Simulated traffic
 
-Until the PBX publishes call and agent events, `LIVE_SIMULATOR=1` generates realistic calls for
+For demos and development without a phone system, `LIVE_SIMULATOR=1` generates realistic calls for
 each tenant (three queues, English and Arabic callers, transcripts, sentiment, AI suggestions and
 alerts) on the **in-process bus only**, so nothing fake reaches NATS. Agents whose desktop is open
 are driven by the person; everyone else answers on their own. The UI shows a "Simulated traffic"

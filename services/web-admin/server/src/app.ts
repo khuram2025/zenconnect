@@ -16,6 +16,8 @@ import { platformRoutes } from "./routes/platform.js";
 import { tenantRoutes } from "./routes/tenant.js";
 import { extensionRoutes } from "./routes/extensions.js";
 import { userRoutes } from "./routes/users.js";
+import { serviceRoutes } from "./routes/services.js";
+import { recordingRoutes } from "./routes/recordings.js";
 import { liveRoutes } from "./routes/live.js";
 import type { LiveHub } from "./live/hub.js";
 
@@ -51,14 +53,18 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
   app.decorateRequest("sessionToken", null);
 
   // Security headers on every response.
+  // The softphone's SIP WebSocket is same-origin (/sip/ws) unless SIP_WSS_URL points elsewhere.
+  const connectSrc = ["'self'", ctx.cfg.sipWssUrl ? new URL(ctx.cfg.sipWssUrl).origin : null].filter(Boolean).join(" ");
   app.addHook("onSend", async (req, reply, payload) => {
     reply.header("X-Content-Type-Options", "nosniff");
-    reply.header("X-Frame-Options", "DENY");
+    // Service UIs embedded in the console (/api/v1/svc-ui/...) may be framed by the console itself.
+    const embeddable = req.url.startsWith("/api/v1/svc-ui/");
+    reply.header("X-Frame-Options", embeddable ? "SAMEORIGIN" : "DENY");
     reply.header("Referrer-Policy", "same-origin");
     reply.header("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)");
     reply.header(
       "Content-Security-Policy",
-      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      `default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ${connectSrc}; media-src 'self' blob:; font-src 'self' data:; frame-ancestors ${embeddable ? "'self'" : "'none'"}; base-uri 'none'; form-action 'self'`,
     );
     if (ctx.cfg.cookieSecure) reply.header("Strict-Transport-Security", "max-age=31536000");
     reply.header("X-Correlation-Id", req.id);
@@ -120,6 +126,8 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
     await extensionRoutes(api, ctx);
     await userRoutes(api, ctx);
     await liveRoutes(api, ctx);
+    await serviceRoutes(api, ctx);
+    await recordingRoutes(api, ctx);
   }, { prefix: "/api/v1" });
 
   // Built single-page app, with history-API fallback.

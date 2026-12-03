@@ -35,7 +35,8 @@ zc.<tenant_id>.<domain>.<event>
 - `domain` is one lower-case word naming the owning area: `pbx`, `call`,
   `agent`, `queue`, `ivr`, `ai`, `admin`, `audit`, `integration` (ADR 0006),
   `voice` (AI voice agent sessions, ADR 0011), `dialer` (outbound campaigns,
-  ADR 0012).
+  ADR 0012), `conversation` (chat, WhatsApp and email, ADR 0009), `insight`
+  (ADR 0010).
 - `event` is one or more lower-case, dot-separated tokens, past tense for
   facts: `call.answered`, `extension.created`, `flow.published`,
   `agent.state_changed`. Use `snake_case` inside a token.
@@ -84,8 +85,9 @@ structured mode, plus two extension attributes:
   version; removing or changing a field needs `/v2`, and the producer publishes
   both versions until consumers move.
 - Never put secrets, passwords, HA1 hashes or full card numbers in an event.
-  Personal data (caller numbers, transcripts) is allowed only in the `call`,
-  `ai`, `ivr`, `integration` and `voice` domains, which have retention limits.
+  Personal data (caller numbers, transcripts, message text) is allowed only in
+  the `call`, `ai`, `ivr`, `integration`, `voice`, `conversation` and `insight`
+  domains, which have retention limits.
 
 ### 4. REST style
 
@@ -172,7 +174,7 @@ structured mode, plus two extension attributes:
 | pbx-control (health only, 127.0.0.1) | 8099 |
 | channels (chat, WhatsApp, email) | 8100 |
 | voice-agent (AI calls, media WebSocket) | 8101 |
-| conv-intel (copilot, QA) | 8102 |
+| conv-intel (API, media and STT WebSockets) | 8102 |
 | reporting | 8104 |
 | dialer (outbound campaigns) | 8105 |
 

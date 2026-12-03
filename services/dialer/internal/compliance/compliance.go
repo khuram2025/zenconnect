@@ -39,33 +39,38 @@ const (
 
 // Pack is one country's rules. Zero numeric limits mean "no limit".
 type Pack struct {
-	ID                        string              `json:"id"`
-	Country                   string              `json:"country"` // ISO 3166 alpha-2, or "*" for the default pack
-	Name                      string              `json:"name"`
-	Status                    string              `json:"status"` // draft | reviewed
-	ReviewedBy                string              `json:"reviewed_by,omitempty"`
-	ReviewedAt                *time.Time          `json:"reviewed_at,omitempty"`
-	Notes                     string              `json:"notes,omitempty"`
-	Sources                   []string            `json:"sources"`
-	CallingHours              map[string][]Window `json:"calling_hours"`
-	Holidays                  []string            `json:"holidays"` // YYYY-MM-DD, callee local date
-	MaxAbandonRatePct         float64             `json:"max_abandon_rate_pct"`
-	AbandonWindow             string              `json:"abandon_window"` // "24h" | "30d"
-	AbandonConnectSeconds     int                 `json:"abandon_connect_seconds"`
-	AbandonMessageRequired    bool                `json:"abandon_message_required"`
-	MinRingSeconds            int                 `json:"min_ring_seconds"`
-	MaxRingSeconds            int                 `json:"max_ring_seconds"`
-	MaxAttemptsPerDay         int                 `json:"max_attempts_per_day"`
-	MaxAttemptsPerWeek        int                 `json:"max_attempts_per_week"`
-	MinMinutesBetweenAttempts int                 `json:"min_minutes_between_attempts"`
-	AbandonRedialHours        int                 `json:"abandon_redial_hours"` // after an abandon: only preview (agent guaranteed) within this time
-	AMDRedialHours            int                 `json:"amd_redial_hours"`     // after a machine detected by AMD: same
-	PredictiveAllowed         bool                `json:"predictive_allowed"`
-	AMDAllowed                bool                `json:"amd_allowed"`
-	CallerIDRequired          bool                `json:"caller_id_required"`
-	ConsentRequiredFor        []string            `json:"consent_required_for"`
-	AIDisclosureRequired      bool                `json:"ai_disclosure_required"`
-	DNCRegistryRequired       bool                `json:"dnc_registry_required"`
+	ID                    string              `json:"id"`
+	Country               string              `json:"country"` // ISO 3166 alpha-2, or "*" for the default pack
+	Name                  string              `json:"name"`
+	Status                string              `json:"status"` // draft | reviewed
+	ReviewedBy            string              `json:"reviewed_by,omitempty"`
+	ReviewedAt            *time.Time          `json:"reviewed_at,omitempty"`
+	Notes                 string              `json:"notes,omitempty"`
+	Sources               []string            `json:"sources"`
+	CallingHours          map[string][]Window `json:"calling_hours"`
+	Holidays              []string            `json:"holidays"` // YYYY-MM-DD, callee local date
+	MaxAbandonRatePct     float64             `json:"max_abandon_rate_pct"`
+	AbandonWindow         string              `json:"abandon_window"` // "24h" | "30d"
+	AbandonConnectSeconds int                 `json:"abandon_connect_seconds"`
+	// AbandonClockStart is when the connect clock starts: "answer" (default,
+	// strictest) or "greeting_end", which with AMD on starts it when AMD hears
+	// the end of the greeting (US 47 CFR 64.1200(a)(7)(i): "within two seconds
+	// of the called person's completed greeting"). Without AMD it is "answer".
+	AbandonClockStart         string   `json:"abandon_clock_start,omitempty"`
+	AbandonMessageRequired    bool     `json:"abandon_message_required"`
+	MinRingSeconds            int      `json:"min_ring_seconds"`
+	MaxRingSeconds            int      `json:"max_ring_seconds"`
+	MaxAttemptsPerDay         int      `json:"max_attempts_per_day"`
+	MaxAttemptsPerWeek        int      `json:"max_attempts_per_week"`
+	MinMinutesBetweenAttempts int      `json:"min_minutes_between_attempts"`
+	AbandonRedialHours        int      `json:"abandon_redial_hours"` // after an abandon: only preview (agent guaranteed) within this time
+	AMDRedialHours            int      `json:"amd_redial_hours"`     // after a machine detected by AMD: same
+	PredictiveAllowed         bool     `json:"predictive_allowed"`
+	AMDAllowed                bool     `json:"amd_allowed"`
+	CallerIDRequired          bool     `json:"caller_id_required"`
+	ConsentRequiredFor        []string `json:"consent_required_for"`
+	AIDisclosureRequired      bool     `json:"ai_disclosure_required"`
+	DNCRegistryRequired       bool     `json:"dnc_registry_required"`
 }
 
 //go:embed packs/*.json
@@ -179,6 +184,9 @@ func (p *Pack) Validate() error {
 	if p.AbandonWindow != "24h" && p.AbandonWindow != "30d" {
 		return fmt.Errorf("abandon_window must be 24h or 30d")
 	}
+	if p.AbandonClockStart != "" && p.AbandonClockStart != ClockAnswer && p.AbandonClockStart != ClockGreetingEnd {
+		return fmt.Errorf("abandon_clock_start must be %q or %q", ClockAnswer, ClockGreetingEnd)
+	}
 	if p.AbandonConnectSeconds < 1 || p.AbandonConnectSeconds > 30 {
 		return fmt.Errorf("abandon_connect_seconds must be 1-30")
 	}
@@ -290,6 +298,12 @@ type History struct {
 	LastAbandon time.Time   // last attempt the dialer abandoned (zero = none)
 	LastMachine time.Time   // last attempt AMD classed as a machine and dropped
 }
+
+// When the abandon connect clock starts (Pack.AbandonClockStart).
+const (
+	ClockAnswer      = "answer"
+	ClockGreetingEnd = "greeting_end"
+)
 
 // Reasons a dial is refused.
 const (

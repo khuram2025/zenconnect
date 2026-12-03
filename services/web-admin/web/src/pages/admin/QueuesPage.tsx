@@ -1,0 +1,473 @@
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { Headset, ListOrdered, MoreHorizontal, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
+import { api, ApiError, errorText } from "@/lib/api";
+import { rolesIn, useMe, useTenantId } from "@/lib/session";
+import type { Extension, Page, WebUser } from "@/lib/types";
+import { svc, ServiceGate } from "@/lib/svc";
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Dialog } from "@/components/ui/dialog";
+import { Field, Input, Textarea } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
+import { Avatar, EmptyState, PageHeader, Table, Td, Th } from "@/components/ui/misc";
+import { StateChip } from "@/components/live";
+import { agentState } from "@server/live/projection";
+import { cn } from "@/lib/cn";
+import { ConfirmDelete, TableCard, Tabs, fe } from "@/components/admin";
+
+// ---- ACD shapes (services/acd/openapi.yaml) ----
+type Channel = "voice" | "chat" | "whatsapp" | "email";
+interface SkillLevel { skill_id?: string; name: string; level: number }
+interface Skill { id: string; name: string; description: string | null }
+interface Queue {
+  id: string; name: string; display_name: string; number: string | null; channels: Channel[]; strategy: string;
+  sla_seconds: number; ring_timeout_seconds: number; wrap_up_seconds: number; max_wait_seconds: number; max_waiting: number;
+  auto_answer: boolean; no_answer_away: boolean; enabled: boolean; skills: SkillLevel[]; members?: string[];
+}
+interface Capacity { voice: number; chat: number; whatsapp: number; email: number }
+interface Agent {
+  id: string; extension: string | null; sip_subscriber_id: number | null; user_id: string | null; display_name: string; enabled: boolean;
+  skills: SkillLevel[]; capacity: Capacity; live: { state: string; reason: string | null; answered_today?: number } | null;
+}
+
+const CHANNELS: Array<{ id: Channel; label: string }> = [
+  { id: "voice", label: "Voice" }, { id: "chat", label: "Web chat" }, { id: "whatsapp", label: "WhatsApp" }, { id: "email", label: "Email" },
+];
+const STRATEGIES = [
+  { value: "longest_idle", label: "Longest idle agent" },
+  { value: "fewest_answered", label: "Fewest calls answered today" },
+  { value: "most_skilled", label: "Most skilled agent" },
+];
+
+type Tab = "queues" | "agents" | "skills";
+
+export function QueuesPage() {
+  const tid = useTenantId();
+  const { data: me } = useMe();
+  const canEdit = rolesIn(me).has("tenant_admin");
+  const [tab, setTab] = useState<Tab>("queues");
+
+  return (
+    <div className="mx-auto max-w-7xl px-6 py-8">
+      <PageHeader
+        title="Queues and routing"
+        description="Who answers which calls and chats: queues, the agents in them, and the skills that route the right caller to the right person."
+      />
+      <ServiceGate service="acd">
+        <Tabs value={tab} onChange={setTab} tabs={[{ id: "queues", label: "Queues" }, { id: "agents", label: "Agents" }, { id: "skills", label: "Skills" }]} />
+        {tab === "queues" && <QueuesTab tid={tid} canEdit={canEdit} />}
+        {tab === "agents" && <AgentsTab tid={tid} canEdit={canEdit} />}
+        {tab === "skills" && <SkillsTab tid={tid} canEdit={canEdit} />}
+      </ServiceGate>
+    </div>
+  );
+}
+
+function useAcd<T>(tid: string, what: string) {
+  return useQuery({ queryKey: ["acd", tid, what], queryFn: () => svc<Page<T>>("acd", `tenants/${tid}/${what}?limit=200`) });
+}
+
+function RowMenu({ label, onEdit, onDelete }: { label: string; onEdit: () => void; onDelete: () => void }) {
+  return (
+    <Menu>
+      <MenuTrigger asChild>
+        <Button variant="ghost" size="iconSm" aria-label={`Actions for ${label}`}><MoreHorizontal className="h-4 w-4" /></Button>
+      </MenuTrigger>
+      <MenuContent>
+        <MenuItem icon={<Pencil />} onSelect={onEdit}>Edit</MenuItem>
+        <MenuSeparator />
+        <MenuItem icon={<Trash2 />} danger onSelect={onDelete}>Delete</MenuItem>
+      </MenuContent>
+    </Menu>
+  );
+}
+
+// ---------------------------------------------------------------- Queues
+
+function QueuesTab({ tid, canEdit }: { tid: string; canEdit: boolean }) {
+  const qc = useQueryClient();
+  const queues = useAcd<Queue>(tid, "queues");
+  const agents = useAcd<Agent>(tid, "agents");
+  const [editing, setEditing] = useState<Queue | "new" | null>(null);
+  const [deleting, setDeleting] = useState<Queue | null>(null);
+  const remove = useMutation({
+    mutationFn: (q: Queue) => svc("acd", `tenants/${tid}/queues/${q.id}`, { method: "DELETE" }),
+    onSuccess: () => { toast.success("Queue deleted"); setDeleting(null); qc.invalidateQueries({ queryKey: ["acd", tid] }); },
+    onError: (e) => toast.error(errorText(e)),
+  });
+  const items = queues.data?.items ?? [];
+
+  return (
+    <>
+      <TableCard
+        loading={queues.isLoading}
+        toolbar={<><span className="text-[13px] text-muted-fg">{items.length} queues</span>{canEdit && <Button className="ml-auto" size="sm" onClick={() => setEditing("new")}><Plus className="h-4 w-4" />New queue</Button>}</>}
+        empty={items.length === 0 ? (
+          <EmptyState icon={<ListOrdered />} title="No queues yet" description="A queue holds callers until an agent is free. Give it a number from 8000 to 8099 so callers and IVR menus can reach it." action={canEdit && <Button onClick={() => setEditing("new")}><Plus className="h-4 w-4" />New queue</Button>} />
+        ) : null}
+      >
+        <Table>
+          <thead><tr><Th>Queue</Th><Th>Number</Th><Th>Channels</Th><Th>Routing</Th><Th className="text-right">SLA</Th><Th className="text-right">Agents</Th><Th>Status</Th>{canEdit && <Th className="w-12" />}</tr></thead>
+          <tbody>
+            {items.map((q) => (
+              <tr key={q.id} className="hover:bg-subtle/60">
+                <Td><div className="font-medium">{q.display_name || q.name}</div><div className="font-mono text-[11.5px] text-muted-fg">{q.name}</div></Td>
+                <Td className="font-mono">{q.number ?? <span className="text-muted-fg">–</span>}</Td>
+                <Td><div className="flex flex-wrap gap-1">{q.channels.map((c) => <Badge key={c}>{CHANNELS.find((x) => x.id === c)?.label ?? c}</Badge>)}</div></Td>
+                <Td className="text-muted-fg">{STRATEGIES.find((s) => s.value === q.strategy)?.label ?? q.strategy}{q.skills.length > 0 && <div className="mt-0.5 text-[11.5px]">Skills: {q.skills.map((s) => `${s.name} ≥${s.level}`).join(", ")}</div>}</Td>
+                <Td className="text-right tabular">{q.sla_seconds}s</Td>
+                <Td className="text-right tabular">{q.members?.length ?? "–"}</Td>
+                <Td>{q.enabled ? <Badge tone="success">Active</Badge> : <Badge>Paused</Badge>}</Td>
+                {canEdit && <Td><RowMenu label={q.name} onEdit={() => setEditing(q)} onDelete={() => setDeleting(q)} /></Td>}
+              </tr>
+            ))}
+          </tbody>
+        </Table>
+      </TableCard>
+      {editing && <QueueDialog tid={tid} queue={editing === "new" ? null : editing} agents={agents.data?.items ?? []} onClose={() => setEditing(null)} />}
+      <ConfirmDelete
+        open={!!deleting}
+        title={`Delete queue ${deleting?.display_name || deleting?.name}?`}
+        description="Callers can no longer reach it, and IVR menus that send callers here will need a new target. Reports keep its history."
+        onCancel={() => setDeleting(null)}
+        onConfirm={() => deleting && remove.mutate(deleting)}
+        busy={remove.isPending}
+      />
+    </>
+  );
+}
+
+function SkillRows({ value, onChange, skills, hint }: { value: SkillLevel[]; onChange: (v: SkillLevel[]) => void; skills: Skill[]; hint: string }) {
+  const unused = skills.filter((s) => !value.some((v) => v.name === s.name));
+  return (
+    <div className="space-y-2">
+      {value.map((s, i) => (
+        <div key={s.name} className="flex items-center gap-2">
+          <span className="min-w-0 flex-1 truncate rounded-md bg-muted px-2.5 py-1.5 font-mono text-[12.5px]">{s.name}</span>
+          <div className="w-28"><Select value={String(s.level)} onValueChange={(v) => onChange(value.map((x, j) => (j === i ? { ...x, level: Number(v) } : x)))} options={[1, 2, 3, 4, 5].map((n) => ({ value: String(n), label: `Level ${n}` }))} /></div>
+          <Button type="button" variant="ghost" size="iconSm" aria-label={`Remove ${s.name}`} onClick={() => onChange(value.filter((_, j) => j !== i))}><X className="h-4 w-4" /></Button>
+        </div>
+      ))}
+      {unused.length > 0 ? (
+        <div className="w-56"><Select value="" placeholder="Add a skill…" onValueChange={(v) => onChange([...value, { name: v, level: 1 }])} options={unused.map((s) => ({ value: s.name, label: s.name }))} /></div>
+      ) : skills.length === 0 ? <p className="text-[12.5px] text-muted-fg">Create skills in the Skills tab first.</p> : null}
+      <p className="text-[12px] text-muted-fg">{hint}</p>
+    </div>
+  );
+}
+
+function NumberField({ label, value, onChange, min, max, suffix, hint, error }: { label: string; value: number; onChange: (n: number) => void; min: number; max: number; suffix?: string; hint?: string; error?: string }) {
+  return (
+    <Field label={label} hint={hint} error={error}>
+      <div className="relative">
+        <Input type="number" min={min} max={max} value={Number.isFinite(value) ? value : ""} onChange={(e) => onChange(e.target.value === "" ? NaN : Number(e.target.value))} className={suffix ? "pr-14" : undefined} />
+        {suffix && <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[12px] text-muted-fg">{suffix}</span>}
+      </div>
+    </Field>
+  );
+}
+
+function QueueDialog({ tid, queue, agents, onClose }: { tid: string; queue: Queue | null; agents: Agent[]; onClose: () => void }) {
+  const qc = useQueryClient();
+  const skills = useAcd<Skill>(tid, "skills");
+  const [f, setF] = useState(() => ({
+    display_name: queue?.display_name ?? "",
+    name: queue?.name ?? "",
+    number: queue?.number ?? "",
+    channels: queue?.channels ?? (["voice"] as Channel[]),
+    strategy: queue?.strategy ?? "longest_idle",
+    sla_seconds: queue?.sla_seconds ?? 20,
+    ring_timeout_seconds: queue?.ring_timeout_seconds ?? 20,
+    wrap_up_seconds: queue?.wrap_up_seconds ?? 10,
+    max_wait_seconds: queue?.max_wait_seconds ?? 0,
+    auto_answer: queue?.auto_answer ?? false,
+    no_answer_away: queue?.no_answer_away ?? true,
+    enabled: queue?.enabled ?? true,
+    skills: (queue?.skills ?? []).map((s) => ({ name: s.name, level: s.level })),
+    members: queue?.members ?? [],
+  }));
+  const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }));
+  // Suggest the internal name from the display name for new queues.
+  useEffect(() => {
+    if (!queue) set("name", f.display_name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^[^a-z]+/, "").replace(/_+$/, "").slice(0, 40));
+  }, [f.display_name]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const save = useMutation({
+    mutationFn: () => {
+      const body = { ...f, number: f.channels.includes("voice") ? f.number : "" };
+      if (queue) {
+        const { name: _n, ...rest } = body;
+        return svc<Queue>("acd", `tenants/${tid}/queues/${queue.id}`, { method: "PATCH", body: rest });
+      }
+      return svc<Queue>("acd", `tenants/${tid}/queues`, { method: "POST", body });
+    },
+    onSuccess: () => { toast.success(queue ? "Queue saved" : "Queue created"); qc.invalidateQueries({ queryKey: ["acd", tid] }); onClose(); },
+  });
+  const err = save.error;
+
+  return (
+    <Dialog
+      open
+      wide
+      onOpenChange={(v) => !v && onClose()}
+      title={queue ? `Edit ${queue.display_name || queue.name}` : "New queue"}
+      description="Changes apply to the next caller; people already waiting keep their place."
+      footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button form="queue-form" type="submit" loading={save.isPending}>{queue ? "Save" : "Create queue"}</Button></>}
+    >
+      <form id="queue-form" className="space-y-5" onSubmit={(e: FormEvent) => { e.preventDefault(); save.mutate(); }}>
+        {err && !(err instanceof ApiError && err.errors.length) && <p className="rounded-lg bg-danger/10 px-3 py-2 text-[13px] text-danger">{errorText(err)}</p>}
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="Name" error={fe(err, "display_name")}><Input value={f.display_name} onChange={(e) => set("display_name", e.target.value)} placeholder="Billing support" autoFocus required /></Field>
+          <Field label="Internal name" hint="Used by IVR flows. Lower case, no spaces." error={fe(err, "name")}><Input value={f.name} onChange={(e) => set("name", e.target.value)} disabled={!!queue} className="font-mono" required /></Field>
+        </div>
+        <Field label="Channels" error={fe(err, "channels")}>
+          <div className="flex flex-wrap gap-2">
+            {CHANNELS.map((c) => {
+              const on = f.channels.includes(c.id);
+              return (
+                <button key={c.id} type="button" aria-pressed={on} onClick={() => set("channels", on ? f.channels.filter((x) => x !== c.id) : [...f.channels, c.id])} className={cn("rounded-lg border px-3 py-1.5 text-[13px] font-medium transition-colors", on ? "border-primary bg-primary/10 text-primary" : "border-border text-muted-fg hover:text-fg")}>
+                  {c.label}
+                </button>
+              );
+            })}
+          </div>
+        </Field>
+        <div className="grid gap-4 sm:grid-cols-3">
+          {f.channels.includes("voice") && <Field label="Queue number" hint="8000 to 8099" error={fe(err, "number")}><Input value={f.number} onChange={(e) => set("number", e.target.value.replace(/\D/g, "").slice(0, 4))} placeholder="8001" className="font-mono" /></Field>}
+          <Field label="Who gets the next call"><Select value={f.strategy} onValueChange={(v) => set("strategy", v)} options={STRATEGIES} /></Field>
+          <NumberField label="Service level target" value={f.sla_seconds} onChange={(n) => set("sla_seconds", n)} min={1} max={3600} suffix="sec" error={fe(err, "sla_seconds")} />
+        </div>
+        <div className="grid gap-4 sm:grid-cols-3">
+          <NumberField label="Ring each agent for" value={f.ring_timeout_seconds} onChange={(n) => set("ring_timeout_seconds", n)} min={5} max={120} suffix="sec" error={fe(err, "ring_timeout_seconds")} />
+          <NumberField label="Wrap-up time" value={f.wrap_up_seconds} onChange={(n) => set("wrap_up_seconds", n)} min={0} max={3600} suffix="sec" error={fe(err, "wrap_up_seconds")} />
+          <NumberField label="Longest wait" value={f.max_wait_seconds} onChange={(n) => set("max_wait_seconds", n)} min={0} max={86400} suffix="sec" hint="0 = no limit" error={fe(err, "max_wait_seconds")} />
+        </div>
+        <Field label="Agents in this queue">
+          {agents.length === 0 ? <p className="text-[12.5px] text-muted-fg">Add agents in the Agents tab first.</p> : (
+            <div className="grid max-h-44 gap-1 overflow-y-auto rounded-lg border border-border p-2 sm:grid-cols-2 scroll-thin">
+              {agents.map((a) => {
+                const on = f.members.includes(a.id);
+                return (
+                  <label key={a.id} className={cn("flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-[13px]", on ? "bg-primary/5" : "hover:bg-muted")}>
+                    <input type="checkbox" checked={on} onChange={() => set("members", on ? f.members.filter((x) => x !== a.id) : [...f.members, a.id])} className="accent-[hsl(var(--primary))]" />
+                    <span className="truncate">{a.display_name}</span>
+                    {a.extension && <span className="ml-auto font-mono text-[11.5px] text-muted-fg">{a.extension}</span>}
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </Field>
+        <Field label="Required skills">
+          <SkillRows value={f.skills} onChange={(v) => set("skills", v)} skills={skills.data?.items ?? []} hint="Only agents with each skill at this level or higher get these callers." />
+        </Field>
+        <div className="space-y-3 rounded-lg border border-border p-4">
+          {([
+            ["enabled", "Taking calls", "Paused queues send new callers to their overflow or a 'not available' message."],
+            ["no_answer_away", "Set agents to Away when they miss a call", "So the next caller isn't offered to someone who isn't there."],
+            ["auto_answer", "Answer automatically on the agent's phone", "For outbound campaign queues."],
+          ] as const).map(([k, label, hint]) => (
+            <label key={k} className="flex items-start justify-between gap-4">
+              <span><span className="block text-[13px] font-medium">{label}</span><span className="block text-[12px] text-muted-fg">{hint}</span></span>
+              <Switch checked={f[k]} onCheckedChange={(v) => set(k, v)} />
+            </label>
+          ))}
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+// ---------------------------------------------------------------- Agents
+
+function AgentsTab({ tid, canEdit }: { tid: string; canEdit: boolean }) {
+  const qc = useQueryClient();
+  const agents = useAcd<Agent>(tid, "agents");
+  const [editing, setEditing] = useState<Agent | "new" | null>(null);
+  const [deleting, setDeleting] = useState<Agent | null>(null);
+  const remove = useMutation({
+    mutationFn: (a: Agent) => svc("acd", `tenants/${tid}/agents/${a.id}`, { method: "DELETE" }),
+    onSuccess: () => { toast.success("Agent removed"); setDeleting(null); qc.invalidateQueries({ queryKey: ["acd", tid] }); },
+    onError: (e) => toast.error(errorText(e)),
+  });
+  const items = agents.data?.items ?? [];
+  return (
+    <>
+      <TableCard
+        loading={agents.isLoading}
+        toolbar={<><span className="text-[13px] text-muted-fg">{items.length} agents</span>{canEdit && <Button className="ml-auto" size="sm" onClick={() => setEditing("new")}><Plus className="h-4 w-4" />Add agent</Button>}</>}
+        empty={items.length === 0 ? (
+          <EmptyState icon={<Headset />} title="No agents yet" description="An agent is a person who answers queue calls or chats. Link their extension and their console login." action={canEdit && <Button onClick={() => setEditing("new")}><Plus className="h-4 w-4" />Add agent</Button>} />
+        ) : null}
+      >
+        <Table>
+          <thead><tr><Th>Agent</Th><Th>Extension</Th><Th>Skills</Th><Th>Takes at once</Th><Th>Now</Th>{canEdit && <Th className="w-12" />}</tr></thead>
+          <tbody>
+            {items.map((a) => (
+              <tr key={a.id} className={cn("hover:bg-subtle/60", !a.enabled && "opacity-60")}>
+                <Td><span className="inline-flex items-center gap-2"><Avatar name={a.display_name} size={26} /><span className="font-medium">{a.display_name}</span>{!a.enabled && <Badge>Disabled</Badge>}</span></Td>
+                <Td className="font-mono">{a.extension ?? <span className="font-sans text-muted-fg">No phone</span>}</Td>
+                <Td className="text-[12.5px]">{a.skills.length ? a.skills.map((s) => `${s.name} ${s.level}`).join(", ") : <span className="text-muted-fg">None</span>}</Td>
+                <Td className="text-[12.5px] text-muted-fg">{[a.capacity.voice ? "1 call" : null, a.capacity.chat ? `${a.capacity.chat} chats` : null, a.capacity.whatsapp ? `${a.capacity.whatsapp} WhatsApp` : null, a.capacity.email ? `${a.capacity.email} emails` : null].filter(Boolean).join(" · ") || "Nothing"}</Td>
+                <Td>{a.live ? <StateChip state={agentState(a.live.state)} /> : <span className="text-muted-fg">–</span>}</Td>
+                {canEdit && <Td><RowMenu label={a.display_name} onEdit={() => setEditing(a)} onDelete={() => setDeleting(a)} /></Td>}
+              </tr>
+            ))}
+          </tbody>
+        </Table>
+      </TableCard>
+      {editing && <AgentDialog tid={tid} agent={editing === "new" ? null : editing} taken={items.map((a) => a.extension).filter(Boolean) as string[]} onClose={() => setEditing(null)} />}
+      <ConfirmDelete
+        open={!!deleting}
+        title={`Remove ${deleting?.display_name} as an agent?`}
+        description="They stop getting queue calls and chats. Their extension and login stay as they are."
+        onCancel={() => setDeleting(null)}
+        onConfirm={() => deleting && remove.mutate(deleting)}
+        busy={remove.isPending}
+      />
+    </>
+  );
+}
+
+function AgentDialog({ tid, agent, taken, onClose }: { tid: string; agent: Agent | null; taken: string[]; onClose: () => void }) {
+  const qc = useQueryClient();
+  const skills = useAcd<Skill>(tid, "skills");
+  const exts = useQuery({ queryKey: ["extensions", tid], queryFn: () => api<Page<Extension>>(`/tenants/${tid}/extensions`) });
+  const users = useQuery({ queryKey: ["users", tid], queryFn: () => api<Page<WebUser>>(`/tenants/${tid}/users`) });
+  const [f, setF] = useState(() => ({
+    extension: agent?.extension ?? "",
+    user_id: agent?.user_id ?? "",
+    display_name: agent?.display_name ?? "",
+    enabled: agent?.enabled ?? true,
+    skills: (agent?.skills ?? []).map((s) => ({ name: s.name, level: s.level })),
+    capacity: agent?.capacity ?? { voice: 1, chat: 3, whatsapp: 3, email: 2 },
+  }));
+  const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }));
+  const extOptions = useMemo(
+    () => [{ value: "", label: "No phone (chat, WhatsApp and email only)" }, ...(exts.data?.items ?? []).filter((e) => e.extension === agent?.extension || !taken.includes(e.extension)).map((e) => ({ value: e.extension, label: `${e.extension}${e.display_name ? ` · ${e.display_name}` : ""}` }))],
+    [exts.data, taken, agent],
+  );
+  const userOptions = [{ value: "", label: "Nobody yet" }, ...(users.data?.items ?? []).filter((u) => !u.disabled).map((u) => ({ value: u.id, label: `${u.display_name} · ${u.email}` }))];
+
+  // Default the name and login from the chosen extension.
+  function pickExtension(v: string) {
+    const e = exts.data?.items.find((x) => x.extension === v);
+    setF((p) => ({ ...p, extension: v, display_name: p.display_name || e?.display_name || e?.user_name || "", user_id: p.user_id || e?.user_id || "" }));
+  }
+
+  const save = useMutation({
+    mutationFn: () => {
+      const body: Record<string, unknown> = { display_name: f.display_name || undefined, enabled: f.enabled, skills: f.skills, capacity: f.capacity, user_id: f.user_id || null };
+      if (!agent) body.extension = f.extension || undefined;
+      return agent
+        ? svc("acd", `tenants/${tid}/agents/${agent.id}`, { method: "PATCH", body })
+        : svc("acd", `tenants/${tid}/agents`, { method: "POST", body });
+    },
+    onSuccess: () => { toast.success(agent ? "Agent saved" : "Agent added"); qc.invalidateQueries({ queryKey: ["acd", tid] }); onClose(); },
+  });
+  const err = save.error;
+  const cap = (k: keyof Capacity, label: string, max: number) => (
+    <NumberField label={label} value={f.capacity[k]} onChange={(n) => set("capacity", { ...f.capacity, [k]: n })} min={0} max={max} error={fe(err, `capacity.${k}`)} />
+  );
+
+  return (
+    <Dialog
+      open
+      wide
+      onOpenChange={(v) => !v && onClose()}
+      title={agent ? `Edit ${agent.display_name}` : "Add an agent"}
+      footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button form="agent-form" type="submit" loading={save.isPending}>{agent ? "Save" : "Add agent"}</Button></>}
+    >
+      <form id="agent-form" className="space-y-5" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+        {err && !(err instanceof ApiError && err.errors.length) && <p className="rounded-lg bg-danger/10 px-3 py-2 text-[13px] text-danger">{errorText(err)}</p>}
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="Extension" hint={agent ? "To change the phone, remove the agent and add them again." : undefined} error={fe(err, "extension")}>
+            {agent ? <Input value={agent.extension ?? "No phone"} disabled className="font-mono" /> : <Select value={f.extension} onValueChange={pickExtension} options={extOptions} />}
+          </Field>
+          <Field label="Console login" hint="The user who signs in to the agent desktop as this agent." error={fe(err, "user_id")}>
+            <Select value={f.user_id} onValueChange={(v) => set("user_id", v)} options={userOptions} />
+          </Field>
+        </div>
+        <Field label="Name" hint={f.extension ? "Leave empty to use the extension's name." : "Required for agents without a phone."} error={fe(err, "display_name")}>
+          <Input value={f.display_name} onChange={(e) => set("display_name", e.target.value)} />
+        </Field>
+        <Field label="Skills"><SkillRows value={f.skills} onChange={(v) => set("skills", v)} skills={skills.data?.items ?? []} hint="Levels from 1 (basic) to 5 (expert). Queues can require a minimum level." /></Field>
+        <div>
+          <div className="mb-2 text-[13px] font-medium">Contacts at the same time</div>
+          <div className="grid gap-4 sm:grid-cols-4">{cap("voice", "Calls", 1)}{cap("chat", "Web chats", 50)}{cap("whatsapp", "WhatsApp", 50)}{cap("email", "Emails", 50)}</div>
+          <p className="mt-1.5 text-[12px] text-muted-fg">0 means this agent never gets that channel.</p>
+        </div>
+        <label className="flex items-center justify-between rounded-lg border border-border p-4">
+          <span><span className="block text-[13px] font-medium">Active</span><span className="block text-[12px] text-muted-fg">Disabled agents get no queue calls or chats.</span></span>
+          <Switch checked={f.enabled} onCheckedChange={(v) => set("enabled", v)} />
+        </label>
+      </form>
+    </Dialog>
+  );
+}
+
+// ---------------------------------------------------------------- Skills
+
+function SkillsTab({ tid, canEdit }: { tid: string; canEdit: boolean }) {
+  const qc = useQueryClient();
+  const skills = useAcd<Skill>(tid, "skills");
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [deleting, setDeleting] = useState<Skill | null>(null);
+  const create = useMutation({
+    mutationFn: () => svc("acd", `tenants/${tid}/skills`, { method: "POST", body: { name, ...(description ? { description } : {}) } }),
+    onSuccess: () => { toast.success(`Skill ${name} added`); setName(""); setDescription(""); qc.invalidateQueries({ queryKey: ["acd", tid] }); },
+  });
+  const remove = useMutation({
+    mutationFn: (s: Skill) => svc("acd", `tenants/${tid}/skills/${s.id}`, { method: "DELETE" }),
+    onSuccess: () => { toast.success("Skill deleted"); setDeleting(null); qc.invalidateQueries({ queryKey: ["acd", tid] }); },
+    onError: (e) => toast.error(errorText(e)),
+  });
+  const items = skills.data?.items ?? [];
+  return (
+    <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
+      <TableCard
+        loading={skills.isLoading}
+        empty={items.length === 0 ? <EmptyState icon={<Sparkles />} title="No skills yet" description="Skills such as lang_ar or billing route callers to agents who can help them." /> : null}
+      >
+        <Table>
+          <thead><tr><Th>Skill</Th><Th>Description</Th>{canEdit && <Th className="w-12" />}</tr></thead>
+          <tbody>
+            {items.map((s) => (
+              <tr key={s.id} className="hover:bg-subtle/60">
+                <Td className="font-mono font-medium">{s.name}</Td>
+                <Td className="text-muted-fg">{s.description ?? "–"}</Td>
+                {canEdit && <Td><Button variant="ghost" size="iconSm" aria-label={`Delete ${s.name}`} onClick={() => setDeleting(s)}><Trash2 className="h-4 w-4" /></Button></Td>}
+              </tr>
+            ))}
+          </tbody>
+        </Table>
+      </TableCard>
+      {canEdit && (
+        <Card className="h-fit p-5">
+          <h3 className="text-[14px] font-semibold">New skill</h3>
+          <form className="mt-3 space-y-3" onSubmit={(e) => { e.preventDefault(); create.mutate(); }}>
+            <Field label="Name" hint="Lower case, e.g. lang_ar, billing, vip" error={fe(create.error, "name") ?? (create.error && !(create.error instanceof ApiError && create.error.errors.length) ? errorText(create.error) : undefined)}>
+              <Input value={name} onChange={(e) => setName(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, "_"))} className="font-mono" required />
+            </Field>
+            <Field label="Description"><Textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Speaks Arabic" /></Field>
+            <Button type="submit" className="w-full" loading={create.isPending} disabled={!name}><Plus className="h-4 w-4" />Add skill</Button>
+          </form>
+        </Card>
+      )}
+      <ConfirmDelete
+        open={!!deleting}
+        title={`Delete skill ${deleting?.name}?`}
+        description="It is removed from every agent and queue that uses it."
+        onCancel={() => setDeleting(null)}
+        onConfirm={() => deleting && remove.mutate(deleting)}
+        busy={remove.isPending}
+      />
+    </div>
+  );
+}

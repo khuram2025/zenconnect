@@ -135,7 +135,7 @@ check_play_dial() {
   info "play: $(j '.play_dial | {play_reply, hung_up_by_pbx, after_s, prompt_packets} | tostring'); bad prompt id: $(j '.play_dial.bad_play | tostring'); dial: $(j '.play_dial.dial_external | tostring')"
   if [ "$(j '.play_dial.play_reply.ok')" = true ] && [ "$(j '.play_dial.hung_up_by_pbx')" = true ] && [ "$(j '.play_dial.prompt_packets')" -gt 10 ] \
      && [ "$(j '.play_dial.bad_play.code')" = invalid ] && [ "$(j '.play_dial.dial_external.code')" = no_route ]; then
-    pass play_dial "transfer {type:play} plays the tenant prompt then hangs up; bad prompt id refused; call.cmd.dial external -> no_route"
+    pass play_dial "transfer {type:play} plays the tenant prompt then hangs up; bad prompt id refused; call.cmd.dial to a non-lab number -> no_route"
   else fail play_dial "see above"; fi
 }
 

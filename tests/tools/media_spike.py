@@ -694,7 +694,7 @@ class Spike:
         res = {"play_reply": r, "hung_up_by_pbx": not c.running, "after_s": round(time.monotonic() - t0, 1),
                "prompt_packets": heard}
         c.hangup()
-        res["dial_external"] = await self.cmd("dial", {"to_number": "+15551234567", "from_extension": "1001"})
+        res["dial_external"] = await self.cmd("dial", {"call_id": str(uuid.uuid4()), "to_number": "+15551234567", "caller_id_number": "+97143000000", "on_answer": {"type": "queue", "value": "8000"}})  # no trunks: no_route (full dial tests: phase1d)
         c2 = await self.call("1000", "9300")
         res["bad_play"] = await self.cmd("transfer", {"call_id": c2.fs_id, "target": {"type": "play", "value": "../etc/passwd"}})
         c2.hangup()

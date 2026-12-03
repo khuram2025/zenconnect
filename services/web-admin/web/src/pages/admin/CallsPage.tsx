@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { CircleDot, PhoneCall, PhoneIncoming, PhoneMissed, Search } from "lucide-react";
+import { PhoneCall, PhoneIncoming, PhoneMissed, Play, Search, X } from "lucide-react";
 import { api } from "@/lib/api";
 import { useTenantId } from "@/lib/session";
 import type { Cdr, Page } from "@/lib/types";
@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Tip } from "@/components/ui/tooltip";
+import { RecordingPlayer } from "@/components/RecordingPlayer";
 import { EmptyState, PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 import { dateTime, duration } from "@/lib/format";
 
@@ -26,6 +27,7 @@ export function CallsPage() {
   const tid = useTenantId();
   const [q, setQ] = useState("");
   const [search, setSearch] = useState("");
+  const [playing, setPlaying] = useState<string | null>(null);
   const query = useInfiniteQuery({
     queryKey: ["cdrs", tid, search],
     initialPageParam: "",
@@ -36,7 +38,7 @@ export function CallsPage() {
 
   return (
     <div className="mx-auto max-w-7xl px-6 py-8">
-      <PageHeader title="Call history" description="Every call the PBX has handled, newest first. Records are written by the phone system and cannot be edited." />
+      <PageHeader title="Call history" description="Every call the PBX has handled, newest first. Records are written by the phone system and cannot be edited. Playing a recording is written to the audit log." />
       <Card>
         <form
           className="flex flex-wrap items-center gap-3 border-b border-border px-5 py-3"
@@ -58,12 +60,13 @@ export function CallsPage() {
           <EmptyState icon={<PhoneCall />} title={search ? "No calls match this number" : "No calls recorded yet"} description={search ? undefined : "Calls appear here as soon as the PBX writes their records."} />
         ) : (
           <Table>
-            <thead><tr><Th>Started</Th><Th>From</Th><Th>To</Th><Th>Result</Th><Th className="text-right">Talk time</Th><Th className="text-right">Total</Th><Th>Route</Th></tr></thead>
+            <thead><tr><Th>Started</Th><Th>From</Th><Th>To</Th><Th>Result</Th><Th className="text-right">Talk time</Th><Th className="text-right">Total</Th><Th>Route</Th><Th className="w-px text-right">Recording</Th></tr></thead>
             <tbody>
               {rows.map((c) => {
                 const answered = !!c.answer_stamp;
                 return (
-                  <tr key={c.id} className="hover:bg-subtle/60">
+                  <Fragment key={c.id}>
+                  <tr className={playing === c.id ? "bg-subtle/60" : "hover:bg-subtle/60"}>
                     <Td className="whitespace-nowrap tabular text-muted-fg">{dateTime(c.start_stamp)}</Td>
                     <Td className="font-mono">{c.caller_id_number ?? "Unknown"}</Td>
                     <Td className="font-mono">{c.destination_number}</Td>
@@ -71,13 +74,37 @@ export function CallsPage() {
                       <span className="inline-flex items-center gap-2">
                         {answered ? <PhoneIncoming className="h-4 w-4 text-success" /> : <PhoneMissed className="h-4 w-4 text-danger" />}
                         <span>{answered ? "Answered" : CAUSE[c.hangup_cause ?? ""] ?? c.hangup_cause ?? "Not answered"}</span>
-                        {c.recorded && <Tip label="Recorded"><span><CircleDot className="h-3.5 w-3.5 text-danger" /></span></Tip>}
                       </span>
                     </Td>
                     <Td className="text-right tabular">{answered ? duration(c.billsec) : "–"}</Td>
                     <Td className="text-right tabular text-muted-fg">{duration(c.duration)}</Td>
                     <Td>{c.route_tag ? <Badge>{c.route_tag}</Badge> : <span className="text-muted-fg">Direct</span>}</Td>
+                    <Td className="text-right">
+                      {c.recorded ? (
+                        <Tip label={playing === c.id ? "Close player" : "Play recording"}>
+                          <Button
+                            variant={playing === c.id ? "secondary" : "ghost"}
+                            size="sm"
+                            aria-label={playing === c.id ? "Close player" : `Play recording of call from ${c.caller_id_number ?? "unknown"}`}
+                            onClick={() => setPlaying((p) => (p === c.id ? null : c.id))}
+                          >
+                            {playing === c.id ? <X className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                            {playing === c.id ? "Close" : "Play"}
+                          </Button>
+                        </Tip>
+                      ) : (
+                        <span className="whitespace-nowrap text-[12px] text-muted-fg">Not recorded</span>
+                      )}
+                    </Td>
                   </tr>
+                  {playing === c.id && (
+                    <tr className="bg-subtle/60">
+                      <td colSpan={8} className="px-5 pb-3 pt-0">
+                        <RecordingPlayer src={`/api/v1/tenants/${tid}/cdrs/${c.id}/recording`} fallbackSeconds={c.billsec} autoPlay />
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 );
               })}
             </tbody>

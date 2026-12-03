@@ -2,7 +2,7 @@
   "country": "GB",
   "name": "United Kingdom",
   "status": "draft",
-  "notes": "Draft from Ofcom's persistent misuse policy and PECR; needs review by UK counsel before use. Ofcom sets no calling hours; 8:00-21:00 is industry practice. Telemarketing calls must be screened against the Telephone Preference Service (TPS). Automated calling systems that play recorded messages need prior consent (PECR regulation 19), which covers AI voices.",
+  "notes": "Draft from Ofcom's persistent misuse policy and PECR; needs review by UK counsel before use. Ofcom sets no calling hours; 8:00-21:00 is industry practice. Telemarketing calls must be screened against the Telephone Preference Service (TPS). Automated calling systems that play recorded messages need prior consent (PECR regulation 19), which covers AI voices. The 2 s connect limit is counted from the answer (the strictest reading) until counsel confirms when Ofcom starts it; with AMD on, that leaves little time to connect.",
   "sources": [
     "Ofcom revised statement of policy on persistent misuse (2016): abandoned call rate at most 3% of live calls per campaign per 24 hours, information message within 2 seconds, presented and returnable CLI, at least 15 seconds ringing",
     "Ofcom policy: repeat calls within 72 hours to a number where a call was abandoned only with a live operator guaranteed; within 24 hours after an AMD-detected machine call",
@@ -18,6 +18,7 @@
   "max_abandon_rate_pct": 3,
   "abandon_window": "24h",
   "abandon_connect_seconds": 2,
+  "abandon_clock_start": "answer",
   "abandon_message_required": true,
   "min_ring_seconds": 15,
   "max_ring_seconds": 60,

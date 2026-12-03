@@ -67,8 +67,20 @@ defaults to 90% of the limit.
 
 **Abandoned call.** An abandoned call is a live answer, from a person or from
 AMD "unknown", that did not reach an agent within the pack's
-`abandon_connect_seconds`. The time is measured from the callee's answer, so AMD
-time counts against the limit. It covers:
+`abandon_connect_seconds`. The pack's `abandon_clock_start` says when that
+time starts:
+- `answer` (the default and the strictest) counts from the callee's answer, so
+  AMD time counts against the limit. The start checks warn when AMD is on.
+- `greeting_end` counts from AMD's result when AMD is on, because AMD's
+  "human" result marks the end of the greeting. The US rule counts the 2 s
+  "of the called person's completed greeting" (47 CFR 64.1200(a)(7)(i)).
+  Without AMD it counts from the answer. pbx-control enqueues right after
+  AMD, so the ACD's max-wait timer starts at the same moment.
+
+The built-in packs use `greeting_end` for US and lab numbers, and `answer`
+for GB and the default until counsel confirms Ofcom's reading.
+`wait_to_connect_ms` is measured from the clock start. An abandoned call
+covers:
 - the ACD's max-wait timer firing (`on_timeout` plays the abandon prompt and
   hangs up);
 - the callee hanging up while waiting, after the limit;
@@ -120,6 +132,12 @@ campaign lacks (caller id, abandon prompt, predictive allowed). It needs
 requires a DNC registry list the campaign does not check, or when AMD is on.
 Every attempt row records the pack id and status that applied.
 
+**Lab numbers.** A test stack can set `DIALER_LAB_PREFIX` (it must start
+with `+999`, an unassigned calling code) to match `pbx-control`'s
+`LAB_TRUNK_PREFIX`. Those numbers map to the pseudo-country `ZZ` (UTC) with
+a permissive built-in pack. The pack does not exist unless the variable is
+set.
+
 ### 4. Per-record checks before every dial
 
 These checks run in this order, at claim time and again when a preview agent
@@ -164,8 +182,9 @@ The preferred extension carries personal callbacks to the same agent.
 - `no_route`: retried by the `no_route` rule;
 - `invalid_caller_id`: pauses the campaign (`status_reason: invalid_caller_id`).
 
-`zc.<tid>.queue.cmd.stats` (ADR 0005) is requested when a tenant loads and
-every 30 s.
+`zc.<tid>.queue.cmd.stats` (ADR 0005) is requested when a tenant loads, when
+a campaign starts, and every 10 s. Between those, `queue.stats_updated` keeps
+agent counts current.
 
 ### 6. Events the dialer consumes
 

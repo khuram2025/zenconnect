@@ -67,6 +67,7 @@ type run struct {
 	pacer     *pacing.Pacer
 	limitPct  float64
 	connectS  int
+	clock     string // compliance.ClockAnswer or ClockGreetingEnd
 	lastPlan  pacing.Plan
 	lastStats time.Time
 	day       string
@@ -189,7 +190,7 @@ func (e *Engine) Upsert(ctx context.Context, c Campaign) error {
 		e.runs[c.ID] = r
 		needWarm = true
 	}
-	r.c, r.limitPct, r.connectS = c, rules.MaxAbandonRatePct, rules.AbandonConnectSeconds
+	r.c, r.limitPct, r.connectS, r.clock = c, rules.MaxAbandonRatePct, rules.AbandonConnectSeconds, rules.AbandonClockStart
 	r.pacer.SetConfig(cfg)
 	e.unlock(ctx)
 	if needWarm {
@@ -548,6 +549,9 @@ func (e *Engine) OnCall(ctx context.Context, ev CallEvent) {
 		}
 	case "amd":
 		a.AMDResult = ev.AMD
+		if a.amdAt == nil {
+			a.amdAt = &at
+		}
 		if a.AnsweredAt == nil {
 			a.AnsweredAt = &at
 		}
@@ -572,7 +576,7 @@ func (e *Engine) OnCall(ctx context.Context, ev CallEvent) {
 			a.AnsweredAt = &at
 		}
 		e.markLive(a, r)
-		wait := at.Sub(*a.AnsweredAt).Milliseconds()
+		wait := at.Sub(connectClockStart(a, r)).Milliseconds()
 		a.WaitToConnectMS = &wait
 		limit := 2
 		if r != nil && r.connectS > 0 {
@@ -593,6 +597,25 @@ func (e *Engine) OnCall(ctx context.Context, ev CallEvent) {
 		a.HangupCause = ev.HangupCause
 		e.finalize(a, e.classify(a, r, ev, at), at)
 	}
+}
+
+// connectClockStart is when the abandon connect clock started: the answer,
+// or, when the pack counts from the end of the greeting and AMD heard it,
+// AMD's result (the enqueue time after a restart, when pbx-control enqueues
+// right after AMD). The ACD's max_wait timer starts at the enqueue, so with
+// greeting_end both clocks agree.
+func connectClockStart(a *Attempt, r *run) time.Time {
+	start := *a.AnsweredAt
+	if r == nil || r.clock != compliance.ClockGreetingEnd || a.AMDResult == "" || a.AMDResult == "machine" {
+		return start
+	}
+	switch {
+	case a.amdAt != nil && a.amdAt.After(start):
+		return *a.amdAt
+	case a.EnqueuedAt != nil && a.EnqueuedAt.After(start):
+		return *a.EnqueuedAt
+	}
+	return start
 }
 
 // markLive records that a dial became a live answer (once).
@@ -647,7 +670,7 @@ func (e *Engine) classify(a *Attempt, r *run, ev CallEvent, at time.Time) string
 				limit = r.connectS
 			}
 			e.markLive(a, r)
-			e.liveOutcome(a, r, at.Sub(*a.AnsweredAt) > time.Duration(limit)*time.Second, at)
+			e.liveOutcome(a, r, at.Sub(connectClockStart(a, r)) > time.Duration(limit)*time.Second, at)
 		}
 		if a.Abandoned {
 			return OutAbandoned

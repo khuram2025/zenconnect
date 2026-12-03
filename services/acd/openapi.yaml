@@ -88,7 +88,7 @@ paths:
       responses:
         "200": {description: agents, content: {application/json: {schema: {$ref: "#/components/schemas/AgentList"}}}}
     post:
-      summary: Make an extension an agent (tenant_admin)
+      summary: Make an extension or a web user an agent (tenant_admin)
       requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/AgentInput"}}}}
       responses:
         "201": {description: created, content: {application/json: {schema: {$ref: "#/components/schemas/Agent"}}}}
@@ -148,12 +148,12 @@ paths:
   /api/v1/tenants/{tenant_id}/contacts:
     parameters: [{$ref: "#/components/parameters/tenant"}]
     post:
-      summary: Enqueue a call (services only; same as NATS zc.<tid>.queue.cmd.enqueue)
+      summary: Enqueue a call or conversation (services only; same as NATS zc.<tid>.queue.cmd.enqueue)
       requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/EnqueueRequest"}}}}
       responses:
         "201": {description: queued, content: {application/json: {schema: {$ref: "#/components/schemas/EnqueueResult"}}}}
         "404": {$ref: "#/components/responses/Problem"}
-        "409": {description: "queue_disabled, queue_full or no_agents; `fallback` says where to send the call", content: {application/problem+json: {schema: {$ref: "#/components/schemas/Problem"}}}}
+        "409": {description: "queue_disabled, queue_full, no_agents or channel_not_allowed; `fallback` says where to send the call", content: {application/problem+json: {schema: {$ref: "#/components/schemas/Problem"}}}}
         "422": {$ref: "#/components/responses/Problem"}
   /api/v1/tenants/{tenant_id}/contacts/{id}/end:
     parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
@@ -187,8 +187,8 @@ components:
       type: object
       required: [type]
       properties:
-        type: {type: string, enum: [queue, extension, voicemail, ivr, hangup]}
-        value: {type: string, description: "queue id, extension, voicemail box, or <flow_id>:<node_id>"}
+        type: {type: string, enum: [queue, extension, voicemail, ivr, play, hangup]}
+        value: {type: string, description: "queue id, extension, voicemail box, <flow_id>:<node_id>, or prompt id (play: play it, then hang up)"}
     SkillRef:
       type: object
       required: [name, level]
@@ -221,7 +221,14 @@ components:
       properties:
         name: {type: string, pattern: "^[a-z][a-z0-9_]{0,39}$", description: "what IVR flows use in target.queue"}
         display_name: {type: string, maxLength: 120}
-        number: {type: string, pattern: "^80[0-9]{2}$"}
+        number: {type: string, pattern: "^(80[0-9]{2})?$", description: "required when channels has voice; \"\" clears it. Read back as null when unset."}
+        channels:
+          type: array
+          items: {type: string, enum: [voice, chat, whatsapp, email]}
+          minItems: 1
+          default: [voice]
+          description: contact channels this queue takes
+        auto_answer: {type: boolean, default: false, description: "voice bridges carry auto_answer (the agent phone answers by itself) and digital offers carry auto_accept; for outbound campaign queues"}
         strategy: {type: string, enum: [longest_idle, fewest_answered, most_skilled], default: longest_idle}
         default_priority: {type: integer, minimum: 0, maximum: 9, default: 0}
         sla_seconds: {type: integer, minimum: 1, maximum: 3600, default: 20}
@@ -251,22 +258,33 @@ components:
       type: object
       additionalProperties: false
       properties:
-        extension: {type: string, pattern: "^[0-9]{3,6}$", description: "SIP extension of this tenant (or sip_subscriber_id)"}
+        extension: {type: string, pattern: "^[0-9]{3,6}$", description: "SIP extension of this tenant (or sip_subscriber_id). An agent without one takes chat, WhatsApp and email only and needs user_id."}
         sip_subscriber_id: {type: integer}
         user_id: {type: [string, "null"], format: uuid, description: "web user who signs in as this agent"}
-        display_name: {type: string, maxLength: 120}
+        display_name: {type: string, maxLength: 120, description: "required when there is no extension"}
         enabled: {type: boolean, default: true}
         skills: {type: array, items: {$ref: "#/components/schemas/SkillRef"}}
+        capacity: {$ref: "#/components/schemas/Capacity"}
+    Capacity:
+      type: object
+      additionalProperties: false
+      description: "parallel contacts per channel; 0 = never offered that channel. On PATCH, given channels replace and others keep their value."
+      properties:
+        voice: {type: integer, minimum: 0, maximum: 1, default: 1}
+        chat: {type: integer, minimum: 0, maximum: 50, default: 3}
+        whatsapp: {type: integer, minimum: 0, maximum: 50, default: 3}
+        email: {type: integer, minimum: 0, maximum: 50, default: 2}
     Agent:
       type: object
       properties:
         id: {type: string, format: uuid}
-        sip_subscriber_id: {type: integer}
-        extension: {type: string}
+        sip_subscriber_id: {type: [integer, "null"]}
+        extension: {type: [string, "null"]}
         user_id: {type: [string, "null"]}
         display_name: {type: string}
         enabled: {type: boolean}
         skills: {type: array, items: {$ref: "#/components/schemas/SkillLevel"}}
+        capacity: {$ref: "#/components/schemas/Capacity"}
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
         live: {oneOf: [{$ref: "#/components/schemas/AgentLive"}, {type: "null"}]}
@@ -277,14 +295,17 @@ components:
       properties:
         agent_id: {type: string}
         user_id: {type: [string, "null"]}
-        extension: {type: string}
+        extension: {type: [string, "null"]}
         display_name: {type: string}
         enabled: {type: boolean}
         state: {$ref: "#/components/schemas/AgentState"}
         reason: {type: [string, "null"]}
         pending_state: {type: [string, "null"]}
         since: {type: string, format: date-time}
-        contact_id: {type: [string, "null"]}
+        contact_id: {type: [string, "null"], description: "the voice contact (reserved, on_call, wrap_up)"}
+        contact_ids: {type: array, items: {type: string}, description: "digital contacts offered to or open with the agent"}
+        load: {type: object, additionalProperties: {type: integer}, description: "contacts held per channel"}
+        capacity: {type: object, additionalProperties: {type: integer}}
         queue_ids: {type: array, items: {type: string}}
         skills: {type: object, additionalProperties: {type: integer}}
         answered_today: {type: integer}
@@ -308,7 +329,7 @@ components:
         queue_id: {type: string}
         name: {type: string}
         display_name: {type: string}
-        number: {type: string}
+        number: {type: string, description: "empty for queues without voice"}
         waiting: {type: integer}
         longest_wait_seconds: {type: integer}
         agents:
@@ -336,8 +357,10 @@ components:
             properties:
               contact_id: {type: string}
               queue_id: {type: string}
-              call_id: {type: string}
-              caller_number: {type: string}
+              channel: {type: string, enum: [voice, chat, whatsapp, email]}
+              call_id: {type: [string, "null"]}
+              conversation_id: {type: [string, "null"]}
+              caller_number: {type: string, description: "for digital channels, the customer's handle"}
               caller_name: {type: string}
               language: {type: [string, "null"]}
               intent: {type: [string, "null"]}
@@ -350,11 +373,12 @@ components:
               wait_seconds: {type: integer}
     EnqueueRequest:
       type: object
-      required: [call_id]
       additionalProperties: false
-      description: Exactly one of queue_id, queue_name, queue_number.
+      description: "Exactly one of queue_id, queue_name, queue_number. Voice needs call_id; chat, whatsapp and email need conversation_id."
       properties:
+        channel: {type: string, enum: [voice, chat, whatsapp, email], default: voice}
         call_id: {type: string, description: FreeSWITCH A-leg call_uuid}
+        conversation_id: {type: string, description: channels service conversation id}
         queue_id: {type: string}
         queue_name: {type: string}
         queue_number: {type: string}
@@ -367,7 +391,9 @@ components:
         max_wait_seconds: {type: integer, minimum: 0}
         on_timeout: {$ref: "#/components/schemas/Target"}
         preferred_extension: {type: string}
+        preferred_agent_id: {type: string, description: "agent-id form of preferred_extension (agents without a phone); give at most one"}
         sticky_seconds: {type: integer, minimum: 0}
+        replaces_contact_id: {type: string, description: "a connected contact of the same conversation to complete in the same step (agent transfer back to a queue)"}
     EnqueueResult:
       type: object
       properties:

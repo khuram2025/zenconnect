@@ -1,0 +1,650 @@
+openapi: 3.1.0
+info:
+  title: ZenConnect digital channels
+  version: 0.1.0
+  description: |
+    Web chat (with an embeddable widget), WhatsApp and email conversations,
+    routed to agents through the ACD like calls. Follows ADR 0003 (REST style,
+    problem+json errors, EdDSA service JWTs with aud "channels") and ADR 0009
+    (digital channels).
+
+    Roles: agent, supervisor and tenant_admin use conversations and customers.
+    An agent sees conversations assigned or offered to them, and the customers
+    they are serving; supervisors and tenant_admin see every conversation of the
+    tenant. Supervisors merge customers and read channel accounts; tenant_admin
+    manages channel accounts. platform_admin may act on any tenant.
+
+    Lists return `{items, next_cursor}`; pass `cursor` to get the next page.
+    Errors are RFC 9457 problem+json with a `code`; 422 responses list
+    `errors: [{field, message}]` for forms.
+
+    The visitor API under /public/v1 is called by widget.js from customers'
+    browsers and takes a visitor token, not a JWT.
+servers:
+  - url: http://127.0.0.1:8100
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      summary: Process alive
+      security: []
+      responses: { "200": { $ref: "#/components/responses/Status" } }
+  /readyz:
+    get:
+      summary: Database and NATS reachable
+      security: []
+      responses:
+        "200": { $ref: "#/components/responses/Status" }
+        "503": { $ref: "#/components/responses/Status" }
+
+  # ---------------------------------------------------------------- conversations
+  /api/v1/tenants/{tenant_id}/conversations:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: List conversations, newest activity first
+      parameters:
+        - { name: status, in: query, description: "Comma list", schema: { type: string, example: "queued,offered,assigned" } }
+        - { name: channel, in: query, schema: { $ref: "#/components/schemas/Channel" } }
+        - { name: assigned_to, in: query, description: "`me` or a user id", schema: { type: string } }
+        - { name: customer_id, in: query, schema: { type: string, format: uuid } }
+        - { name: queue_name, in: query, schema: { type: string } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Conversations (each with `customer`)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Conversation" } }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/Problem" }
+    post:
+      summary: Start an outbound email, or a WhatsApp conversation with an approved template
+      description: |
+        The conversation is assigned to the caller at once and is not routed by
+        the ACD. WhatsApp allows one open conversation per customer: 409
+        invalid_state means reply in the open one instead.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [account_id, to]
+              properties:
+                account_id: { type: string, format: uuid }
+                to: { type: string, description: "Email address, or phone number in international format" }
+                name: { type: string, maxLength: 200 }
+                subject: { type: string, maxLength: 500, description: "Email: required" }
+                text: { type: string, maxLength: 16384, description: "Email: required" }
+                template: { $ref: "#/components/schemas/Template" }
+      responses:
+        "201":
+          description: Started
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversation: { $ref: "#/components/schemas/Conversation" }
+                  message: { $ref: "#/components/schemas/Message" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: One conversation, with its customer and (WhatsApp) whether the 24-hour reply window is open
+      responses:
+        "200": { description: Conversation, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/messages:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: Messages, oldest first
+      parameters: [{ $ref: "#/components/parameters/Limit" }, { $ref: "#/components/parameters/Cursor" }]
+      responses:
+        "200":
+          description: Messages
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Message" } }
+                  next_cursor: { type: [string, "null"] }
+    post:
+      summary: Reply as the assigned agent
+      description: |
+        The message is stored as `queued` and sent in the background; its status
+        moves to sent, delivered, read or failed (events `message_status`).
+        WhatsApp free-form text is allowed only within 24 hours of the
+        customer's last message: otherwise 409 template_required, and send a
+        `template` instead.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text: { type: string, maxLength: 16384 }
+                html: { type: string, description: "Email only" }
+                subject: { type: string, description: "Email only; defaults to Re: the conversation subject" }
+                cc: { type: array, items: { type: string, format: email }, description: "Email only" }
+                template: { $ref: "#/components/schemas/Template" }
+      responses:
+        "201": { description: Queued, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/attachments/{aid}:
+    parameters:
+      - { $ref: "#/components/parameters/TenantId" }
+      - { $ref: "#/components/parameters/Id" }
+      - { name: aid, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: Download an attachment (sent as Content-Disposition attachment, sandboxed)
+      responses:
+        "200": { description: File, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "502": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/accept:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Accept the offer made to the caller
+      requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/Attempt" } } } }
+      responses:
+        "200": { description: Assigned, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/decline:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Decline the offer (the ACD offers it to someone else)
+      requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/Attempt" } } } }
+      responses:
+        "204": { description: Declined }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/close:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Close (wrap up) the conversation
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                disposition: { type: string, maxLength: 100 }
+                note: { type: string, maxLength: 4000 }
+      responses:
+        "200": { description: Closed, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/transfer:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Transfer to another queue, or to a specific agent (preferred agent in the same queue)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                queue_name: { type: string }
+                agent_id: { type: string, format: uuid, description: "ACD agent id" }
+      responses:
+        "200": { description: Queued again, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/typing:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Show "agent is typing" to a web chat visitor
+      responses:
+        "204": { description: Sent }
+
+  # ---------------------------------------------------------------- customers
+  /api/v1/tenants/{tenant_id}/customers:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Search customers by name, phone or email
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 200 } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Customers
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Customer" } }
+                  next_cursor: { type: [string, "null"] }
+  /api/v1/tenants/{tenant_id}/customers/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: One customer with identities
+      responses:
+        "200": { description: Customer, content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+    patch:
+      summary: Edit name or language, or add a phone/email identity
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                display_name: { type: string, maxLength: 200 }
+                language: { type: string, example: ar }
+                add_identity: { $ref: "#/components/schemas/Identity" }
+      responses:
+        "200": { description: Customer, content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/customers/{id}/merge:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Merge another customer into this one (supervisor)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customer_id]
+              properties:
+                customer_id: { type: string, format: uuid, description: "The customer that is merged away" }
+      responses:
+        "200": { description: Merged customer, content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/customers/{id}/timeline:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: One history across chat, WhatsApp, email and calls (calls matched by phone number from CDRs), newest first
+      parameters:
+        - { name: before, in: query, description: "next_before of the previous page", schema: { type: string, format: date-time } }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: Timeline
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/TimelineItem" } }
+                  next_before: { type: [string, "null"], format: date-time }
+
+  # ---------------------------------------------------------------- channel accounts
+  /api/v1/tenants/{tenant_id}/channel_accounts:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: List web chat widgets, WhatsApp numbers and mailboxes (supervisor)
+      responses:
+        "200":
+          description: Accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Account" } }
+                  next_cursor: { type: "null" }
+    post:
+      summary: Create an account (tenant_admin)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/AccountInput" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Account" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/channel_accounts/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: One account (supervisor)
+      responses:
+        "200": { description: Account, content: { application/json: { schema: { $ref: "#/components/schemas/Account" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+    patch:
+      summary: Update (tenant_admin). `config` is a JSON merge patch; in `secrets` a value sets, "" clears, a missing key keeps.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/AccountInput" } } }
+      responses:
+        "200": { description: Account, content: { application/json: { schema: { $ref: "#/components/schemas/Account" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete (tenant_admin). Refused with 409 account_in_use while the account has conversations; disable it instead.
+      responses:
+        "204": { description: Deleted }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/channel_accounts/{id}/check:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Test the connection now (WhatsApp Graph API, IMAP login) and record the health
+      responses:
+        "200":
+          description: Result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [ok, degraded, down] }
+                  detail: { type: [string, "null"] }
+
+  # ---------------------------------------------------------------- webhooks
+  /webhooks/whatsapp/{key}:
+    parameters: [{ name: key, in: path, required: true, description: "The account's public_key", schema: { type: string } }]
+    get:
+      summary: Meta subscription handshake (hub.mode, hub.verify_token, hub.challenge)
+      security: []
+      responses:
+        "200": { description: The challenge, as text }
+        "403": { description: Wrong verify token }
+    post:
+      summary: Meta webhook (messages and statuses), signed with X-Hub-Signature-256
+      security: []
+      responses:
+        "200": { description: Accepted }
+        "401": { description: Bad signature }
+        "503": { description: Could not store; Meta retries }
+
+  # ---------------------------------------------------------------- web chat visitor API
+  /widget.js:
+    get:
+      summary: The embeddable widget script
+      security: []
+      responses: { "200": { description: JavaScript } }
+  /public/v1/widgets/{key}/config:
+    parameters: [{ $ref: "#/components/parameters/WidgetKey" }]
+    get:
+      summary: Widget appearance and form settings
+      security: []
+      responses:
+        "200":
+          description: Config
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  title: { type: string }
+                  subtitle: { type: string }
+                  color: { type: string }
+                  position: { type: string, enum: [right, left] }
+                  ask_name: { type: boolean }
+                  ask_email: { type: boolean }
+                  greeting_text: { type: string }
+                  language: { type: string }
+                  enabled: { type: boolean }
+  /public/v1/widgets/{key}/sessions:
+    parameters: [{ $ref: "#/components/parameters/WidgetKey" }]
+    post:
+      summary: Get or renew a visitor token, and the visitor's open conversation
+      security: []
+      requestBody:
+        content: { application/json: { schema: { type: object, properties: { token: { type: string } } } } }
+      responses:
+        "200":
+          description: Session
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string }
+                  visitor_id: { type: string }
+                  conversation_id: { type: [string, "null"] }
+                  status: { type: [string, "null"], enum: [waiting, connected, bot, closed, null] }
+  /public/v1/widgets/{key}/messages:
+    parameters: [{ $ref: "#/components/parameters/WidgetKey" }]
+    post:
+      summary: Send a visitor message (starts or reopens a conversation)
+      security: [{ visitor: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                conversation_id: { type: string, format: uuid }
+                text: { type: string, maxLength: 4000 }
+                name: { type: string }
+                email: { type: string, format: email }
+                language: { type: string }
+                page: { type: string, description: "Page URL the visitor is on" }
+      responses:
+        "201": { description: Sent, content: { application/json: { schema: { type: object, properties: { conversation_id: { type: string }, message_id: { type: string } } } } } }
+        "429": { description: Rate limited }
+  /public/v1/widgets/{key}/conversations/{cid}/messages:
+    parameters: [{ $ref: "#/components/parameters/WidgetKey" }, { $ref: "#/components/parameters/Cid" }]
+    get:
+      summary: Visitor transcript (no agent or user ids)
+      security: [{ visitor: [] }]
+      responses: { "200": { description: "{items, next_cursor, status}" } }
+  /public/v1/widgets/{key}/conversations/{cid}/stream:
+    parameters: [{ $ref: "#/components/parameters/WidgetKey" }, { $ref: "#/components/parameters/Cid" }]
+    get:
+      summary: Server-sent events for the visitor
+      description: "`data:` lines with `{type: message|status|typing|ended, ...}`. Pass the visitor token as `?token=` (EventSource cannot set headers)."
+      security: []
+      responses: { "200": { description: text/event-stream } }
+  /public/v1/widgets/{key}/conversations/{cid}/typing:
+    parameters: [{ $ref: "#/components/parameters/WidgetKey" }, { $ref: "#/components/parameters/Cid" }]
+    post:
+      summary: Visitor is typing
+      security: [{ visitor: [] }]
+      responses: { "204": { description: Sent } }
+  /public/v1/widgets/{key}/conversations/{cid}/close:
+    parameters: [{ $ref: "#/components/parameters/WidgetKey" }, { $ref: "#/components/parameters/Cid" }]
+    post:
+      summary: Visitor ends the chat
+      security: [{ visitor: [] }]
+      responses: { "204": { description: Closed } }
+
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+    visitor: { type: http, scheme: bearer, description: "Visitor token from /sessions (not a JWT)" }
+  parameters:
+    TenantId: { name: tenant_id, in: path, required: true, schema: { type: string, format: uuid } }
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    WidgetKey: { name: key, in: path, required: true, description: "The chat account's public_key", schema: { type: string } }
+    Cid: { name: cid, in: path, required: true, schema: { type: string, format: uuid } }
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+    Cursor: { name: cursor, in: query, schema: { type: string } }
+  responses:
+    Status:
+      description: Status
+      content: { application/json: { schema: { type: object, properties: { status: { type: string } } } } }
+    Problem:
+      description: RFC 9457 problem
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+  schemas:
+    Problem:
+      type: object
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code:
+          type: string
+          description: "e.g. validation_failed, not_found, forbidden, template_required, invalid_state, conflict, invalid_parameter, invalid_json, media_unavailable"
+        errors:
+          type: array
+          items: { type: object, properties: { field: { type: string }, message: { type: string } } }
+    Channel: { type: string, enum: [chat, whatsapp, email] }
+    Status: { type: string, enum: [bot, queued, offered, assigned, backlog, closed] }
+    Attempt:
+      type: object
+      properties:
+        attempt: { type: integer, description: "offer_attempt of the conversation; a stale attempt gets 409" }
+    Identity:
+      type: object
+      required: [kind, value]
+      properties:
+        kind: { type: string, enum: [phone, email, web_visitor] }
+        value: { type: string, description: "E.164 phone, lower-case email, or visitor id" }
+    Customer:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        display_name: { type: string }
+        language: { type: string }
+        identities: { type: array, items: { $ref: "#/components/schemas/Identity" } }
+        merged_into: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Template:
+      type: object
+      description: An approved WhatsApp template
+      required: [name, language]
+      properties:
+        name: { type: string }
+        language: { type: string, example: en }
+        params: { type: array, items: { type: string }, description: "Body parameters {{1}}, {{2}}, ..." }
+    Conversation:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        account_id: { type: string, format: uuid }
+        channel: { $ref: "#/components/schemas/Channel" }
+        customer_id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/Status" }
+        subject: { type: string }
+        language: { type: string }
+        priority: { type: [integer, "null"] }
+        required_skills: { type: array, items: { type: string } }
+        queue_name: { type: string }
+        queue_id: { type: string, format: uuid }
+        contact_id: { type: string, format: uuid, description: "ACD contact id while queued, offered or assigned" }
+        offer_attempt: { type: integer }
+        offer_agent_id: { type: string, format: uuid }
+        offer_user_id: { type: string, format: uuid }
+        offer_expires_at: { type: [string, "null"], format: date-time }
+        agent_id: { type: string, format: uuid, description: "ACD agent id" }
+        user_id: { type: string, format: uuid, description: "web user id of the agent" }
+        last_agent_id: { type: string, format: uuid }
+        last_customer_message_at: { type: [string, "null"], format: date-time }
+        last_message_at: { type: [string, "null"], format: date-time }
+        first_response_at: { type: [string, "null"], format: date-time }
+        assigned_at: { type: [string, "null"], format: date-time }
+        closed_at: { type: [string, "null"], format: date-time }
+        close_reason: { type: string, enum: [closed_by_agent, closed_by_customer, expired, bot_resolved, overflow] }
+        disposition: { type: string }
+        note: { type: string }
+        bot_turns: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        customer: { $ref: "#/components/schemas/Customer" }
+        reply_window_open: { type: boolean, description: "WhatsApp: free-form replies allowed now" }
+    Attachment:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        filename: { type: string }
+        content_type: { type: string }
+        size: { type: integer }
+    Message:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        conversation_id: { type: string, format: uuid }
+        direction: { type: string, enum: [in, out] }
+        author: { type: string, enum: [customer, agent, bot, system] }
+        agent_user_id: { type: string, format: uuid }
+        agent_id: { type: string, format: uuid }
+        text: { type: string }
+        html: { type: string, description: "Email HTML as received; render only in a sandboxed frame" }
+        content:
+          type: object
+          description: Email headers or the WhatsApp template
+          properties:
+            from: { type: string }
+            to: { type: array, items: { type: string } }
+            cc: { type: array, items: { type: string } }
+            subject: { type: string }
+            in_reply_to: { type: string }
+            references: { type: array, items: { type: string } }
+            template: { $ref: "#/components/schemas/Template" }
+        status: { type: string, enum: [received, queued, sent, delivered, read, failed] }
+        error: { type: string }
+        created_at: { type: string, format: date-time }
+        sent_at: { type: [string, "null"], format: date-time }
+        attachments: { type: array, items: { $ref: "#/components/schemas/Attachment" } }
+    TimelineItem:
+      type: object
+      properties:
+        kind: { type: string, enum: [conversation, call] }
+        at: { type: string, format: date-time }
+        conversation_id: { type: string, format: uuid }
+        channel: { type: string, enum: [chat, whatsapp, email, voice] }
+        status: { type: string }
+        subject: { type: string }
+        preview: { type: string }
+        closed_at: { type: string, format: date-time }
+        disposition: { type: string }
+        call_id: { type: string }
+        direction: { type: string }
+        number: { type: string }
+        duration_sec: { type: integer }
+        answered: { type: boolean }
+    AccountInput:
+      type: object
+      properties:
+        kind: { $ref: "#/components/schemas/Channel" }
+        name: { type: string }
+        enabled: { type: boolean }
+        config:
+          type: object
+          description: |
+            Routing for every kind: queue_name, priority (0-9), required_skills,
+            language, language_skills (add lang_<code> for a detected non-English
+            language; only when agents have those skills), bot {enabled, route,
+            system_prompt, max_turns},
+            greeting_text, queued_text, offline_text, closed_text,
+            reopen_window_hours, idle_close_minutes.
+            chat: title, subtitle, color, position, ask_name, ask_email, allowed_origins.
+            whatsapp: phone_number_id (required), api_base, graph_version.
+            email: address, imap_host, smtp_host (required), display_name, imap_port,
+            imap_tls (tls|starttls|none), imap_username, imap_folder, smtp_port,
+            smtp_tls, smtp_username, poll_seconds, mark_seen.
+        secrets:
+          type: object
+          description: |
+            Write-only. whatsapp: access_token, app_secret, verify_token.
+            email: imap_password, smtp_password.
+          additionalProperties: { type: string }
+    Account:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        kind: { $ref: "#/components/schemas/Channel" }
+        name: { type: string }
+        public_key: { type: string, description: "Used in the widget and webhook URLs" }
+        enabled: { type: boolean }
+        config: { type: object }
+        secret_fields: { type: array, items: { type: string }, description: "Which secrets are set (never their values)" }
+        status: { type: string, enum: [unchecked, ok, degraded, down] }
+        status_detail: { type: string }
+        last_checked_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        webhook_url: { type: string, description: "whatsapp: paste into the Meta app's webhook settings" }
+        embed_code: { type: string, description: "chat: the script tag for the website" }

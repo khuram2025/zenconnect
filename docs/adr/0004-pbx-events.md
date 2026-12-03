@@ -107,6 +107,7 @@ legs) are not published as their own calls.
 | `call.answered` | `answered_at`, `answered_by_extension` (the extension whose answer answered the A-leg; `null` when an application answered it: IVR, voicemail, echo, queue). A-leg only, sent once. |
 | `call.ended` | `ended_at`, `duration_sec`, `billsec`, `hangup_cause` (Q.850 name), `recording` (bool) |
 | `call.bridged` | `call_id`, `contact_id`, `queue_id`, `extension`, `agent_leg_id`, `ring_seconds` (ACD agent leg answered and bridged) |
+| `call.held` / `call.resumed` | `call_id`, `extension` (the bridged agent or extension, when known). Published once per change when the tenant's call, or its agent leg, goes on or off hold: a desktop hold (`uuid_hold`) or a phone's hold re-INVITE (FreeSWITCH `CHANNEL_HOLD` / `CHANNEL_UNHOLD`). |
 | `call.bridge_failed` | `call_id`, `contact_id`, `queue_id`, `extension`, `cause`: `no_answer` \| `busy` \| `rejected` \| `unregistered` \| `timeout` \| `call_gone`. Not sent for legs the ACD cancelled itself. |
 
 All times are RFC 3339 UTC. Payloads never contain SIP passwords, HA1
@@ -219,6 +220,53 @@ the prompt and hangs up (the abandon message); `hangup` plays nothing.
 on): `call_id`, `result` (`human` \| `machine` \| `unknown`), `detect_ms`,
 `origin`. Open-source detection in FreeSWITCH is weak, so `unknown` will be
 common at first; the dialer treats `unknown` as a live answer.
+
+**Implementation notes (pbx-control and media-gateway, 2026-12-03):**
+
+- **Routes.** There are no carrier trunks. The only route is a lab loopback
+  trunk for dev and CI: numbers starting with `LAB_TRUNK_PREFIX` (compose
+  default `+99900`) go to the SIP UAS at `LAB_TRUNK_TARGET` (`SIP_IP:5094`,
+  not opened in ufw), which `tests/phase1d_test.sh` runs with SIPp. Every
+  other number gets `no_route`. Set `LAB_TRUNK_PREFIX` empty on a real
+  install.
+- **Capacity.** `DIAL_MAX_PER_TENANT` (default 4) live `dial` calls per
+  tenant, counted from the reply until `call.ended`.
+- **Idempotency.** Replies are kept per envelope `id`; a `call_id` is
+  remembered for 24 hours (and refused while FreeSWITCH knows it).
+- **Reply.** `{ok:true, call_id}` as soon as the originate is sent. Busy and
+  no answer arrive as `call.ended` with `hangup_cause` `USER_BUSY` or
+  `NO_ANSWER` (no `call.answered`).
+- **On answer.** `on_answer.value` may be a queue number (`80xx`, as the
+  dialer sends it) or a `queue_id`. pbx-control moves the call to that number
+  or to `zc_queue_named` and sends `queue.cmd.enqueue` with `queue_number` or
+  `queue_id`, `caller_number` = `to_number`, and `priority`,
+  `max_wait_seconds`, `on_timeout`, `preferred_extension` and
+  `sticky_seconds` passed through. `answered_by_extension` is `null` (the
+  customer answered).
+- **`on_timeout {type:"play"}`.** The ACD accepts `play` as a target type and
+  sends it back as `call.cmd.transfer {type:"play"}` (section 7), which plays
+  the tenant prompt and hangs up.
+- **AMD.** pbx-control registers a stream with `mode: "amd"` at the media
+  gateway and an eavesdrop leg sends it the customer's audio after the
+  answer. The gateway runs an energy and silence detector on 20 ms frames,
+  in the style of Asterisk's `app_amd`, with no speech recognition:
+  - no voice in 2.5 s gives `unknown`;
+  - a greeting shorter than 1.5 s followed by 0.8 s of silence gives `human`;
+  - a greeting longer than 1.5 s, or more than 4 words, gives `machine`;
+  - otherwise the result is `unknown` after 5 s.
+
+  `detect_ms` counts from the answer. On `machine`, `machine_action: hangup`
+  hangs up and `play` plays `prompt` and then hangs up. On `human` and
+  `unknown` the call goes to the queue.
+
+**Agent desktop commands** (added 2026-12-03). web-admin publishes these with no reply:
+`zc.<tid>.pbx.cmd.set_state | answer | hold | resume | hangup | transfer`. Each carries
+`{agent_extension, state?, call_id? (or call_uuid), target?}`. pbx-control handles them as follows:
+- `set_state` becomes `zc.<tid>.queue.cmd.agent_state` at the ACD. `available` and `away` pass through
+  as they are, and `offline` becomes `logged_out`.
+- `hangup`, `hold`, `resume` and `transfer` (to an extension) act on the call. The call must belong
+  to this tenant.
+- `answer` is ignored, because the phone answers.
 
 **`zc.<tid>.pbx.cmd.device_check_sync`** (desk-phone config push)
 
@@ -371,9 +419,8 @@ carries `Call-Info: <sip:SIP_IP>;answer-after=0` and
 `Alert-Info: <http://127.0.0.1>;info=alert-autoanswer`. Phones that ignore
 these just ring until the normal timeout.
 
-**`zc.<tid>.call.cmd.dial`** (dialer, customer first) is a stub until trunks
-exist: an external number gets `no_route`, and an internal extension gets
-`invalid` (use `originate`). The full spec will come from the dialer thread.
+**`zc.<tid>.call.cmd.dial`** is implemented as specified in section 4
+(added 2026-12-03, with the notes there on the lab trunk and AMD).
 
 ## Consequences
 

@@ -4,8 +4,9 @@ CHECKS      ?=
 P1_CHECKS   ?=
 P1B_CHECKS  ?=
 P1C_CHECKS  ?=
+P1D_CHECKS  ?=
 
-.PHONY: up down test test-phase0 test-phase1 test-phase1b test-phase1c ps logs env migrate provision
+.PHONY: up down test test-phase0 test-phase1 test-phase1b test-phase1c test-phase1d ps logs env migrate provision
 
 env:
 	bash $(COMPOSE_DIR)/gen-env.sh
@@ -17,7 +18,9 @@ up: env
 	python3 $(COMPOSE_DIR)/provision.py
 	bash $(COMPOSE_DIR)/certs.sh
 	bash $(COMPOSE_DIR)/acd-dev-keys.sh
+	bash $(COMPOSE_DIR)/web-admin-keys.sh
 	$(COMPOSE) up -d --build --wait --wait-timeout 240
+	bash $(COMPOSE_DIR)/web-admin-seed.sh
 	$(COMPOSE) ps
 
 migrate:
@@ -35,11 +38,16 @@ down:
 # make test-phase1 P1_CHECKS="flood" -> selected Phase 1 checks
 test:
 	@bash tests/phase0_test.sh; r0=$$?; echo; bash tests/phase1_test.sh; r1=$$?; echo; \
-	 bash tests/phase1b_test.sh; r2=$$?; echo; bash tests/phase1c_test.sh; r3=$$?; exit $$((r0 | r1 | r2 | r3))
+	 bash tests/phase1b_test.sh; r2=$$?; echo; bash tests/phase1c_test.sh; r3=$$?; echo; \
+	 bash tests/phase1d_test.sh; r4=$$?; exit $$((r0 | r1 | r2 | r3 | r4))
 
 # media gateway, AI routing, PCI, recordings (writes tests/output-phase1c-media.json with the measurements)
 test-phase1c:
 	bash tests/phase1c_test.sh $(P1C_CHECKS)
+
+# outbound dialing (call.cmd.dial over the lab loopback trunk), AMD, the dialer service
+test-phase1d:
+	bash tests/phase1d_test.sh $(P1D_CHECKS)
 
 test-phase1b:
 	bash tests/phase1b_test.sh $(P1B_CHECKS)

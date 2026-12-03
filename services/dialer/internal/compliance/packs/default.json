@@ -14,6 +14,7 @@
   "max_abandon_rate_pct": 3,
   "abandon_window": "24h",
   "abandon_connect_seconds": 2,
+  "abandon_clock_start": "answer",
   "abandon_message_required": true,
   "min_ring_seconds": 15,
   "max_ring_seconds": 60,

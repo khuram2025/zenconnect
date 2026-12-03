@@ -1,0 +1,237 @@
+// Command conv-intel is ZenConnect's conversation intelligence service:
+// live transcripts and the agent copilot for human-handled calls, after-call
+// summaries, automatic QA scoring, and the shared speech-to-text endpoint.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/auth"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/engine"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/events"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/gateway"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/media"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/server"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/speech"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/store"
+)
+
+func env(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+
+func main() {
+	level := slog.LevelInfo
+	if os.Getenv("LOG_LEVEL") == "debug" {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level})).With("service", "conv-intel")
+	if err := run(log); err != nil {
+		log.Error("fatal", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(log *slog.Logger) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		return errors.New("DATABASE_URL is required (PostgreSQL with migration 011_insight applied)")
+	}
+	st, err := store.Open(ctx, dbURL)
+	if err != nil {
+		return err
+	}
+	defer st.Pool.Close()
+
+	// Auth (ADR 0003 section 5).
+	ver := &auth.Verifier{Issuer: env("AUTH_ISSUER", "zenconnect"), Audience: env("AUTH_AUDIENCE", "conv-intel")}
+	switch {
+	case os.Getenv("AUTH_JWKS_FILE") != "":
+		keys, err := auth.LoadJWKSFile(os.Getenv("AUTH_JWKS_FILE"))
+		if err != nil {
+			return fmt.Errorf("AUTH_JWKS_FILE: %w", err)
+		}
+		ver.Keys = keys
+	case os.Getenv("AUTH_JWKS_URL") != "":
+		ver.Keys = &auth.RemoteJWKS{URL: os.Getenv("AUTH_JWKS_URL")}
+	default:
+		return errors.New("AUTH_JWKS_URL or AUTH_JWKS_FILE is required")
+	}
+
+	// Events.
+	var pub events.Publisher = events.LogPublisher{Log: log}
+	var bus *events.Bus
+	if u := os.Getenv("NATS_URL"); u != "" {
+		bus, err = events.Connect(ctx, u, os.Getenv("NATS_APP_USER"), os.Getenv("NATS_APP_PASSWORD"), log)
+		if err != nil {
+			return err
+		}
+		defer bus.Close()
+		bus.Start(ctx)
+		pub = bus
+	} else {
+		log.Warn("NATS_URL not set: no call events in, insight events go to the log only")
+	}
+
+	// Speech providers, in order.
+	eng := engine.New(st, pub, log)
+	router := &speech.Router{OnPremOnly: eng.OnPremOnly}
+	for _, name := range strings.Split(env("SPEECH_PROVIDERS", "mock"), ",") {
+		switch strings.TrimSpace(name) {
+		case "deepgram":
+			if k := os.Getenv("DEEPGRAM_API_KEY"); k != "" {
+				router.Providers = append(router.Providers, &speech.Deepgram{APIKey: k, Model: os.Getenv("DEEPGRAM_MODEL"),
+					OnError: func(err error) { log.Warn("deepgram", "err", err) }})
+			} else {
+				log.Warn("deepgram listed in SPEECH_PROVIDERS but DEEPGRAM_API_KEY is not set: skipped")
+			}
+		case "whisper":
+			if u := os.Getenv("WHISPER_URL"); u != "" {
+				loc := speech.Local
+				if os.Getenv("WHISPER_LOCALITY") == "cloud" {
+					loc = speech.Cloud
+				}
+				router.Providers = append(router.Providers, &speech.Whisper{BaseURL: u, Model: os.Getenv("WHISPER_MODEL"),
+					APIKey: os.Getenv("WHISPER_API_KEY"), Loc: loc, PartialText: os.Getenv("WHISPER_PARTIAL_TEXT") == "1",
+					OnError: func(err error) { log.Warn("whisper", "err", err) }})
+			} else {
+				log.Warn("whisper listed in SPEECH_PROVIDERS but WHISPER_URL is not set: skipped")
+			}
+		case "mock":
+			router.Providers = append(router.Providers, speech.NewMock(nil))
+		case "":
+		default:
+			return fmt.Errorf("SPEECH_PROVIDERS: unknown provider %q", name)
+		}
+	}
+	if len(router.Providers) == 0 {
+		return errors.New("SPEECH_PROVIDERS left no usable provider")
+	}
+	eng.Speech = router
+
+	// AI gateway.
+	if u := os.Getenv("AI_GATEWAY_URL"); u != "" {
+		gw := &gateway.Client{BaseURL: u}
+		switch {
+		case os.Getenv("AI_GATEWAY_SIGNING_KEY_FILE") != "":
+			ts, err := gateway.SigningKey(os.Getenv("AI_GATEWAY_SIGNING_KEY_FILE"), env("AI_GATEWAY_SIGNING_KID", "conv-intel"))
+			if err != nil {
+				return fmt.Errorf("AI_GATEWAY_SIGNING_KEY_FILE: %w", err)
+			}
+			gw.Token = ts
+		case os.Getenv("AI_GATEWAY_TOKEN") != "":
+			gw.Token = gateway.StaticToken(os.Getenv("AI_GATEWAY_TOKEN"))
+		}
+		eng.Gateway = gw
+	} else {
+		log.Warn("AI_GATEWAY_URL not set: summaries are extractive, AI scorecard questions need human review, no model suggestions")
+	}
+
+	// Media streams from the phone system.
+	key := os.Getenv("MEDIA_TOKEN_KEY")
+	if key == "" {
+		b := make([]byte, 32)
+		_, _ = rand.Read(b)
+		key = hex.EncodeToString(b)
+		log.Info("MEDIA_TOKEN_KEY not set: using a random key (tokens do not survive a restart)")
+	}
+	eng.TokenKey = []byte(key)
+	eng.MediaURL = os.Getenv("MEDIA_STREAM_URL")
+	eng.RecordingsDir = os.Getenv("RECORDINGS_DIR")
+	if bus != nil && eng.MediaURL != "" {
+		eng.Media = natsMedia{bus: bus}
+	}
+	if bus != nil {
+		bus.ConsumeCalls(ctx, func(ev events.CallEvent) bool {
+			hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			return eng.OnCallEvent(hctx, ev)
+		})
+		bus.ConsumeConversations(ctx, func(ev events.ConversationEvent) bool {
+			hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			return eng.OnConversationEvent(hctx, ev)
+		})
+	}
+	go eng.Run(ctx)
+
+	maxStreams, _ := strconv.Atoi(env("MAX_MEDIA_STREAMS", "200"))
+	srv := &server.Server{
+		Store: st, Engine: eng, Pub: pub, Verifier: ver, Log: log,
+		Media: &media.Handler{Engine: eng, Speech: router, Log: log, MaxStreams: maxStreams},
+		STT:   &media.STT{Speech: router, Log: log},
+		Ready: func(ctx context.Context) error {
+			if err := st.Ping(ctx); err != nil {
+				return fmt.Errorf("database: %w", err)
+			}
+			if bus != nil && !bus.Ready() {
+				return errors.New("nats not connected")
+			}
+			return nil
+		},
+	}
+	addr := env("CONV_INTEL_ADDR", "127.0.0.1:8102")
+	hs := &http.Server{Addr: addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(sctx)
+	}()
+	log.Info("listening", "addr", addr, "speech", router.Name(), "gateway", eng.Gateway != nil, "nats", bus != nil)
+	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// natsMedia sends call.cmd.media_stream_start / stop to pbx-control.
+type natsMedia struct{ bus *events.Bus }
+
+type cmdReply struct {
+	OK       bool   `json:"ok"`
+	StreamID string `json:"stream_id"`
+	Code     string `json:"code"`
+	Message  string `json:"message"`
+}
+
+func (m natsMedia) StartMedia(ctx context.Context, tid, callID, url, token string) (string, error) {
+	var r cmdReply
+	err := m.bus.Request(ctx, tid, "media_stream_start", callID, map[string]any{
+		"call_id": callID, "mode": "listen", "legs": "both", "sample_rate": 16000, "url": url, "token": token,
+	}, &r)
+	if err != nil {
+		return "", err
+	}
+	if !r.OK {
+		return "", fmt.Errorf("%s: %s", r.Code, r.Message)
+	}
+	return r.StreamID, nil
+}
+
+func (m natsMedia) StopMedia(ctx context.Context, tid, callID, streamID string) error {
+	var r cmdReply
+	err := m.bus.Request(ctx, tid, "media_stream_stop", callID, map[string]any{"call_id": callID, "stream_id": streamID}, &r)
+	if err == nil && !r.OK {
+		err = fmt.Errorf("%s: %s", r.Code, r.Message)
+	}
+	return err
+}

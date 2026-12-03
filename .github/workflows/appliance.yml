@@ -1,22 +1,21 @@
-# Appliance packaging: zenctl unit tests, the end-to-end test with the small test stack
-# (install, update, rollback, power-loss recovery, backup, restore), and a full run that
-# packages the real stack, installs it, runs the phase checks, then backs up and restores it.
+# Packages the real stack, installs it with zenctl, runs the phase checks, then backs it up,
+# wipes the host and restores it (Phase 1 packaging exit test). zenctl's own tests: zenctl.yml.
+# About 15 runner minutes, so it runs only when packaging or the stack's shape can change:
+# PRs touching the appliance, the compose file or its setup scripts, weekly, and by hand.
 name: appliance
 
 on:
   pull_request:
     paths:
-      - deploy/**
-      - tests/**
+      - deploy/appliance/**
+      - deploy/compose/docker-compose.yml
+      - deploy/compose/*.sh
+      - deploy/compose/*.py
+      - deploy/compose/.env.example
       - .github/workflows/appliance.yml
       - .github/actions/telephony-stack/**
-  push:
-    branches: [main]
-    paths:
-      - deploy/**
-      - tests/**
-      - .github/workflows/appliance.yml
-      - .github/actions/telephony-stack/**
+  schedule:
+    - cron: '41 3 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -27,28 +26,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  zenctl:
-    name: zenctl tests and e2e (test stack)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: deploy/appliance/zenctl
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: deploy/appliance/zenctl/go.mod
-          cache-dependency-path: deploy/appliance/zenctl/go.sum
-      - name: gofmt
-        run: test -z "$(gofmt -l . | tee /dev/stderr)"
-      - name: go vet
-        run: go vet ./...
-      - name: go test
-        run: go test -race -count=1 ./...
-      - name: end-to-end with the test stack
-        run: ../test/e2e.sh
-
   real-stack:
     name: package, install, back up and restore the real stack
     runs-on: ubuntu-24.04
