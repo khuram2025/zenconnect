@@ -135,3 +135,14 @@ paths:
       summary: "Agent actions: set_state, answer, hold, resume, hangup, transfer (publishes zc.<tid>.pbx.cmd.<action>)"
       requestBody: { content: { application/json: { schema: { type: object, required: [action], properties: { action: { type: string, enum: [set_state, answer, hold, resume, hangup, transfer] }, call_uuid: { type: string }, state: { type: string, enum: [available, away, wrap_up, offline] }, disposition: { type: string }, notes: { type: string }, target: { type: string } } } } } }
       responses: { "202": { description: Accepted } }
+  /tenants/{tid}/agent/sip:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Softphone login for the caller's own extension: {extension, sip_domain, ha1, display_name, wss_url}. Cache-Control no-store; 422 when the user has no extension."
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/agent/dial:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Click-to-call from the caller's desk phone (zc.<tid>.call.cmd.originate): rings the extension, then dials `to`."
+      requestBody: { content: { application/json: { schema: { type: object, required: [to], properties: { to: { type: string, pattern: "^\\+?[0-9*#]{2,20}$" } } } } } }
+      responses: { "202": { description: "Accepted: {accepted, call_id, extension}" }, "422": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }

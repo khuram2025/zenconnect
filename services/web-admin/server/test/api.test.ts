@@ -197,4 +197,30 @@ suite("live wallboard and agent desktop (simulated)", () => {
     expect(h.live.agent(tid, "1001")?.state).toBe("away");
     expect((await c.post(`/tenants/${tid}/agent/control`, { action: "set_state", state: "away", extension: "1002" })).status).toBe(403);
   });
+
+  it("gives the softphone login only for the caller's own extension, never cached", async () => {
+    const c = client(h.app);
+    await c.login("alice@acme.test", "Alice-Passw0rd!");
+    const r = await c.get(`/tenants/${tid}/agent/sip`);
+    expect(r.status).toBe(200);
+    expect(r.headers["cache-control"]).toBe("no-store");
+    const db = (await dbi.admin.query("SELECT ha1 FROM sip_subscribers WHERE username = '1001' AND domain = 'acme.test'")).rows[0];
+    expect(r.body).toMatchObject({ extension: "1001", sip_domain: "acme.test", ha1: String(db.ha1).trim() });
+    expect(r.body.password).toBeUndefined();
+    // A platform admin with no extension of their own gets nothing, even in this tenant.
+    const root = client(h.app);
+    await root.login("root@zc.test", "Root-Passw0rd!");
+    expect((await root.get(`/tenants/${tid}/agent/sip`)).status).toBe(422);
+    // Signed-out callers get nothing.
+    expect((await client(h.app).get(`/tenants/${tid}/agent/sip`)).status).toBe(401);
+  });
+
+  it("validates click-to-call and reports a missing phone system", async () => {
+    const c = client(h.app);
+    await c.login("alice@acme.test", "Alice-Passw0rd!");
+    expect((await c.post(`/tenants/${tid}/agent/dial`, { to: "call me; rm -rf" })).status).toBe(422);
+    const r = await c.post(`/tenants/${tid}/agent/dial`, { to: "+971501234567" });
+    expect(r.status).toBe(503);
+    expect(r.body.code).toBe("phone_system_unavailable");
+  });
 });

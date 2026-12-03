@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
 import { CONTROL_ACTIONS } from "../live/hub.js";
-import { badRequest, forbidden, notFound } from "../lib/problem.js";
+import { Problem, badRequest, forbidden, notFound } from "../lib/problem.js";
 import { isUuid } from "../lib/db.js";
 import { parse, z } from "../lib/validate.js";
 import { makeEvent } from "../events/envelope.js";
@@ -18,6 +18,7 @@ const Control = z.object({
   target: z.string().regex(/^[0-9]{3,6}$/).optional(),
   extension: z.string().regex(/^[0-9]{3,6}$/).optional(),
 });
+const Dial = z.object({ to: z.string().trim().regex(/^\+?[0-9*#]{2,20}$/, "Enter a number or extension (digits, * and # only)") });
 const Monitor = z.object({ call_uuid: z.string().uuid(), mode: z.enum(["listen", "whisper", "barge"]) });
 
 export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
@@ -83,6 +84,59 @@ export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
     if (!ok) throw badRequest("That action is not possible right now");
     reply.status(202);
     return { accepted: true, extension: ext };
+  });
+
+  // Softphone: SIP login for the caller's OWN extension. HA1 (md5 of user:realm:password)
+  // lets JsSIP answer digest challenges without the plain password; it is sent only to the
+  // extension's owner, over the session-authenticated console, and never stored by the browser.
+  api.get<P>("/tenants/:tid/agent/sip", async (req, reply) => {
+    const { tid } = req.params;
+    const { principal } = await requireTenant(req, ctx.db, tid, ["agent", "supervisor", "tenant_admin"]);
+    if (!principal.sip_subscriber_id) throw badRequest("Your account has no extension. Ask an admin to link one in Users.");
+    const r = await ctx.db.tenant(tid, (c) =>
+      c.query("SELECT username, domain, ha1, display_name FROM sip_subscribers WHERE id = $1", [principal.sip_subscriber_id]),
+    );
+    const row = r.rows[0];
+    if (!row) throw notFound("Extension");
+    reply.header("Cache-Control", "no-store");
+    req.log.info({ tid, extension: row.username, user: principal.id }, "softphone credentials issued");
+    return {
+      extension: row.username,
+      sip_domain: row.domain,
+      ha1: String(row.ha1).trim(),
+      display_name: row.display_name ?? principal.display_name,
+      wss_url: ctx.cfg.sipWssUrl,
+    };
+  });
+
+  // Click-to-call from the agent's desk phone: pbx-control rings the extension, then dials (ADR 0004 call.cmd.originate).
+  api.post<P>("/tenants/:tid/agent/dial", async (req, reply) => {
+    const { tid } = req.params;
+    const { principal } = await requireTenant(req, ctx.db, tid, ["agent", "supervisor", "tenant_admin"]);
+    const b = parse(Dial, req.body);
+    const ext = await ownExtension(ctx, tid, principal.sip_subscriber_id);
+    if (!ext) throw badRequest("Your account has no extension. Ask an admin to link one in Users.");
+    if (!ctx.bus.hasNats) throw new Problem(503, "phone_system_unavailable", "Phone system not connected", "Calling from your desk phone needs the phone system.");
+    const ev = makeEvent({
+      tenantId: tid,
+      domain: "call",
+      event: "cmd.originate",
+      data: { from_extension: ext, to_number: b.to, origin: { connector: "web-admin", record_id: principal.id }, ring_timeout_seconds: 30 },
+    });
+    let res: Record<string, unknown>;
+    try {
+      res = await ctx.bus.request(ev.subject, ev.envelope, 4000);
+    } catch {
+      throw new Problem(503, "phone_system_unavailable", "Phone system did not answer", "The phone system did not answer. Try again in a moment.");
+    }
+    if (res.ok !== true) {
+      const code = String(res.code ?? "dial_failed");
+      const detail =
+        code === "no_route" ? `${b.to} can't be reached from this system yet.` : code === "unknown_extension" ? "Your extension is not known to the phone system." : String(res.message ?? "The call could not be placed.");
+      throw new Problem(code === "no_route" || code === "unknown_extension" || code === "invalid" ? 422 : 502, code, "Call not placed", detail);
+    }
+    reply.status(202);
+    return { accepted: true, call_id: res.call_id ?? null, extension: ext };
   });
 
   // Supervisor: listen, whisper or barge.

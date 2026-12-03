@@ -42,7 +42,13 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
 - Live screens consume `call.*` from pbx-control (ADR 0004), `queue.*` and `agent.state_changed`
   from the ACD (ADR 0005) and `insight.*` from conv-intel (ADR 0010). When a live screen first
   opens, the queues, agents and waiting callers are loaded from the ACD's `GET /wallboard`
-  (`ACD_URL`, `http://acd:8093` in compose). Real calls are answered on the agent's phone.
+  (`ACD_URL`, `http://acd:8093` in compose).
+- **Softphone:** the agent desktop has a WebRTC phone (JsSIP) and dial pad. It registers the
+  signed-in user's own extension over `wss://<console host>/sip/ws` (or `SIP_WSS_URL`), using
+  the extension's HA1 from `GET /tenants/{tid}/agent/sip` (own extension only, `no-store`), so the
+  plain SIP password never reaches the browser. "Call from desk phone" uses
+  `POST /tenants/{tid}/agent/dial`, which asks pbx-control to ring the desk phone and then dial
+  (`call.cmd.originate`).
 
 API: [`openapi.yaml`](openapi.yaml).
 
