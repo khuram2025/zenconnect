@@ -7,6 +7,7 @@ import { AccountPage } from "@/pages/AccountPage";
 import { OverviewPage } from "@/pages/admin/OverviewPage";
 import { ExtensionsPage } from "@/pages/admin/ExtensionsPage";
 import { UsersPage } from "@/pages/admin/UsersPage";
+import { QueuesPage } from "@/pages/admin/QueuesPage";
 import { CallsPage } from "@/pages/admin/CallsPage";
 import { AuditPage } from "@/pages/admin/AuditPage";
 import { TenantsPage } from "@/pages/platform/TenantsPage";
@@ -47,6 +48,7 @@ export function App() {
           <Route path="overview" element={<OverviewPage />} />
           <Route path="extensions" element={<ExtensionsPage />} />
           <Route path="users" element={<UsersPage />} />
+          <Route path="queues" element={<QueuesPage />} />
           <Route path="calls" element={<CallsPage />} />
           <Route path="audit" element={<AuditPage />} />
           <Route path="wallboard" element={<WallboardPage />} />

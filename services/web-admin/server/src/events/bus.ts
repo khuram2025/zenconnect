@@ -46,9 +46,9 @@ export class Bus {
   }
 
   /**
-   * Creates stream ZC_<DOMAIN> for the given event subjects, or corrects its subjects
-   * (ADR 0003 §2). Subjects must never cover `cmd` subjects, or JetStream would answer
-   * requests with its own publish ack.
+   * Creates stream ZC_<DOMAIN> for the given event subjects when it is missing, and never
+   * changes an existing one (its owner may manage it). Subjects must never cover `cmd`
+   * subjects, or JetStream would answer requests with its own publish ack (ADR 0003 §2).
    */
   async ensureStream(domain: string, subjects: string[]): Promise<void> {
     if (!this.nc) return;
@@ -57,16 +57,10 @@ export class Bus {
     }
     const jsm = await this.nc.jetstreamManager();
     const name = `ZC_${domain.toUpperCase()}`;
-    let current: string[] | null = null;
     try {
-      current = (await jsm.streams.info(name)).config.subjects ?? [];
+      await jsm.streams.info(name);
     } catch {
       await jsm.streams.add({ name, subjects, duplicate_window: 120_000_000_000 });
-      return;
-    }
-    if (current.join(" ") !== subjects.join(" ")) {
-      const info = await jsm.streams.info(name);
-      await jsm.streams.update(name, { ...info.config, subjects });
     }
   }
 
