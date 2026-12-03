@@ -60,6 +60,7 @@ jobs:
           bash deploy/compose/certs.sh
           bash deploy/compose/acd-dev-keys.sh
           bash deploy/compose/web-admin-keys.sh
+          bash deploy/compose/service-keys.sh
           $COMPOSE up -d --wait --wait-timeout 300
           $COMPOSE ps
       - name: phase 1 tests
@@ -112,6 +113,7 @@ jobs:
           bash deploy/compose/certs.sh
           bash deploy/compose/acd-dev-keys.sh
           bash deploy/compose/web-admin-keys.sh
+          bash deploy/compose/service-keys.sh
           $COMPOSE up -d --wait --wait-timeout 300
       - name: webrtc test
         run: bash tests/phase1_test.sh webrtc

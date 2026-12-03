@@ -435,7 +435,8 @@ services:
     restart: unless-stopped
     env_file:
       # INTEGRATIONS_SECRET_KEYS (service-keys.sh, 600, git-ignored)
-      - ./secrets/integrations.env
+      - path: ./secrets/integrations.env
+        required: false   # service-keys.sh creates it before every start; optional for `compose config` lint
     environment:
       INTEGRATIONS_ADDR: ":8095"
       INTEGRATIONS_DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
@@ -464,7 +465,8 @@ services:
     restart: unless-stopped
     env_file:
       # CHANNELS_SECRET_KEYS, CHANNELS_VISITOR_KEY (service-keys.sh, 600, git-ignored)
-      - ./secrets/channels.env
+      - path: ./secrets/channels.env
+        required: false   # service-keys.sh creates it before every start; optional for `compose config` lint
     environment:
       CHANNELS_ADDR: ":8100"
       CHANNELS_PUBLIC_URL: https://${SIP_IP}:9443
