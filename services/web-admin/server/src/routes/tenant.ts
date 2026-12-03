@@ -53,7 +53,7 @@ export async function tenantRoutes(api: FastifyInstance, ctx: Ctx) {
            FROM cdrs
           WHERE ($1::bigint IS NULL OR id < $1)
             AND ($2 = '' OR caller_id_number ILIKE '%' || $2 || '%' OR destination_number ILIKE '%' || $2 || '%')
-          ORDER BY id DESC LIMIT $3`,
+          ORDER BY cdrs.id DESC LIMIT $3`,
         [cursor, q, limit + 1],
       ),
     );

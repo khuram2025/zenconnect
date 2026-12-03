@@ -1,4 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createServer, type Server } from "node:http";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createLocalJWKSet, jwtVerify } from "jose";
 import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, makeApp } from "./helpers.js";
 
 const suite = ADMIN_URL ? describe : describe.skip;
@@ -213,6 +218,124 @@ suite("live wallboard and agent desktop (simulated)", () => {
     expect((await root.get(`/tenants/${tid}/agent/sip`)).status).toBe(422);
     // Signed-out callers get nothing.
     expect((await client(h.app).get(`/tenants/${tid}/agent/sip`)).status).toBe(401);
+  });
+
+  it("proxies tenant calls to a service with a token minted for the user", async () => {
+    const seen: Array<{ method: string; url: string; auth: string; body: string; ctype: string }> = [];
+    const fake: Server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        seen.push({ method: req.method!, url: req.url!, auth: String(req.headers.authorization), body, ctype: String(req.headers["content-type"] ?? "") });
+        if (req.url === "/healthz") return res.writeHead(200).end("{}");
+        res.writeHead(req.method === "POST" ? 201 : 200, { "content-type": "application/json", "x-internal": "secret" });
+        res.end(JSON.stringify({ items: [{ id: "q1", name: "sales" }], next_cursor: null }));
+      });
+    });
+    await new Promise<void>((r) => fake.listen(0, "127.0.0.1", r));
+    const port = (fake.address() as { port: number }).port;
+    process.env.ACD_URL = `http://127.0.0.1:${port}`;
+    delete process.env.IVR_STUDIO_URL;
+    try {
+      const c = client(h.app);
+      await c.login("alice@acme.test", "Alice-Passw0rd!");
+      const r = await c.get(`/svc/acd/tenants/${tid}/queues?limit=5`);
+      expect(r.status).toBe(200);
+      expect(r.body.items[0].name).toBe("sales");
+      expect(r.headers["x-internal"]).toBeUndefined();
+      const last = seen.at(-1)!;
+      expect(last.url).toBe(`/api/v1/tenants/${tid}/queues?limit=5`);
+      const { payload } = await jwtVerify(last.auth.replace("Bearer ", ""), createLocalJWKSet(h.issuer.jwks() as any), { issuer: "zenconnect", audience: "acd" });
+      expect(payload).toMatchObject({ tid, roles: ["agent"], ext: "1001" });
+
+      const p = await c.post(`/svc/acd/tenants/${tid}/skills`, { name: "lang_ar" });
+      expect(p.status).toBe(201);
+      expect(JSON.parse(seen.at(-1)!.body)).toEqual({ name: "lang_ar" });
+      // CSRF header is still required through the proxy.
+      expect((await c.post(`/svc/acd/tenants/${tid}/skills`, { name: "x" }, { "x-requested-with": "" })).status).toBe(403);
+
+      // Another tenant, a tenant-less path, traversal, unknown and missing services.
+      expect((await c.get(`/svc/acd/tenants/00000000-0000-4000-8000-000000000000/queues`)).status).toBe(404);
+      expect((await c.get(`/svc/acd/admin/everything`)).status).toBe(403);
+      expect([403, 404]).toContain((await c.get(`/svc/acd/tenants/${tid}/../../healthz`)).status);
+      expect([403, 404]).toContain((await c.get(`/svc/acd/tenants/${tid}/%2e%2e/%2e%2e/healthz`)).status);
+      expect((await c.get(`/svc/acd/tenants/${tid}/queues%3Fx=1`)).status).toBe(404);
+      expect(seen.some((x) => x.url.includes("healthz") && x.auth !== "undefined")).toBe(false);
+      expect((await c.get(`/svc/nope/tenants/${tid}/x`)).status).toBe(404);
+      const missing = await c.get(`/svc/ivr-studio/tenants/${tid}/flows`);
+      expect(missing.status).toBe(503);
+      expect(missing.body.code).toBe("service_not_installed");
+      expect((await client(h.app).get(`/svc/acd/tenants/${tid}/queues`)).status).toBe(401);
+
+      const list = await c.get(`/services`);
+      expect(list.body.items).toEqual(expect.arrayContaining([{ name: "acd", available: true }, { name: "ivr-studio", available: false }]));
+    } finally {
+      delete process.env.ACD_URL;
+      await new Promise((r) => fake.close(r));
+    }
+  });
+
+  it("plays recordings only to the right people, from the tenant's own folder, with ranges", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "zc-rec-"));
+    const fsDir = "/var/lib/freeswitch/recordings";
+    mkdirSync(join(dir, "acme.test", "20261203"), { recursive: true });
+    mkdirSync(join(dir, "other.test", "20261203"), { recursive: true });
+    const wav = Buffer.concat([Buffer.from("RIFF0000WAVE"), Buffer.alloc(988, 7)]);
+    writeFileSync(join(dir, "acme.test", "20261203", "a.wav"), wav);
+    writeFileSync(join(dir, "other.test", "20261203", "b.wav"), wav);
+    symlinkSync(join(dir, "other.test", "20261203", "b.wav"), join(dir, "acme.test", "20261203", "link.wav"));
+    const cdr = async (path: string | null, from: string, to: string) =>
+      (await dbi.admin.query(
+        `INSERT INTO cdrs (tenant_id, call_uuid, caller_id_number, destination_number, start_stamp, end_stamp, duration, billsec, recording_path)
+         VALUES ($1, gen_random_uuid(), $2, $3, now(), now(), 10, 8, $4) RETURNING id::text`,
+        [tid, from, to, path],
+      )).rows[0].id as string;
+    const own = await cdr(`${fsDir}/acme.test/20261203/a.wav`, "+97150000", "1001");
+    const others = await cdr(`${fsDir}/acme.test/20261203/a.wav`, "+97150000", "1002");
+    const foreign = await cdr(`${fsDir}/other.test/20261203/b.wav`, "+97150000", "1001");
+    const link = await cdr(`${fsDir}/acme.test/20261203/link.wav`, "+97150000", "1001");
+    const escape = await cdr(`${fsDir}/acme.test/../other.test/20261203/b.wav`, "+97150000", "1001");
+    const none = await cdr(null, "+97150000", "1001");
+    const url = (id: string) => `/tenants/${tid}/cdrs/${id}/recording`;
+    const alice = client(h.app);
+    await alice.login("alice@acme.test", "Alice-Passw0rd!");
+
+    h.cfg.recordingsDir = null;
+    expect((await alice.get(url(own))).body.code).toBe("recordings_unavailable");
+    h.cfg.recordingsDir = dir;
+    try {
+      const full = await alice.get(url(own));
+      expect(full.status).toBe(200);
+      expect(full.headers["content-type"]).toBe("audio/wav");
+      expect(full.headers["cache-control"]).toBe("private, no-store");
+      expect(Buffer.compare(full.body, wav)).toBe(0);
+      const part = await alice.get(url(own), { range: "bytes=100-199" });
+      expect(part.status).toBe(206);
+      expect(part.headers["content-range"]).toBe(`bytes 100-199/${wav.length}`);
+      expect(part.body.length).toBe(100);
+      expect((await alice.get(url(own), { range: "bytes=5000-" })).status).toBe(416);
+
+      // An agent hears only calls their extension was on.
+      expect((await alice.get(url(others))).status).toBe(403);
+      // Files outside the tenant's own folder are refused, including through a symlink or "..".
+      for (const id of [foreign, link, escape]) expect((await alice.get(url(id))).body.code).toBe("recording_missing");
+      expect((await alice.get(url(none))).body.code).toBe("not_recorded");
+      expect((await alice.get(url("999999"))).status).toBe(404);
+      expect((await alice.get(`/tenants/${tid}/cdrs/abc/recording`)).status).toBe(404);
+      expect((await client(h.app).get(url(own))).status).toBe(401);
+
+      // A supervisor-level user (the platform admin here) hears any call in the tenant.
+      const root = client(h.app);
+      await root.login("root@zc.test", "Root-Passw0rd!");
+      expect((await root.get(url(others))).status).toBe(200);
+      const log = await dbi.admin.query("SELECT action, target FROM audit_log WHERE tenant_id = $1 AND action LIKE 'recording.%'", [tid]);
+      expect(log.rows).toEqual(expect.arrayContaining([{ action: "recording.played", target: `cdr:${own}` }, { action: "recording.played", target: `cdr:${others}` }]));
+      // Ranged follow-up requests are not logged again.
+      expect(log.rows.filter((r: any) => r.target === `cdr:${own}`)).toHaveLength(1);
+    } finally {
+      h.cfg.recordingsDir = null;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("validates click-to-call and reports a missing phone system", async () => {

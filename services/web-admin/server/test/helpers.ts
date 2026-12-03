@@ -80,7 +80,7 @@ export async function makeApp(dbInfo: { name: string; host: string; port: number
   const events: Array<{ subject: string; type: string; data: any }> = [];
   bus.subscribe("zc.>", (subject, env) => events.push({ subject, type: env.type, data: env.data }));
   return {
-    app, db, bus, live, events,
+    app, db, bus, live, events, issuer, cfg,
     close: async () => { live.stop(); await app.close(); await db.close(); },
   };
 }
@@ -105,10 +105,11 @@ export function client(app: App) {
     });
     const set = res.headers["set-cookie"];
     if (set) cookie = String(Array.isArray(set) ? set[0] : set).split(";")[0]!;
-    return { status: res.statusCode, body: res.body ? JSON.parse(res.body) : null, headers: res.headers };
+    const json = String(res.headers["content-type"] ?? "").includes("json");
+    return { status: res.statusCode, body: res.body ? (json ? JSON.parse(res.body) : res.rawPayload) : null, headers: res.headers };
   };
   return {
-    get: (u: string) => call("GET", u),
+    get: (u: string, h?: Record<string, string>) => call("GET", u, undefined, h),
     post: (u: string, b: unknown = {}, h?: Record<string, string>) => call("POST", u, b, h),
     patch: (u: string, b: unknown) => call("PATCH", u, b),
     del: (u: string) => call("DELETE", u),

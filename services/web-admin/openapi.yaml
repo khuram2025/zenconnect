@@ -114,6 +114,22 @@ paths:
   /tenants/{tid}/cdrs:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/limit" }, { $ref: "#/components/parameters/cursor" }, { name: q, in: query, schema: { type: string } }]
     get: { summary: Call detail records, newest first (read-only), responses: { "200": { description: OK } } }
+  /tenants/{tid}/cdrs/{id}/recording:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string } }, { name: download, in: query, schema: { type: string, enum: ["1"] } }]
+    get:
+      summary: "Call recording (audio/wav), byte ranges supported. Supervisors/tenant admins: any call; agents: calls their extension was on. Audited."
+      responses:
+        "200": { description: The recording, content: { audio/wav: {} } }
+        "206": { description: Part of the recording (Range) }
+        "403": { description: Not the caller's call }
+        "404": { description: "No such call (not_found), not recorded (not_recorded) or file missing (recording_missing)" }
+        "416": { description: Range not satisfiable }
+        "503": { description: Recordings storage not mounted (recordings_unavailable) }
+  /services:
+    get: { summary: "Which ZenConnect services this console can reach ({items: [{name, available}]})", responses: { "200": { description: OK } } }
+  /svc/{service}/{path}:
+    parameters: [{ name: service, in: path, required: true, schema: { type: string, enum: [acd, ivr-studio, device-provisioning, integrations, channels, conv-intel, reporting, dialer] } }, { name: path, in: path, required: true, schema: { type: string } }]
+    get: { summary: "Proxy to <service>/api/v1/<path> with a token minted for the signed-in user (also POST, PUT, PATCH, DELETE). Tenant paths need membership.", responses: { "403": { description: Tenant-less path not allowed }, "503": { description: "service_not_installed or service_unavailable" } } }
   /tenants/{tid}/audit:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/limit" }, { $ref: "#/components/parameters/cursor" }]
     get: { summary: Audit log (tenant admin), responses: { "200": { description: OK } } }
