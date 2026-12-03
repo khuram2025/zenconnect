@@ -415,6 +415,12 @@ func collectEvents(ch chan *nats.Msg) map[string][]map[string]any {
 
 var cardDigits = regexp.MustCompile(`4111|1111`)
 
+// uuids are taken out before looking for card digits: random event and
+// article ids contain "1111" now and then.
+var uuids = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
+
+func hasCardDigits(s string) bool { return cardDigits.MatchString(uuids.ReplaceAllString(s, "")) }
+
 // ---------- the test ----------
 
 func TestConversationIntelligence(t *testing.T) {
@@ -586,7 +592,7 @@ func TestConversationIntelligence(t *testing.T) {
 		close(e.gwBodies)
 		sawRoutes := map[string]bool{}
 		for body := range e.gwBodies {
-			if cardDigits.MatchString(body) {
+			if hasCardDigits(body) {
 				t.Fatalf("card digits sent to the AI gateway: %s", body)
 			}
 			var r struct {
@@ -602,8 +608,8 @@ func TestConversationIntelligence(t *testing.T) {
 		evs := collectEvents(e.events)
 		for name, list := range evs {
 			for _, d := range list {
-				if cardDigits.MatchString(d["_raw"].(string)) {
-					t.Fatalf("card digits in event %s", name)
+				if hasCardDigits(d["_raw"].(string)) {
+					t.Fatalf("card digits in event %s: %s", name, d["_raw"])
 				}
 			}
 		}
