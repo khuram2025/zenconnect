@@ -107,6 +107,7 @@ legs) are not published as their own calls.
 | `call.answered` | `answered_at`, `answered_by_extension` (the extension whose answer answered the A-leg; `null` when an application answered it: IVR, voicemail, echo, queue). A-leg only, sent once. |
 | `call.ended` | `ended_at`, `duration_sec`, `billsec`, `hangup_cause` (Q.850 name), `recording` (bool) |
 | `call.bridged` | `call_id`, `contact_id`, `queue_id`, `extension`, `agent_leg_id`, `ring_seconds` (ACD agent leg answered and bridged) |
+| `call.held` / `call.resumed` | `call_id`, `extension` (the bridged agent or extension, when known). Published once per change when the tenant's call, or its agent leg, goes on or off hold: a desktop hold (`uuid_hold`) or a phone's hold re-INVITE (FreeSWITCH `CHANNEL_HOLD` / `CHANNEL_UNHOLD`). |
 | `call.bridge_failed` | `call_id`, `contact_id`, `queue_id`, `extension`, `cause`: `no_answer` \| `busy` \| `rejected` \| `unregistered` \| `timeout` \| `call_gone`. Not sent for legs the ACD cancelled itself. |
 
 All times are RFC 3339 UTC. Payloads never contain SIP passwords, HA1
@@ -260,7 +261,7 @@ common at first; the dialer treats `unknown` as a live answer.
 
 **Agent desktop commands** (added 2026-12-03). web-admin publishes these with no reply:
 `zc.<tid>.pbx.cmd.set_state | answer | hold | resume | hangup | transfer`. Each carries
-`{agent_extension, state?, call_uuid?, target?}`. pbx-control handles them as follows:
+`{agent_extension, state?, call_id? (or call_uuid), target?}`. pbx-control handles them as follows:
 - `set_state` becomes `zc.<tid>.queue.cmd.agent_state` at the ACD. `available` and `away` pass through
   as they are, and `offline` becomes `logged_out`.
 - `hangup`, `hold`, `resume` and `transfer` (to an extension) act on the call. The call must belong

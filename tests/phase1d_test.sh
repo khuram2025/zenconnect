@@ -22,7 +22,7 @@ IP=$SIP_IP; A=acme.local; G=globex.local
 LAB_PORT=5094
 CID=+97143000000
 
-ALL=(services answered busy noanswer capacity refusals on_timeout amd campaign)
+ALL=(services answered hold busy noanswer capacity refusals on_timeout amd campaign)
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 declare -a SUMMARY=(); FAILED=0
 pass() { SUMMARY+=("PASS ($1) $2"); echo "PASS ($1) $2"; }
@@ -254,6 +254,40 @@ check_amd() {
   [ "${res[*]}" = "human=human machine=machine silence=unknown" ] || ok=0
   if [ $ok -eq 1 ]; then pass amd "call.amd from the gateway's energy/silence detector: ${res[*]} (synthetic audio); machine -> hung up (machine_action hangup), human/unknown -> queue"
   else fail amd "${res[*]}"; fi
+}
+
+check_hold() {
+  queue_setup || { fail hold "ACD queue setup failed"; return; }
+  acd_api PUT "/agents/$AGENT/state" '{"state":"available"}' >/dev/null
+  reg_ready 1001 25081 || { fail hold "1001 could not register"; return; }
+  uas uas_answer.xml 25081 27030; local agent_pid=$!
+  SEQ0=$(zc last-seq ZC_CALL)
+  lab uas_lab_hold.xml human.pcap 1 -d 2000
+  local c; c=$(uuid)
+  dial "$c" "+999001000021" '{"type":"queue","value":"8051","max_wait_seconds":20}' >/dev/null
+  local i; for i in $(seq 1 30); do
+    events_since "$SEQ0" | jq -e --arg c "$c" 'select(.event.type == "zc.call.bridged" and .event.data.call_id == $c)' >/dev/null && break
+    sleep 0.3
+  done
+  # the agent desktop's commands (web-admin publishes them; call_id or call_uuid)
+  zc publish "zc.$TA.pbx.cmd.hold" "{\"agent_extension\":\"1001\",\"call_id\":\"$c\"}" >/dev/null
+  sleep 1.5
+  local mid; mid=$(fs "uuid_getvar $c hold_music" >/dev/null; events_since "$SEQ0" | jq -c --arg c "$c" 'select(.event.data.call_id == $c and (.event.type | test("held|resumed"))) | .event.type' | wc -l)
+  zc publish "zc.$TA.pbx.cmd.hold" "{\"agent_extension\":\"1001\",\"call_uuid\":\"$c\"}" >/dev/null   # again: no second call.held
+  sleep 1
+  zc publish "zc.$TA.pbx.cmd.resume" "{\"agent_extension\":\"1001\",\"call_uuid\":\"$c\"}" >/dev/null
+  wait $LAB; local rl=$?; wait $agent_pid; local ra=$?
+  wait_ended "$c" 10
+  acd_api PUT "/agents/$AGENT/state" '{"state":"logged_out"}' >/dev/null
+  local out="$WORK/hold.jsonl"; events_since "$SEQ0" > "$out"
+  local seq; seq=$(jq -r --arg c "$c" 'select(.event.data.call_id == $c) | .event.type | sub("zc.call."; "")' "$out" | tr '\n' ' ')
+  local h r; h=$(ev "$out" "$c" held); r=$(ev "$out" "$c" resumed)
+  info "events for the call: $seq; call.held $(jq -c . <<<"$h"); call.resumed $(jq -c . <<<"$r"); customer rc=$rl agent rc=$ra"
+  local nh nr; nh=$(grep -o ' held ' <<<" $seq " | wc -l); nr=$(grep -o ' resumed ' <<<" $seq " | wc -l)
+  if [ "$nh" = 1 ] && [ "$nr" = 1 ] && [ "$mid" = 1 ] && jq -e '.extension == "1001"' <<<"$h" >/dev/null \
+     && [[ "$seq" == *"bridged held resumed"* || "$seq" == *"bridged"*"held"*"resumed"* ]] && [ $rl -eq 0 ] && [ $ra -eq 0 ]; then
+    pass hold "queue call bridged to 1001: desktop hold -> call.held {call_id, extension 1001} once (a repeated hold adds none), resume -> call.resumed"
+  else fail hold "held=$nh resumed=$nr (after the first hold: $mid)"; fi
 }
 
 # --- the dialer service end to end (ADR 0012): campaign -> call.cmd.dial -> ... -> attempt outcome ---------

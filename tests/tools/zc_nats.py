@@ -86,6 +86,15 @@ def envelope(subject, data, tenantid=None):
             "datacontenttype": "application/json", "dataschema": f"zc.{p[2]}.cmd.{p[4]}/v1", "data": data}
 
 
+async def publish(subject, data_json, tenantid=None):
+    """Publish a CloudEvents envelope without waiting for a reply (fire-and-forget commands)."""
+    nc = await connect()
+    await nc.publish(subject, json.dumps(envelope(subject, json.loads(data_json), tenantid)).encode())
+    await nc.flush()
+    await nc.close()
+    print(json.dumps({"published": subject}))
+
+
 async def request(subject, data_json, tenantid=None, timeout="10"):
     """Send a command, print the raw reply body (so a JetStream PubAck would be visible)."""
     nc = await connect()
@@ -133,4 +142,4 @@ async def stub_acd(tid, mode, seconds, fallback_ext=""):
 if __name__ == "__main__":
     cmd, args = sys.argv[1], sys.argv[2:]
     asyncio.run({"ext-event": ext_event, "last-seq": last_seq, "collect": collect,
-                 "request": request, "stub-acd": stub_acd}[cmd](*args))
+                 "request": request, "publish": publish, "stub-acd": stub_acd}[cmd](*args))
