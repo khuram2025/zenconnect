@@ -12,6 +12,7 @@ import { IvrPage } from "@/pages/admin/IvrPage";
 import { IntegrationsPage } from "@/pages/admin/IntegrationsPage";
 import { ReportsPage } from "@/pages/live/ReportsPage";
 import { InboxPage } from "@/pages/live/InboxPage";
+import { CampaignsPage } from "@/pages/live/CampaignsPage";
 import { ChannelsPage } from "@/pages/admin/ChannelsPage";
 import { DevicesPage } from "@/pages/admin/DevicesPage";
 import { CallsPage } from "@/pages/admin/CallsPage";
@@ -63,6 +64,7 @@ export function App() {
           <Route path="wallboard" element={<WallboardPage />} />
           <Route path="reports" element={<ReportsPage />} />
           <Route path="inbox" element={<InboxPage />} />
+          <Route path="campaigns" element={<CampaignsPage />} />
           <Route path="channels" element={<ChannelsPage />} />
           <Route path="agent" element={<AgentDesktopPage />} />
         </Route>
