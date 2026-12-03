@@ -22,7 +22,7 @@ IP=$SIP_IP; A=acme.local; G=globex.local
 LAB_PORT=5094
 CID=+97143000000
 
-ALL=(services answered busy noanswer capacity refusals on_timeout amd)
+ALL=(services answered busy noanswer capacity refusals on_timeout amd campaign)
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 declare -a SUMMARY=(); FAILED=0
 pass() { SUMMARY+=("PASS ($1) $2"); echo "PASS ($1) $2"; }
@@ -136,6 +136,9 @@ check_answered() {
   [ "$(jq -r .destination_number <<<"$s")" = "+999001000001" ] && [ "$(jq -r .answered_by_extension <<<"$a")" = null ] || ok=0  # the customer answered
   jq -e --arg q "$QDIAL" '.extension == "1001" and .queue_id == $q and (.contact_id | length) > 0' <<<"$b" >/dev/null || ok=0
   jq -e '(.extensions | index("1001")) and (.contact_id | length) > 0' <<<"$e" >/dev/null || ok=0
+  local cdr; cdr=$(admin_sql "SELECT count(*) FROM cdrs WHERE call_uuid = '$c'")
+  info "cdrs rows for call_id: $cdr"
+  [ "$cdr" = 1 ] || ok=0
   if [ $ok -eq 1 ]; then pass answered "dial +99900 -> customer answers -> enqueue (queue 8051, priority/max_wait/on_timeout passed through) -> ACD bridges agent 1001; call.started/answered/ended direction outbound with origin"
   else fail answered "see above"; fi
 }
@@ -251,6 +254,63 @@ check_amd() {
   [ "${res[*]}" = "human=human machine=machine silence=unknown" ] || ok=0
   if [ $ok -eq 1 ]; then pass amd "call.amd from the gateway's energy/silence detector: ${res[*]} (synthetic audio); machine -> hung up (machine_action hangup), human/unknown -> queue"
   else fail amd "${res[*]}"; fi
+}
+
+# --- the dialer service end to end (ADR 0012): campaign -> call.cmd.dial -> ... -> attempt outcome ---------
+dialer_api() {  # method path [json] -> body
+  local tok; tok=$("$DEVTOKEN" -keys "$COMPOSE_DIR/secrets/acd-dev-keys" -tid "$TA" -sub service:zc-test -roles tenant_admin,supervisor -aud dialer)
+  curl -s -X "$1" -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' -H 'X-Requested-With: zenconnect' \
+    ${3:+-d "$3"} "http://127.0.0.1:8105/api/v1/tenants/$TA$2"
+}
+campaign_run() {  # name phone -> sets CAMP ATT (the attempt once it has an outcome)
+  local old; for old in $(dialer_api GET /campaigns | jq -r '.items[] | select(.queue_number == "8051" and (.status == "running" or .status == "paused")) | .id'); do
+    dialer_api POST "/campaigns/$old/complete" '{}' >/dev/null   # one running campaign per queue
+  done
+  CAMP=$(dialer_api POST /campaigns "{\"name\":\"$1_$(date +%H%M%S)\",\"mode\":\"progressive\",\"queue_id\":\"$QDIAL\",\"queue_number\":\"8051\",\"caller_id_number\":\"$CID\",\"caller_id_name\":\"Acme Lab\",\"default_country\":\"ZZ\",\"ring_timeout_seconds\":15,\"max_attempts\":1,\"amd\":{\"enabled\":true,\"machine_action\":\"hangup\"}}" | jq -r .id)
+  dialer_api POST "/campaigns/$CAMP/lists" "{\"name\":\"lab\",\"records\":[{\"phone\":\"$2\",\"external_ref\":\"$1\"}]}" >/dev/null
+  dialer_api POST "/campaigns/$CAMP/start" '{"acknowledge_warnings":true}' >/dev/null
+  local i; ATT=
+  for i in $(seq 1 90); do
+    ATT=$(dialer_api GET "/campaigns/$CAMP/attempts" | jq -c '(.items // .)[0] // empty | select(.outcome != null)')
+    [ -n "$ATT" ] && break; sleep 0.5
+  done
+  dialer_api POST "/campaigns/$CAMP/complete" '{}' >/dev/null
+}
+
+check_campaign() {
+  queue_setup || { fail campaign "ACD queue setup failed"; return; }
+  [ "$(curl -s http://127.0.0.1:8105/readyz | jq -r .status 2>/dev/null)" = ok ] || { fail campaign "dialer not ready"; return; }
+  # (not "docker compose logs | grep -q": under pipefail grep -q closing the pipe early fails the pipeline)
+  [ "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' zenconnect-dialer-1 2>/dev/null | grep -c '^DIALER_LAB_PREFIX=+999')" -ge 1 ] || { fail campaign "dialer lab numbers off (DIALER_LAB_PREFIX)"; return; }
+  acd_api PUT "/agents/$AGENT/state" '{"state":"available"}' >/dev/null
+  reg_ready 1001 25081 || { fail campaign "1001 could not register"; return; }
+  uas uas_answer.xml 25081 27030; local agent_pid=$!
+  SEQ0=$(zc last-seq ZC_CALL)
+  # 1) answered by a person -> AMD human -> queue 8051 -> agent 1001
+  lab uas_lab_hangup.xml human.pcap 1 -d 4000
+  campaign_run lab_e2e "+999001000011"
+  local a1=$ATT; wait $LAB; local rl=$?; wait $agent_pid; local ra=$?
+  local c1; c1=$(jq -r .call_id <<<"$a1")
+  # 2) busy
+  lab uas_lab_busy.xml silence.pcap 1
+  campaign_run lab_busy "+999004860011"
+  local a2=$ATT; wait $LAB
+  acd_api PUT "/agents/$AGENT/state" '{"state":"logged_out"}' >/dev/null
+  sleep 1
+  local out="$WORK/campaign.jsonl"; events_since "$SEQ0" > "$out"
+  local kinds cdr; kinds=$(jq -r --arg c "$c1" 'select(.event.data.call_id == $c) | .event.type | sub("zc.call."; "")' "$out" | tr '\n' ' ')
+  cdr=$(admin_sql "SELECT count(*) FROM cdrs WHERE call_uuid = '$c1'")
+  info "answered: attempt $(jq -c '{outcome, amd_result, agent_extension, hangup_cause, wait_to_connect_ms, talk_seconds}' <<<"$a1"); customer rc=$rl agent rc=$ra"
+  info "  events for its call_id: $kinds; origin.record_id = attempt id: $(ev "$out" "$c1" ended | jq -r --arg a "$(jq -r .id <<<"$a1")" '.origin.record_id == $a'); cdrs rows: $cdr"
+  info "busy: attempt $(jq -c '{outcome, hangup_cause}' <<<"$a2")"
+  local ok=1
+  jq -e '.outcome == "connected" and .amd_result == "human" and .agent_extension == "1001"' <<<"$a1" >/dev/null || ok=0
+  for k in started answered amd bridged ended; do [[ " $kinds " == *" $k "* ]] || ok=0; done
+  [ "$(ev "$out" "$c1" ended | jq -r --arg a "$(jq -r .id <<<"$a1")" '.origin.record_id == $a')" = true ] || ok=0
+  [ "$cdr" = 1 ] && [ $rl -eq 0 ] && [ $ra -eq 0 ] || ok=0
+  jq -e '.outcome == "busy" and .hangup_cause == "USER_BUSY"' <<<"$a2" >/dev/null || ok=0
+  if [ $ok -eq 1 ]; then pass campaign "dialer campaign (progressive, AMD on, lab numbers): call.cmd.dial -> answered -> call.amd human -> ACD bridges 1001 -> ended; attempt outcome connected, one cdrs row; busy number -> outcome busy"
+  else fail campaign "see above"; fi
 }
 
 echo "ZenConnect Phase 1d tests - $(date -u '+%Y-%m-%dT%H:%M:%SZ') - checks: ${CHECKS[*]}"

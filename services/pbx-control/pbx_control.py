@@ -205,6 +205,7 @@ class Call:
         self.extensions = []
         self.answered_by = None
         self.dial = False        # placed by call.cmd.dial: the customer answers, not an extension
+        self.app_answered = False  # answered by an application (queue, IVR, voicemail...), not by a bridge
         self.started = self.answered = False
         self.lock = asyncio.Lock()
 
@@ -326,7 +327,8 @@ class Control:
                 if call:
                     other = e.get("Other-Leg-Destination-Number")
                     call.add_ext(other)
-                    if call.answered_by is None and call.direction == "internal" and other and EXT_RE.match(other):
+                    if (call.answered_by is None and not call.app_answered and call.direction == "internal"
+                            and other and EXT_RE.match(other)):
                         call.answered_by = other
             return
         call = self.a_leg(e)
@@ -348,6 +350,8 @@ class Control:
                 if not call.answered and (name == "CHANNEL_ANSWER" or (
                         name == "CHANNEL_HANGUP_COMPLETE" and as_int(e.get("Caller-Channel-Answered-Time")) > 0)):
                     call.answered = True
+                    # a bridge that comes later (an ACD agent) did not answer this call
+                    call.app_answered = name == "CHANNEL_ANSWER" and e.get("variable_current_application") not in (None, "", "bridge")
                     if name == "CHANNEL_ANSWER" and u in self.dials:
                         asyncio.create_task(self.dial_answered(u))
                     if name == "CHANNEL_ANSWER":
@@ -386,7 +390,10 @@ class Control:
                 leg["answered"] = True
                 if not leg["ringing"].done():
                     leg["ringing"].set_result(True)
-                out = await self.esl.api(f"uuid_bridge {e['Unique-ID']} {leg['call_id']}")
+                # The caller goes first: uuid_bridge makes the first leg the originator, and mod_cdr_pg_csv
+                # (legs=a) skips legs that have one. With the agent leg first, the caller's A-leg lost its
+                # cdrs row and the agent leg was written instead (call_uuid != call_id).
+                out = await self.esl.api(f"uuid_bridge {leg['call_id']} {e['Unique-ID']}")
                 if out.startswith("+OK"):
                     call = self.calls.get(leg["call_id"])
                     if call:
