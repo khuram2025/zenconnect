@@ -9,6 +9,7 @@ import { ExtensionsPage } from "@/pages/admin/ExtensionsPage";
 import { UsersPage } from "@/pages/admin/UsersPage";
 import { QueuesPage } from "@/pages/admin/QueuesPage";
 import { IvrPage } from "@/pages/admin/IvrPage";
+import { IntegrationsPage } from "@/pages/admin/IntegrationsPage";
 import { CallsPage } from "@/pages/admin/CallsPage";
 import { AuditPage } from "@/pages/admin/AuditPage";
 import { TenantsPage } from "@/pages/platform/TenantsPage";
@@ -51,6 +52,7 @@ export function App() {
           <Route path="users" element={<UsersPage />} />
           <Route path="queues" element={<QueuesPage />} />
           <Route path="ivr" element={<IvrPage />} />
+          <Route path="integrations" element={<IntegrationsPage />} />
           <Route path="calls" element={<CallsPage />} />
           <Route path="audit" element={<AuditPage />} />
           <Route path="wallboard" element={<WallboardPage />} />

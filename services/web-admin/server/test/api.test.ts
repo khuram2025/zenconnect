@@ -281,6 +281,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
       if (seen === "/healthz") return res.writeHead(200).end("{}");
       if (seen === "/studio/index.html") return res.writeHead(200, { "content-type": "text/html" }).end('<html><head><script type="module" src="app.js"></script></head></html>');
       if (seen === "/studio/app.js") return res.writeHead(200).end("console.log(1)");
+      if (seen.endsWith("/reject")) return res.writeHead(401, { "content-type": "application/json" }).end("{}");
       if (seen.startsWith("/api/v1/tenants/")) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ url: seen }));
       res.writeHead(404).end();
     });
@@ -306,6 +307,10 @@ suite("live wallboard and agent desktop (simulated)", () => {
       // The UI's own API form (<base>/api/v1/tenants/...) goes through the same proxy rules.
       const r = await c.get(`/svc/ivr-studio/api/v1/tenants/${tid}/ivr/flows`);
       expect(r.body.url).toBe(`/api/v1/tenants/${tid}/ivr/flows`);
+      // A service rejecting the console's token is a 502, never a 401 that would sign the user out.
+      const rej = await c.get(`/svc/ivr-studio/tenants/${tid}/ivr/reject`);
+      expect(rej.status).toBe(502);
+      expect(rej.body.code).toBe("service_auth_failed");
       expect((await c.get(`/svc/ivr-studio/api/v1/tenants/00000000-0000-4000-8000-000000000000/ivr/flows`)).status).toBe(404);
     } finally {
       delete process.env.IVR_STUDIO_URL;
