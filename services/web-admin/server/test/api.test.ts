@@ -1,5 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createLocalJWKSet, jwtVerify } from "jose";
 import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, makeApp } from "./helpers.js";
 
@@ -269,6 +272,69 @@ suite("live wallboard and agent desktop (simulated)", () => {
     } finally {
       delete process.env.ACD_URL;
       await new Promise((r) => fake.close(r));
+    }
+  });
+
+  it("plays recordings only to the right people, from the tenant's own folder, with ranges", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "zc-rec-"));
+    const fsDir = "/var/lib/freeswitch/recordings";
+    mkdirSync(join(dir, "acme.test", "20261203"), { recursive: true });
+    mkdirSync(join(dir, "other.test", "20261203"), { recursive: true });
+    const wav = Buffer.concat([Buffer.from("RIFF0000WAVE"), Buffer.alloc(988, 7)]);
+    writeFileSync(join(dir, "acme.test", "20261203", "a.wav"), wav);
+    writeFileSync(join(dir, "other.test", "20261203", "b.wav"), wav);
+    symlinkSync(join(dir, "other.test", "20261203", "b.wav"), join(dir, "acme.test", "20261203", "link.wav"));
+    const cdr = async (path: string | null, from: string, to: string) =>
+      (await dbi.admin.query(
+        `INSERT INTO cdrs (tenant_id, call_uuid, caller_id_number, destination_number, start_stamp, end_stamp, duration, billsec, recording_path)
+         VALUES ($1, gen_random_uuid(), $2, $3, now(), now(), 10, 8, $4) RETURNING id::text`,
+        [tid, from, to, path],
+      )).rows[0].id as string;
+    const own = await cdr(`${fsDir}/acme.test/20261203/a.wav`, "+97150000", "1001");
+    const others = await cdr(`${fsDir}/acme.test/20261203/a.wav`, "+97150000", "1002");
+    const foreign = await cdr(`${fsDir}/other.test/20261203/b.wav`, "+97150000", "1001");
+    const link = await cdr(`${fsDir}/acme.test/20261203/link.wav`, "+97150000", "1001");
+    const escape = await cdr(`${fsDir}/acme.test/../other.test/20261203/b.wav`, "+97150000", "1001");
+    const none = await cdr(null, "+97150000", "1001");
+    const url = (id: string) => `/tenants/${tid}/cdrs/${id}/recording`;
+    const alice = client(h.app);
+    await alice.login("alice@acme.test", "Alice-Passw0rd!");
+
+    h.cfg.recordingsDir = null;
+    expect((await alice.get(url(own))).body.code).toBe("recordings_unavailable");
+    h.cfg.recordingsDir = dir;
+    try {
+      const full = await alice.get(url(own));
+      expect(full.status).toBe(200);
+      expect(full.headers["content-type"]).toBe("audio/wav");
+      expect(full.headers["cache-control"]).toBe("private, no-store");
+      expect(Buffer.compare(full.body, wav)).toBe(0);
+      const part = await alice.get(url(own), { range: "bytes=100-199" });
+      expect(part.status).toBe(206);
+      expect(part.headers["content-range"]).toBe(`bytes 100-199/${wav.length}`);
+      expect(part.body.length).toBe(100);
+      expect((await alice.get(url(own), { range: "bytes=5000-" })).status).toBe(416);
+
+      // An agent hears only calls their extension was on.
+      expect((await alice.get(url(others))).status).toBe(403);
+      // Files outside the tenant's own folder are refused, including through a symlink or "..".
+      for (const id of [foreign, link, escape]) expect((await alice.get(url(id))).body.code).toBe("recording_missing");
+      expect((await alice.get(url(none))).body.code).toBe("not_recorded");
+      expect((await alice.get(url("999999"))).status).toBe(404);
+      expect((await alice.get(`/tenants/${tid}/cdrs/abc/recording`)).status).toBe(404);
+      expect((await client(h.app).get(url(own))).status).toBe(401);
+
+      // A supervisor-level user (the platform admin here) hears any call in the tenant.
+      const root = client(h.app);
+      await root.login("root@zc.test", "Root-Passw0rd!");
+      expect((await root.get(url(others))).status).toBe(200);
+      const log = await dbi.admin.query("SELECT action, target FROM audit_log WHERE tenant_id = $1 AND action LIKE 'recording.%'", [tid]);
+      expect(log.rows).toEqual(expect.arrayContaining([{ action: "recording.played", target: `cdr:${own}` }, { action: "recording.played", target: `cdr:${others}` }]));
+      // Ranged follow-up requests are not logged again.
+      expect(log.rows.filter((r: any) => r.target === `cdr:${own}`)).toHaveLength(1);
+    } finally {
+      h.cfg.recordingsDir = null;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

@@ -49,6 +49,15 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
   plain SIP password never reaches the browser. "Call from desk phone" uses
   `POST /tenants/{tid}/agent/dial`, which asks pbx-control to ring the desk phone and then dial
   (`call.cmd.originate`).
+- **Service proxy:** screens for other services (queues and routing on the ACD so far) call
+  `/api/v1/svc/<service>/<path>`. web-admin forwards to `<service>/api/v1/<path>` with a
+  5-minute token minted for the signed-in user (aud = the service, tenant roles, ext). Tenant
+  paths need membership; tenant-less paths are GET-only and whitelisted. `GET /api/v1/services`
+  says which services are reachable, and screens show "not installed here" for the rest.
+- **Call recordings:** `GET /tenants/{tid}/cdrs/{id}/recording` streams the WAV (byte ranges,
+  `?download=1` for a file) from the read-only recordings mount (`RECORDINGS_DIR`). Supervisors
+  and tenant admins hear any call, agents only calls their extension was on; the file must sit
+  under the tenant's own SIP-domain folder after symlinks are resolved; each playback is audited.
 
 API: [`openapi.yaml`](openapi.yaml).
 
