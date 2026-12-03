@@ -29,6 +29,7 @@ func EnableLab() error {
 		MaxAbandonRatePct:     3,
 		AbandonWindow:         "24h",
 		AbandonConnectSeconds: 2,
+		AbandonClockStart:     ClockGreetingEnd,
 		MinRingSeconds:        5,
 		MaxRingSeconds:        120,
 		PredictiveAllowed:     true,

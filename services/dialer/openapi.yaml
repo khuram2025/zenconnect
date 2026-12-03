@@ -531,7 +531,7 @@ components:
         abandoned: {type: boolean, description: counts against the abandon limit}
         hangup_cause: {type: string}
         agent_extension: {type: string}
-        wait_to_connect_ms: {type: integer}
+        wait_to_connect_ms: {type: integer, description: "from the pack's abandon clock start (answer, or AMD's result with greeting_end)"}
         talk_seconds: {type: integer}
         disposition: {type: string}
         disposition_note: {type: string}
@@ -612,6 +612,7 @@ components:
         max_abandon_rate_pct: {type: number}
         abandon_window: {enum: [24h, 30d]}
         abandon_connect_seconds: {type: integer}
+        abandon_clock_start: {enum: [answer, greeting_end], default: answer, description: "greeting_end starts the connect clock at AMD's result when AMD is on"}
         abandon_message_required: {type: boolean}
         min_ring_seconds: {type: integer}
         max_ring_seconds: {type: integer}

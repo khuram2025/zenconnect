@@ -374,7 +374,8 @@ type Attempt struct {
 	PreviewAgent    string     `json:"preview_agent,omitempty"` // extension holding a preview
 	PreviewUntil    *time.Time `json:"preview_until,omitempty"`
 
-	live       bool // live answer known (counted once)
+	live       bool       // live answer known (counted once)
+	amdAt      *time.Time // when AMD's result arrived (not stored; EnqueuedAt stands in after a restart)
 	finalized  bool
 	lastChange time.Time
 }

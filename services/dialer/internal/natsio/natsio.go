@@ -228,7 +228,7 @@ func (d StatsData) toStats() campaign.QueueStats {
 }
 
 // RefreshStats asks the ACD for every queue's stats (zc.<tid>.queue.cmd.stats)
-// and feeds them to the engine. Used after start and every 30 s.
+// and feeds them to the engine. Used after start and every 10 s.
 func (b *Bus) RefreshStats(ctx context.Context, tid string, e *campaign.Engine) error {
 	var rep struct {
 		OK     bool        `json:"ok"`
