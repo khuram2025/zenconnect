@@ -53,6 +53,39 @@ type Req = FastifyRequest<{ Params: { service: string; "*": string }; Querystrin
 export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
   const health = new Map<string, { at: number; ok: boolean }>();
 
+  /**
+   * Running preview campaigns an agent can take records from. The dialer lists campaigns to
+   * supervisors only, so web-admin asks as itself (sub service:web-admin, act = the agent) and
+   * returns just what the agent desktop needs. Preview actions then go through the normal proxy
+   * with the agent's own token and extension.
+   */
+  api.get<{ Params: { tid: string } }>("/tenants/:tid/agent/preview_campaigns", async (req) => {
+    const { tid } = req.params;
+    if (!isUuid(tid)) throw notFound("Tenant");
+    await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor", "agent"]);
+    const base = serviceUrl("dialer");
+    if (!base) return { items: [] };
+    const token = await ctx.issuer.mint({ sub: "service:web-admin", aud: "dialer", tid, roles: [], act: { sub: requireUser(req).id }, ttlSeconds: 60 });
+    let res: Response;
+    try {
+      res = await fetch(`${base}/api/v1/tenants/${tid}/campaigns?status=running&limit=200`, {
+        headers: { authorization: `Bearer ${token}`, "x-correlation-id": req.id },
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      throw new Problem(503, "service_unavailable", "Service unavailable", "The dialer did not answer. Try again in a moment.");
+    }
+    if (!res.ok) throw new Problem(502, "service_error", "Dialer error", `The dialer answered ${res.status}.`);
+    const body = (await res.json()) as { items?: Array<Record<string, unknown>> | null };
+    const items = (body.items ?? [])
+      .filter((c) => c.mode === "preview" && c.status === "running")
+      .map((c) => ({
+        id: c.id, name: c.name, description: c.description ?? null, queue_number: c.queue_number ?? null,
+        preview_seconds: c.preview_seconds ?? null, preview_auto_dial: !!c.preview_auto_dial, dispositions: c.dispositions ?? [],
+      }));
+    return { items };
+  });
+
   async function available(name: string): Promise<boolean> {
     const base = serviceUrl(name);
     if (!base) return false;
