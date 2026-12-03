@@ -15,6 +15,7 @@ import { authRoutes, SESSION_COOKIE } from "./routes/auth.js";
 import { platformRoutes } from "./routes/platform.js";
 import { tenantRoutes } from "./routes/tenant.js";
 import { extensionRoutes } from "./routes/extensions.js";
+import { trunkRoutes } from "./routes/trunks.js";
 import { userRoutes } from "./routes/users.js";
 import { serviceRoutes } from "./routes/services.js";
 import { recordingRoutes } from "./routes/recordings.js";
@@ -124,6 +125,7 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
     await platformRoutes(api, ctx);
     await tenantRoutes(api, ctx);
     await extensionRoutes(api, ctx);
+    await trunkRoutes(api, ctx);
     await userRoutes(api, ctx);
     await liveRoutes(api, ctx);
     await serviceRoutes(api, ctx);
