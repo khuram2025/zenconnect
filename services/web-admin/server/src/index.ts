@@ -13,7 +13,12 @@ const sessions = cfg.valkeyUrl ? new ValkeySessions(cfg.valkeyUrl, cfg.sessionTt
 const { issuer, ephemeral } = await TokenIssuer.create(cfg.jwtPrivateKeyPem);
 const log = { info: (m: string) => console.log(m), error: (o: unknown, m: string) => console.error(m, o) };
 const bus = await Bus.create(cfg.nats, log);
-const live = new LiveHub(bus, db, cfg.liveSimulator);
+const live = new LiveHub(bus, db, {
+  simulate: cfg.liveSimulator,
+  acdUrl: cfg.acdUrl,
+  issuer,
+  log: { warn: (obj, msg) => console.warn(JSON.stringify({ level: "warn", msg, ...obj })) },
+});
 const app = await buildApp({ cfg, db, sessions, issuer, bus, live });
 
 if (!cfg.valkeyUrl) app.log.warn("VALKEY_URL not set: sessions are in memory (dev only)");

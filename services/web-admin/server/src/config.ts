@@ -11,6 +11,8 @@ export interface Config {
   sessionTtlSeconds: number;
   bootstrapAdmin: { email: string; password: string; name: string } | null;
   liveSimulator: boolean;
+  /** ACD base URL; the live screens load its wallboard snapshot on first use. */
+  acdUrl: string | null;
   webRoot: string | null;
 }
 
@@ -56,6 +58,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
           }
         : null,
     liveSimulator: env.LIVE_SIMULATOR === "1" || env.LIVE_SIMULATOR === "true",
+    // In the compose stack the ACD is reachable by service name.
+    acdUrl: env.ACD_URL ? env.ACD_URL : env.ACD_URL === "" ? null : production ? "http://acd:8093" : null,
     webRoot: env.WEB_ROOT ?? null,
   };
   if (production) {
