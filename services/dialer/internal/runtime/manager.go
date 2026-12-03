@@ -102,11 +102,27 @@ func (m *Manager) all() map[string]*campaign.Engine {
 	return out
 }
 
-// Run ticks every engine until ctx ends, and refreshes queue stats every 30 s.
+// RefreshQueues asks the ACD for a tenant's queue stats now (for example when
+// a campaign starts on a queue the dialer has not heard about yet), instead
+// of waiting for the next periodic refresh.
+func (m *Manager) RefreshQueues(ctx context.Context, tid string) {
+	e := m.Existing(tid)
+	if e == nil || m.Stats == nil {
+		return
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if err := m.Stats.RefreshStats(sctx, tid, e); err != nil {
+		m.Log.Warn("queue stats from the ACD", "tenant", tid, "err", err)
+	}
+}
+
+// Run ticks every engine until ctx ends, and refreshes queue stats every 10 s
+// (the ACD also pushes queue.stats_updated within a second of a change).
 func (m *Manager) Run(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
-	refresh := time.NewTicker(30 * time.Second)
+	refresh := time.NewTicker(10 * time.Second)
 	defer refresh.Stop()
 	for {
 		select {
