@@ -146,6 +146,13 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
       const token = await ctx.issuer.mint({ sub: user.id, aud: def.aud, tid, roles, ext });
 
       const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+      // Plain-language report questions: reporting calls the AI gateway, which takes service tokens
+      // only. web-admin mints one for this call (sub service:reporting, act = the user, 60 s), and
+      // only for supervisors and tenant admins (agreed with the reporting thread).
+      if (service === "reporting" && tid && req.method === "POST" && path === `tenants/${tid}/reporting/analytics/ask`
+        && (roles.includes("supervisor") || roles.includes("tenant_admin"))) {
+        headers["x-ai-gateway-token"] = await ctx.issuer.mint({ sub: "service:reporting", aud: "ai-gateway", tid, roles: [], act: { sub: user.id }, ttlSeconds: 60 });
+      }
       for (const h of FORWARD_REQ) {
         const v = req.headers[h];
         if (typeof v === "string") headers[h] = v;
