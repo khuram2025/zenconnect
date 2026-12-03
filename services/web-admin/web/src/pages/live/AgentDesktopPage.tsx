@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { useMe, useTenantId, rolesIn } from "@/lib/session";
 import { useLive, useNow, type LiveCall, type Segment, type Suggestion } from "@/lib/live";
+import { segmentFrom, suggestionFrom } from "@server/live/projection";
 import { api, errorText, post } from "@/lib/api";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -87,7 +88,7 @@ export function AgentDesktopPage() {
       />
       <div className="grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[272px_minmax(0,1fr)] xl:grid-cols-[272px_minmax(0,1fr)_330px]">
         <QueueColumn live={live} now={now} />
-        <ActiveColumn key={call?.call_uuid ?? "idle"} tid={tid} call={call} state={state} now={now} control={control} onEvent={onEvent} agents={[...live.agents.values()].filter((a) => a.extension !== ext)} />
+        <ActiveColumn key={call?.call_uuid ?? "idle"} tid={tid} call={call} state={state} now={now} simulated={simulated} control={control} onEvent={onEvent} agents={[...live.agents.values()].filter((a) => a.extension !== ext)} />
       </div>
     </div>
   );
@@ -177,11 +178,13 @@ function QueueColumn({ live, now }: { live: NonNullable<ReturnType<typeof useLiv
   );
 }
 
-function ActiveColumn({ tid, call, state, now, control, onEvent, agents }: {
+function ActiveColumn({ tid, call, state, now, simulated, control, onEvent, agents }: {
   tid: string;
   call?: LiveCall;
   state: string;
   now: number;
+  /** Simulated calls are answered here; real calls are answered on the agent's phone. */
+  simulated: boolean;
   control: (action: string, extra?: Record<string, unknown>) => Promise<void>;
   onEvent: (fn: (e: Envelope) => void) => () => void;
   agents: Array<{ extension: string; name: string; state: string }>;
@@ -199,10 +202,10 @@ function ActiveColumn({ tid, call, state, now, control, onEvent, agents }: {
     if (!uuid) return;
     api<{ transcript: Segment[]; suggestions: Suggestion[] }>(`/tenants/${tid}/live/calls/${uuid}`).then((d) => { setSegs(d.transcript); setSugs(d.suggestions); }).catch(() => {});
     return onEvent((e) => {
-      const d = e.data as Record<string, any>;
-      if (d.call_uuid !== uuid) return;
-      if (e.type === "zc.call.transcript_segment") setSegs((s) => [...s, { at: Date.parse(e.time), speaker: d.speaker, text: d.text, lang: d.lang }]);
-      if (e.type === "zc.ai.suggestion_made") setSugs((s) => [{ id: e.id, at: Date.parse(e.time), kind: d.kind, title: d.title, text: d.text }, ...s]);
+      const seg = segmentFrom(e);
+      if (seg?.callId === uuid) setSegs((s) => [...s, seg.seg]);
+      const sug = suggestionFrom(e);
+      if (sug?.callId === uuid) setSugs((s) => [sug.sug, ...s.filter((x) => x.id !== sug.sug.id)]);
     });
   }, [uuid, tid]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -232,7 +235,7 @@ function ActiveColumn({ tid, call, state, now, control, onEvent, agents }: {
       }
       if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || e.metaKey || e.ctrlKey || e.altKey || !call) return;
       const k = e.key.toLowerCase();
-      if (k === "a" && call.state === "ringing") control("answer", { call_uuid: call.call_uuid });
+      if (k === "a" && call.state === "ringing" && simulated) control("answer", { call_uuid: call.call_uuid });
       else if (k === "h" && (call.state === "talking" || call.state === "held")) control(call.state === "held" ? "resume" : "hold", { call_uuid: call.call_uuid });
       else if (k === "e" && (call.state === "talking" || call.state === "held")) control("hangup", { call_uuid: call.call_uuid });
       else if (k === "t" && call.state === "talking") setTransferOpen(true);
@@ -307,10 +310,19 @@ function ActiveColumn({ tid, call, state, now, control, onEvent, agents }: {
               <div className="inline-flex items-center gap-2 text-[13px] font-medium text-st-ringing"><PhoneIncoming className="h-4 w-4 animate-pulse" />Incoming call from the {call.queue} queue</div>
               {call.topic && <p className="mt-2 text-[13.5px] text-muted-fg">AI intent: <span className="font-medium text-fg">{call.topic}</span></p>}
             </div>
-            <div className="flex gap-3">
-              <Button size="lg" variant="success" className="min-w-40" onClick={() => control("answer", { call_uuid: call.call_uuid })}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
-            </div>
-            <p className="text-[12px] text-muted-fg">Unanswered calls go back to the queue after 25 seconds.</p>
+            {simulated ? (
+              <>
+                <div className="flex gap-3">
+                  <Button size="lg" variant="success" className="min-w-40" onClick={() => control("answer", { call_uuid: call.call_uuid })}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
+                </div>
+                <p className="text-[12px] text-muted-fg">Unanswered calls go back to the queue after 25 seconds.</p>
+              </>
+            ) : (
+              <>
+                <div className="inline-flex items-center gap-2.5 rounded-xl border border-st-ringing/40 bg-card px-5 py-3 text-[14px] font-medium"><Phone className="h-5 w-5 text-st-ringing" />Pick up your phone to answer</div>
+                <p className="text-[12px] text-muted-fg">If you don't answer, the call goes to the next agent and you are set to Away.</p>
+              </>
+            )}
           </div>
         )}
 

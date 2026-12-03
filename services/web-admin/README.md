@@ -38,14 +38,17 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
 - Every tenant query runs in a transaction with `set_config('app.tenant_id', $1, true)`.
 - SIP passwords are generated, shown once, and stored only as HA1/HA1b.
 - Publishes `zc.<tenant_id>.pbx.extension.created|updated|deleted` (no secrets) for the PBX
-  provisioner, and `zc.<tenant_id>.pbx.cmd.<action>` for call control once the PBX bridge consumes it.
-- Consumes `zc.<tenant_id>.call.*`, `agent.*`, `ai.*` for the wallboard and desktop.
+  provisioner, and `zc.<tenant_id>.pbx.cmd.<action>` for desktop call control (pbx-control, ADR 0004).
+- Live screens consume `call.*` from pbx-control (ADR 0004), `queue.*` and `agent.state_changed`
+  from the ACD (ADR 0005) and `insight.*` from conv-intel (ADR 0010). When a live screen first
+  opens, the queues, agents and waiting callers are loaded from the ACD's `GET /wallboard`
+  (`ACD_URL`, `http://acd:8093` in compose). Real calls are answered on the agent's phone.
 
 API: [`openapi.yaml`](openapi.yaml).
 
 ## Simulated traffic
 
-Until the PBX publishes call and agent events, `LIVE_SIMULATOR=1` generates realistic calls for
+For demos and development without a phone system, `LIVE_SIMULATOR=1` generates realistic calls for
 each tenant (three queues, English and Arabic callers, transcripts, sentiment, AI suggestions and
 alerts) on the **in-process bus only**, so nothing fake reaches NATS. Agents whose desktop is open
 are driven by the person; everyone else answers on their own. The UI shows a "Simulated traffic"

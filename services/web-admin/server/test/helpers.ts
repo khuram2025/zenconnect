@@ -74,7 +74,7 @@ export async function makeApp(dbInfo: { name: string; host: string; port: number
   const sessions = new MemorySessions(3600);
   const { issuer } = await TokenIssuer.create(null);
   const bus = await Bus.create(null);
-  const live = new LiveHub(bus, db, !!opts.simulate);
+  const live = new LiveHub(bus, db, { simulate: !!opts.simulate });
   const app = await buildApp({ cfg, db, sessions, issuer, bus, live });
   app.log.level = "silent";
   const events: Array<{ subject: string; type: string; data: any }> = [];

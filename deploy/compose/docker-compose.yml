@@ -319,8 +319,10 @@ services:
     image: zenconnect/web-admin:dev
     restart: unless-stopped
     env_file:
-      # JWT_PRIVATE_KEY_PEM and the first-start platform admin (web-admin-keys.sh, 600, git-ignored)
-      - ./secrets/web-admin.env
+      # JWT_PRIVATE_KEY_PEM and the first-start platform admin (web-admin-keys.sh, 600, git-ignored).
+      # Not required for `compose config` (lint); the start steps always run web-admin-keys.sh first.
+      - path: ./secrets/web-admin.env
+        required: false
     environment:
       PORT: "8090"
       HOST: 0.0.0.0
