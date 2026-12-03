@@ -28,6 +28,12 @@ export function useServices() {
   });
 }
 
+/** True once the service is known to be reachable (for page actions outside a ServiceGate). */
+export function useServiceAvailable(service: string) {
+  const { data } = useServices();
+  return !!data?.items.find((s) => s.name === service)?.available;
+}
+
 /** Renders children only when the service is reachable; otherwise explains that it is not installed. */
 export function ServiceGate({ service, children }: { service: string; children: ReactNode }) {
   const { data, isLoading } = useServices();
