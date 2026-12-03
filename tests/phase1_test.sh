@@ -195,7 +195,8 @@ check_rtpengine() {
   uac 1000 9196 25062 26000 5000 & local p=$!
   sleep 3.5
   local cid st pub_in priv_in pub_ep priv_ep
-  cid=$(python3 "$TOOLS/rtpengine_ng.py" list | head -1)
+  # the phone call (SIPp Call-IDs are N-pid@IP); other sessions may linger (rtpengine --final-timeout)
+  cid=$(python3 "$TOOLS/rtpengine_ng.py" list | grep "@$IP" | tail -1)
   st=$(python3 "$TOOLS/rtpengine_ng.py" stats "$cid")
   wait $p; local rc=$?
   pub_in=$(jq '[.legs[] | select(.rtcp|not) | select(.endpoint != "127.0.0.1") | .packets] | add // 0' <<<"$st")

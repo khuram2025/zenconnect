@@ -78,13 +78,15 @@
   <nop next="end"/>
 
   <label id="fail"/>
+  <!-- ACK for a final error: same Via branch as the INVITE (taken from the response), or the
+       server keeps retransmitting the error to this port -->
   <send>
     <![CDATA[
       ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
-      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch-1]
-      From: <sip:+441632960100@carrier.test>;tag=[pid]Carrier[call_number]
+      [last_Via:]
+      [last_From:]
       [last_To:]
-      Call-ID: [call_id]
+      [last_Call-ID:]
       CSeq: 1 ACK
       Max-Forwards: 70
       Content-Length: 0

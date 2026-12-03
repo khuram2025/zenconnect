@@ -52,8 +52,8 @@ try {
 
   // 3) incoming queue call
   log({ phase: 'ready_for_queue' });
-  // the phone card's Answer (next to Decline); the desktop's call card has its own Answer button too
-  const ans = page.getByRole('button', { name: 'Decline' }).locator('xpath=..').getByRole('button', { name: 'Answer' });
+  // the incoming-call popup (shown on every page); the desktop's own call card has another Answer button
+  const ans = page.getByTestId('popup-answer');
   await ans.waitFor({ timeout: Number(env('WAIT_INCOMING_MS', '40000')) });
   const t1 = Date.now();
   out.incoming = { rang: true };
