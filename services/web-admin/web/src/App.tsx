@@ -1,3 +1,4 @@
+import { lazy, type ComponentType } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { Loader2 } from "lucide-react";
 import { useMe, homePath } from "@/lib/session";
@@ -7,20 +8,24 @@ import { AccountPage } from "@/pages/AccountPage";
 import { OverviewPage } from "@/pages/admin/OverviewPage";
 import { ExtensionsPage } from "@/pages/admin/ExtensionsPage";
 import { UsersPage } from "@/pages/admin/UsersPage";
-import { QueuesPage } from "@/pages/admin/QueuesPage";
-import { IvrPage } from "@/pages/admin/IvrPage";
-import { IntegrationsPage } from "@/pages/admin/IntegrationsPage";
-import { ReportsPage } from "@/pages/live/ReportsPage";
-import { InboxPage } from "@/pages/live/InboxPage";
-import { ChannelsPage } from "@/pages/admin/ChannelsPage";
-import { DevicesPage } from "@/pages/admin/DevicesPage";
-import { CallsPage } from "@/pages/admin/CallsPage";
-import { AuditPage } from "@/pages/admin/AuditPage";
-import { TenantsPage } from "@/pages/platform/TenantsPage";
-import { AdminsPage } from "@/pages/platform/AdminsPage";
-import { WallboardPage } from "@/pages/live/WallboardPage";
-import { AgentDesktopPage } from "@/pages/live/AgentDesktopPage";
 import { NotFoundPage } from "@/pages/NotFoundPage";
+
+// Pages load on first visit, so the sign-in and first screen stay small.
+const named = <K extends string>(load: () => Promise<Record<K, ComponentType>>, name: K) => lazy(() => load().then((m) => ({ default: m[name] })));
+const QueuesPage = named(() => import("@/pages/admin/QueuesPage"), "QueuesPage");
+const IvrPage = named(() => import("@/pages/admin/IvrPage"), "IvrPage");
+const IntegrationsPage = named(() => import("@/pages/admin/IntegrationsPage"), "IntegrationsPage");
+const ReportsPage = named(() => import("@/pages/live/ReportsPage"), "ReportsPage");
+const InboxPage = named(() => import("@/pages/live/InboxPage"), "InboxPage");
+const CampaignsPage = named(() => import("@/pages/live/CampaignsPage"), "CampaignsPage");
+const ChannelsPage = named(() => import("@/pages/admin/ChannelsPage"), "ChannelsPage");
+const DevicesPage = named(() => import("@/pages/admin/DevicesPage"), "DevicesPage");
+const CallsPage = named(() => import("@/pages/admin/CallsPage"), "CallsPage");
+const AuditPage = named(() => import("@/pages/admin/AuditPage"), "AuditPage");
+const TenantsPage = named(() => import("@/pages/platform/TenantsPage"), "TenantsPage");
+const AdminsPage = named(() => import("@/pages/platform/AdminsPage"), "AdminsPage");
+const WallboardPage = named(() => import("@/pages/live/WallboardPage"), "WallboardPage");
+const AgentDesktopPage = named(() => import("@/pages/live/AgentDesktopPage"), "AgentDesktopPage");
 
 export function App() {
   const { data: me, isLoading } = useMe();
@@ -63,6 +68,7 @@ export function App() {
           <Route path="wallboard" element={<WallboardPage />} />
           <Route path="reports" element={<ReportsPage />} />
           <Route path="inbox" element={<InboxPage />} />
+          <Route path="campaigns" element={<CampaignsPage />} />
           <Route path="channels" element={<ChannelsPage />} />
           <Route path="agent" element={<AgentDesktopPage />} />
         </Route>
