@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 import {
   Activity, Building2, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
@@ -189,7 +189,9 @@ export function AppShell({ me }: { me: Me }) {
           </div>
         </header>
         <main className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-          <Outlet />
+          <Suspense fallback={<div className="flex h-64 items-center justify-center text-muted-fg"><span className="h-5 w-5 animate-spin rounded-full border-2 border-current border-t-transparent" /></div>}>
+            <Outlet />
+          </Suspense>
         </main>
       </div>
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} me={me} nav={nav} />
