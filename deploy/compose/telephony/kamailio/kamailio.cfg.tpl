@@ -301,6 +301,12 @@ route[AUTH] {
 }
 
 route[WITHINDLG] {
+	# A WebSocket client's in-dialog target refresh (REFER, re-INVITE, UPDATE...) replaces its Contact in
+	# FreeSWITCH's dialog: alias it too, or FreeSWITCH's NOTIFY/BYE afterwards go to a .invalid host
+	# (blind transfer from a browser left the browser "in call").
+	if ((proto == WS || proto == WSS) && is_method("INVITE|UPDATE|REFER|SUBSCRIBE|NOTIFY") && is_present_hf("Contact")) {
+		add_contact_alias();
+	}
 	if (loose_route()) {
 		# FreeSWITCH -> WebSocket client (ACK, BYE, re-INVITE): the client's Contact is a .invalid host;
 		# the alias Kamailio added to it holds the ws connection (ip~port~proto)

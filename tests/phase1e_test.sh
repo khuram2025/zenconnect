@@ -19,7 +19,7 @@ CREDS="$COMPOSE_DIR/secrets/sip-credentials.json"
 PCAP=/usr/share/sip-tester/g711a.pcap
 WORK=$(mktemp -d /tmp/zen_p1e.XXXXXX); chmod 755 "$WORK"
 REG_PID=
-cleanup_jobs() { [ -n "$REG_PID" ] && sudo kill "$REG_PID" 2>/dev/null; sudo pkill -f "[c]arrier_registrar.xml.*-p 5095" 2>/dev/null; true; }
+cleanup_jobs() { [ -n "$REG_PID" ] && sudo kill "$REG_PID" 2>/dev/null; sudo pkill -f "^sipp .*-p 5095( |$)" 2>/dev/null; sleep 0.3; true; }
 trap 'cleanup_jobs; sudo rm -rf "$WORK"' EXIT
 
 set -a; . "$COMPOSE_DIR/.env"; set +a
@@ -93,6 +93,7 @@ acd_api() {
 # ---------------------------------------------------------------------------------------------- setup
 PASS1=$(head -c 15 /dev/urandom | base64 | tr -d '/+=')   # never printed
 setup() {
+  cleanup_jobs   # any carrier registrar already on 5095 (e.g. a dev lab-carrier) would answer with its own password
   "${DC[@]}" start acd >/dev/null 2>&1
   local old; for old in $(app_tx "$TA" "SELECT id FROM sip_trunks WHERE name LIKE 'e1-%' OR name = 'lab-carrier'"); do
     app_tx "$TA" "DELETE FROM sip_trunks WHERE id = '$old'" >/dev/null; pub trunk.deleted "{\"trunk_id\":\"$old\"}"
