@@ -52,6 +52,7 @@ type Engine struct {
 	live  map[string]*liveConv
 	jobs  chan struct{}
 	model sync.WaitGroup
+	seen  seenIDs // digital message ids already stored (redeliveries)
 }
 
 type liveConv struct {
@@ -227,6 +228,9 @@ func (e *Engine) openLive(tid string, conv store.Conversation, st store.Settings
 		lc.started = time.Now()
 	}
 	for _, p := range st.CompliancePrompts {
+		if conv.Channel != "voice" {
+			break // spoken-disclosure deadlines apply to calls only
+		}
 		p := p
 		wait := time.Until(lc.started.Add(time.Duration(p.WithinSeconds) * time.Second))
 		lc.timers = append(lc.timers, time.AfterFunc(wait, func() { e.complianceDue(tid, conv.CallID, p) }))

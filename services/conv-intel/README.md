@@ -23,7 +23,13 @@ pbx-control ── zc.<tid>.call.ended ──▶ conv-intel: summary (AI gateway
 
 Tenants can instead choose `post_call` mode: no live copilot; the recording
 is transcribed when `call.recording_ready` arrives, then summarised and scored.
-Chats and e-mails (or anything else) can be fed as text through
+Chats, WhatsApp and e-mail from the channels service arrive as
+`zc.<tid>.conversation.*` events (ADR 0009) on stream `ZC_CONVERSATION`
+(durable consumer `conv-intel-conversations`): each message becomes a
+transcript line (customer, agent, or system for bot messages), the agent who
+accepted it is the one evaluated, and `conversation.ended` (except
+`transferred`) runs the summary and QA. Silence and talk-ratio rules are N/A
+for text. Anything else can be fed as text through
 `POST .../conversations/{call_id}/segments`.
 
 ## What is built
@@ -75,16 +81,17 @@ No AI or speech API key exists and there is no GPU, so:
   (after-call work down 50%, summary accuracy 4/5) need a pilot.
 - **The sentiment lexicon is a baseline**, good enough to raise alerts on
   clear cases; it is not a measured model.
-- **Live audio from the real phone system** waits for the media gateway
-  (telephony thread, ADR 0008). The wire format here is the agreed one, tested
-  with a stand-in. Stereo separation of caller and agent may first arrive as
-  mono mixed audio; that is supported with speaker "unknown" and review flags.
+- **Live audio from the real phone system** comes from the telephony
+  thread's media gateway (ADR 0004 section 7), which for now sends listen
+  audio as mono mixed only (stock FreeSWITCH eavesdrop cannot split the legs).
+  Live calls therefore get speaker "unknown", no customer sentiment, and QA
+  flagged for review, until the gateway gets stereo or diarisation exists
+  here. Tested with a stand-in gateway only.
 - Docker image build not run here (no Docker daemon in this container; CI builds it).
 
 ## Not done yet
 
 - Azure and Google speech adapters; speaker diarisation for mono recordings.
-- Consumer of the channels thread's `zc.<tid>.conversation.*` events (summaries and QA for chat and e-mail without posting segments).
 - Supervisor features: live "join this call" ranking, coaching plans, QA sampling rules.
 - Service-to-service token for the AI gateway (ADR 0003 has none yet; dev uses `AI_GATEWAY_TOKEN` or a signing key registered in the gateway's JWKS).
 - Embedding search for knowledge (full-text only today); URL / PDF / Confluence import.

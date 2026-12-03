@@ -185,6 +185,7 @@ type Segment struct {
 // Input is what an evaluation is computed from.
 type Input struct {
 	Segments          []Segment
+	Channel           string   // voice (default), chat or email; timing rules apply to voice only
 	CustomerSentiment *float64 // last value of the customer's sentiment, if any
 }
 
@@ -324,6 +325,9 @@ func rule(c Criterion, segs []Segment, in Input) Answer {
 		}
 		return yes(c.ID, nil, "none of the phrases was said")
 	case "silence":
+		if in.Channel != "" && in.Channel != "voice" {
+			return na(c.ID, "not a call")
+		}
 		if len(segs) < 2 {
 			return na(c.ID, "not enough transcript")
 		}
@@ -346,6 +350,9 @@ func rule(c Criterion, segs []Segment, in Input) Answer {
 		}
 		return yes(c.ID, nil, fmt.Sprintf("longest silence %.0f s", float64(worst)/1000))
 	case "talk_ratio":
+		if in.Channel != "" && in.Channel != "voice" {
+			return na(c.ID, "not a call")
+		}
 		var agent, total int64
 		for _, s := range segs {
 			d := s.EndMS - s.StartMS
