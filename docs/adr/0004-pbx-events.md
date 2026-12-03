@@ -422,6 +422,49 @@ these just ring until the normal timeout.
 **`zc.<tid>.call.cmd.dial`** is implemented as specified in section 4
 (added 2026-12-03, with the notes there on the lab trunk and AMD).
 
+### 8. SIP trunks and DIDs: how the PBX does it (ADR 0014, added 2026-12-03)
+
+- **Everything crosses the edge.** Each enabled trunk is a FreeSWITCH gateway on the internal profile
+  with `outbound-proxy` = the edge (`SIP_IP:5060`). REGISTER, outbound INVITEs and their media go
+  through Kamailio and RTPEngine like phone calls; FreeSWITCH media stays on loopback.
+- **Carrier trust.** pbx-provisioner writes `kamailio_trunk_address` (migration 015): each ip-mode
+  trunk's `inbound_cidrs` (any port), and every trunk's resolved host at its SIP port. It then calls
+  Kamailio's `permissions.addressReload` over JSON-RPC on `127.0.0.1:8088/RPC`. A request from a trusted
+  address is never challenged. It is not flood-limited by pike, may only be an INVITE (OPTIONS gets 200),
+  and goes to FreeSWITCH with `X-Zen-Trunk: <trunk_id>` (endpoints can never set `X-Zen-*`). A disabled
+  trunk's addresses get 403. Any other source is treated as a phone and challenged (407).
+- **Inbound.** In the `public` context, a call carrying `X-Zen-Trunk` goes only to the context
+  `zen_trunk_in`, never to a tenant context. There, an enabled DID transfers to its target in its tenant
+  context: an extension, a queue number, or voicemail (`*99<box>`). Accepted forms of the called number:
+  `+E164`, `E164` or `00E164`, taken from the request URI, or from the To user when the call is addressed
+  to a registered trunk's contact. A DID bound to a trunk only accepts that trunk; an unbound DID accepts
+  any of its tenant's trunks. Unknown numbers get 404, a disabled DID gets 403, and an `ivr` target gets
+  503 until the IVR runtime handles DIDs. Call events say `direction: "inbound"`.
+- **Outbound.** In the tenant dial plan, after the internal numbers: trunks with `outbound_prefix` first
+  (prefix stripped), then the default outbound trunk, for `\+?[1-9][0-9]{6,14}`. Caller ID:
+  - `trunk_number` sets `caller_id_number`;
+  - `extension` and `passthrough` keep the call's own number.
+  `max_channels` is a `limit hash zc_trunk <id>`, on calls in both directions; over the limit the call
+  gets 503. `call.cmd.dial` uses the same choice: the lab prefix first, then a prefix trunk (only for
+  numbers without `+`), then the default. `passthrough` keeps the campaign caller ID. Over
+  `max_channels` the reply is `capacity`. With no trunk the reply is `no_route`.
+  `call.cmd.originate` accepts external numbers when the tenant has a trunk.
+- **Status.** pbx-control maps `sofia::gateway_state` to `zc.<tid>.pbx.trunk.status
+  {trunk_id, state, last_error}`, once per change. pbx-provisioner writes `sip_trunk_status` from those
+  events.
+  - States: `REGED` = up; `TRYING`/`REGISTER` = registering; `FAILED`/`FAIL_WAIT`/`EXPIRED` = failed;
+    `UNREGED` = down; an ip-mode trunk = unknown.
+  - Errors read like "403 Forbidden from carrier" or "no response from carrier (timeout)".
+  - Ip-mode gateways have no OPTIONS ping: with a ping, FreeSWITCH refuses calls (GATEWAY_DOWN) while a
+    carrier ignores OPTIONS.
+- **Events.** pbx-provisioner consumes `zc.*.pbx.trunk.*` and `zc.*.pbx.did.*` with the durable
+  consumers `pbx-provisioner-trunk-did-0/1`. Each configuration event triggers a resync. Changed and
+  removed gateways get `killgw` then `rescan`.
+- **Tests.** `tests/phase1e_test.sh` runs a SIPp carrier: a registrar that checks the digest, plus a UAS
+  and a UAC. It covers registration, a wrong password, DIDs to an extension, a queue and voicemail, the
+  refusals, outbound through the default and prefix trunks with each caller ID mode, `max_channels`, and
+  ip-mode CIDR trust.
+
 ## Consequences
 
 - web-admin manages extensions with a database write and one event, and needs

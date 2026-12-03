@@ -77,13 +77,15 @@ async def collect(stream, after):
 
 
 def envelope(subject, data, tenantid=None):
-    """CloudEvents command envelope for zc.<tid>.<domain>.cmd.<action> (ADR 0003 / 0005)."""
+    """CloudEvents envelope (ADR 0003 / 0005): a command for zc.<tid>.<domain>.cmd.<action>, otherwise an
+    event whose type is zc.<domain>.<entity>.<event> (e.g. zc.pbx.trunk.updated)."""
     p = subject.split(".")
     eid = os.environ.get("ZC_ENVELOPE_ID") or uuid7()  # fixed id: idempotent-retry tests
-    return {"specversion": "1.0", "id": eid, "type": f"zc.{p[2]}.cmd.{p[4]}", "source": "service/zc-test",
+    typ = f"zc.{p[2]}.cmd.{p[4]}" if len(p) > 4 and p[3] == "cmd" else "zc." + ".".join(p[2:])
+    return {"specversion": "1.0", "id": eid, "type": typ, "source": "service/zc-test",
             "time": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "tenantid": tenantid or p[1], "correlationid": data.get("call_id") or eid,
-            "datacontenttype": "application/json", "dataschema": f"zc.{p[2]}.cmd.{p[4]}/v1", "data": data}
+            "datacontenttype": "application/json", "dataschema": f"{typ}/v1", "data": data}
 
 
 async def publish(subject, data_json, tenantid=None):

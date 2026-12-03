@@ -18,7 +18,10 @@ import os
 import re
 import secrets
 import signal
+import ipaddress
+import socket
 import tempfile
+import urllib.request
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,6 +49,12 @@ SPEC = Path(ENV("SPEC_FILE", "/config/tenants.json"))
 DEBOUNCE_S = float(ENV("DEBOUNCE_S", "2"))
 MAX_DELAY_S = float(ENV("MAX_DELAY_S", "5"))
 RESYNC_S = float(ENV("RESYNC_S", "60"))
+# trunks and DIDs (ADR 0014): FreeSWITCH gateways go through the SIP edge (Kamailio) on SIP_IP:5060
+SIP_IP = ENV("SIP_IP", "127.0.0.1")
+EDGE = f"{SIP_IP}:5060"
+KAM_RPC = ENV("KAMAILIO_RPC_URL", "http://127.0.0.1:8088/RPC")
+TRIGGER_DURABLE = "pbx-provisioner-trunk-did"
+TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(rf"^{render.EXT_RE}$")
 
@@ -68,7 +77,22 @@ def read_db():
         for tid, user, name, rec in cur:
             if tid in tenants:
                 tenants[tid]["extensions"].append({"ext": user, "name": name, "record_calls": rec})
-    return tenants
+        cur.execute("SELECT id::text, tenant_id::text, name, host, port, transport, auth_mode, username, register, "
+                    "inbound_cidrs::text[], codecs, caller_id_mode, caller_id_number, is_default_outbound, "
+                    "outbound_prefix, max_channels, enabled FROM sip_trunks ORDER BY name, id")
+        cols = ("id", "tenant_id", "name", "host", "port", "transport", "auth_mode", "username", "register",
+                "inbound_cidrs", "codecs", "caller_id_mode", "caller_id_number", "is_default_outbound",
+                "outbound_prefix", "max_channels", "enabled")
+        trunks = [dict(zip(cols, row)) for row in cur if row[1] in tenants]
+        cur.execute("SELECT trunk_id::text, password FROM sip_trunk_secrets")
+        secrets_ = dict(cur.fetchall())
+        cur.execute("SELECT id::text, tenant_id::text, e164, trunk_id::text, target_type, target_value, enabled "
+                    "FROM did_numbers ORDER BY e164")
+        dcols = ("id", "tenant_id", "e164", "trunk_id", "target_type", "target_value", "enabled")
+        dids = [dict(zip(dcols, row)) for row in cur if row[1] in tenants]
+    for tr in trunks:
+        tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
+    return tenants, trunks, secrets_, dids
 
 
 def load_features():
@@ -108,7 +132,7 @@ def ensure_pins(tenants):
 
 def render_all():
     """Read DB, render every tenant. Returns True if any file changed."""
-    tenants = read_db()
+    tenants, trunks, trunk_secrets, dids = read_db()
     features = load_features()
     pins = ensure_pins(tenants)
     wanted = {}
@@ -118,21 +142,103 @@ def render_all():
         wanted[OUT / "directory" / f"{dom}.xml"] = render.directory_xml(t, pins.get(dom, {}))
         wanted[OUT / "dialplan" / f"{dom}.xml"] = render.dialplan_xml(t)
         wanted[OUT / "public" / f"{dom}.xml"] = render.public_xml(t)
+    # ADR 0014: carrier calls first in public, then by DID in zen_trunk_in; one gateway per enabled trunk
+    wanted[OUT / "public" / "000_zen_carrier.xml"] = render.carrier_public_xml()
+    wanted[OUT / "dialplan" / "000_zen_trunk_in.xml"] = render.trunk_in_xml(dids, tenants, trunks)
+    gateways = {}
+    for tr in trunks:
+        if tr["enabled"]:
+            path = OUT / "gateways" / f"{render.gateway_name(tr)}.xml"
+            wanted[path] = render.gateway_xml(tr, trunk_secrets.get(tr["id"]), EDGE)
+            gateways[path] = render.gateway_name(tr)
+    # for pbx-control (no secrets): trunk choice for call.cmd.dial, tenant of a gateway for status events
+    wanted[OUT / "trunks.json"] = json.dumps({tr["id"]: {
+        "tenant_id": tr["tenant_id"], "name": tr["name"], "gateway": render.gateway_name(tr), "enabled": tr["enabled"],
+        "auth_mode": tr["auth_mode"], "register": tr["register"], "outbound_prefix": tr["outbound_prefix"],
+        "is_default_outbound": tr["is_default_outbound"], "caller_id_mode": tr["caller_id_mode"],
+        "caller_id_number": tr["caller_id_number"], "max_channels": tr["max_channels"]} for tr in trunks},
+        indent=1, sort_keys=True) + "\n"
+    STATE["edge_rows"] = edge_rows(trunks)
+    gw_changed = set()
     changed = False
     for path, text in wanted.items():
         if not path.exists() or path.read_text() != text:
             write_atomic(path, text)
             changed = True
-    for sub in ("directory", "dialplan", "public"):
+            if path in gateways:
+                gw_changed.add(gateways[path])
+    for sub in ("directory", "dialplan", "public", "gateways"):
         (OUT / sub).mkdir(parents=True, exist_ok=True)
         for old in (OUT / sub).glob("*.xml"):
             if old not in wanted:
                 old.unlink()
                 changed = True
+                if sub == "gateways":
+                    gw_changed.add(old.stem)
+    STATE["gw_changed"] = STATE.get("gw_changed", set()) | gw_changed
     STATE["tenants"] = {tid: t["sip_domain"] for tid, t in tenants.items()}
     n = sum(len(t["extensions"]) for t in tenants.values())
-    log.info("rendered %d tenants / %d extensions (changed=%s)", len(tenants), n, changed)
+    log.info("rendered %d tenants / %d extensions / %d trunks / %d DIDs (changed=%s)",
+             len(tenants), n, len(trunks), len(dids), changed)
     return changed
+
+
+def edge_rows(trunks):
+    """(ip, mask, port, tag) rows of kamailio_trunk_address: ip-mode trunks' inbound_cidrs (any port)
+    plus every trunk's resolved host at its SIP port (a registered trunk's carrier sends calls from
+    its registrar). Disabled trunks are tagged disabled:<id> so the edge refuses them instead of
+    challenging them like a phone."""
+    rows = set()
+    for tr in trunks:
+        tag = tr["id"] if tr["enabled"] else f"disabled:{tr['id']}"
+        for c in tr["inbound_cidrs"] or []:
+            net = ipaddress.ip_network(c, strict=False)
+            rows.add((str(net.network_address), net.prefixlen, 0, tag))
+        try:
+            infos = socket.getaddrinfo(tr["host"], None, type=socket.SOCK_DGRAM)
+        except OSError as e:
+            log.warning("trunk %s: cannot resolve %s (%s)", tr["id"], tr["host"], e)
+            continue
+        for info in infos:
+            ip = info[4][0]
+            rows.add((ip, 128 if ":" in ip else 32, tr["port"], tag))
+    return sorted(rows)
+
+
+def write_edge(rows):
+    """Replace the edge's trunk address table; True if it changed."""
+    with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+        cur.execute("SELECT ip_addr, mask, port, tag FROM kamailio_trunk_address ORDER BY 1, 2, 3, 4")
+        if sorted(tuple(r) for r in cur.fetchall()) == rows:
+            return False
+        cur.execute("DELETE FROM kamailio_trunk_address")
+        for ip, mask, port, tag in rows:
+            cur.execute("INSERT INTO kamailio_trunk_address (grp, ip_addr, mask, port, tag) VALUES (1, %s, %s, %s, %s)",
+                        (ip, mask, port, tag))
+        conn.commit()
+    return True
+
+
+def kamailio_reload():
+    req = urllib.request.Request(KAM_RPC, data=json.dumps({"jsonrpc": "2.0", "method": "permissions.addressReload",
+                                                          "id": 1}).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        body = json.loads(r.read() or b"{}")
+    if "error" in body:
+        raise RuntimeError(f"kamailio addressReload: {body['error']}")
+
+
+TRUNK_STATES = {"up", "down", "registering", "failed", "unknown"}
+
+
+def write_trunk_status(tid, trunk_id, state, last_error):
+    with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+        cur.execute("""INSERT INTO sip_trunk_status (trunk_id, tenant_id, state, last_error, updated_at)
+                       SELECT %s, %s, %s, %s, now() WHERE EXISTS (SELECT 1 FROM sip_trunks WHERE id = %s AND tenant_id = %s)
+                       ON CONFLICT (trunk_id) DO UPDATE SET state = EXCLUDED.state, last_error = EXCLUDED.last_error,
+                                                            updated_at = now()""",
+                    (trunk_id, tid, state, (last_error or None) and str(last_error)[:500], trunk_id, tid))
+        conn.commit()
 
 
 # ----------------------------------------------------------------------------- FreeSWITCH ESL
@@ -182,6 +288,20 @@ async def apply(deleted=()):
             raise RuntimeError(f"reloadxml: {out[:200]}")
         STATE["reload_pending"] = False
         log.info("FreeSWITCH reloadxml ok")
+    # gateways: drop changed/removed ones, then rescan loads the current files (new or changed)
+    if STATE.get("gw_changed"):
+        for gw in sorted(STATE["gw_changed"]):
+            await esl_api(f"sofia profile internal killgw {gw}")
+        await asyncio.sleep(0.5)
+        await esl_api("sofia profile internal rescan")
+        log.info("gateways reloaded: %s", ", ".join(sorted(STATE["gw_changed"])))
+        STATE["gw_changed"] = set()
+    if STATE.get("edge_rows") is not None and (await loop.run_in_executor(None, write_edge, STATE["edge_rows"])
+                                               or STATE.get("edge_reload_pending")):
+        STATE["edge_reload_pending"] = True
+        await loop.run_in_executor(None, kamailio_reload)
+        STATE["edge_reload_pending"] = False
+        log.info("edge trusts %d carrier address rows", len(STATE["edge_rows"]))
     for tid, ext in deleted:
         dom = STATE["tenants"].get(tid)
         if dom:
@@ -211,6 +331,39 @@ def validate(msg):
     if not EXT_RE.match(ext):
         return None, "bad data.extension"
     return ev, None
+
+
+async def on_trunk_did(m):
+    """trunk/DID configuration events -> resync (ack now: the periodic resync covers a failed apply);
+    trunk.status (pbx-control) -> sip_trunk_status row. Returns "resync", "status" or None."""
+    parts = m.subject.split(".")
+    try:
+        ev = json.loads(m.data)
+    except ValueError:
+        ev = None
+    ok = (ev and len(parts) == 5 and parts[0] == "zc" and parts[2] == "pbx" and ev.get("specversion") == "1.0"
+          and ev.get("tenantid") == parts[1] and UUID_RE.match(parts[1])
+          and ev.get("type") == f"zc.pbx.{parts[3]}.{parts[4]}")
+    if not ok:
+        log.warning("rejecting message on %s", m.subject)
+        await m.term()
+        return None
+    if parts[3] == "trunk" and parts[4] == "status":
+        d = ev.get("data") or {}
+        if UUID_RE.match(str(d.get("trunk_id", ""))) and d.get("state") in TRUNK_STATES:
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, write_trunk_status, parts[1], d["trunk_id"], d["state"], d.get("last_error"))
+            except Exception as e:  # noqa: BLE001
+                log.error("trunk status write failed: %s", e)
+        await m.ack()
+        return "status"
+    if parts[4] in ("created", "updated", "deleted"):
+        log.info("event %s %s", ev["type"], parts[1])
+        await m.ack()
+        return "resync"
+    await m.ack()
+    return None
 
 
 class Health(BaseHTTPRequestHandler):
@@ -279,6 +432,11 @@ async def main():
     sub = await js.pull_subscribe(FILTER, durable=DURABLE, stream=STREAM,
                                   config=ConsumerConfig(ack_policy=AckPolicy.EXPLICIT, ack_wait=30, max_deliver=10))
     log.info("consuming %s as %s", FILTER, DURABLE)
+    trig = []
+    for i, f in enumerate(TRIGGER_FILTERS):
+        trig.append(await js.pull_subscribe(f, durable=f"{TRIGGER_DURABLE}-{i}", stream=STREAM,
+                                            config=ConsumerConfig(ack_policy=AckPolicy.EXPLICIT, ack_wait=30, max_deliver=10)))
+    log.info("consuming %s (trunks, DIDs, trunk status)", ", ".join(TRIGGER_FILTERS))
 
     while True:  # initial full render (FreeSWITCH may still be starting)
         try:
@@ -308,6 +466,18 @@ async def main():
             log.warning("fetch failed (%s); retrying", type(e).__name__)
             await asyncio.sleep(1)
             msgs = []
+        for tsub in trig:
+            try:
+                tmsgs = await asyncio.wait_for(tsub.fetch(20, timeout=0.05), 5)
+            except (asyncio.TimeoutError, nats.errors.TimeoutError):
+                tmsgs = []
+            except Exception as e:  # noqa: BLE001
+                log.warning("trunk/DID fetch failed (%s)", type(e).__name__)
+                tmsgs = []
+            for m in tmsgs:
+                kind = await on_trunk_did(m)
+                if kind == "resync":
+                    force.set()
         now = time.monotonic()
         for m in msgs:
             ev, reason = validate(m)
