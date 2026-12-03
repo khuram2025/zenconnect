@@ -61,6 +61,8 @@ loadmodule "sdpops.so"
 loadmodule "xhttp.so"
 loadmodule "websocket.so"
 loadmodule "topoh.so"
+loadmodule "permissions.so"
+loadmodule "jsonrpcs.so"
 
 modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio_ctl")
 modparam("tls", "config", "/etc/kamailio/tls.cfg")
@@ -97,6 +99,14 @@ modparam("auth_db", "load_credentials", "")
 modparam("rtpengine", "rtpengine_sock", "udp:127.0.0.1:2223")
 
 # WebRTC signalling.
+# SIP trunks (ADR 0014): carrier addresses from kamailio_trunk_address (pbx-provisioner writes it and
+# calls permissions.addressReload over JSON-RPC on 127.0.0.1:8088/RPC). tag = trunk id.
+modparam("permissions", "db_url", "__DB_URL__")
+modparam("permissions", "address_table", "kamailio_trunk_address")
+modparam("permissions", "peer_tag_avp", "$avp(trunk_tag)")
+modparam("permissions", "load_backends", 1)
+modparam("jsonrpcs", "transport", 1)
+
 modparam("websocket", "keepalive_mechanism", 1)
 modparam("websocket", "keepalive_timeout", 30)
 
@@ -151,6 +161,13 @@ request_route {
 	remove_hf("Route");
 	force_rport();
 
+	# Carrier (SIP trunk, ADR 0014): trusted by source address, never challenged like a phone, and only
+	# ever routed to FreeSWITCH's DID lookup (X-Zen-Trunk), never to a tenant's internal numbers.
+	if (allow_source_address("1")) {
+		route(CARRIER);
+		exit;
+	}
+
 	if (is_method("OPTIONS") && uri == myself && $rU == $null) {
 		sl_send_reply("200", "Keepalive");
 		exit;
@@ -190,6 +207,25 @@ route[VIA_PROXY] {
 	return -1;
 }
 
+route[CARRIER] {
+	if ($avp(trunk_tag) =~ "^disabled:") {
+		sl_send_reply("403", "Trunk disabled");
+		exit;
+	}
+	if (is_method("OPTIONS")) {
+		sl_send_reply("200", "OK");
+		exit;
+	}
+	if (!is_method("INVITE")) {
+		sl_send_reply("405", "Method Not Allowed");
+		exit;
+	}
+	append_hf("X-Zen-Trunk: $avp(trunk_tag)\r\n");
+	route(RTP_TO_PBX);
+	$du = "sip:__SIP_IP__:__FS_PORT__";
+	route(RELAY);
+}
+
 route[FROM_PBX] {
 	if (src_ip == __SIP_IP__ && src_port == __FS_PORT__) return 1;
 	return -1;
@@ -202,7 +238,7 @@ route[REQINIT] {
 	}
 
 	# The host itself (FreeSWITCH, tests) is trusted; everyone else is rate limited.
-	if (src_ip != __SIP_IP__ && src_ip != 127.0.0.1) {
+	if (src_ip != __SIP_IP__ && src_ip != 127.0.0.1 && !allow_source_address("1")) {
 		if (!pike_check_req()) {
 			xlog("L_ALERT", "ZEN-BAN flood from $si:$sp method=$rm ua=$ua\n");
 			$sht(ipban=>$si) = 1;
@@ -354,6 +390,10 @@ event_route[topoh:msg-outgoing] {
 event_route[xhttp:request] {
 	set_reply_close();
 	set_reply_no_connect();
+	if ($Rp == 8088 && $si == "127.0.0.1" && $hu =~ "^/RPC") {
+		jsonrpc_dispatch();
+		exit;
+	}
 	if ($Rp != 8443 && !($Rp == 8088 && $si == "127.0.0.1")) {
 		xhttp_reply("403", "Forbidden", "", "");
 		exit;

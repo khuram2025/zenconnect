@@ -177,6 +177,8 @@ services:
       PGPASSWORD: ${PBX_PROVISIONER_DB_PASSWORD:?PBX_PROVISIONER_DB_PASSWORD must be set in .env}
       FS_ESL_PASSWORD: ${FS_ESL_PASSWORD:?FS_ESL_PASSWORD must be set in .env}
       HEALTH_PORT: "8098"
+      # trunk gateways use the edge (SIP_IP:5060) as proxy; trusted carrier addresses go to Kamailio (ADR 0014)
+      SIP_IP: ${SIP_IP:?SIP_IP must be set in .env}
     volumes:
       - ./telephony/freeswitch/zen-generated:/zen-generated
       - ./secrets:/secrets

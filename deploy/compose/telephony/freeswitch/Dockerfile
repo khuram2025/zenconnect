@@ -41,6 +41,11 @@ RUN cd /etc/freeswitch \
  && ! grep -q 'force-register-domain' $P \
  && grep -q 'rtp-ip" value="127.0.0.1"' $P \
  && grep -q 'user-agent-string" value="ZenConnect-PBX"' $P \
+ # SIP trunks (ADR 0014): one gateway per tenant trunk, rendered by pbx-provisioner; they reach the
+ # carrier through the edge (Kamailio is their proxy), so carrier media also goes through RTPEngine.
+ && sed -i -E 's|<gateways>|<gateways>\n    <X-PRE-PROCESS cmd="include" data="/etc/freeswitch/zen/gateways/*.xml"/>|' $P \
+ && [ "$(grep -c 'zen/gateways/' $P)" = 1 ] \
+ && grep -q 'zen/gateways/\*.xml' $P \
  # FreeSWITCH RTP on loopback, outside the RTPEngine range.
  && sed -i -E 's|<!-- *<param name="rtp-start-port" value="[0-9]+"/> *-->|<param name="rtp-start-port" value="20000"/>|; s|<!-- *<param name="rtp-end-port" value="[0-9]+"/> *-->|<param name="rtp-end-port" value="20999"/>|' \
       autoload_configs/switch.conf.xml \

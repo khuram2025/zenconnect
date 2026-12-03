@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- Lab carrier registrar (phase1e): challenges every REGISTER (401), checks the digest against
+     -key user / -key pass, answers 200 (with the requested expiry) or 403, and keeps serving the
+     gateway's re-registrations (same Call-ID) until stopped. -->
+<scenario name="ZenConnect lab carrier registrar">
+  <label id="again"/>
+  <recv request="REGISTER" crlf="true"/>
+  <send>
+    <![CDATA[
+      SIP/2.0 401 Unauthorized
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]Reg[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      WWW-Authenticate: Digest realm="carrier.test", nonce="[pid]n[call_number]x[clock_tick]", algorithm=MD5
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <recv request="REGISTER" crlf="true">
+    <action>
+      <verifyauth assign_to="authok" username="[user]" password="[pass]"/>
+    </action>
+  </recv>
+  <nop test="authok" next="ok"/>
+  <send>
+    <![CDATA[
+      SIP/2.0 403 Forbidden
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]Reg[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <nop next="again"/>
+  <label id="ok"/>
+  <send>
+    <![CDATA[
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]Reg[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      [last_Contact:];expires=120
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <nop next="again"/>
+</scenario>

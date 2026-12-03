@@ -62,7 +62,7 @@ FS_RECORDINGS_DIR = ENV("FS_RECORDINGS_DIR", "/var/lib/freeswitch/recordings")
 RECORDINGS_DIR = ENV("RECORDINGS_DIR", "/recordings")
 PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 ESL_EVENTS = ("CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
-              "CHANNEL_HANGUP_COMPLETE BACKGROUND_JOB CUSTOM zc::queue")
+              "CHANNEL_HANGUP_COMPLETE BACKGROUND_JOB CUSTOM zc::queue sofia::gateway_state")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(r"^[0-9]{3,6}$")
 QUEUE_RE = re.compile(r"^80[0-9]{2}$")
@@ -81,6 +81,10 @@ AMD_MAX_S = float(ENV("AMD_MAX_S", "6"))
 CHECK_SYNC_EVENTS = {"check-sync", "check-sync;reboot=false", "check-sync;reboot=true", "resync"}
 ENQUEUE_TIMEOUT = float(ENV("ENQUEUE_TIMEOUT_S", "2"))
 DIRECTORY = Path(ENV("ZEN_DIR", "/zen")) / "directory"
+TRUNKS_FILE = Path(ENV("ZEN_DIR", "/zen")) / "trunks.json"   # written by pbx-provisioner, no secrets (ADR 0014)
+# sofia gateway state -> sip_trunk_status.state (ADR 0014)
+GW_STATES = {"REGED": "up", "TRYING": "registering", "REGISTER": "registering", "UNREGED": "down",
+             "UNREGISTER": "down", "FAILED": "failed", "FAIL_WAIT": "failed", "EXPIRED": "failed", "NOREG": "unknown"}
 CAUSES = {  # FreeSWITCH hangup cause -> bridge/originate failure code
     "NO_ANSWER": "no_answer", "NO_USER_RESPONSE": "no_answer", "ALLOTTED_TIMEOUT": "timeout",
     "RECOVERY_ON_TIMER_EXPIRE": "timeout", "USER_BUSY": "busy", "CALL_REJECTED": "rejected",
@@ -250,6 +254,34 @@ class Control:
         self.tenants = m
         return m
 
+    def trunks(self):
+        """{trunk_id: {...}} from the provisioner's trunks.json (re-read when it changes)."""
+        try:
+            m = TRUNKS_FILE.stat().st_mtime
+        except OSError:
+            return {}
+        if getattr(self, "_trunks_mtime", None) != m:
+            try:
+                self._trunks = json.loads(TRUNKS_FILE.read_text())
+                self._trunks_mtime = m
+            except (OSError, ValueError):
+                return getattr(self, "_trunks", {})
+        return self._trunks
+
+    def outbound_trunk(self, tid, number):
+        """(trunk_id, trunk, number to send) for an external number: outbound_prefix first (stripped),
+        else the tenant's default outbound trunk; None if there is none."""
+        mine = {k: v for k, v in self.trunks().items() if v["tenant_id"] == tid and v["enabled"]}
+        digits = number.lstrip("+")
+        for k, v in sorted(mine.items(), key=lambda kv: -len(kv[1].get("outbound_prefix") or "")):
+            pre = v.get("outbound_prefix")
+            if pre and digits.startswith(pre) and len(digits) > len(pre) + 6 and not number.startswith("+"):
+                return k, v, digits[len(pre):]
+        for k, v in mine.items():
+            if v.get("is_default_outbound"):
+                return k, v, number
+        return None
+
     def domain(self, tid):
         return self.tenants.get(tid) or self.load_tenants().get(tid)
 
@@ -299,8 +331,10 @@ class Control:
             call = Call(tid, "outbound", origin)
             call.dial = e.get("variable_zc_dial") == "true"
             call.add_ext(e.get("variable_zc_from_extension"))
+        elif e.get("Call-Direction") == "inbound" and (e.get("variable_zc_did") or e.get("variable_sip_h_X-Zen-Trunk")):
+            call = Call(tid, "inbound")  # a carrier call to one of the tenant's DIDs (ADR 0014)
         elif e.get("Call-Direction") == "inbound":
-            call = Call(tid, "internal")  # no trunks yet: every inbound A-leg comes from a tenant extension
+            call = Call(tid, "internal")  # placed by a tenant extension
             call.add_ext(e.get("variable_sip_from_user"))
         else:
             return None
@@ -321,6 +355,9 @@ class Control:
             fut = self.orig_wait.pop(u)
             if not fut.done():
                 fut.set_result(name != "CHANNEL_HANGUP_COMPLETE")
+        if name == "CUSTOM" and e.get("Event-Subclass") == "sofia::gateway_state":
+            asyncio.create_task(self.on_gateway_state(e))
+            return
         if name == "CUSTOM" and e.get("Event-Subclass") == "zc::queue":
             asyncio.create_task(self.on_queue(e))
             return
@@ -354,7 +391,7 @@ class Control:
             try:
                 if not call.started and name in ("CHANNEL_CREATE", "CHANNEL_EXECUTE", "CHANNEL_ANSWER",
                                                  "CHANNEL_HANGUP_COMPLETE"):
-                    if call.direction == "internal" and name == "CHANNEL_CREATE":
+                    if call.direction in ("internal", "inbound") and name == "CHANNEL_CREATE":
                         return  # wait until the tenant context has routed it (tenant vars set)
                     call.started = True
                     d = self.common(e, call)
@@ -425,6 +462,54 @@ class Control:
             await self.publish(tid, "held" if held else "resumed", d, call_id)
         except Exception as ex:  # noqa: BLE001
             log.error("hold event failed: %s", ex)
+
+    @staticmethod
+    def gateway_error(e, state):
+        """A readable reason for the console, e.g. "403 Forbidden from carrier"."""
+        code, phrase = e.get("Status") or "", (e.get("Phrase") or "").strip()
+        if state in ("up", "registering", "unknown") or (state == "down" and not code):
+            return None
+        if code.isdigit() and code not in ("408", "503") or (code == "503" and phrase and phrase != "Service Unavailable"):
+            return f"{code} {phrase or 'error'} from carrier"[:200]
+        if code == "408" or "timeout" in phrase.lower() or not code:
+            return "no response from carrier (timeout)"
+        return f"{code} {phrase}".strip()[:200] or "registration failed"
+
+    async def on_gateway_state(self, e):
+        gw = e.get("Gateway") or ""
+        if not gw.startswith("zt_"):
+            return
+        trunk_id = gw[3:]
+        tr = self.trunks().get(trunk_id)
+        if not tr:
+            return
+        raw = e.get("State") or ""
+        state = GW_STATES.get(raw, "unknown")
+        if raw == "NOREG":  # ip-mode trunk: OPTIONS ping tells whether the carrier answers
+            ping = (e.get("Ping-Status") or "").upper()
+            state = "up" if ping == "UP" else "down" if ping == "DOWN" else "unknown"
+        err = self.gateway_error(e, state)
+        if state == "down" and raw == "NOREG":
+            err = "carrier does not answer OPTIONS"
+        last = getattr(self, "_gw_last", {})
+        self._gw_last = last
+        prev = last.get(trunk_id)
+        if raw == "FAIL_WAIT" and not e.get("Status") and prev and prev[0] == "failed":
+            err = prev[1]  # waiting to retry after the failure just reported: keep its reason
+        if last.get(trunk_id) == (state, err):
+            return
+        last[trunk_id] = (state, err)
+        await self.publish_domain(tr["tenant_id"], "pbx", "trunk.status",
+                                  {"trunk_id": trunk_id, "state": state, "last_error": err}, trunk_id)
+        log.info("trunk %s (%s): %s%s", trunk_id, raw, state, f" - {err}" if err else "")
+
+    async def publish_domain(self, tid, domain, kind, data, correlation):
+        eid = uuid7()
+        env = {"specversion": "1.0", "id": eid, "type": f"zc.{domain}.{kind}", "source": SOURCE, "time": now_iso(),
+               "tenantid": tid, "correlationid": correlation, "subject": f"{kind.split('.')[0]}/{correlation}",
+               "datacontenttype": "application/json", "dataschema": f"zc.{domain}.{kind}/v1", "data": data}
+        await self.js.publish(f"zc.{tid}.{domain}.{kind}", json.dumps(env, separators=(",", ":")).encode(),
+                              headers={"Nats-Msg-Id": eid})
 
     async def on_agent_leg(self, e, name):
         leg = self.agent_legs.get(e["Unique-ID"])
@@ -655,8 +740,8 @@ class Control:
         if not EXT_RE.match(fr) or await self.esl.api(f"user_exists id {fr} {dom}") != "true":
             return {"ok": False, "code": "unknown_extension", "message": "from_extension is not an extension of this tenant"}
         # anything the tenant dial plan routes internally: extensions, queues (80xx), feature codes (9196, *97...)
-        if not re.fullmatch(r"[0-9*#]{2,8}", to):
-            return {"ok": False, "code": "no_route", "message": "only internal numbers can be dialled (no trunks yet)"}
+        if not re.fullmatch(r"[0-9*#]{2,8}", to) and not (NUMBER_RE.match(to) and self.outbound_trunk(tid, to)):
+            return {"ok": False, "code": "no_route", "message": "no outbound trunk for this number"}
         origin = req.get("origin") or {}
         conn, rec = str(origin.get("connector", "")), str(origin.get("record_id", ""))
         for v in (conn, rec):
@@ -950,8 +1035,23 @@ class Control:
             self.dial_ids.pop(k, None)
         if call_id in self.dial_ids or call_id in self.calls or await self.esl.api(f"uuid_exists {call_id}") == "true":
             return {"ok": False, "code": "duplicate_call_id", "message": "call_id was used before"}
-        if not (LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET and to.startswith(LAB_TRUNK_PREFIX)):
-            return {"ok": False, "code": "no_route", "message": "no outbound route for this number (no trunks yet)"}
+        route = None
+        if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET and to.startswith(LAB_TRUNK_PREFIX):
+            route = ("lab", None, to)
+        else:
+            ob = self.outbound_trunk(tid, to)
+            if ob:
+                route = ob
+        if not route:
+            return {"ok": False, "code": "no_route", "message": "no outbound trunk for this number"}
+        trunk_id, trunk, send = route
+        if trunk is not None:
+            if trunk.get("caller_id_mode") == "trunk_number" and trunk.get("caller_id_number"):
+                cid = trunk["caller_id_number"]  # 'passthrough' (and 'extension') keep the campaign caller ID
+            if trunk.get("max_channels"):
+                used = await self.esl.api(f"limit_usage hash zc_trunk {trunk_id}")
+                if as_int(used) >= trunk["max_channels"]:
+                    return {"ok": False, "code": "capacity", "message": "the trunk's channel limit is reached"}
         if sum(1 for d in self.dials.values() if d["tid"] == tid) >= DIAL_MAX_PER_TENANT:
             return {"ok": False, "code": "capacity", "message": f"outbound concurrency cap ({DIAL_MAX_PER_TENANT}) reached"}
         ring = max(5, min(as_int(req.get("ring_timeout_seconds")) or 30, 120))
@@ -962,9 +1062,14 @@ class Control:
                  f"zen_tenant_id={tid},zc_originate=true,zc_dial=true,zc_origin_connector={conn},zc_origin_record_id={rec},"
                  f"origination_caller_id_number={cid},origination_caller_id_name='{cname or cid}',"
                  f"zc_customer_number={to}")
-        job = await self.esl.bgapi(f"originate {{{vars_}}}sofia/internal/{to}@{LAB_TRUNK_TARGET} &park()")
+        if trunk is None:
+            dest = f"sofia/internal/{to}@{LAB_TRUNK_TARGET}"
+        else:
+            vars_ += f",zc_trunk_id={trunk_id}"
+            dest = f"sofia/gateway/{trunk['gateway']}/{send}"
+        job = await self.esl.bgapi(f"originate {{{vars_}}}{dest} &park()")
         asyncio.create_task(self.dial_job(call_id, job))
-        log.info("dial %s placed (%s, ring %ss)", call_id, "lab trunk", ring)
+        log.info("dial %s placed (%s, ring %ss)", call_id, "lab trunk" if trunk is None else f"trunk {trunk_id}", ring)
         return {"ok": True, "call_id": call_id}
 
     async def dial_job(self, call_id, job):
