@@ -18,6 +18,7 @@ const IntegrationsPage = named(() => import("@/pages/admin/IntegrationsPage"), "
 const ReportsPage = named(() => import("@/pages/live/ReportsPage"), "ReportsPage");
 const InboxPage = named(() => import("@/pages/live/InboxPage"), "InboxPage");
 const CampaignsPage = named(() => import("@/pages/live/CampaignsPage"), "CampaignsPage");
+const TrunksPage = named(() => import("@/pages/admin/TrunksPage"), "TrunksPage");
 const ChannelsPage = named(() => import("@/pages/admin/ChannelsPage"), "ChannelsPage");
 const DevicesPage = named(() => import("@/pages/admin/DevicesPage"), "DevicesPage");
 const CallsPage = named(() => import("@/pages/admin/CallsPage"), "CallsPage");
@@ -58,6 +59,7 @@ export function App() {
           <Route index element={<Navigate to="overview" replace />} />
           <Route path="overview" element={<OverviewPage />} />
           <Route path="extensions" element={<ExtensionsPage />} />
+          <Route path="lines" element={<TrunksPage />} />
           <Route path="users" element={<UsersPage />} />
           <Route path="queues" element={<QueuesPage />} />
           <Route path="ivr" element={<IvrPage />} />
