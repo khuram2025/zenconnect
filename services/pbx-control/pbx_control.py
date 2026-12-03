@@ -4,6 +4,8 @@
 Events out (JetStream stream ZC_CALL, CloudEvents 1.0, id = UUIDv7 = Nats-Msg-Id, correlationid = call_id):
   zc.<tid>.call.started | call.answered | call.ended   one set per tenant A-leg (= one cdrs row)
   zc.<tid>.call.bridged | call.bridge_failed           outcome of call.cmd.bridge (ACD agent legs)
+  zc.<tid>.call.held | call.resumed                    {call_id, extension?}: the call was put on / taken off hold
+                                                       (desktop uuid_hold or a phone's hold), once per change
 
 Commands in (NATS request/reply, queue group "pbx-control"). Request bodies are CloudEvents envelopes
 (ADR 0003/0005; a bare JSON object is accepted too); replies are plain JSON {"ok": true, ...} or
@@ -19,7 +21,7 @@ the call/extension (else tenant_mismatch):
                                     customer first (ADR 0004 section 4); events call.* (direction outbound, origin) + call.amd
   zc.<tid>.pbx.cmd.device_check_sync {extension, sip_domain, event}
 Agent desktop (web-admin), fire-and-forget, no reply: zc.<tid>.pbx.cmd.set_state|hangup|hold|resume|transfer|answer
-  {agent_extension, state?, call_uuid?, target?}: set_state -> zc.<tid>.queue.cmd.agent_state at the ACD
+  {agent_extension, state?, call_id? (or call_uuid), target?}: set_state -> zc.<tid>.queue.cmd.agent_state at the ACD
   (offline = logged_out); hangup/hold/resume/transfer act on the call (it must be this tenant's).
 Streams never capture command subjects (ZC_CALL = zc.*.call.*), so the reply always comes from here.
 
@@ -59,7 +61,7 @@ PROMPTS_DIR = ENV("FS_PROMPTS_DIR", "/var/lib/freeswitch/prompts")
 FS_RECORDINGS_DIR = ENV("FS_RECORDINGS_DIR", "/var/lib/freeswitch/recordings")
 RECORDINGS_DIR = ENV("RECORDINGS_DIR", "/recordings")
 PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-ESL_EVENTS = ("RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
+ESL_EVENTS = ("CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
               "CHANNEL_HANGUP_COMPLETE BACKGROUND_JOB CUSTOM zc::queue")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(r"^[0-9]{3,6}$")
@@ -233,6 +235,8 @@ class Control:
         self.dials = {}          # call_id -> live call.cmd.dial call {tid, to, amd, on_answer, origin, dom}
         self.dial_ids = {}       # call_id -> time first used (duplicate_call_id), kept 24 h
         self.dial_replies = {}   # envelope id -> first reply (idempotent retries)
+        self.held = {}           # call_id -> True while on hold (call.held / call.resumed once per change)
+        self.bridged_to = {}     # A-leg call_id -> leg it is bridged to
 
     # --- tenant directory
     def load_tenants(self):
@@ -306,6 +310,9 @@ class Control:
     async def on_event(self, e):
         name = e.get("Event-Name")
         u = e.get("Unique-ID")
+        if name in ("CHANNEL_HOLD", "CHANNEL_UNHOLD"):
+            asyncio.create_task(self.on_hold(e, name == "CHANNEL_HOLD"))
+            return
         if u in self.agent_legs:
             asyncio.create_task(self.on_agent_leg(e, name))
             return
@@ -325,6 +332,9 @@ class Control:
                 asyncio.create_task(self.on_stream_leg_end(e))
             return
         if name == "CHANNEL_BRIDGE":
+            a_id, b_id = e.get("Bridge-A-Unique-ID"), e.get("Bridge-B-Unique-ID")
+            if a_id in self.calls:
+                self.bridged_to[a_id] = b_id
             for leg in (e.get("Bridge-A-Unique-ID"), e.get("Bridge-B-Unique-ID")):
                 call = self.calls.get(leg)
                 if call:
@@ -378,8 +388,43 @@ class Control:
                     self.calls.pop(u, None)
                     self.dials.pop(u, None)
                     self.enqueue_opts.pop(u, None)
+                    self.held.pop(u, None)
+                    self.bridged_to.pop(u, None)
             except Exception as ex:  # noqa: BLE001
                 log.error("call event %s failed: %s", name, ex)
+
+    def hold_target(self, u):
+        """(tid, call_id, extension) for a hold event on a tenant A-leg or on its ACD agent leg."""
+        leg = self.agent_legs.get(u)
+        if leg:
+            return leg["tid"], leg["call_id"], leg["extension"]
+        call = self.calls.get(u)
+        if call:
+            ext = next((lg["extension"] for lg in self.agent_legs.values() if lg["call_id"] == u and lg.get("answered")), None)
+            if ext is None and call.extensions:
+                ext = call.extensions[-1]
+            return call.tid, u, ext
+        # the other side of a bridged A-leg (extension-to-extension calls): the call is its bridge partner
+        for cid, call in self.calls.items():
+            if cid != u and self.bridged_to.get(cid) == u:
+                return call.tid, cid, None
+        return None
+
+    async def on_hold(self, e, held):
+        try:
+            t = self.hold_target(e.get("Unique-ID"))
+            if not t:
+                return
+            tid, call_id, ext = t
+            if self.held.get(call_id, False) == held:
+                return  # both legs (or a re-INVITE) report the same change
+            self.held[call_id] = held
+            d = {"call_id": call_id}
+            if ext:
+                d["extension"] = ext
+            await self.publish(tid, "held" if held else "resumed", d, call_id)
+        except Exception as ex:  # noqa: BLE001
+            log.error("hold event failed: %s", ex)
 
     async def on_agent_leg(self, e, name):
         leg = self.agent_legs.get(e["Unique-ID"])
@@ -1093,7 +1138,7 @@ class Control:
             if not isinstance(env, dict) or env.get("tenantid") != tid or not UUID_RE.match(tid):
                 return
             d = env.get("data") or {}
-            ext, call_id = str(d.get("agent_extension") or ""), d.get("call_uuid")
+            ext, call_id = str(d.get("agent_extension") or ""), d.get("call_id") or d.get("call_uuid")
             if not EXT_RE.match(ext):
                 return
             if action == "set_state":
