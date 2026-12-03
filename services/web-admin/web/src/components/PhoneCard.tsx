@@ -121,7 +121,7 @@ export function PhoneCard({ tid, sp, now }: { tid: string; sp: Softphone; now: n
             </div>
             {c.state === "ringing" ? (
               <div className="grid grid-cols-2 gap-2">
-                <Button variant="success" onClick={sp.answer}><Phone className="h-4 w-4" />Answer</Button>
+                <Button variant="success" data-testid="phone-answer" onClick={sp.answer}><Phone className="h-4 w-4" />Answer</Button>
                 <Button variant="outlineDanger" onClick={sp.hangup}><PhoneOff className="h-4 w-4" />Decline</Button>
               </div>
             ) : (
