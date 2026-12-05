@@ -19,7 +19,8 @@ Superseded runs of the same PR are cancelled. Telephony and appliance no longer 
 ## Hooking a service in
 
 Nothing to do if the service follows the usual layout. Every directory `services/<name>/` is
-picked up automatically. CI checks only the services a PR (or a push to `main`) changes, and
+picked up automatically, and so is every client app in `clients/<name>/` (Chrome extension,
+Android, desktop), which CI lists as `clients/<name>`. CI checks only the services a PR (or a push to `main`) changes, and
 every service when `ci/` or `ci.yml` changes or on a manual run.
 
 Default checks, chosen by the files in `services/<name>/`:
@@ -38,7 +39,8 @@ installed when their marker file exists, so `ci.sh` can use them.
 Run the same checks locally before pushing:
 
 ```sh
-ci/check-service.sh <name>
+ci/check-service.sh <name>            # services/<name>
+ci/check-service.sh clients/<name>    # a client app
 ```
 
 Tests must not need network services that are not started by the test itself, must not

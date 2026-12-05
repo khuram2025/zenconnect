@@ -1,0 +1,77 @@
+# Installers for Windows (NSIS, per-user, no admin rights; MSI for IT roll-outs), macOS (DMG + ZIP)
+# and Linux (AppImage + .deb). Built by .github/workflows/desktop.yml on each OS.
+appId: com.zenconnect.desktop
+productName: ZenConnect
+copyright: Copyright © ZenConnect
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**
+  - assets/**
+  - package.json
+  - "!**/*.map"
+asar: true
+protocols:
+  - name: Phone call links
+    schemes: [tel, callto, sip, sips, zenconnect]
+publish:
+  - provider: generic
+    url: https://github.com/khuram2025/zenconnect/releases/download/desktop-latest
+win:
+  icon: assets/icon.png
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: msi
+      arch: [x64]
+nsis:
+  artifactName: ZenConnect-Setup-${version}.${ext}
+  oneClick: true
+  perMachine: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: ZenConnect
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false
+msi:
+  # Per-machine for software deployment (Intune, GPO). It does not auto-update: IT ships new MSIs.
+  perMachine: true
+  oneClick: true
+  createDesktopShortcut: true
+  shortcutName: ZenConnect
+  artifactName: ZenConnect-${version}.${ext}
+mac:
+  icon: assets/icon.png
+  category: public.app-category.business
+  target:
+    - target: dmg
+      arch: [arm64, x64]
+    - target: zip
+      arch: [arm64, x64]
+  artifactName: ZenConnect-${version}-${arch}.${ext}
+  hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    NSMicrophoneUsageDescription: ZenConnect uses your microphone for phone calls.
+    LSUIElement: false
+linux:
+  icon: assets/icon.png
+  executableName: zenconnect
+  syncDesktopName: true
+  category: Network
+  synopsis: ZenConnect contact center desktop app
+  description: The ZenConnect console and softphone for agents, with tray, call alerts, hotkeys and tel links.
+  target:
+    - target: AppImage
+      arch: [x64]
+    - target: deb
+      arch: [x64]
+  artifactName: ZenConnect-${version}-${arch}.${ext}
+  desktop:
+    entry:
+      StartupWMClass: ZenConnect
+      Keywords: phone;softphone;call;contact center;
+deb:
+  depends: [libnotify4, libxtst6, libnss3, libsecret-1-0, xdg-utils]

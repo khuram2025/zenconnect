@@ -4,6 +4,7 @@ import type { RTCSession } from "jssip/lib/RTCSession";
 import type { RTCSessionEvent } from "jssip/lib/UA";
 import { api } from "@/lib/api";
 import { estimateMos, gradeOf, parseIdentity, type Grade } from "./sip-utils";
+import { hostHandlesAlerts } from "./host-bridge";
 
 /**
  * Browser softphone (WebRTC over SIP WebSocket) for the signed-in user's own extension.
@@ -236,7 +237,8 @@ export function useSoftphone(tid: string, available: boolean) {
 
       if (direction === "incoming") {
         ring.current.start();
-        if (typeof document !== "undefined" && document.hidden && "Notification" in window && Notification.permission === "granted") {
+        // A native host (desktop app) shows its own alert and ring window instead.
+        if (typeof document !== "undefined" && document.hidden && !hostHandlesAlerts() && "Notification" in window && Notification.permission === "granted") {
           try {
             const n = new Notification("Incoming call", { body: peerName ? `${peerName} (${peer})` : peer, tag: "zc-call", requireInteraction: true });
             n.onclick = () => { window.focus(); n.close(); };

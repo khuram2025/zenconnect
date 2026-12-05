@@ -1,0 +1,7 @@
+/* ZenConnect click-to-call: phone numbers on the page are marked with the CSS Custom Highlight
+   API, so the page's own DOM is never changed. */
+::highlight(zc-phone) {
+  text-decoration: underline dotted #0f9f6e;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+}

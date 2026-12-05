@@ -1,0 +1,5 @@
+node_modules/
+dist/
+release/
+e2e-results/
+e2e-report/

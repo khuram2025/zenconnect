@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run one service's checks, the same way CI does:   ci/check-service.sh <name>
+# Client apps live in clients/<name>/:                ci/check-service.sh clients/<name>
 #
-# Hook: if services/<name>/ci.sh exists, CI runs only that script (from the service directory)
+# Hook: if services/<name>/ci.sh (or clients/<name>/ci.sh) exists, CI runs only that script (from the service directory)
 # and the defaults below are skipped. Otherwise the defaults depend on the files present:
 #   go.mod                       gofmt -l (must be empty), go vet ./..., go test -race ./...
 #   package.json                 npm ci, then the lint, typecheck, test and build scripts if defined
@@ -10,9 +11,15 @@
 # The Docker image (services/<name>/Dockerfile) is built by the workflow, not by this script.
 set -euo pipefail
 
-name=${1:?usage: ci/check-service.sh <service-name>}
-dir="$(cd "$(dirname "$0")/.." && pwd)/services/$name"
-[ -d "$dir" ] || { echo "no such service: services/$name" >&2; exit 2; }
+name=${1:?usage: ci/check-service.sh <service-name> | clients/<app-name>}
+case "$name" in
+  clients/*/* | */../* | ../*) echo "bad name: $name" >&2; exit 2 ;;
+  clients/*) rel=$name ;;
+  */*) echo "bad name: $name" >&2; exit 2 ;;
+  *) rel=services/$name ;;
+esac
+dir="$(cd "$(dirname "$0")/.." && pwd)/$rel"
+[ -d "$dir" ] || { echo "no such service or app: $rel" >&2; exit 2; }
 cd "$dir"
 
 step() { echo "::group::$name: $*"; }
@@ -31,7 +38,7 @@ if [ -f go.mod ]; then
   step "gofmt"
   unformatted=$(gofmt -l . | grep -v '^vendor/' || true)
   if [ -n "$unformatted" ]; then
-    echo "::error::gofmt needed in services/$name:"; echo "$unformatted"; exit 1
+    echo "::error::gofmt needed in $rel:"; echo "$unformatted"; exit 1
   fi
   endstep
   step "go vet"; go vet ./...; endstep
@@ -71,5 +78,5 @@ if [ -f pyproject.toml ] || compgen -G 'requirements*.txt' >/dev/null; then
 fi
 
 if [ "$ran" -eq 0 ]; then
-  echo "::warning::services/$name has no go.mod, package.json, pyproject.toml, requirements*.txt or ci.sh; nothing to test"
+  echo "::warning::$rel has no go.mod, package.json, pyproject.toml, requirements*.txt or ci.sh; nothing to test"
 fi

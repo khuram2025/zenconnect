@@ -1,0 +1,11 @@
+body { background: var(--card); overflow: hidden; -webkit-user-select: none; user-select: none; }
+.ring { padding: 14px 16px; height: 100%; display: flex; flex-direction: column; justify-content: space-between; border: 1px solid var(--border); border-radius: 0; -webkit-app-region: drag; }
+.top { display: flex; align-items: center; gap: 12px; cursor: pointer; -webkit-app-region: no-drag; }
+.avatar { width: 46px; height: 46px; border-radius: 50%; background: linear-gradient(135deg, #6366f1, #0ea5e9); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 650; font-size: 17px; animation: pulse 1.4s ease-in-out infinite; flex: none; }
+@keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, .55); } 60% { box-shadow: 0 0 0 10px rgba(34, 197, 94, 0); } }
+.who { min-width: 0; }
+.label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--success); font-weight: 650; }
+.name { font-size: 16px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.num { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted); }
+.actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; -webkit-app-region: no-drag; }
+.actions button { height: 38px; }
