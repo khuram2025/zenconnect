@@ -854,5 +854,8 @@ function wire() {
 
 wire();
 setFlow(state.flow);
-refreshFlowList();
+const openFlowId = params.get("flow");
+Promise.resolve(refreshFlowList())
+  .then(() => (openFlowId && /^[0-9a-f-]{36}$/i.test(openFlowId) ? loadFlow(openFlowId).then(() => ($("flow-picker").value = openFlowId)) : null))
+  .catch((e) => setStatus(e.message, "bad"));
 if (!tenant) setStatus("Open the studio with ?tenant=<tenant uuid>.", "bad");
