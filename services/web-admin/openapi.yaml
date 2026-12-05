@@ -116,6 +116,7 @@ paths:
   /auth/token/revoke: { post: { summary: Sign out the bearer token (or cookie) this request carries, responses: { "204": { description: Signed out } } } }
   /auth/logout: { post: { summary: Sign out, responses: { "204": { description: Signed out } } } }
   /auth/me: { get: { summary: Current user and the tenants they can open, responses: { "200": { description: OK }, "401": { $ref: "#/components/responses/Problem" } } } }
+  /auth/session: { get: { summary: "Same as /auth/me, but 204 (not 401) when nobody is signed in; the console's start-up check", responses: { "200": { description: OK }, "204": { description: Not signed in } } } }
   /auth/password:
     post:
       summary: Change own password

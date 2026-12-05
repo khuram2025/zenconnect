@@ -137,6 +137,10 @@ export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
   // The signed-in user and the tenants they can open.
   api.get("/auth/me", async (req) => whoAmI(requireUser(req)));
 
+  // The console's start-up check: like /auth/me, but "not signed in" is an answer (204), not an
+  // error, so loading the sign-in page doesn't log a failed request in the browser console.
+  api.get("/auth/session", async (req, reply) => (req.principal ? whoAmI(req.principal) : reply.status(204).send()));
+
   api.post(
     "/auth/password",
     { config: { rateLimit: { max: 5, timeWindow: "1 minute" } } },
