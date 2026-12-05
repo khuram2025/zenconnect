@@ -255,6 +255,44 @@ test.describe.serial("ZenConnect desktop", () => {
     await expect.poll(async () => (await peerState()).ended).toBe(ended + 1);
   });
 
+  test("Enter right after typing a search calls the match for that search, never an older result", async () => {
+    const page = await consolePage();
+    await page.getByTestId("phone-tab-directory").click();
+    const search = page.getByTestId("dir-search");
+    const list = page.getByTestId("dir-list");
+    await search.fill("");
+    await expect(list.locator("li").first()).toContainText("Omar Caller");
+    const invites = () => fake.sipLog.filter((l) => l.startsWith("INVITE 1001->")).length;
+    const before = invites();
+    const peerBefore = await peerState();
+    fake.phone.directoryDelayMs = 800;
+    try {
+      // QA's case: Omar is the first result, a query that matches nobody, Enter at once.
+      await search.fill("zzz");
+      await search.press("Enter");
+      await expect(page.getByText(/No one matches|No match/i).first()).toBeVisible();
+      await page.waitForTimeout(1000);
+      expect(invites()).toBe(before);
+      expect(await zc((z) => z.phone.call)).toBeNull();
+      // Typing after Enter cancels the waiting call.
+      await search.fill("omar");
+      await search.press("Enter");
+      await search.fill("omarx");
+      await page.waitForTimeout(1500);
+      expect(invites()).toBe(before);
+      // A query that matches: Enter at once waits for its results, then calls that person.
+      await search.fill("lobby");
+      await search.press("Enter");
+      await expect.poll(() => fake.sipLog.includes("INVITE 1001->1003")).toBe(true);
+      expect(invites()).toBe(before + 1);
+      await zc((z) => z.hotkey("hangup"));
+      await expect.poll(() => zc((z) => z.phone.call)).toBeNull();
+      expect((await peerState()).ended).toBe(peerBefore.ended);
+    } finally {
+      fake.phone.directoryDelayMs = 0;
+    }
+  });
+
   test("no microphone and a blocked microphone are told apart, and neither rings the other phone", async () => {
     const page = await consolePage();
     const invites = () => fake.sipLog.filter((l) => l === "INVITE 1001->1002").length;
