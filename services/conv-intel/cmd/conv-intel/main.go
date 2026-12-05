@@ -131,6 +131,12 @@ func run(log *slog.Logger) error {
 	if u := os.Getenv("AI_GATEWAY_URL"); u != "" {
 		gw := &gateway.Client{BaseURL: u}
 		switch {
+		case os.Getenv("AI_GATEWAY_SIGNING_KEY") != "":
+			ts, err := gateway.SigningKeyHex(os.Getenv("AI_GATEWAY_SIGNING_KEY"), env("AI_GATEWAY_SIGNING_KID", "conv-intel"))
+			if err != nil {
+				return fmt.Errorf("AI_GATEWAY_SIGNING_KEY: %w", err)
+			}
+			gw.Token = ts
 		case os.Getenv("AI_GATEWAY_SIGNING_KEY_FILE") != "":
 			ts, err := gateway.SigningKey(os.Getenv("AI_GATEWAY_SIGNING_KEY_FILE"), env("AI_GATEWAY_SIGNING_KID", "conv-intel"))
 			if err != nil {
