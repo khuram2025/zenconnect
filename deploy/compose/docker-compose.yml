@@ -430,6 +430,44 @@ services:
       nats:
         condition: service_healthy
 
+  # AI gateway (services/ai-gateway): every model call, plus the provider keys and per-task model
+  # choices admins set in the console (ADR 0016, migration 019). Keys are stored encrypted with
+  # AI_GATEWAY_SECRETS_KEYS. Callers that sign their own service tokens put their public JWKS in
+  # secrets/ai-gateway-callers/ (read at start).
+  ai-gateway:
+    build: ../../services/ai-gateway
+    image: zenconnect/ai-gateway:dev
+    restart: unless-stopped
+    env_file:
+      # AI_GATEWAY_SECRETS_KEYS (service-keys.sh, 600, git-ignored)
+      - path: ./secrets/ai-gateway.env
+        required: false   # service-keys.sh creates it before every start; optional for `compose config` lint
+    environment:
+      AI_GATEWAY_ADDR: ":8091"
+      DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      AUTH_ISSUER: zenconnect
+      AUTH_AUDIENCE: ai-gateway
+      AUTH_JWKS_FILE: /keys/jwks.json
+      AUTH_JWKS_DIR: /keys/callers
+      # Optional keys for the built-in policy file's chain (console keys need none of these).
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    volumes:
+      - ./secrets/service-jwks.json:/keys/jwks.json:ro
+      - ./secrets/ai-gateway-callers:/keys/callers:ro
+    ports:
+      - "127.0.0.1:8091:8091"
+    mem_limit: 128m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
   # CRM / helpdesk connectors (services/integrations)
   integrations:
     build: ../../services/integrations

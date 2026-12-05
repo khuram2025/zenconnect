@@ -1,5 +1,5 @@
 -- 019: AI provider keys and per-task model choices.
--- Owner: services/ai-gateway (see docs/adr/0015-ai-provider-settings.md).
+-- Owner: services/ai-gateway (see docs/adr/0016-ai-provider-settings.md).
 -- Applied by deploy/compose/migrate.sh inside a transaction.
 --
 -- Design:

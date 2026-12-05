@@ -1,5 +1,5 @@
 // Package settings keeps AI provider keys and per-task model choices that
-// admins set in the console (migration 019_ai_settings.sql, ADR 0015), and
+// admins set in the console (migration 019_ai_settings.sql, ADR 0016), and
 // turns them into route targets for the gateway.
 package settings
 

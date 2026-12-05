@@ -2,7 +2,7 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 import {
   Activity, Building2, Cable, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
-  Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, X,
+  Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Logo } from "@/components/Logo";
@@ -37,6 +37,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: `/t/${tid}/phones`, label: "Desk phones", icon: Smartphone, roles: ["tenant_admin", "supervisor"], group: "Administration" },
       { to: `/t/${tid}/channels`, label: "Chat, WhatsApp, email", icon: MessagesSquare, roles: ["tenant_admin", "supervisor"], group: "Administration" },
       { to: `/t/${tid}/integrations`, label: "Integrations", icon: Plug, roles: ["tenant_admin", "supervisor"], group: "Administration" },
+      { to: `/t/${tid}/ai`, label: "AI models and keys", icon: Sparkles, roles: ["tenant_admin"], group: "Administration" },
       { to: `/t/${tid}/calls`, label: "Call history", icon: PhoneCall, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G C" },
       { to: `/t/${tid}/audit`, label: "Audit log", icon: FileClock, roles: ["tenant_admin"], group: "Administration" },
     );
@@ -44,6 +45,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
   items.push(
     { to: "/platform/tenants", label: "Tenants", icon: Building2, roles: ["platform_admin"], group: "Platform", shortcut: "G T" },
     { to: "/platform/admins", label: "Platform admins", icon: Shield, roles: ["platform_admin"], group: "Platform" },
+    { to: "/platform/ai", label: "AI providers", icon: Sparkles, roles: ["platform_admin"], group: "Platform" },
   );
   const roles = rolesIn(me);
   return items.filter((i) => i.roles.some((r) => roles.has(r)));

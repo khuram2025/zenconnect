@@ -69,6 +69,21 @@ func run(log *slog.Logger) error {
 	} else {
 		keys = &auth.RemoteJWKS{URL: env("AUTH_JWKS_URL", "http://127.0.0.1:8090/api/v1/auth/jwks.json")}
 	}
+	// Internal callers that sign their own service tokens (conv-intel, ...).
+	if dir := os.Getenv("AUTH_JWKS_DIR"); dir != "" {
+		callers, err := auth.LoadJWKSDir(dir, nil)
+		if err != nil {
+			return err
+		}
+		if static, ok := keys.(auth.StaticKeys); ok {
+			if keys, err = auth.LoadJWKSDir(dir, static); err != nil {
+				return err
+			}
+		} else {
+			keys = auth.Merged{keys, callers}
+		}
+		log.Info("caller keys loaded", "dir", dir, "keys", len(callers))
+	}
 
 	var pub events.Publisher = &events.LogPublisher{Log: log}
 	ready := func() error { return nil }

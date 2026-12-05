@@ -22,9 +22,15 @@ export interface ServiceDef {
   publicGets?: string[];
   /** A browser UI the service ships, embedded in the console (files under <base>/<ui.dir>/). */
   ui?: { dir: string; files: string[]; apiBaseVar: string };
+  /** Tenant-less path prefixes platform admins may call with any method (site-wide settings). */
+  platformPaths?: string[];
+  /** Tell the service when a platform admin acts in a tenant (adds platform_admin to the token's roles). */
+  platformRole?: boolean;
 }
 
 export const SERVICES: Record<string, ServiceDef> = {
+  // AI provider keys and model choices (ADR 0016). Site-wide keys under ai/platform/.
+  "ai-gateway": { aud: "ai-gateway", port: 8091, publicGets: ["ai/catalog"], platformPaths: ["ai/platform/"], platformRole: true },
   acd: { aud: "acd", port: 8093 },
   "ivr-studio": { aud: "ivr-studio", port: 8092, ui: { dir: "studio", files: ["index.html", "app.js", "studio.css"], apiBaseVar: "ZC_IVR_API_BASE" } },
   "device-provisioning": { aud: "device-provisioning", port: 8094, publicGets: ["phone-models"] },
@@ -162,8 +168,10 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
         tid = m[1]!;
         if (!isUuid(tid)) throw notFound("Tenant");
         roles = (await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor", "agent", "developer"])).roles;
+        if (def.platformRole && isPlatformAdmin(user)) roles = ["platform_admin", ...roles];
       } else {
-        const ok = req.method === "GET" && (def.publicGets ?? []).some((p) => path === p || path.startsWith(`${p}/`) || path.startsWith(`${p}?`));
+        const platformOk = isPlatformAdmin(user) && (def.platformPaths ?? []).some((p) => path.startsWith(p));
+        const ok = platformOk || (req.method === "GET" && (def.publicGets ?? []).some((p) => path === p || path.startsWith(`${p}/`) || path.startsWith(`${p}?`)));
         if (!ok) throw forbidden("This service path is not available from the console");
         roles = isPlatformAdmin(user) ? ["platform_admin"] : user.roles;
       }

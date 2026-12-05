@@ -14,7 +14,7 @@ import (
 )
 
 // speechServices may read decrypted speech keys (they call the speech
-// providers themselves; see ADR 0015).
+// providers themselves; see ADR 0016).
 var speechServices = map[string]bool{"service:conv-intel": true, "service:voice-agent": true}
 
 func (s *Server) settingsRoutes(mux *http.ServeMux) {
