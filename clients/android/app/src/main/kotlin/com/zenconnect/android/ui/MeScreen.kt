@@ -17,7 +17,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
+import androidx.compose.material3.OutlinedTextField
+import com.zenconnect.android.ui.collab.Avatar
+import com.zenconnect.android.ui.collab.availabilityName
+import com.zenconnect.android.ui.collab.collabStore
+import com.zenconnect.android.ui.collab.statusMessage
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -50,7 +58,7 @@ private val REASONS = listOf("break" to "Break", "lunch" to "Lunch", "meeting" t
 @OptIn(ExperimentalLayoutApi::class)
 @SuppressLint("BatteryLife")
 @Composable
-fun MeScreen() {
+fun MeScreen(onPresence: () -> Unit = {}) {
     val ctx = LocalContext.current
     val g = ctx.graph
     val scope = rememberCoroutineScope()
@@ -65,6 +73,8 @@ fun MeScreen() {
     LaunchedEffect(Unit) { g.sessions.refreshAgent() }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        PresenceCard(onPresence)
+
         // ---- contact-center status
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -119,6 +129,7 @@ fun MeScreen() {
                         receive = on
                         g.settings.receiveCalls = on
                         if (on) g.phone.start() else scope.launch { g.phone.stop() }
+                        g.collab.onBackgroundModeChanged()
                     }, modifier = Modifier.testTag("receive_calls"))
                 }
                 if (reg.state != RegState.REGISTERED && receive) TextButton(onClick = { g.phone.retry() }) { Text("Reconnect now") }
@@ -150,5 +161,54 @@ fun MeScreen() {
                 OutlinedButton(onClick = { g.sessions.signOutFromUser() }, modifier = Modifier.testTag("sign_out")) { Text("Sign out") }
             }
         }
+    }
+}
+
+/** My presence for colleagues (team chat): status, status message, title and team. */
+@Composable
+private fun PresenceCard(onPresence: () -> Unit) {
+    val st = collabStore() ?: return
+    val me by st.me.collectAsState()
+    val scope = rememberCoroutineScope()
+    val m = me ?: return
+    var editing by remember { mutableStateOf(false) }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Status for colleagues", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable(onClick = onPresence).testTag("me_presence")) {
+                Avatar(m.user.name, m.user.userId, size = 44.dp, availability = m.presence.availability)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(m.presence.label.ifBlank { availabilityName(m.presence.availability) }, style = MaterialTheme.typography.titleSmall)
+                    Text(statusMessage(m.presence) ?: "Add a status message", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                TextButton(onClick = onPresence) { Text("Change") }
+            }
+            val role = listOfNotNull(m.profile.title ?: m.user.title, m.profile.department ?: m.user.department).filter { it.isNotBlank() }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (role.isEmpty()) "Add your job title and team so colleagues know who you are." else role.joinToString(" · "), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                TextButton(onClick = { editing = true }) { Text(if (role.isEmpty()) "Add" else "Edit") }
+            }
+        }
+    }
+    if (editing) {
+        var title by remember { mutableStateOf(m.profile.title ?: m.user.title ?: "") }
+        var dept by remember { mutableStateOf(m.profile.department ?: m.user.department ?: "") }
+        var err by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { editing = false },
+            title = { Text("About you") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(title, { title = it.take(80) }, label = { Text("Job title") }, singleLine = true)
+                    OutlinedTextField(dept, { dept = it.take(80) }, label = { Text("Team or department") }, singleLine = true)
+                    err?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { scope.launch { err = st.updateProfile(title.trim(), dept.trim()); if (err == null) editing = false } }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { editing = false }) { Text("Cancel") } },
+        )
     }
 }
