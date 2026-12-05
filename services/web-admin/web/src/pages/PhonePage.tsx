@@ -209,6 +209,21 @@ function DirectoryPanel({ tid, sp }: { tid: string; sp: Softphone | null }) {
   const call = useCall(sp);
   const people = (d.data?.items ?? []).filter((x) => !x.is_me);
   const ready = !!sp && sp.enabled && sp.status === "ready" && !sp.call;
+  // Results are current only when they answer what is typed now (not the debounced or previous search).
+  const current = term === q.trim() && !d.isPlaceholderData && !d.isFetching && d.isSuccess;
+  // Enter before the results for the typed query arrive waits for them, so it never calls the
+  // first match of an older search. No match: nothing is called.
+  const [pending, setPending] = useState<string | null>(null);
+  const callFirst = () => {
+    if (people[0]) call(people[0].extension, people[0].name);
+  };
+  useEffect(() => {
+    if (pending === null) return;
+    if (d.isError) return setPending(null);
+    if (!current || term !== pending) return;
+    setPending(null);
+    callFirst();
+  }, [pending, current, term, d.isError]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="space-y-3">
@@ -220,11 +235,15 @@ function DirectoryPanel({ tid, sp }: { tid: string; sp: Softphone | null }) {
           type="search"
           autoComplete="off"
           value={q}
-          onChange={(e) => setQ(e.target.value)}
+          onChange={(e) => { setQ(e.target.value); setPending(null); }}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && people[0]) {
+            if (e.key === "Enter") {
               e.preventDefault();
-              call(people[0].extension, people[0].name);
+              if (current) callFirst();
+              else {
+                setPending(q.trim());
+                setTerm(q.trim()); // skip the debounce
+              }
             }
             if (e.key === "ArrowDown") {
               e.preventDefault();

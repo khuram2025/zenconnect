@@ -228,6 +228,64 @@ await step("People: loading, the list, search, empty result, arrow keys", async 
   assert.equal(await popup.evaluate(() => document.activeElement?.getAttribute("data-testid")), "people-search");
 });
 
+await step("People: Enter right after typing calls the match for what is typed, never an older result", async () => {
+  // This test has no SIP server, so the popup is told the phone is ready (every way it learns the
+  // phone state is patched) and its dial requests are recorded instead of sent.
+  await popup.addInitScript(() => {
+    if (!sessionStorage.getItem("zcForceReady")) return;
+    window.__dials = [];
+    const ready = (p) => (p ? { ...p, status: "ready", error: null } : p);
+    const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = async (m, ...a) => {
+      if (m?.type === "dial") return window.__dials.push(m.number), { ok: true, data: null };
+      const r = await send(m, ...a);
+      return m?.type === "get-state" && r?.ok && r.data ? { ...r, data: { ...r.data, phone: ready(r.data.phone) } } : r;
+    };
+    const onMsg = chrome.runtime.onMessage.addListener.bind(chrome.runtime.onMessage);
+    chrome.runtime.onMessage.addListener = (fn) => onMsg((m, ...a) => fn(m?.type === "phone-state" ? { ...m, state: ready(m.state) } : m, ...a));
+    const onStore = chrome.storage.onChanged.addListener.bind(chrome.storage.onChanged);
+    chrome.storage.onChanged.addListener = (fn) => onStore((ch, area) => fn(ch.phone ? { ...ch, phone: { ...ch.phone, newValue: ready(ch.phone.newValue) } } : ch, area));
+  });
+  await popup.evaluate(() => sessionStorage.setItem("zcForceReady", "1"));
+  await popup.reload();
+  await tab("people").click();
+  const dials = () => popup.evaluate(() => window.__dials);
+  const search = popup.getByTestId("people-search");
+  const rows = popup.getByTestId("people-list").locator("li");
+  await until("full list, Bob first to call", async () => (await rows.count()) === 3);
+  await until("phone ready", async () => (await popup.getByRole("button", { name: "Call Bob Builder, extension 1002" }).getAttribute("aria-disabled")) === "false");
+  api.delays.directory = 800;
+  // QA's case: Bob is the first result, a query that matches nobody, Enter at once.
+  await search.fill("zzz");
+  await search.press("Enter");
+  await popup.getByTestId("people-empty").waitFor();
+  await sleep(1200);
+  assert.deepEqual(await dials(), [], "Enter on a query with no match calls nobody (not Bob)");
+  // A query that matches someone else: Enter at once waits for its results and calls that person.
+  await search.fill("car");
+  await search.press("Enter");
+  await until("Carol called", async () => (await dials()).length === 1);
+  await sleep(1000);
+  assert.deepEqual(await dials(), ["1003"]);
+  // Typing after Enter cancels the waiting call.
+  await search.fill("bob");
+  await search.press("Enter");
+  await search.fill("bobx");
+  await sleep(1500);
+  assert.deepEqual(await dials(), ["1003"], "a changed query cancels the waiting Enter");
+  delete api.delays.directory;
+  // With current results, Enter calls straight away.
+  await search.fill("");
+  await until("full list", async () => (await rows.count()) === 3);
+  await sleep(300);
+  await search.press("Enter");
+  await until("Bob called", async () => (await dials()).length === 2);
+  assert.deepEqual(await dials(), ["1003", "1002"]);
+  await popup.evaluate(() => sessionStorage.removeItem("zcForceReady"));
+  await popup.reload();
+  await tab("people").waitFor();
+});
+
 await step("People: a server failure offers Try again; a refusal shows access denied", async () => {
   api.faults.directory = { status: 503, code: "unavailable", detail: "The database is not reachable" };
   await tab("keypad").click();
