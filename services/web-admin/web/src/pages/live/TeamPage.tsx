@@ -24,6 +24,7 @@ import { ProfileDialog, useCallPerson, useOpenChat, useToggleFavorite } from "@/
 import { listTime } from "@/components/collab/text";
 
 type Tab = "chats" | "people";
+const noop = () => () => {};
 const ORDER: Record<Availability, number> = { available: 0, busy: 1, dnd: 2, away: 3, offline: 4 };
 
 export function TeamPage() {
@@ -42,6 +43,8 @@ function Team() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const enabled = !!c?.enabled;
+  // Re-render on presence changes (for the online count).
+  useSyncExternalStore(c?.store.subscribe ?? noop, () => c?.store.version ?? 0);
   const convs = useConversations(tid, enabled);
   const people = usePeople(tid, enabled);
   const byId = useMemo(() => new Map((people.data ?? []).map((p) => [p.user_id, p])), [people.data]);
@@ -88,7 +91,7 @@ function Team() {
   }
 
   const unread = (convs.data ?? []).reduce((n, x) => n + (x.me.muted ? 0 : x.me.unread), 0);
-  const online = (people.data ?? []).filter((p) => p.user_id !== me.user.id && (p.presence?.availability ?? "offline") !== "offline").length;
+  const online = (people.data ?? []).filter((p) => p.user_id !== me.user.id && ((c?.store.presence.get(p.user_id) ?? p.presence)?.availability ?? "offline") !== "offline").length;
 
   return (
     <div className="grid h-[calc(100vh-56px)] grid-cols-1 md:grid-cols-[340px_1fr]">
