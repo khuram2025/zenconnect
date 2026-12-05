@@ -161,7 +161,7 @@ class AppFlowTest {
         compose.waitUntil(15_000) { compose.onAllNodes(hasTestTag("trust")).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("fingerprint").assertExists()
         compose.onNodeWithTag("trust").performClick()
-        val ready = FakeSipServer.waitFor(20_000) { compose.onAllNodes(hasTestTag("phone_status") and hasText("Ready for calls", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        val ready = FakeSipServer.waitFor(20_000) { compose.onAllNodes(hasTestTag("phone_status") and hasText("Ready for calls", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         assertTrue(
             "phone not ready: auth=${g.sessions.state.value} reg=${g.phone.registration.value} problem=${g.phone.problem.value} " +
                 "ext=${g.phone.extension.value} requests=$requests sipLog=${sip.log.map { it.lineSequence().first() }}",
@@ -196,7 +196,7 @@ class AppFlowTest {
         waitUntil("app sees ringing") { g.phone.call.value?.state == CallState.RINGING_OUT }
         atPeer.answer()
         waitUntil("app talking") { g.phone.call.value?.state == CallState.TALKING }
-        compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("call_state")).fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("call_state"), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         val telecom = TelecomBridge.current != null
         Log.i("AppFlowTest", "Telecom self-managed connection: $telecom")
 
@@ -256,7 +256,7 @@ class AppFlowTest {
         compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("state_available")).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("state_available").performClick()
         waitUntil("state PUT") { requests.any { it.startsWith("PUT /api/v1/svc/acd/tenants/$tid/agents/me/state {\"state\":\"available\"}") } }
-        compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("agent_state") and hasText("Available")).fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("agent_state") and hasText("Available"), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("away_lunch").performClick()
         waitUntil("away lunch") { requests.any { it.contains("{\"state\":\"away\",\"reason\":\"lunch\"}") } }
 

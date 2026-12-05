@@ -158,6 +158,9 @@ jobs:
       - name: make room for the Android SDK again
         run: sudo mkdir -p "$ANDROID_HOME" && sudo chown -R "$USER" /usr/local/lib/android
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
       - uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
