@@ -3,6 +3,8 @@
 import { CachedJwks } from "./auth/jwt.js";
 import { MemoryPublisher, NatsPublisher, type EventPublisher } from "./events/index.js";
 import { GatewayFlowGenerator, MockFlowGenerator, type FlowGenerator } from "./generator/index.js";
+import type { AssistantModel } from "./receptionist/assistant.js";
+import { GatewayAssistantModel } from "./receptionist/gateway.js";
 import { createApp } from "./server.js";
 import { MemoryFlowStore } from "./store/memory.js";
 import { PostgresFlowStore } from "./store/postgres.js";
@@ -38,14 +40,17 @@ async function main() {
 
   const mock = new MockFlowGenerator();
   let generator: FlowGenerator = mock;
+  let assistantModel: AssistantModel | undefined;
   if ((env.IVR_GENERATOR ?? "mock") === "gateway") {
     if (!env.AI_GATEWAY_URL) throw new Error("IVR_GENERATOR=gateway needs AI_GATEWAY_URL");
-    generator = new GatewayFlowGenerator({
+    const gw = {
       baseUrl: env.AI_GATEWAY_URL,
       route: env.AI_GATEWAY_ROUTE || "ivr-author",
       // Until web-admin defines service-to-service tokens, a dev token can come from the environment.
       token: () => env.AI_GATEWAY_TOKEN || undefined,
-    });
+    };
+    generator = new GatewayFlowGenerator(gw);
+    assistantModel = new GatewayAssistantModel(gw);
   }
 
   const server = createApp({
@@ -53,6 +58,7 @@ async function main() {
     events,
     generator,
     fallbackGenerator: generator === mock ? undefined : mock,
+    assistantModel,
     jwks,
     devInsecureAuth,
     log: (msg, f) => log("info", msg, f),

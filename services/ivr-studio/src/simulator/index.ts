@@ -14,6 +14,7 @@ import type {
   Prompt,
   RouteTarget,
   Schedule,
+  ScheduleState,
   SimEvent,
   SimOutcome,
   SimScenario,
@@ -190,11 +191,13 @@ export function simulate(flow: Flow, scenario: SimScenario, opts: SimOptions = {
       }
 
       case "condition": {
-        const i = node.branches.findIndex((b) => evalCondition(b.when, vars, now, flow.schedules ?? {}));
+        const i = node.branches.findIndex((b) => evalCondition(b.when, vars, now, flow.schedules ?? {}, scenario.schedules));
         const port = i >= 0 ? `branch:${i}` : "else";
         const scheds = conditionScheduleNames(node.branches.map((b) => b.when));
         const note = scheds.length
-          ? scheds.map((n) => `${n}: ${flow.schedules?.[n] ? scheduleDetail(flow.schedules[n]!, now).state : "undefined"}`).join(", ")
+          ? scheds
+              .map((n) => `${n}: ${scenario.schedules?.[n] ? `${scenario.schedules[n]} (forced)` : flow.schedules?.[n] ? scheduleDetail(flow.schedules[n]!, now).state : "undefined"}`)
+              .join(", ")
           : undefined;
         steps.push({ node_id: node.id, type: node.type, port, ...(note ? { note } : {}) });
         current = go(port, i >= 0 ? node.branches[i]!.next : node.else);
@@ -304,11 +307,18 @@ function conditionScheduleNames(cs: Condition[], out: string[] = []): string[] {
   return out;
 }
 
-export function evalCondition(c: Condition, vars: Record<string, unknown>, now: Date, schedules: Record<string, Schedule>): boolean {
-  if ("all" in c) return c.all.every((x) => evalCondition(x, vars, now, schedules));
-  if ("any" in c) return c.any.some((x) => evalCondition(x, vars, now, schedules));
-  if ("not" in c) return !evalCondition(c.not, vars, now, schedules);
+export function evalCondition(
+  c: Condition,
+  vars: Record<string, unknown>,
+  now: Date,
+  schedules: Record<string, Schedule>,
+  forced: Record<string, ScheduleState> = {},
+): boolean {
+  if ("all" in c) return c.all.every((x) => evalCondition(x, vars, now, schedules, forced));
+  if ("any" in c) return c.any.some((x) => evalCondition(x, vars, now, schedules, forced));
+  if ("not" in c) return !evalCondition(c.not, vars, now, schedules, forced);
   if ("schedule" in c) {
+    if (forced[c.schedule]) return stateMatches(forced[c.schedule]!, c.is);
     const s = schedules[c.schedule];
     // An undefined schedule counts as closed (the validator reports it).
     return stateMatches(s ? scheduleState(s, now) : "closed", c.is);

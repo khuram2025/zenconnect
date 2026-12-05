@@ -252,6 +252,56 @@ paths:
         "422": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
 
+  /api/v1/tenants/{tenant_id}/ivr/assistant:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: One turn of the digital-receptionist chat (roles tenant_admin, platform_admin, developer). Saves nothing.
+      description: |
+        Send the conversation and either the current `spec` or a saved receptionist's `flow_id`.
+        The reply has the updated spec, the compiled flow with validation and test run, a summary,
+        suggested replies and actions for the admin to confirm. 409 `not_receptionist` for canvas-built flows.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                messages: { type: array, maxItems: 40, items: { type: object, properties: { role: { enum: [user, assistant] }, text: { type: string } } } }
+                spec: { type: object, description: Receptionist spec (src/receptionist/spec.ts) }
+                flow_id: { type: string, format: uuid }
+                context:
+                  type: object
+                  properties:
+                    queues: { type: array, items: { type: object, properties: { name: { type: string }, number: { type: string } } } }
+                    extensions: { type: array, items: { type: object, properties: { number: { type: string }, name: { type: string } } } }
+                    numbers: { type: array, items: { type: object, properties: { id: { type: string }, e164: { type: string }, target_type: { type: string }, target_value: { type: string } } } }
+                    agents: { type: array, items: { type: string } }
+                    timezone: { type: string }
+                    country: { type: string, example: ae }
+                    emergency: { $ref: "#/components/schemas/Emergency" }
+      responses:
+        "200":
+          description: Assistant turn
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reply: { type: string }
+                  spec: { type: object }
+                  flow: { $ref: "#/components/schemas/Flow" }
+                  flow_id: { type: string, nullable: true }
+                  validation: { $ref: "#/components/schemas/ValidationResult" }
+                  test_run: { type: object, nullable: true }
+                  summary: { type: array, items: { type: string } }
+                  suggestions: { type: array, items: { type: string } }
+                  actions: { type: array, items: { type: object, properties: { type: { enum: [publish, assign_number, add_holidays, set_override, clear_override] } } } }
+                  understood_by: { type: string }
+                  notes: { type: array, items: { type: string } }
+        "409": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+
   /api/v1/tenants/{tenant_id}/ivr/flows/{flow_id}/runtime:
     parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/FlowId" }]
     get:

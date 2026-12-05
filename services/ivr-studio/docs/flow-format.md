@@ -165,7 +165,9 @@ this block; the service writes the tenant's pack over it.
 | `{"http_status": 200, "body": {...}}` / `{"http_error": "timeout"}` | result of the next HTTP node |
 | `{"route_result": "answered" \| "failed"}` | queue, extension or transfer result (default answered) |
 
-`scenario.now` (RFC 3339) drives schedules; `scenario.language` and
+`scenario.now` (RFC 3339) drives schedules; `scenario.schedules`
+(`{"business_hours": "closed"}`) forces a schedule's state instead, which keeps
+tests of shared schedules stable when the hours change; `scenario.language` and
 `scenario.vars` preset variables. `expect` may check `outcome` (`hangup`,
 `routed`, `transferred`, `emergency`), `end_node`, `target`
 (`queue:<name>`, `extension:<n>` or the number) and `visits`.

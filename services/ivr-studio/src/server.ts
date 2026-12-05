@@ -16,6 +16,9 @@ import { inlineSchedules } from "./flow/refs.js";
 import { nextChange, scheduleDetail } from "./flow/schedule.js";
 import type { Flow, Holiday, Schedule, ScheduleOverride, ScheduleWindow, SimScenario } from "./flow/types.js";
 import { holidayPackList, suggestHolidays } from "./holidays/index.js";
+import { assistantTurn, normalizeSpec, SpecError, type AssistantModel, type ChatMessage } from "./receptionist/assistant.js";
+import type { AssistantContext } from "./receptionist/parse.js";
+import { compileReceptionist, type ReceptionistSpec } from "./receptionist/spec.js";
 import { generateFlow, GatewayError, MAX_PROMPT_CHARS, type FlowGenerator, type GenerateContext } from "./generator/index.js";
 import { runTests, simulate } from "./simulator/index.js";
 import { ConflictError, type FlowStore, type ScheduleInput, type ScheduleRecord } from "./store/types.js";
@@ -28,6 +31,8 @@ export interface AppDeps {
   events: EventPublisher;
   generator: FlowGenerator;
   fallbackGenerator?: FlowGenerator;
+  /** Model for the receptionist chat; without one the rule-based assistant answers. */
+  assistantModel?: AssistantModel;
   jwks?: JwksSource;
   /** Accept requests without a token as tenant_admin of the path tenant. Never in production. */
   devInsecureAuth?: boolean;
@@ -221,6 +226,91 @@ export function createApp(deps: AppDeps): Server {
     await emit(c, "flow.published", { flow_id: f.id, name: f.name, version, previous_version: previous, rollback: previous !== null && version < previous, published_by: c.principal.sub }, `flow/${f.id}`);
     log("flow published", { tenant: c.tenant, flow_id: f.id, version, previous_version: previous, correlation_id: c.correlationId });
     return { ...out, test_run: { passed: tests.passed, failed: tests.failed, coverage: tests.coverage.percent } };
+  });
+
+  // ---------- digital receptionist by chat ----------
+  // Stateless: the console sends the conversation and the current spec (or a
+  // flow to edit); the reply carries the new spec and the compiled, validated,
+  // tested flow. Nothing is saved here: the console saves and publishes
+  // through the flow endpoints, after the admin confirms.
+  on("POST", "/assistant", ROLE.author, async (c) => {
+    const b = await c.body();
+    const messages: ChatMessage[] = (Array.isArray(b.messages) ? b.messages : [])
+      .slice(-40)
+      .map((m) => m as Record<string, unknown>)
+      .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.text === "string")
+      .map((m) => ({ role: m.role as "user" | "assistant", text: (m.text as string).slice(0, 4000) }));
+    let spec: ReceptionistSpec | undefined;
+    let flowId: string | undefined;
+    try {
+      if (b.spec) spec = normalizeSpec(b.spec);
+      else if (typeof b.flow_id === "string") {
+        const f = await deps.store.getFlow(c.tenant, b.flow_id);
+        if (!f) throw notFound();
+        flowId = f.id;
+        const v = f.latest_version ? await deps.store.getVersion(c.tenant, f.id, f.latest_version) : null;
+        const meta = (v?.definition as Flow | undefined)?.meta?.receptionist;
+        if (!meta)
+          throw new HttpError(409, "not_receptionist", `"${f.name}" was built on the canvas, so it can't be edited by chat. Edit it in the IVR builder, or start a new receptionist here.`);
+        spec = normalizeSpec(meta);
+        spec.name = f.name;
+      }
+    } catch (e) {
+      if (e instanceof SpecError) throw new HttpError(400, "bad_request", e.message);
+      throw e;
+    }
+    if (typeof b.flow_id === "string") flowId = b.flow_id;
+    const ctxIn = (b.context && typeof b.context === "object" ? b.context : {}) as Record<string, unknown>;
+    const schedules = await deps.store.listSchedules(c.tenant);
+    const actx: AssistantContext = {
+      queues: listOf(ctxIn.queues, (q) => (typeof q.name === "string" ? { name: q.name, number: typeof q.number === "string" ? q.number : null } : undefined)),
+      extensions: listOf(ctxIn.extensions, (x) => (typeof x.number === "string" ? { number: x.number, name: typeof x.name === "string" ? x.name : null } : undefined)),
+      numbers: listOf(ctxIn.numbers, (n) =>
+        typeof n.e164 === "string" && typeof n.id === "string"
+          ? { id: n.id, e164: n.e164, target_type: String(n.target_type ?? ""), target_value: String(n.target_value ?? ""), description: typeof n.description === "string" ? n.description : null }
+          : undefined,
+      ),
+      agents: Array.isArray(ctxIn.agents) ? ctxIn.agents.filter((x): x is string => typeof x === "string") : undefined,
+      schedules: schedules.map((r) => ({ id: r.id, name: r.name, timezone: r.timezone })),
+      timezone: typeof ctxIn.timezone === "string" ? ctxIn.timezone : undefined,
+      country: typeof ctxIn.country === "string" && /^[a-z]{2}$/.test(ctxIn.country) ? ctxIn.country : undefined,
+      flow_id: flowId,
+    };
+    const turn = await assistantTurn({ messages, spec, context: actx, tenant_id: c.tenant, correlation_id: c.correlationId, model: deps.assistantModel });
+    // A shared schedule is compiled with its current hours (the flow keeps the ref).
+    if (turn.spec.hours.mode === "shared") {
+      const r = schedules.find((x) => x.id === (turn.spec.hours as { schedule_id: string }).schedule_id);
+      if (r) turn.spec.hours = { mode: "shared", schedule_id: r.id, schedule_name: r.name };
+      else {
+        turn.notes.push("The shared schedule this receptionist used no longer exists; it is always open until you pick hours.");
+        turn.spec.hours = { mode: "always" };
+      }
+    }
+    const shared = turn.spec.hours.mode === "shared" ? schedules.find((x) => x.id === (turn.spec.hours as { schedule_id: string }).schedule_id) : undefined;
+    const specForCompile: ReceptionistSpec = shared
+      ? { ...turn.spec, hours: { mode: "shared", schedule_id: shared.id, schedule_name: shared.name, snapshot: { timezone: shared.timezone, weekly: shared.weekly, holidays: shared.holidays } } }
+      : turn.spec;
+    const gctx = genCtxOf(ctxIn);
+    const compiled = compileReceptionist(specForCompile, { emergency: gctx.emergency });
+    compiled.flow.meta = { ...compiled.flow.meta, receptionist: turn.spec };
+    const vctx: ValidationContext = { queues: actx.queues?.map((q) => q.name), extensions: actx.extensions?.map((x) => x.number) };
+    if (!actx.queues?.length) delete vctx.queues;
+    if (!actx.extensions?.length) delete vctx.extensions;
+    const { flow: resolved, validation } = await checked(c, compiled.flow, vctx);
+    const tests = validation.ok ? runTests(resolved as Flow) : null;
+    return {
+      ...turn,
+      notes: [...turn.notes, ...compiled.notes],
+      flow_id: flowId ?? null,
+      flow: compiled.flow,
+      validation,
+      test_run: tests && {
+        passed: tests.passed,
+        failed: tests.failed,
+        coverage: tests.coverage.percent,
+        results: tests.results.map((r) => ({ name: r.name, ok: r.ok, failures: r.failures, outcome: r.result.outcome, target: r.result.target ?? null })),
+      },
+    };
   });
 
   // What the call runtime runs: the published version with shared schedules inlined.
@@ -560,6 +650,14 @@ function withState(r: ScheduleRecord, now: Date) {
   const { set_by: _b, set_at: _a, ...o } = r.override ?? ({} as NonNullable<ScheduleRecord["override"]>);
   const s: Schedule = { timezone: r.timezone, weekly: r.weekly, holidays: r.holidays, ...(r.override ? { override: o as ScheduleOverride } : {}) };
   return { ...r, current: stateOf(s, now) };
+}
+
+function listOf<T>(v: unknown, map: (o: Record<string, unknown>) => T | undefined): T[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  return v
+    .slice(0, 500)
+    .map((x) => (x && typeof x === "object" ? map(x as Record<string, unknown>) : undefined))
+    .filter((x): x is T => x !== undefined);
 }
 
 function versionParam(s: string): number {

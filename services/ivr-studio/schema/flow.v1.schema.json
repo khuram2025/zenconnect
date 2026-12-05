@@ -310,6 +310,16 @@
                 "items": {
                   "$ref": "#/$defs/sim_event"
                 }
+              },
+              "schedules": {
+                "type": "object",
+                "additionalProperties": {
+                  "enum": [
+                    "open",
+                    "closed",
+                    "holiday"
+                  ]
+                }
               }
             },
             "additionalProperties": false
