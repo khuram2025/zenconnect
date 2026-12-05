@@ -9,6 +9,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -279,14 +280,14 @@ class AppFlowTest {
         // ---- agent state through web-admin's ACD proxy
         compose.onNodeWithTag("tab_me").performClick()
         compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("state_available")).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("state_available").performClick()
+        compose.onNodeWithTag("state_available").performScrollTo().performClick()
         waitUntil("state PUT") { requests.any { it.startsWith("PUT /api/v1/svc/acd/tenants/$tid/agents/me/state {\"state\":\"available\"}") } }
         compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("agent_state") and hasText("Available"), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("away_lunch").performClick()
+        compose.onNodeWithTag("away_lunch").performScrollTo().performClick()
         waitUntil("away lunch") { requests.any { it.contains("{\"state\":\"away\",\"reason\":\"lunch\"}") } }
 
         // ---- sign out: token revoked, extension unregistered
-        compose.onNodeWithTag("sign_out").performClick()
+        compose.onNodeWithTag("sign_out").performScrollTo().performClick()
         waitUntil("revoked") { requests.any { it.startsWith("POST /api/v1/auth/token/revoke") } }
         waitUntil("unregistered") { !sip.isRegistered("1001") }
         compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("signin")).fetchSemanticsNodes().isNotEmpty() }

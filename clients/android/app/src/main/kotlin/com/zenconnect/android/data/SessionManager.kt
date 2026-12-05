@@ -81,6 +81,11 @@ class SessionManager(private val g: AppGraph) {
         _state.value = AuthState.SignedOut
     }
 
+    /** Sign out from a button: runs in this manager's scope so leaving the screen cannot cut it short. */
+    fun signOutFromUser() {
+        scope.launch { signOut() }
+    }
+
     /** Signs out locally when the server says the session is over (disabled user, revoked token). */
     fun onUnauthorized() {
         scope.launch { if (_state.value is AuthState.SignedIn) signOut("Your sign-in has ended. Sign in again.") }

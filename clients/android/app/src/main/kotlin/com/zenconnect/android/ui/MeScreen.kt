@@ -147,7 +147,7 @@ fun MeScreen() {
                 Text(session.server, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("App ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.padding(4.dp))
-                OutlinedButton(onClick = { scope.launch { g.sessions.signOut() } }, modifier = Modifier.testTag("sign_out")) { Text("Sign out") }
+                OutlinedButton(onClick = { g.sessions.signOutFromUser() }, modifier = Modifier.testTag("sign_out")) { Text("Sign out") }
             }
         }
     }

@@ -9,11 +9,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 
 /**
  * A SIP user agent for one extension over a WebSocket (RFC 7118), shaped like the browser phone
@@ -82,7 +82,8 @@ class UserAgent(
             for (c in calls.values.toList()) c.terminateLocally()
             if (transportOpen && registration.state == RegState.REGISTERED) {
                 withTimeoutOrNull(3000) {
-                    suspendCoroutine { cont -> register(0) { cont.resume(Unit) } }
+                    // Cancellable, so the 3 s cap holds even if the registrar never answers.
+                    suspendCancellableCoroutine { cont -> register(0) { if (cont.isActive) cont.resume(Unit) } }
                 }
             }
             transport?.close()
