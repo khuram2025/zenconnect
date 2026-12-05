@@ -115,6 +115,8 @@ const fits = async (where) => {
 const AXE = readFileSync(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8");
 const axeScan = async (where) => {
   if (!(await popup.evaluate(() => "axe" in window))) await popup.evaluate(AXE);
+  // Colours mid-transition are not what people read: let finite animations finish first.
+  await popup.evaluate(() => Promise.all(document.getAnimations().filter((a) => a.effect?.getTiming().iterations !== Infinity).map((a) => a.finished.catch(() => {}))));
   const found = await popup.evaluate(async () => {
     const r = await window.axe.run(document, {
       runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },

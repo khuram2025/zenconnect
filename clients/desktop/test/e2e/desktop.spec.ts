@@ -347,6 +347,8 @@ test.describe.serial("ZenConnect desktop", () => {
     const page = await consolePage();
     const scan = async (where: string) => {
       if (!(await page.evaluate(() => "axe" in window))) await page.addScriptTag({ path: require.resolve("axe-core/axe.min.js") });
+      // Colours mid-transition (a popover fading in) are not what people read: let finite animations finish first.
+      await page.evaluate(() => Promise.all(document.getAnimations().filter((a) => a.effect?.getTiming().iterations !== Infinity).map((a) => a.finished.catch(() => {}))));
       const found = await page.evaluate(async () => {
         const r = await (window as any).axe.run(document, {
           runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },
