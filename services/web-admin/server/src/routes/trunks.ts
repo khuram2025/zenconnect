@@ -210,7 +210,7 @@ function e164Of(input: string, d: Dialing, field: string): string {
 }
 
 const DialingBody = z.object({
-  country_code: z.string().trim().regex(/^[1-9][0-9]{0,2}$/, "1 to 3 digits, like 971").nullable(),
+  country_code: z.string({ message: "Choose your country" }).trim().regex(/^[1-9][0-9]{0,2}$/, "1 to 3 digits, like 971"),
   national_prefix: z.string().trim().regex(/^[0-9]{0,2}$/, "Up to 2 digits, usually 0, or empty").nullable(),
   international_prefix: z.string().trim().regex(/^[0-9]{2,4}$/, "2 to 4 digits, usually 00").default("00"),
   // null = the country's standard numbers.
@@ -388,14 +388,15 @@ export async function trunkRoutes(api: FastifyInstance, ctx: Ctx) {
     const { tid } = req.params;
     const { principal } = await requireTenant(req, ctx.db, tid, ["tenant_admin"]);
     const b = parse(DialingBody, req.body);
-    const nat = b.national_prefix || null;
+    // Stored as '' when the country has no local prefix (020: NOT NULL).
+    const nat = b.national_prefix ?? "";
     if (nat && b.international_prefix === nat) {
       throw badRequest("The two prefixes must differ", [{ field: "international_prefix", message: "Must differ from the national prefix" }]);
     }
     const emergency = b.emergency_numbers ? [...new Set(b.emergency_numbers)] : null;
     const row = await ctx.db.tenant(tid, async (c) => {
       const callerId = b.emergency_caller_id
-        ? e164Of(b.emergency_caller_id, { country_code: b.country_code, national_prefix: nat, international_prefix: b.international_prefix }, "emergency_caller_id")
+        ? e164Of(b.emergency_caller_id, { country_code: b.country_code, national_prefix: nat || null, international_prefix: b.international_prefix }, "emergency_caller_id")
         : null;
       if (b.emergency_trunk_id && !(await c.query("SELECT 1 FROM sip_trunks WHERE id = $1", [b.emergency_trunk_id])).rowCount) {
         throw badRequest("Unknown trunk", [{ field: "emergency_trunk_id", message: "Unknown trunk" }]);

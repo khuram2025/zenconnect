@@ -160,6 +160,14 @@ suite("SIP trunks and DID numbers (ADR 0014)", () => {
     expect(inj.body.errors[0].field).toBe("caller_id_name");
     await root.put(`/tenants/${acme}/dialing`, { country_code: "971", national_prefix: "0", international_prefix: "00", emergency_numbers: ["999", "999", "112"], emergency_trunk_id: null, emergency_caller_id: null });
     expect((await root.get(`/tenants/${acme}/dialing`)).body.emergency_numbers).toEqual(["999", "112"]);
+    // A country without a local prefix is stored with '' (020 keeps the column NOT NULL).
+    const qa = await root.put(`/tenants/${acme}/dialing`, { country_code: "974", national_prefix: null, international_prefix: "00", emergency_numbers: null, emergency_trunk_id: null, emergency_caller_id: null });
+    expect(qa.body).toMatchObject({ country_code: "974", national_prefix: "" });
+    const qn = await root.post(`/tenants/${acme}/dids`, { e164: "4412 3456", target_type: "extension", target_value: "1001" });
+    expect(qn.body.e164).toBe("+97444123456");
+    await root.del(`/tenants/${acme}/dids/${qn.body.id}`);
+    expect((await root.put(`/tenants/${acme}/dialing`, { national_prefix: "0", international_prefix: "00", emergency_numbers: null, emergency_trunk_id: null, emergency_caller_id: null })).body.errors[0].field).toBe("country_code");
+    await root.put(`/tenants/${acme}/dialing`, { country_code: "971", national_prefix: "0", international_prefix: "00", emergency_numbers: null, emergency_trunk_id: null, emergency_caller_id: null });
   });
 
   it("one caller-ID number per extension; choosing another hands it over", async () => {
