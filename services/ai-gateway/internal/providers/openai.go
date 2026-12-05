@@ -128,6 +128,14 @@ func (p *OpenAICompat) body(req ai.Request, stream bool) map[string]any {
 	if req.JSONMode {
 		b["response_format"] = map[string]any{"type": "json_object"}
 	}
+	// Reasoning depth from the route target's options: OpenAI and most compatible
+	// servers take reasoning_effort; OpenRouter takes a reasoning object.
+	if v := optString(req.Options, "reasoning_effort", ""); v != "" {
+		b["reasoning_effort"] = v
+	}
+	if v, ok := req.Options["reasoning"].(map[string]any); ok {
+		b["reasoning"] = v
+	}
 	if len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for _, t := range req.Tools {
