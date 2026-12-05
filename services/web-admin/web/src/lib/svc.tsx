@@ -19,6 +19,7 @@ export const SERVICE_LABEL: Record<string, string> = {
   reporting: "Reporting",
   dialer: "Outbound dialer",
   "ai-gateway": "AI gateway",
+  collab: "Team chat and presence",
 };
 
 export function useServices() {

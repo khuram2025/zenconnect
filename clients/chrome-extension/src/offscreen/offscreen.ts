@@ -3,14 +3,20 @@
 // Chrome keeps open while the agent is signed in. The service worker sends it the SIP login and
 // commands; it reports state changes and finished calls back.
 import { Softphone } from "../core/softphone";
+import { CollabAgent } from "./collab-agent";
 import type { Msg, PhoneCommand, PhoneState, Reply } from "../core/types";
 import { DEFAULT_SETTINGS } from "../core/types";
 
 const send = (m: Msg) => chrome.runtime.sendMessage(m).catch(() => {});
 
+// The document also runs for chat when the account has no phone (no extension). Until the
+// service worker starts the phone, its idle state must not overwrite the "no phone" problem.
+let phoneStarted = false;
+
 const phone = new Softphone(
   {
     onState: (state: PhoneState) => {
+      if (!phoneStarted) return;
       send({ to: "background", type: "phone-state", state });
       send({ to: "ui", type: "phone-state", state });
     },
@@ -23,6 +29,9 @@ const phone = new Softphone(
   DEFAULT_SETTINGS,
 );
 (globalThis as Record<string, unknown>).__zcPhone = phone;
+// Presence and team chat (live stream, idle, unread totals, message notifications).
+const collab = new CollabAgent();
+(globalThis as Record<string, unknown>).__zcCollab = collab;
 
 async function micPermission(): Promise<PhoneState["mic"]> {
   try {
@@ -52,6 +61,7 @@ chrome.runtime.onMessage.addListener((m: Msg, _sender, reply: (r: Reply) => void
   if (m.to !== "offscreen") return false;
   switch (m.type) {
     case "start":
+      phoneStarted = true;
       phone.setSettings(m.settings);
       phone.start(m.login, m.socket).then(() => {
         micPermission().then((mic) => phone.setMic(mic));
@@ -61,8 +71,25 @@ chrome.runtime.onMessage.addListener((m: Msg, _sender, reply: (r: Reply) => void
     case "stop":
       phone.stop().then(() => reply({ ok: true }));
       return true;
+    case "collab-start":
+      collab.start({ server: m.server, token: m.token, tenantId: m.tenantId, userId: m.userId, idle: m.idle });
+      reply({ ok: true, data: collab.status });
+      return false;
+    case "collab-stop":
+      collab.stop();
+      reply({ ok: true });
+      return false;
+    case "collab-idle":
+      collab.setIdle(m.idle);
+      reply({ ok: true });
+      return false;
+    case "collab-settings":
+      collab.setSound(m.sound);
+      reply({ ok: true });
+      return false;
     case "settings":
       phone.setSettings(m.settings);
+      collab.setSound(m.settings.chatSound);
       reply({ ok: true });
       return false;
     case "get-state":

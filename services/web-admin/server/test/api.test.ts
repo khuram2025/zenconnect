@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalJWKSet, jwtVerify } from "jose";
-import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, makeApp } from "./helpers.js";
+import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, linkDir, linkFile, makeApp } from "./helpers.js";
 
 const suite = ADMIN_URL ? describe : describe.skip;
 
@@ -531,7 +531,9 @@ suite("live wallboard and agent desktop (simulated)", () => {
     const wav = Buffer.concat([Buffer.from("RIFF0000WAVE"), Buffer.alloc(988, 7)]);
     writeFileSync(join(dir, "acme.test", "20261203", "a.wav"), wav);
     writeFileSync(join(dir, "other.test", "20261203", "b.wav"), wav);
-    symlinkSync(join(dir, "other.test", "20261203", "b.wav"), join(dir, "acme.test", "20261203", "link.wav"));
+    // Two ways out of the tenant's folder: a symlinked file, and a linked folder (a junction on Windows).
+    const fileLink = linkFile(join(dir, "other.test", "20261203", "b.wav"), join(dir, "acme.test", "20261203", "link.wav"));
+    linkDir(join(dir, "other.test", "20261203"), join(dir, "acme.test", "linked"));
     const cdr = async (path: string | null, from: string, to: string) =>
       (await dbi.admin.query(
         `INSERT INTO cdrs (tenant_id, call_uuid, caller_id_number, destination_number, start_stamp, end_stamp, duration, billsec, recording_path)
@@ -542,6 +544,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
     const others = await cdr(`${fsDir}/acme.test/20261203/a.wav`, "+97150000", "1002");
     const foreign = await cdr(`${fsDir}/other.test/20261203/b.wav`, "+97150000", "1001");
     const link = await cdr(`${fsDir}/acme.test/20261203/link.wav`, "+97150000", "1001");
+    const dirLink = await cdr(`${fsDir}/acme.test/linked/b.wav`, "+97150000", "1001");
     const escape = await cdr(`${fsDir}/acme.test/../other.test/20261203/b.wav`, "+97150000", "1001");
     const none = await cdr(null, "+97150000", "1001");
     const url = (id: string) => `/tenants/${tid}/cdrs/${id}/recording`;
@@ -564,7 +567,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
       // An agent hears only calls their extension was on.
       expect((await alice.get(url(others))).status).toBe(403);
       // Files outside the tenant's own folder are refused, including through a symlink or "..".
-      for (const id of [foreign, link, escape]) expect((await alice.get(url(id))).body.code).toBe("recording_missing");
+      for (const id of [foreign, dirLink, escape, ...(fileLink ? [link] : [])]) expect((await alice.get(url(id))).body.code).toBe("recording_missing");
       expect((await alice.get(url(none))).body.code).toBe("not_recorded");
       expect((await alice.get(url("999999"))).status).toBe(404);
       expect((await alice.get(`/tenants/${tid}/cdrs/abc/recording`)).status).toBe(404);

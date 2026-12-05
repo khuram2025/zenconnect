@@ -12,7 +12,7 @@
     "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png" }
   },
   "background": { "service_worker": "service-worker.js" },
-  "permissions": ["storage", "offscreen", "notifications", "contextMenus", "alarms", "scripting"],
+  "permissions": ["storage", "offscreen", "notifications", "contextMenus", "alarms", "scripting", "idle"],
   "optional_host_permissions": ["https://*/*", "http://*/*", "<all_urls>"],
   "commands": {
     "answer-call": { "suggested_key": { "default": "Alt+Shift+A" }, "description": "Answer the ringing call" },

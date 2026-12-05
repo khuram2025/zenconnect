@@ -23,6 +23,7 @@ import type { Softphone } from "@/lib/softphone";
 import { usePhone } from "@/lib/phone";
 import { PhoneCard } from "@/components/PhoneCard";
 import { PreviewDialer } from "@/components/PreviewDialer";
+import { AskForHelp, type HelpCall } from "@/components/collab/AskForHelp";
 
 const DISPOSITIONS = ["Resolved", "Follow-up needed", "Escalated", "Sale", "Information only", "Wrong number"];
 const LANG_NAME: Record<string, string> = { en: "English", ar: "Arabic" };
@@ -94,6 +95,7 @@ export function AgentDesktopPage() {
         lag={lag}
         simulated={simulated}
         onState={(s) => control("set_state", { state: s })}
+        helpCall={call ? { call_id: call.call_uuid, number: call.caller_id_number, name: call.caller_name, direction: call.direction, queue: call.queue, started_at: call.started_at } : null}
       />
       <div className="grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[272px_minmax(0,1fr)] xl:grid-cols-[272px_minmax(0,1fr)_330px]">
         <div className="flex min-h-0 flex-col gap-4">
@@ -109,7 +111,7 @@ export function AgentDesktopPage() {
 
 function StatusBar(p: {
   name: string; ext: string; practice: boolean; state: keyof typeof STATE_META; since: number; now: number; handled: number; talk: number;
-  status: string; lag: number | null; simulated: boolean; onState: (s: string) => void;
+  status: string; lag: number | null; simulated: boolean; onState: (s: string) => void; helpCall: HelpCall | null;
 }) {
   const canChange = p.state !== "busy" && p.state !== "ringing";
   return (
@@ -150,7 +152,10 @@ function StatusBar(p: {
         <span><b className="text-[14px] font-semibold text-fg tabular">{p.handled}</b> calls today</span>
         <span><b className="text-[14px] font-semibold text-fg tabular">{shortDuration(p.talk)}</b> talk time</span>
       </div>
-      <div className="ml-auto"><LiveIndicator status={p.status} lag={p.lag} simulated={p.simulated} /></div>
+      <div className="ml-auto flex items-center gap-3">
+        <AskForHelp call={p.helpCall} />
+        <LiveIndicator status={p.status} lag={p.lag} simulated={p.simulated} />
+      </div>
     </div>
   );
 }
@@ -171,7 +176,7 @@ function QueueColumn({ live, now }: { live: NonNullable<ReturnType<typeof useLiv
         ))}
       </CardBody>
       <div className="px-5 pb-1 pt-2 text-[11.5px] font-medium uppercase tracking-wide text-muted-fg">Waiting callers</div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 scroll-thin">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 scroll-thin focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" tabIndex={0} role="region" aria-label="Waiting callers">
         {waiting.length === 0 && <p className="px-2 py-6 text-center text-[12.5px] text-muted-fg">Nobody is waiting.</p>}
         {waiting.map((c) => {
           const w = (now - (c.queued_at ?? c.started_at)) / 1000;
