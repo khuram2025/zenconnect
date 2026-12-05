@@ -82,7 +82,7 @@ class AppFlowTest {
 
     @Before fun setUp() {
         runBlocking { g.sessions.signOut("test reset") }
-        g.phone.sipTrace = { out, text -> Log.d("ZenSip", (if (out) "-> " else "<- ") + text.lineSequence().take(12).joinToString(" | ")) }
+        g.phone.sipTrace = { out, text -> Log.d("ZenSip", (if (out) "-> " else "<- ") + traceLine(text)) }
         g.settings.trustedCas = emptyList()
         TrustStore.setTrusted(emptyList())
 
@@ -132,6 +132,13 @@ class AppFlowTest {
         api.shutdown()
     }
 
+    /** First SIP lines plus the SDP lines that matter for media (m=, direction, connection). */
+    private fun traceLine(text: String): String {
+        val lines = text.lineSequence().toList()
+        val sdp = lines.filter { it.startsWith("m=") || it.startsWith("c=") || it in setOf("a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive") }
+        return (lines.take(7) + sdp).joinToString(" | ")
+    }
+
     private fun waitUntil(what: String, ms: Long = 15_000, cond: () -> Boolean) {
         if (FakeSipServer.waitFor(ms, cond)) return
         val sipLines = sip.log.takeLast(16).joinToString("\n  ") { m ->
@@ -151,7 +158,7 @@ class AppFlowTest {
             object : UaListener {
                 override fun onIncomingCall(call: Call) { peerCalls.add(call); peerIncoming.add(call) }
                 override fun onTrace(outgoing: Boolean, text: String) {
-                    Log.d("ZenSipPeer", (if (outgoing) "-> " else "<- ") + text.lineSequence().take(12).joinToString(" | "))
+                    Log.d("ZenSipPeer", (if (outgoing) "-> " else "<- ") + traceLine(text))
                 }
             },
         )

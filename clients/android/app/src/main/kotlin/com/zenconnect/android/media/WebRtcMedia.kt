@@ -169,7 +169,10 @@ class WebRtcSession(private val factory: PeerConnectionFactory) : MediaSession {
     }
 
     private fun direction(t: RtpTransceiver, hold: Boolean) {
-        t.setDirection(if (hold) RtpTransceiver.RtpTransceiverDirection.SEND_ONLY else RtpTransceiver.RtpTransceiverDirection.SEND_RECV)
+        val want = if (hold) RtpTransceiver.RtpTransceiverDirection.SEND_ONLY else RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+        if (t.direction == want) return
+        val result = t.setDirection(want)
+        Log.i("ZenMedia", "transceiver ${t.mid} direction -> $want ($result, now ${t.direction})")
     }
 
     override suspend fun createOffer(hold: Boolean): String {
