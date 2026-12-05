@@ -415,11 +415,15 @@ func collectEvents(ch chan *nats.Msg) map[string][]map[string]any {
 
 var cardDigits = regexp.MustCompile(`4111|1111`)
 
-// uuids are taken out before looking for card digits: random event and
-// article ids contain "1111" now and then.
+// uuids and timestamps are taken out before looking for card digits: random
+// event and article ids, and the nanoseconds of an event's "time", contain
+// "1111" now and then.
 var uuids = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
+var timestamps = regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})`)
 
-func hasCardDigits(s string) bool { return cardDigits.MatchString(uuids.ReplaceAllString(s, "")) }
+func hasCardDigits(s string) bool {
+	return cardDigits.MatchString(timestamps.ReplaceAllString(uuids.ReplaceAllString(s, ""), ""))
+}
 
 // ---------- the test ----------
 
