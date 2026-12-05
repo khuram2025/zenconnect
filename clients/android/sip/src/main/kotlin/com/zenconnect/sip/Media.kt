@@ -32,11 +32,18 @@ fun sdpDirection(sdp: String): String {
     var session = "sendrecv"
     var media: String? = null
     var inAudio = false
+    var audioSeen = false
+    var inSession = true
     for (raw in sdp.lines()) {
         val l = raw.trim()
-        if (l.startsWith("m=")) { inAudio = l.startsWith("m=audio"); continue }
+        if (l.startsWith("m=")) {
+            inSession = false
+            // Only the first audio stream counts: it is the call's audio.
+            if (audioSeen) inAudio = false else { inAudio = l.startsWith("m=audio"); audioSeen = inAudio }
+            continue
+        }
         val dir = when (l) { "a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive" -> l.substring(2) else -> null } ?: continue
-        if (inAudio) media = dir else if (media == null) session = dir
+        if (inAudio) media = dir else if (inSession) session = dir
     }
     return media ?: session
 }

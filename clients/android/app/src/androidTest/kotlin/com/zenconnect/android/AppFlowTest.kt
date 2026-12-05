@@ -235,6 +235,8 @@ class AppFlowTest {
         // ---- hold and resume (re-INVITE sendonly / sendrecv)
         compose.onNodeWithTag("hold").performClick()
         waitUntil("held") { g.phone.call.value?.held == true && atPeer.info.remoteHeld }
+        val invites = sip.log.filter { it.startsWith("<- INVITE ") }
+        assertTrue("an INVITE offered more than one audio stream", invites.all { it.split("\nm=audio").size == 2 })
         compose.onNodeWithTag("hold").performClick()
         waitUntil("resumed") { g.phone.call.value?.held == false && !atPeer.info.remoteHeld }
 

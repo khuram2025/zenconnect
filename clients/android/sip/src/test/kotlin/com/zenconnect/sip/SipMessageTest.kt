@@ -70,6 +70,9 @@ class SipMessageTest {
         val sdp = "v=0\r\nm=audio 9 RTP/AVP 0\r\na=sendonly\r\n"
         assertEquals("sendonly", sdpDirection(sdp))
         assertEquals("sendrecv", sdpDirection("v=0\r\nm=audio 9 RTP/AVP 0\r\n"))
+        // A second audio m-line (as WebRTC adds with OfferToReceiveAudio on hold) does not count.
+        assertEquals("sendonly", sdpDirection("v=0\r\nm=audio 9 RTP/AVP 0\r\na=sendonly\r\nm=audio 9 RTP/AVP 0\r\na=recvonly\r\n"))
+        assertEquals("inactive", sdpDirection("v=0\r\na=inactive\r\nm=audio 9 RTP/AVP 0\r\nm=video 9 RTP/AVP 96\r\na=sendrecv\r\n"))
         assertEquals("inactive", sdpDirection(sdpWithDirection(sdp, "inactive")))
         assertEquals("sendonly", sdpDirection(sdpWithDirection("v=0\r\nm=audio 9 RTP/AVP 0\r\n", "sendonly")))
     }

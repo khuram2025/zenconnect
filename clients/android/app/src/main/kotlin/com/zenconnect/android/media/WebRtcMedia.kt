@@ -143,10 +143,9 @@ class WebRtcSession(private val factory: PeerConnectionFactory) : MediaSession {
             override fun onSetSuccess() {}
             override fun onSetFailure(error: String?) {}
         }
-        val c = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
-        }
+        // No OfferToReceiveAudio: with unified plan it adds a second, recvonly audio m-line whenever
+        // our transceiver is sendonly (hold), which SIP peers read as "not on hold" or reject.
+        val c = MediaConstraints()
         if (offer) pc.createOffer(obs, c) else pc.createAnswer(obs, c)
     }
 
