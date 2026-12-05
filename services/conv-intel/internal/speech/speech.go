@@ -41,6 +41,9 @@ type Config struct {
 	Label         string   // channel label, e.g. "customer" or "agent"
 	SampleRate    int      // 8000 or 16000
 	LanguageHints []string // BCP-47, e.g. ["en", "ar"]
+	// Batch is true for recordings transcribed after the call (AI settings task
+	// stt-batch) and false for live audio (stt-live).
+	Batch bool
 }
 
 // Result is one recognition result.
@@ -134,12 +137,16 @@ func NormalizeLang(s string) string {
 	switch strings.ToLower(s) {
 	case "":
 		return ""
-	case "english":
+	case "english", "eng":
 		return "en"
-	case "arabic":
+	case "arabic", "ara", "arb":
 		return "ar"
-	case "urdu":
+	case "urdu", "urd":
 		return "ur"
+	case "hin", "hindi":
+		return "hi"
+	case "fra", "fre", "french":
+		return "fr"
 	}
 	s = strings.ReplaceAll(s, "_", "-")
 	parts := strings.Split(s, "-")

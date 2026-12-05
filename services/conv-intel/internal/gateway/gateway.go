@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/auth"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/speech"
 )
 
 // TokenSource returns a bearer token for a tenant.
@@ -164,4 +165,51 @@ func (c *Client) JSON(ctx context.Context, r Request) (Reply, error) {
 		return Reply{Provider: out.Provider, Model: out.Model}, fmt.Errorf("ai gateway: %s", out.StopReason)
 	}
 	return Reply{Text: out.OutputText, Provider: out.Provider, Model: out.Model, CostUSD: out.CostUSD}, nil
+}
+
+// SpeechTargets reads the speech provider picks for stt-live or stt-batch from
+// the console's AI settings (GET /api/v1/tenants/{tid}/ai/speech/{task}). A 404
+// means none were picked: (nil, nil). The answer holds API keys: callers must
+// not log it.
+func (c *Client) SpeechTargets(ctx context.Context, tid, task string) ([]speech.Target, error) {
+	if c == nil || c.BaseURL == "" {
+		return nil, ErrDisabled
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		strings.TrimRight(c.BaseURL, "/")+"/api/v1/tenants/"+tid+"/ai/speech/"+task, nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.Token != nil {
+		tok, err := c.Token(tid)
+		if err != nil {
+			return nil, fmt.Errorf("ai gateway token: %w", err)
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 10 * time.Second}
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("ai gateway: %w", err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		return nil, nil
+	case resp.StatusCode != http.StatusOK:
+		return nil, fmt.Errorf("ai gateway speech settings: status %d", resp.StatusCode)
+	}
+	var out struct {
+		Targets []speech.Target `json:"targets"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, fmt.Errorf("ai gateway speech settings: bad answer")
+	}
+	return out.Targets, nil
 }

@@ -147,6 +147,10 @@ runs at once. conv-intel also follows `call.answered` (with
 uses a GIN index on `to_tsvector('simple', text)` (migration 021); call
 insights live in `insight_call_insights` (migration 021).
 
+Speech provider keys chosen in the console (ADR 0016) are read from the AI
+gateway per tenant and task (`stt-live`, `stt-batch`), cached for 60 s and
+never logged; without picks the service's own `SPEECH_PROVIDERS` apply.
+
 ## Consequences
 
 - The agent desktop and wallboard switch from simulated data to `insight.*`

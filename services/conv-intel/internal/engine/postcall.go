@@ -490,7 +490,7 @@ func (e *Engine) TranscribeRecording(ctx context.Context, tid string, conv store
 	}
 	var lines []line
 	for i, ch := range chans {
-		s, err := e.Speech.Open(ctx, speech.Config{TenantID: tid, CallID: conv.CallID, Label: labels[i], SampleRate: rate, LanguageHints: st.Languages})
+		s, err := e.Speech.Open(ctx, speech.Config{TenantID: tid, CallID: conv.CallID, Label: labels[i], SampleRate: rate, LanguageHints: st.Languages, Batch: true})
 		if err != nil {
 			return err
 		}
