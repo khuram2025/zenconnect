@@ -374,7 +374,7 @@ test.describe.serial("ZenConnect desktop", () => {
     await scan("phone dock");
     await page.keyboard.press("Escape");
     await openPage(page, "Agent desktop", /\/t\/t1\/agent/);
-    await expect(page.getByText("Sam Waiting").first()).toBeVisible();
+    await expect(page.getByText("Sam Waiting").first()).toBeAttached(); // live data arrived (the column is hidden below 1024 px)
     // The waiting-callers list scrolls, so it takes keyboard focus (the column is hidden below 1024 px).
     const waitingList = page.getByRole("region", { name: "Waiting callers" });
     if (await waitingList.isVisible()) {
