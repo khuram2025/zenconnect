@@ -2,7 +2,7 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 import {
   Activity, Building2, Cable, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
-  Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, X, BookUser, ClipboardCheck, Disc3,
+  Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, X, BookUser, MessageCircle, ClipboardCheck, Disc3,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Logo } from "@/components/Logo";
@@ -12,12 +12,14 @@ import { Tip } from "@/components/ui/tooltip";
 import { CommandPalette } from "./CommandPalette";
 import { IncomingCallPopup, PhoneDock } from "@/components/phone/PhoneDock";
 import { PhoneProvider } from "@/lib/phone";
+import { CollabProvider, useCollab, usePresence } from "@/lib/collab";
+import { PresenceDot, StatusButton } from "@/components/collab/presence";
 import { cn } from "@/lib/cn";
 import { isPlatform, rolesIn, useSignOut } from "@/lib/session";
 import { useTheme } from "@/lib/theme";
 import { ROLE_LABEL, type Me, type Role } from "@/lib/types";
 
-export interface NavItem { to: string; label: string; icon: LucideIcon; roles: Role[]; group: string; shortcut?: string }
+export interface NavItem { to: string; label: string; icon: LucideIcon; roles: Role[]; group: string; shortcut?: string; badge?: "team" }
 
 export function navFor(me: Me, tid: string | undefined): NavItem[] {
   const items: NavItem[] = [];
@@ -26,6 +28,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: `/t/${tid}/agent`, label: "Agent desktop", icon: Headset, roles: ["agent"], group: "Workspace", shortcut: "G A" },
       { to: `/t/${tid}/phone`, label: "Phone", icon: BookUser, roles: ["agent", "supervisor", "tenant_admin", "developer"], group: "Workspace", shortcut: "G P" },
       { to: `/t/${tid}/wallboard`, label: "Live wallboard", icon: Activity, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G W" },
+      { to: `/t/${tid}/team`, label: "Team chat", icon: MessageCircle, roles: ["agent", "supervisor", "tenant_admin", "developer"], group: "Workspace", shortcut: "G H", badge: "team" },
       { to: `/t/${tid}/inbox`, label: "Inbox", icon: Inbox, roles: ["agent", "supervisor", "tenant_admin"], group: "Workspace", shortcut: "G N" },
       { to: `/t/${tid}/campaigns`, label: "Campaigns", icon: Megaphone, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G M" },
       { to: `/t/${tid}/reports`, label: "Reports", icon: BarChart3, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G R" },
@@ -121,6 +124,7 @@ export function AppShell({ me }: { me: Me }) {
                   >
                     <n.icon className="h-[17px] w-[17px] shrink-0" />
                     {n.label}
+                    {n.badge === "team" && <TeamBadge />}
                   </NavLink>
                 </li>
               ))}
@@ -131,7 +135,10 @@ export function AppShell({ me }: { me: Me }) {
       <div className="border-t border-white/5 p-3">
         <Menu>
           <MenuTrigger className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left hover:bg-sidebar-active/70">
-            <Avatar name={me.user.display_name} size={30} />
+            <span className="relative flex shrink-0">
+              <Avatar name={me.user.display_name} size={30} />
+              <MyPresenceDot />
+            </span>
             <div className="min-w-0 flex-1">
               <div className="truncate text-[13px] font-medium text-white">{me.user.display_name}</div>
               <div className="truncate text-[11.5px] text-sidebar-muted">{me.user.roles.map((r) => ROLE_LABEL[r]).join(", ")}</div>
@@ -155,6 +162,8 @@ export function AppShell({ me }: { me: Me }) {
 
   return (
     <PhoneProvider me={me} tid={tid}>
+    <CollabProvider me={me} tid={tid}>
+    <OpenChatListener tid={tid} />
     <div className="flex h-screen overflow-hidden">
       <aside className="hidden w-[248px] shrink-0 lg:block">{sidebar}</aside>
       {mobileNav && (
@@ -190,6 +199,7 @@ export function AppShell({ me }: { me: Me }) {
             <button onClick={() => setPaletteOpen(true)} className="rounded-md p-2 text-muted-fg hover:bg-muted md:hidden" aria-label="Search">
               <Search className="h-4 w-4" />
             </button>
+            <StatusButton name={me.user.display_name} />
             <PhoneDock tid={tid} isAdmin={isAdmin} />
             <Tip label="Toggle theme" side="bottom">
               <button onClick={toggle} className="rounded-lg p-2 text-muted-fg hover:bg-muted hover:text-fg" aria-label="Toggle theme">
@@ -208,8 +218,46 @@ export function AppShell({ me }: { me: Me }) {
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} me={me} nav={nav} />
       <IncomingCallPopup />
     </div>
+    </CollabProvider>
     </PhoneProvider>
   );
+}
+
+/** Unread team chat messages next to the nav item (red when someone @mentioned you). */
+function TeamBadge() {
+  const c = useCollab();
+  if (!c?.enabled || c.unread === 0) return null;
+  return (
+    <span className={cn("ml-auto min-w-[20px] rounded-full px-1.5 text-center text-[11px] font-semibold leading-[18px] text-white", c.mentions > 0 ? "bg-danger" : "bg-primary")}>
+      {c.unread > 99 ? "99+" : c.unread}
+    </span>
+  );
+}
+
+function MyPresenceDot() {
+  const c = useCollab();
+  const p = usePresence(c?.enabled ? c.myId : null);
+  if (!c?.enabled) return null;
+  return (
+    <span className="absolute -bottom-0.5 -right-0.5 flex rounded-full bg-sidebar p-[2px]">
+      <PresenceDot availability={p?.availability} size={10} />
+    </span>
+  );
+}
+
+/** Chat pop-ups and links ask to open a chat; this takes the user there from any page. */
+function OpenChatListener({ tid }: { tid: string | undefined }) {
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (!tid) return;
+    const on = (e: Event) => {
+      const id = (e as CustomEvent<{ conversation_id?: string }>).detail?.conversation_id;
+      if (id) navigate(`/t/${tid}/team/${id}`);
+    };
+    window.addEventListener("zc:open-chat", on);
+    return () => window.removeEventListener("zc:open-chat", on);
+  }, [tid, navigate]);
+  return null;
 }
 
 function SignOutItem() {
