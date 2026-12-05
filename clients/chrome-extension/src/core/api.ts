@@ -1,6 +1,6 @@
 // Client for the ZenConnect console API (services/web-admin, /api/v1) with a bearer token
 // from POST /auth/token. Used by the service worker; works with any fetch (tests pass a fake).
-import type { AgentInfo, AgentState, SipLogin, Tenant, User } from "./types";
+import type { AgentProfile, AwayReason, Credentials, DirectoryResult, SettableState, SipLogin, Tenant, User, VoicemailBox } from "./types";
 
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message: string) {
@@ -55,8 +55,9 @@ export class Api {
     return json as T;
   }
 
-  signIn(email: string, password: string, deviceName: string) {
-    return this.call<TokenResponse>("POST", "/auth/token", { email, password, client: "chrome-extension", device_name: deviceName });
+  signIn(c: Credentials, deviceName: string) {
+    const who = "email" in c ? { email: c.email.trim() } : { tenant: c.tenant, extension: c.extension.trim() };
+    return this.call<TokenResponse>("POST", "/auth/token", { ...who, password: c.password, client: "chrome-extension", device_name: deviceName });
   }
   signOut() {
     return this.call<void>("POST", "/auth/token/revoke", {});
@@ -67,12 +68,50 @@ export class Api {
   sipLogin(tid: string) {
     return this.call<SipLogin>("GET", `/tenants/${tid}/agent/sip`);
   }
-  async agent(tid: string, ext: string): Promise<AgentInfo | null> {
-    const s = await this.call<{ agents?: Array<AgentInfo & { extension: string }> }>("GET", `/tenants/${tid}/live/snapshot`);
-    const a = s.agents?.find((x) => x.extension === ext);
-    return a ? { state: a.state, since: a.since, handled: a.handled, talk_seconds: a.talk_seconds, reason: a.reason ?? null } : null;
+  /** Call-center profile: eligible, ACD state, own queues (services/web-admin routes/phone.ts). */
+  agentProfile(tid: string) {
+    return this.call<AgentProfile>("GET", `/tenants/${tid}/agent/profile`);
   }
-  setAgentState(tid: string, state: AgentState) {
-    return this.call<{ accepted: boolean }>("POST", `/tenants/${tid}/agent/control`, { action: "set_state", state });
+  /** Availability; `available` also finishes wrap-up. */
+  setAcdState(tid: string, state: SettableState, reason?: AwayReason) {
+    return this.call<{ ok: boolean; pending: boolean; state: string | null }>("PUT", `/tenants/${tid}/agent/state`, state === "away" ? { state, reason: reason ?? "other" } : { state });
+  }
+  directory(tid: string, q: string) {
+    const s = q.trim();
+    return this.call<DirectoryResult>("GET", `/tenants/${tid}/directory${s ? `?q=${encodeURIComponent(s)}` : ""}`);
+  }
+  voicemail(tid: string) {
+    return this.call<VoicemailBox>("GET", `/tenants/${tid}/me/voicemail`);
+  }
+  voicemailAction(tid: string, id: string, action: "read" | "unread" | "delete") {
+    const path = `/tenants/${tid}/me/voicemail/${encodeURIComponent(id)}`;
+    return action === "delete" ? this.call<void>("DELETE", path) : this.call<unknown>("POST", path, { action });
+  }
+  /** One voicemail message's audio (the popup cannot hold the token, so the worker fetches it). */
+  async voicemailAudio(tid: string, id: string): Promise<{ type: string; bytes: ArrayBuffer }> {
+    let res: Response;
+    try {
+      res = await this.f(`${this.server}/api/v1/tenants/${tid}/me/voicemail/${encodeURIComponent(id)}/audio`, {
+        headers: this.token ? { authorization: `Bearer ${this.token}` } : {},
+        credentials: "omit",
+        cache: "no-store",
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch {
+      throw new ApiError(0, "unreachable", unreachable(this.server));
+    }
+    if (!res.ok) {
+      let msg = `The server answered ${res.status}`;
+      let code = res.status === 401 ? "unauthorized" : "error";
+      try {
+        const j = (await res.json()) as { detail?: string; title?: string; code?: string };
+        msg = j.detail ?? j.title ?? msg;
+        code = j.code ?? code;
+      } catch {
+        /* not JSON */
+      }
+      throw new ApiError(res.status, code, msg);
+    }
+    return { type: res.headers.get("content-type") ?? "audio/wav", bytes: await res.arrayBuffer() };
   }
 }

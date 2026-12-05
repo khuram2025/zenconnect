@@ -2,8 +2,8 @@
 // keyboard shortcuts and click-to-call. It holds no call state of its own: the phone lives in the
 // offscreen document (see offscreen.ts), and Chrome may stop this worker whenever it is idle.
 import { Api, ApiError } from "../core/api";
-import { formatNumber, normalizeNumber, normalizeServer, sipSocketUrl } from "../core/sip-utils";
-import type { AgentInfo, Auth, BackgroundState, CallLogEntry, Msg, PhoneCommand, PhoneState, Reply, Settings } from "../core/types";
+import { formatNumber, micProblem, normalizeNumber, normalizeServer, normalizeTenant, sipSocketUrl } from "../core/sip-utils";
+import type { AgentProfile, Auth, Credentials, BackgroundState, CallLogEntry, Msg, PhoneCommand, PhoneState, Reply, Settings } from "../core/types";
 import { DEFAULT_SETTINGS, IDLE_PHONE } from "../core/types";
 
 const OFFSCREEN = "offscreen.html";
@@ -123,12 +123,17 @@ function deviceName(): string {
   return `Chrome on ${os}`;
 }
 
-async function signIn(serverInput: string, email: string, password: string): Promise<BackgroundState> {
+async function signIn(serverInput: string, c: Credentials): Promise<BackgroundState> {
   const server = normalizeServer(serverInput);
   if (!server) throw new Error("Enter the server address, for example pbx.example.com:9443");
-  const t = await new Api(server, null).signIn(email.trim(), password, deviceName());
+  const creds: Credentials = "email" in c ? { email: c.email.trim(), password: c.password } : { tenant: normalizeTenant(c.tenant), extension: c.extension.trim(), password: c.password };
+  const t = await new Api(server, null).signIn(creds, deviceName());
   const auth: Auth = { server, token: t.access_token, user: t.user, tenants: t.tenants, signedInAt: Date.now() };
-  await chrome.storage.local.set({ auth, lastServer: server, lastEmail: email.trim() });
+  // Remembered for the next sign-in form (never the password).
+  const remember: Record<string, string> = "email" in creds
+    ? { lastMethod: "email", lastEmail: creds.email }
+    : { lastMethod: "extension", lastTenant: creds.tenant, lastExtension: creds.extension };
+  await chrome.storage.local.set({ auth, lastServer: server, ...remember });
   await setPhone({ ...IDLE_PHONE });
   await startPhone().catch(() => {});
   await syncContentScript();
@@ -233,6 +238,17 @@ async function onCallEnded(e: CallLogEntry) {
       priority: 1,
     });
   }
+  // The microphone could not open: say why (no device, blocked, busy), with the way to check it.
+  if (e.micIssue) {
+    chrome.notifications.create(`mic:${e.id}`, {
+      type: "basic",
+      iconUrl: ICON,
+      title: e.micIssue === "missing" ? "No microphone" : e.micIssue === "blocked" ? "Microphone blocked" : "Microphone unavailable",
+      message: `${e.direction === "outgoing" ? `Call to ${formatNumber(e.peer)} not placed.` : `Call from ${formatNumber(e.peer)} not answered.`} ${e.reason ?? ""}`,
+      buttons: [{ title: e.micIssue === "blocked" ? "Allow microphone" : "Check microphone" }],
+      priority: 2,
+    });
+  }
   await updateBadge();
 }
 
@@ -258,6 +274,10 @@ async function updateBadge() {
     text = "●";
     color = "#16a34a";
     title = `ZenConnect: in a call with ${p.call.peerName ?? p.call.peer}`;
+  } else if (a.user.extension && p.micIssue) {
+    text = "!";
+    color = "#d97706";
+    title = `ZenConnect: ${micProblem(p.micIssue)}`;
   } else if (a.user.extension && p.status !== "ready") {
     text = "!";
     color = "#d97706";
@@ -300,10 +320,11 @@ async function dialFrom(number: string, source: "popup" | "page" | "menu"): Prom
   }
 }
 
-async function agentInfo(): Promise<AgentInfo | null> {
+/** The call-center profile; not eligible for accounts outside a company. */
+async function agentProfile(): Promise<AgentProfile> {
   const { a, api: c } = await api();
-  if (!a.user.tenant_id || !a.user.extension) return null;
-  return c.agent(a.user.tenant_id, a.user.extension);
+  if (!a.user.tenant_id) return { eligible: false, reason: "no_tenant" };
+  return c.agentProfile(a.user.tenant_id);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -363,6 +384,9 @@ function onNotificationButton(id: string, button: number) {
   if (id.startsWith("call:")) {
     command({ cmd: button === 0 ? "answer" : "decline" }).catch(() => {});
     chrome.notifications.clear(id);
+  } else if (id.startsWith("mic:")) {
+    chrome.notifications.clear(id);
+    chrome.tabs.create({ url: chrome.runtime.getURL("mic.html") }).catch(() => {});
   } else if (id.startsWith("missed:")) {
     chrome.notifications.clear(id);
     getAuth().then(async (a) => {
@@ -380,6 +404,7 @@ chrome.notifications.onButtonClicked.addListener(onNotificationButton);
 
 chrome.notifications.onClicked.addListener((id) => {
   if (id.startsWith("call:") || id.startsWith("missed:")) chrome.action.openPopup?.().catch(() => {});
+  if (id.startsWith("mic:")) chrome.tabs.create({ url: chrome.runtime.getURL("mic.html") }).catch(() => {});
 });
 
 chrome.commands.onCommand.addListener((name) => {
@@ -401,7 +426,7 @@ const handlers: Partial<Record<string, Handler>> = {
   "offscreen-ready": async () => undefined,
   "sign-in": async (m) => {
     const x = m as Extract<Msg, { type: "sign-in" }>;
-    return signIn(x.server, x.email, x.password);
+    return signIn(x.server, x.credentials);
   },
   "sign-out": async () => signOut(),
   "get-state": async () => state(),
@@ -412,10 +437,40 @@ const handlers: Partial<Record<string, Handler>> = {
   },
   "set-agent-state": async (m) => {
     const { a, api: c } = await api();
-    await c.setAgentState(a.user.tenant_id!, (m as Extract<Msg, { type: "set-agent-state" }>).state);
-    return agentInfo();
+    if (!a.user.tenant_id) throw new Error("Your account belongs to no company.");
+    const x = m as Extract<Msg, { type: "set-agent-state" }>;
+    const r = await c.setAcdState(a.user.tenant_id, x.state, x.reason);
+    return { ...(await agentProfile()), pending: r.pending };
   },
-  "get-agent": async () => agentInfo(),
+  "get-agent": async () => agentProfile(),
+  directory: async (m) => {
+    const { a, api: c } = await api();
+    if (!a.user.tenant_id) return { items: [], truncated: false };
+    return c.directory(a.user.tenant_id, (m as Extract<Msg, { type: "directory" }>).q);
+  },
+  voicemail: async () => {
+    const { a, api: c } = await api();
+    if (!a.user.tenant_id || !a.user.extension) throw new ApiError(409, "no_extension", "Your account has no extension, so it has no voicemail.");
+    const box = await c.voicemail(a.user.tenant_id);
+    await chrome.storage.session.set({ voicemailNew: box.new });
+    await updateBadge();
+    return box;
+  },
+  "voicemail-action": async (m) => {
+    const { a, api: c } = await api();
+    const x = m as Extract<Msg, { type: "voicemail-action" }>;
+    await c.voicemailAction(a.user.tenant_id!, x.id, x.action);
+    return undefined;
+  },
+  "voicemail-audio": async (m) => {
+    const { a, api: c } = await api();
+    const r = await c.voicemailAudio(a.user.tenant_id!, (m as Extract<Msg, { type: "voicemail-audio" }>).id);
+    // Messages are small (8 kHz WAV, about 1 MB a minute); sent to the popup as base64.
+    const u8 = new Uint8Array(r.bytes);
+    let bin = "";
+    for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode(...u8.subarray(i, i + 0x8000));
+    return { type: r.type, base64: btoa(bin) };
+  },
   settings: async (m) => {
     const next = { ...(await getSettings()), ...(m as Extract<Msg, { type: "settings" }>).settings };
     await chrome.storage.local.set({ settings: next });

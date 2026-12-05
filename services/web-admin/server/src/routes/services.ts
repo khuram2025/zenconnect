@@ -26,6 +26,8 @@ export interface ServiceDef {
   platformPaths?: string[];
   /** Tell the service when a platform admin acts in a tenant (adds platform_admin to the token's roles). */
   platformRole?: boolean;
+  /** GET paths (after /api/v1/) that are long-lived server-sent event streams: piped, never buffered or timed out. */
+  streams?: RegExp[];
 }
 
 export const SERVICES: Record<string, ServiceDef> = {
@@ -39,6 +41,7 @@ export const SERVICES: Record<string, ServiceDef> = {
   "conv-intel": { aud: "conv-intel", port: 8102 },
   reporting: { aud: "reporting", port: 8104 },
   dialer: { aud: "dialer", port: 8105 },
+  collab: { aud: "collab", port: 8107, streams: [/^tenants\/[0-9a-f-]{36}\/stream$/] },
 };
 
 /** Base URL for a service: <NAME>_URL (e.g. IVR_STUDIO_URL), else http://<name>:<port> in production. */
@@ -151,6 +154,8 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
   await api.register(async (svc) => {
     // Pass CSV and plain-text bodies through (e.g. dialer list imports).
     svc.addContentTypeParser(["text/csv", "text/plain"], { parseAs: "string", bodyLimit: 10 * 1024 * 1024 }, (_req, body, done) => done(null, body));
+    // Any other body (file uploads: images, PDFs, octet-stream) passes through as bytes.
+    svc.addContentTypeParser("*", { parseAs: "buffer", bodyLimit: 10 * 1024 * 1024 }, (_req, body, done) => done(null, body));
 
     svc.all("/svc/:service/*", { bodyLimit: 10 * 1024 * 1024 }, async (req: Req, reply: FastifyReply) => {
       const { service } = req.params;
@@ -201,12 +206,14 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
       headers["x-correlation-id"] ??= req.id;
       const qs = req.raw.url!.includes("?") ? req.raw.url!.slice(req.raw.url!.indexOf("?")) : "";
       const hasBody = req.method !== "GET" && req.method !== "HEAD" && req.body !== undefined && req.body !== null;
+      const isStream = req.method === "GET" && (def.streams ?? []).some((re) => re.test(path));
+      if (isStream) return pipeStream(req, reply, service, `${base}/api/v1/${path}${qs}`, headers);
       let res: Response;
       try {
         res = await fetch(`${base}/api/v1/${path}${qs}`, {
           method: req.method,
           headers,
-          body: hasBody ? (typeof req.body === "string" ? req.body : JSON.stringify(req.body)) : undefined,
+          body: hasBody ? (typeof req.body === "string" ? req.body : Buffer.isBuffer(req.body) ? new Uint8Array(req.body) : JSON.stringify(req.body)) : undefined,
           signal: AbortSignal.timeout(30_000),
           redirect: "manual",
         });
@@ -229,4 +236,53 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
       return reply.send(Buffer.from(await res.arrayBuffer()));
     });
   });
+}
+
+/**
+ * Pipes a service's server-sent event stream to the caller (collab's live stream). The token
+ * was checked when the stream opened; it ends when either side closes. Comments the service
+ * sends every 25 s keep proxies from closing an idle stream.
+ */
+async function pipeStream(req: FastifyRequest, reply: FastifyReply, service: string, url: string, headers: Record<string, string>) {
+  const ac = new AbortController();
+  const onClose = () => ac.abort();
+  req.raw.on("close", onClose);
+  let res: Response;
+  try {
+    res = await fetch(url, { headers: { ...headers, accept: "text/event-stream" }, signal: ac.signal, redirect: "manual" });
+  } catch {
+    req.raw.off("close", onClose);
+    throw new Problem(503, "service_unavailable", "Service unavailable", `The ${service} service did not answer. Try again in a moment.`);
+  }
+  if (!res.ok || !res.body || !(res.headers.get("content-type") ?? "").startsWith("text/event-stream")) {
+    req.raw.off("close", onClose);
+    if (res.status === 401) throw new Problem(502, "service_auth_failed", "Service refused the request", `The ${service} service did not accept this console's sign-in.`);
+    reply.status(res.status === 200 ? 502 : res.status);
+    const ct = res.headers.get("content-type");
+    if (ct) reply.header("content-type", ct);
+    return reply.send(Buffer.from(await res.arrayBuffer()));
+  }
+  reply.hijack();
+  const out = reply.raw;
+  out.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  out.flushHeaders?.();
+  const reader = res.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || out.destroyed) break;
+      out.write(value);
+    }
+  } catch {
+    // Client went away or the service closed the stream: just end ours.
+  } finally {
+    req.raw.off("close", onClose);
+    ac.abort();
+    if (!out.destroyed) out.end();
+  }
 }

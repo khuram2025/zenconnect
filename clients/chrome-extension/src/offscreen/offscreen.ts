@@ -44,6 +44,7 @@ async function run(c: PhoneCommand): Promise<void> {
     case "hold": return phone.toggleHold();
     case "dtmf": return phone.dtmf(c.tone);
     case "transfer": return phone.transfer(c.target);
+    case "dismiss-mic": return phone.dismissMic();
   }
 }
 

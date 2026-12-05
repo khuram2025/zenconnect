@@ -169,9 +169,9 @@ await step("signs in with a bearer token and registers extension 1001 over WSS",
   assert.equal((await diag()).registered, true);
 });
 
-await step("agent status: Offline -> Available from the popup reaches the console API", async () => {
+await step("agent status: Logged out -> Available from the popup reaches the console API", async () => {
   const sel = popup.getByTestId("agent-state");
-  await until("agent state loaded", async () => (await sel.inputValue()) === "offline");
+  await until("agent state loaded", async () => (await sel.inputValue()) === "logged_out");
   await sel.selectOption("available");
   await until("API agent available", () => api.agents.get("1001").state === "available");
   await until("popup shows available", async () => (await sel.inputValue()) === "available");

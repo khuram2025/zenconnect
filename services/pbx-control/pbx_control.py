@@ -20,6 +20,12 @@ the call/extension (else tenant_mismatch):
   zc.<tid>.call.cmd.dial           {call_id, to_number, caller_id_number, caller_id_name?, ring_timeout_seconds, amd?, on_answer, origin}
                                     customer first (ADR 0004 section 4); events call.* (direction outbound, origin) + call.amd
   zc.<tid>.pbx.cmd.device_check_sync {extension, sip_domain, event}
+  zc.<tid>.pbx.cmd.vm_list         {extension} -> {ok, extension, new, total, messages:[{id, folder, created_at, read_at,
+                                    caller_name, caller_number, duration_seconds, path}]}, newest first; path is relative
+                                    to the voicemail root (web-admin mounts zc_voicemail read-only at /voicemail)
+  zc.<tid>.pbx.cmd.vm_update       {extension, id, action: read|unread|delete} -> {ok, id, action, new, total}; the message
+                                    must be in that extension's box; vm_read / vm_delete refresh the MWI lamp.
+                                    For both, the FreeSWITCH domain comes from <tid> (generated directory), never the request.
 Agent desktop (web-admin), fire-and-forget, no reply: zc.<tid>.pbx.cmd.set_state|hangup|hold|resume|transfer|answer
   {agent_extension, state?, call_id? (or call_uuid), target?}: set_state -> zc.<tid>.queue.cmd.agent_state at the ACD
   (offline = logged_out); hangup/hold/resume/transfer act on the call (it must be this tenant's).
@@ -59,6 +65,7 @@ GW_SIP_PORT = int(ENV("MEDIA_GW_SIP_PORT", "5098"))
 VOICE_TIMEOUT = float(ENV("VOICE_TIMEOUT_S", "2"))
 PROMPTS_DIR = ENV("FS_PROMPTS_DIR", "/var/lib/freeswitch/prompts")
 FS_RECORDINGS_DIR = ENV("FS_RECORDINGS_DIR", "/var/lib/freeswitch/recordings")
+FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemail")
 RECORDINGS_DIR = ENV("RECORDINGS_DIR", "/recordings")
 PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 ESL_EVENTS = ("CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
@@ -122,6 +129,40 @@ def as_int(v):
         return int(v or 0)
     except ValueError:
         return 0
+
+
+VM_FIELDS = ("created_epoch", "read_epoch", "username", "domain", "folder", "path", "uuid", "cid-name", "cid-number", "message-len")
+
+
+def epoch_iso(v):
+    v = as_int(v)
+    return datetime.fromtimestamp(v, tz=timezone.utc).isoformat().replace("+00:00", "Z") if v > 0 else None
+
+
+def parse_vm_list(xml, ext, dom):
+    """Messages from `vm_list <ext>@<dom> xml` (mod_voicemail writes one tag per line, values unescaped).
+    Keeps only that box's messages; path relative to FS_VOICEMAIL_DIR (None if outside it). Newest first."""
+    out = []
+    for block in re.findall(r"<message>(.*?)</message>", xml or "", re.S):
+        f = {}
+        for k in VM_FIELDS:
+            m = re.search(r"^\s*<" + re.escape(k) + r">(.*)</" + re.escape(k) + r">\s*$", block, re.M)
+            f[k] = m.group(1).strip() if m else ""
+        if f["username"] != ext or f["domain"] != dom or not UUID_RE.match(f["uuid"]):
+            continue
+        rel = None
+        if f["path"].startswith(FS_VOICEMAIL_DIR + "/"):
+            rel = f["path"][len(FS_VOICEMAIL_DIR) + 1:]
+            if ".." in rel.split("/") or not re.search(r"\.(wav|mp3)$", rel):
+                rel = None
+        out.append({
+            "id": f["uuid"], "folder": f["folder"] or "inbox",
+            "created_at": epoch_iso(f["created_epoch"]), "read_at": epoch_iso(f["read_epoch"]),
+            "caller_name": f["cid-name"] or None, "caller_number": f["cid-number"] or None,
+            "duration_seconds": as_int(f["message-len"]), "path": rel,
+        })
+    out.sort(key=lambda m: m["created_at"] or "", reverse=True)
+    return out
 
 
 def tenant_of(e):
@@ -1279,6 +1320,50 @@ class Control:
             out["priority"] = opts["priority"]
         return out
 
+    # --- personal voicemail (web-admin asks for the signed-in user's own box) -------------------
+    async def vm_box(self, tid, req):
+        """(extension, domain) of a voicemail request, or an error reply. The domain comes from the tenant id."""
+        ext = str((req or {}).get("extension") or "")
+        dom = self.domain(tid)
+        if not dom:
+            return None, {"ok": False, "code": "unknown_tenant", "message": "this tenant has no phone system domain"}
+        if not EXT_RE.match(ext) or (await self.esl.api(f"user_exists id {ext} {dom}")).strip() != "true":
+            return None, {"ok": False, "code": "unknown_extension", "message": "no such extension in this tenant"}
+        return (ext, dom), None
+
+    async def vm_messages(self, ext, dom, msg_id=None):
+        out = await self.esl.api(f"vm_list {ext}@{dom} xml{' ' + msg_id if msg_id else ''}")
+        if out.startswith("-ERR"):
+            raise RuntimeError(out.strip()[:120])
+        return parse_vm_list(out, ext, dom)
+
+    async def vm_list(self, tid, req):
+        box, err = await self.vm_box(tid, req)
+        if err:
+            return err
+        msgs = await self.vm_messages(*box)
+        return {"ok": True, "extension": box[0], "new": sum(1 for m in msgs if not m["read_at"]), "total": len(msgs), "messages": msgs}
+
+    async def vm_update(self, tid, req):
+        box, err = await self.vm_box(tid, req)
+        if err:
+            return err
+        ext, dom = box
+        msg_id, action = str(req.get("id") or ""), req.get("action")
+        if not UUID_RE.match(msg_id) or action not in ("read", "unread", "delete"):
+            return {"ok": False, "code": "invalid", "message": "id must be a message id and action read, unread or delete"}
+        # vm_read and vm_delete select by uuid alone (any box), so the message must be found in this box first.
+        if not await self.vm_messages(ext, dom, msg_id):
+            return {"ok": False, "code": "not_found", "message": "no such message in this mailbox"}
+        cmd = f"vm_delete {ext}@{dom} {msg_id}" if action == "delete" else f"vm_read {ext}@{dom} {action} {msg_id}"
+        out = await self.esl.api(cmd)
+        if not out.startswith("+OK"):
+            return {"ok": False, "code": "failed", "message": out.strip()[:120]}
+        msgs = await self.vm_messages(ext, dom)
+        log.info("voicemail %s@%s %s %s", ext, dom, action, msg_id)
+        return {"ok": True, "extension": ext, "id": msg_id, "action": action,
+                "new": sum(1 for m in msgs if not m["read_at"]), "total": len(msgs)}
+
     # --- agent desktop commands from web-admin (published, not requested) -----------------------
     DESK_STATES = {"available": "available", "away": "away", "offline": "logged_out"}
 
@@ -1362,6 +1447,10 @@ class Control:
                 reply = await self.dial(tid, req, body.get("id") if "specversion" in body else None)
             elif (area, action) == ("pbx", "device_check_sync"):
                 reply = await self.device_check_sync(tid, req)
+            elif (area, action) == ("pbx", "vm_list"):
+                reply = await self.vm_list(tid, req)
+            elif (area, action) == ("pbx", "vm_update"):
+                reply = await self.vm_update(tid, req)
             else:
                 reply = {"ok": False, "code": "invalid", "message": f"unknown command {action}"}
         except _Reply as r:
@@ -1435,11 +1524,11 @@ async def main():
     await ensure_stream(js, STREAM, ["zc.*.call.*"])  # four tokens: events only, never call.cmd.*
     ctl = Control(nc, js)
     ctl.load_tenants()
-    for subj in ("zc.*.call.cmd.*", "zc.*.pbx.cmd.device_check_sync"):
+    for subj in ("zc.*.call.cmd.*", "zc.*.pbx.cmd.device_check_sync", "zc.*.pbx.cmd.vm_list", "zc.*.pbx.cmd.vm_update"):
         await nc.subscribe(subj, queue="pbx-control", cb=ctl.on_command)
     for action in ("set_state", "answer", "hold", "resume", "hangup", "transfer"):
         await nc.subscribe(f"zc.*.pbx.cmd.{action}", queue="pbx-control", cb=ctl.on_desktop)
-    log.info("serving call.cmd.* and pbx.cmd.device_check_sync; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
+    log.info("serving call.cmd.*, pbx.cmd.device_check_sync and pbx.cmd.vm_list|vm_update; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
     await ctl.esl.run()
 
 

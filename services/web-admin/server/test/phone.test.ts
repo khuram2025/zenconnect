@@ -1,0 +1,236 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createServer, type Server } from "node:http";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { decodeJwt } from "jose";
+import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, makeApp } from "./helpers.js";
+
+const suite = ADMIN_URL ? describe : describe.skip;
+
+// Sign-in by extension, the directory, personal voicemail and the call-center profile (routes/phone.ts).
+suite("phone features for native clients and the console", () => {
+  let dbi: Awaited<ReturnType<typeof freshDatabase>>;
+  let h: Awaited<ReturnType<typeof makeApp>>;
+  let acme = "";
+  let globex = "";
+  let root: ReturnType<typeof client>;
+  let alice: ReturnType<typeof client>;
+  let dev: ReturnType<typeof client>;
+  const ids: Record<string, string> = {};
+
+  const token = (body: Record<string, unknown>) =>
+    h.app.inject({ method: "POST", url: "/api/v1/auth/token", headers: { "x-requested-with": "zenconnect" }, payload: { client: "desktop", ...body } });
+
+  beforeAll(async () => {
+    dbi = await freshDatabase();
+    h = await makeApp(dbi);
+    const creds = await bootstrapAdmin(h.db);
+    root = client(h.app);
+    await root.login(creds.email, creds.password);
+    acme = (await root.post("/platform/tenants", { name: "Acme", slug: "acme", sip_domain: "acme.test" })).body.id;
+    globex = (await root.post("/platform/tenants", { name: "Globex", slug: "globex", sip_domain: "globex.test" })).body.id;
+    for (const [t, e, n] of [[acme, "1001", "Alice desk"], [acme, "1002", "Bob"], [acme, "1003", "Lobby phone"], [globex, "1001", "Hank"]] as const) {
+      ids[`${t === acme ? "acme" : "globex"}${e}`] = (await root.post(`/tenants/${t}/extensions`, { extension: e, display_name: n })).body.id;
+    }
+    const user = (t: string, email: string, name: string, roles: string[], sid?: string) =>
+      root.post(`/tenants/${t}/users`, { email, display_name: name, roles, password: "Phone-Passw0rd!", ...(sid ? { sip_subscriber_id: sid } : {}) });
+    expect((await user(acme, "alice@acme.test", "Alice Agent", ["agent"], ids.acme1001)).status).toBe(201);
+    expect((await user(acme, "bob@acme.test", "Bob Builder", ["agent"], ids.acme1002)).status).toBe(201);
+    expect((await user(acme, "dev@acme.test", "Dev Only", ["developer"])).status).toBe(201);
+    expect((await user(globex, "hank@globex.test", "Hank", ["agent"], ids.globex1001)).status).toBe(201);
+    alice = client(h.app);
+    expect((await alice.login("alice@acme.test", "Phone-Passw0rd!")).status).toBe(200);
+    dev = client(h.app);
+    expect((await dev.login("dev@acme.test", "Phone-Passw0rd!")).status).toBe(200);
+  });
+  afterAll(async () => {
+    await h?.close();
+    await dbi?.drop();
+  });
+
+  it("signs in with company + extension + web password, under the same rules as e-mail", async () => {
+    // By tenant slug and by SIP domain (any case): the linked user of that tenant's extension.
+    const bySlug = await token({ tenant: "acme", extension: "1001", password: "Phone-Passw0rd!" });
+    expect(bySlug.statusCode).toBe(200);
+    expect(JSON.parse(bySlug.body).user).toMatchObject({ email: "alice@acme.test", tenant_id: acme, extension: "1001" });
+    const byDomain = await token({ tenant: "Globex.Test", extension: "1001", password: "Phone-Passw0rd!" });
+    expect(JSON.parse(byDomain.body).user).toMatchObject({ email: "hank@globex.test", tenant_id: globex });
+
+    // Wrong company, unknown extension, extension without a user, wrong password: one answer for all.
+    const fails = await Promise.all([
+      token({ tenant: "globex", extension: "1002", password: "Phone-Passw0rd!" }),
+      token({ tenant: "acme", extension: "1003", password: "Phone-Passw0rd!" }),
+      token({ tenant: "acme", extension: "1002", password: "wrong" }),
+    ]);
+    for (const f of fails) {
+      expect(f.statusCode).toBe(401);
+      expect(JSON.parse(f.body)).toMatchObject({ code: "invalid_credentials", detail: "The company, extension or password is not correct" });
+    }
+    // An e-mail with the wrong company is refused too (the account belongs to acme).
+    expect((await token({ email: "alice@acme.test", tenant: "globex", password: "Phone-Passw0rd!" })).statusCode).toBe(401);
+    // Field rules: extension needs a company, not both e-mail and extension.
+    const v = await token({ extension: "1001", password: "x" });
+    expect(v.statusCode).toBe(422);
+    expect(JSON.parse(v.body).errors[0].field).toBe("tenant");
+    expect((await token({ email: "alice@acme.test", extension: "1001", tenant: "acme", password: "x" })).statusCode).toBe(422);
+    // Successful extension sign-ins are audited like e-mail ones.
+    const log = await dbi.admin.query("SELECT count(*)::int AS n FROM audit_log WHERE action = 'auth.login' AND tenant_id = $1", [globex]);
+    expect(log.rows[0].n).toBeGreaterThan(0);
+  });
+
+  it("refuses a disabled user signing in by extension", async () => {
+    const id = (await dbi.admin.query("SELECT id FROM web_users WHERE email = 'bob@acme.test'")).rows[0].id;
+    expect((await root.patch(`/tenants/${acme}/users/${id}`, { disabled: true })).status).toBe(200);
+    try {
+      expect((await token({ tenant: "acme", extension: "1002", password: "Phone-Passw0rd!" })).statusCode).toBe(401);
+    } finally {
+      await root.patch(`/tenants/${acme}/users/${id}`, { disabled: false });
+    }
+  });
+
+  it("lists the tenant's directory to its members only, without e-mail addresses", async () => {
+    const r = await alice.get(`/tenants/${acme}/directory`);
+    expect(r.status).toBe(200);
+    const uid = async (email: string) => (await dbi.admin.query("SELECT id::text FROM web_users WHERE email = $1", [email])).rows[0].id as string;
+    expect(r.body.items).toEqual([
+      { extension: "1001", name: "Alice Agent", label: "Alice desk", is_me: true, user_id: await uid("alice@acme.test") },
+      { extension: "1002", name: "Bob Builder", label: "Bob", is_me: false, user_id: await uid("bob@acme.test") },
+      { extension: "1003", name: "Lobby phone", label: null, is_me: false, user_id: null },
+    ]);
+    expect(JSON.stringify(r.body)).not.toContain("@");
+    expect((await alice.get(`/tenants/${acme}/directory?q=bob`)).body.items.map((x: any) => x.extension)).toEqual(["1002"]);
+    expect((await alice.get(`/tenants/${acme}/directory?q=100`)).body.items).toHaveLength(3);
+    expect((await alice.get(`/tenants/${acme}/directory?q=%25`)).body.items).toHaveLength(3);
+    // Another tenant's directory does not exist for this user; signed-out callers get nothing.
+    expect((await alice.get(`/tenants/${globex}/directory`)).status).toBe(404);
+    expect((await client(h.app).get(`/tenants/${acme}/directory`)).status).toBe(401);
+  });
+
+  it("serves only the caller's own voicemail, from their own box, through pbx-control", async () => {
+    // No phone system connection: a clear "unavailable" state.
+    expect((await alice.get(`/tenants/${acme}/me/voicemail`)).body.code).toBe("voicemail_unavailable");
+    // No extension: no mailbox.
+    expect((await dev.get(`/tenants/${acme}/me/voicemail`)).body.code).toBe("no_extension");
+
+    const dir = mkdtempSync(join(tmpdir(), "zc-vm-"));
+    const box = join(dir, "default", "acme.test", "1001");
+    mkdirSync(box, { recursive: true });
+    mkdirSync(join(dir, "default", "acme.test", "1002"), { recursive: true });
+    const wav = Buffer.concat([Buffer.from("RIFF0000WAVE"), Buffer.alloc(500, 3)]);
+    const m1 = "0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0001";
+    const m2 = "0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0002";
+    const m3 = "0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0003";
+    writeFileSync(join(box, `msg_${m1}.wav`), wav);
+    writeFileSync(join(dir, "default", "acme.test", "1002", `msg_${m2}.wav`), wav);
+    symlinkSync(join(dir, "default", "acme.test", "1002", `msg_${m2}.wav`), join(box, `msg_${m3}.wav`));
+    const listed = [
+      { id: m1, folder: "inbox", created_at: "2026-12-05T10:00:00Z", read_at: null, caller_name: "Bob", caller_number: "1002", duration_seconds: 7, path: `default/acme.test/1001/msg_${m1}.wav` },
+      // pbx-control would never list these for 1001; web-admin must still refuse to serve them.
+      { id: m2, folder: "inbox", created_at: "2026-12-05T09:00:00Z", read_at: "2026-12-05T09:30:00Z", caller_name: null, caller_number: "1002", duration_seconds: 3, path: `default/acme.test/1002/msg_${m2}.wav` },
+      { id: m3, folder: "inbox", created_at: "2026-12-05T08:00:00Z", read_at: null, caller_name: null, caller_number: "1003", duration_seconds: 3, path: `default/acme.test/1001/msg_${m3}.wav` },
+    ];
+    const asked: Array<{ subject: string; data: any }> = [];
+    const bus = h.bus as any;
+    const orig = { request: bus.request, has: Object.getOwnPropertyDescriptor(Object.getPrototypeOf(bus), "hasNats") };
+    Object.defineProperty(bus, "hasNats", { get: () => true, configurable: true });
+    bus.request = async (subject: string, env: any) => {
+      asked.push({ subject, data: env.data });
+      if (subject.endsWith(".vm_list")) return { ok: true, extension: env.data.extension, messages: listed };
+      if (env.data.id === "0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0009") return { ok: false, code: "not_found" };
+      return { ok: true, id: env.data.id, action: env.data.action, new: 0, total: 1 };
+    };
+    h.cfg.voicemailDir = dir;
+    try {
+      const l = await alice.get(`/tenants/${acme}/me/voicemail`);
+      expect(l.status).toBe(200);
+      expect(l.headers["cache-control"]).toBe("no-store");
+      expect(l.body).toMatchObject({ extension: "1001", new: 2, total: 3 });
+      expect(l.body.items[0]).toEqual({ id: m1, folder: "inbox", created_at: "2026-12-05T10:00:00Z", read_at: null, caller_name: "Bob", caller_number: "1002", duration_seconds: 7, audio: true });
+      expect(JSON.stringify(l.body)).not.toContain("default/");
+      // The extension and tenant come from the session, never from the request.
+      expect(asked[0]).toEqual({ subject: `zc.${acme}.pbx.cmd.vm_list`, data: { extension: "1001" } });
+
+      const audio = await alice.get(`/tenants/${acme}/me/voicemail/${m1}/audio`);
+      expect(audio.status).toBe(200);
+      expect(audio.headers["content-type"]).toBe("audio/wav");
+      expect(Buffer.compare(audio.body, wav)).toBe(0);
+      expect((await alice.get(`/tenants/${acme}/me/voicemail/${m1}/audio`, { range: "bytes=0-9" })).status).toBe(206);
+      // Someone else's box, a symlink out of the box, an unknown id, a bad id.
+      expect((await alice.get(`/tenants/${acme}/me/voicemail/${m2}/audio`)).body.code).toBe("audio_missing");
+      expect((await alice.get(`/tenants/${acme}/me/voicemail/${m3}/audio`)).body.code).toBe("audio_missing");
+      expect((await alice.get(`/tenants/${acme}/me/voicemail/0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0009/audio`)).status).toBe(404);
+      expect((await alice.get(`/tenants/${acme}/me/voicemail/..%2F..%2Fetc/audio`)).status).toBe(404);
+
+      expect((await alice.post(`/tenants/${acme}/me/voicemail/${m1}`, { action: "read" })).status).toBe(200);
+      expect(asked.at(-1)).toEqual({ subject: `zc.${acme}.pbx.cmd.vm_update`, data: { extension: "1001", id: m1, action: "read" } });
+      expect((await alice.post(`/tenants/${acme}/me/voicemail/${m1}`, { action: "delete" })).status).toBe(422);
+      expect((await alice.post(`/tenants/${acme}/me/voicemail/0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0009`, { action: "read" })).status).toBe(404);
+      expect((await alice.del(`/tenants/${acme}/me/voicemail/${m1}`)).status).toBe(204);
+      const log = await dbi.admin.query("SELECT action FROM audit_log WHERE tenant_id = $1 AND action LIKE 'voicemail.%' ORDER BY id", [acme]);
+      expect(log.rows.map((r: any) => r.action)).toEqual(["voicemail.played", "voicemail.deleted"]);
+      // Another tenant: 404 before anything is asked of the phone system.
+      const n = asked.length;
+      expect((await alice.get(`/tenants/${globex}/me/voicemail`)).status).toBe(404);
+      expect(asked.length).toBe(n);
+    } finally {
+      h.cfg.voicemailDir = null;
+      bus.request = orig.request;
+      delete bus.hasNats;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("shows call-center controls only to agents the contact center knows, with their own queues", async () => {
+    const seen: Array<{ method: string; url: string; sub: string; ext: unknown; body: string }> = [];
+    const fake: Server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const claims = decodeJwt(String(req.headers.authorization).replace(/^Bearer /, ""));
+        seen.push({ method: req.method!, url: req.url!, sub: String(claims.sub), ext: claims.ext, body });
+        const json = (s: number, b: unknown) => res.writeHead(s, { "content-type": "application/json" }).end(JSON.stringify(b));
+        if (req.url!.endsWith("/agents/me") && claims.ext === "1001") {
+          return json(200, { agent_id: "a1", state: "wrap_up", reason: null, pending_state: null, since: "2026-12-05T10:00:00Z", enabled: true, extension: "1001", queue_ids: ["q1", "q3"], answered_today: 4 });
+        }
+        if (req.url!.endsWith("/agents/me")) return json(404, { code: "not_found" });
+        if (req.url!.endsWith("/queues")) {
+          return json(200, { items: [{ id: "q1", name: "sales", display_name: "Sales", number: "8001" }, { id: "q2", name: "vip", display_name: "VIP", number: "8002" }, { id: "q3", name: "chat", display_name: null, number: null }] });
+        }
+        if (req.url!.endsWith("/agents/me/state")) return json(200, { ok: true, pending: false, agent: { state: JSON.parse(body).state, pending_state: null } });
+        json(404, {});
+      });
+    });
+    await new Promise<void>((r) => fake.listen(0, "127.0.0.1", r));
+    process.env.ACD_URL = `http://127.0.0.1:${(fake.address() as { port: number }).port}`;
+    try {
+      const p = await alice.get(`/tenants/${acme}/agent/profile`);
+      expect(p.status).toBe(200);
+      expect(p.body).toMatchObject({ eligible: true, agent: { state: "wrap_up", extension: "1001", answered_today: 4 }, queues_unavailable: false });
+      expect(p.body.queues).toEqual([{ id: "q1", name: "sales", display_name: "Sales", number: "8001" }, { id: "q3", name: "chat", display_name: null, number: null }]);
+      // agents/me as the user; the queue list as web-admin itself (agents may not list queues).
+      expect(seen.find((s) => s.url.endsWith("/agents/me"))).toMatchObject({ sub: expect.stringMatching(/^[0-9a-f-]{36}$/), ext: "1001" });
+      expect(seen.find((s) => s.url.endsWith("/queues"))?.sub).toBe("service:web-admin");
+
+      // Finishing wrap-up = available; away needs a known reason.
+      const st = await alice.put(`/tenants/${acme}/agent/state`, { state: "available" });
+      expect(st.status).toBe(200);
+      expect(st.body).toMatchObject({ ok: true, state: "available", pending: false });
+      expect((await alice.put(`/tenants/${acme}/agent/state`, { state: "away", reason: "nap" })).status).toBe(422);
+
+      // Not eligible: a developer (no call-center role, ACD not even asked) and an agent the ACD does not know.
+      const n = seen.length;
+      expect((await dev.get(`/tenants/${acme}/agent/profile`)).body).toEqual({ eligible: false, reason: "not_an_agent" });
+      expect(seen.length).toBe(n);
+      expect((await dev.put(`/tenants/${acme}/agent/state`, { state: "available" })).status).toBe(403);
+      const bob = client(h.app);
+      await bob.login("bob@acme.test", "Phone-Passw0rd!");
+      expect((await bob.get(`/tenants/${acme}/agent/profile`)).body).toEqual({ eligible: false, reason: "not_an_agent" });
+    } finally {
+      delete process.env.ACD_URL;
+      await new Promise((r) => fake.close(r));
+    }
+    // Contact center not installed: not eligible, nothing to show.
+    expect((await alice.get(`/tenants/${acme}/agent/profile`)).body).toEqual({ eligible: false, reason: "no_contact_center" });
+  });
+});
