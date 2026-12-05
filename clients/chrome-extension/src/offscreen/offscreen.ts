@@ -9,9 +9,14 @@ import { DEFAULT_SETTINGS } from "../core/types";
 
 const send = (m: Msg) => chrome.runtime.sendMessage(m).catch(() => {});
 
+// The document also runs for chat when the account has no phone (no extension). Until the
+// service worker starts the phone, its idle state must not overwrite the "no phone" problem.
+let phoneStarted = false;
+
 const phone = new Softphone(
   {
     onState: (state: PhoneState) => {
+      if (!phoneStarted) return;
       send({ to: "background", type: "phone-state", state });
       send({ to: "ui", type: "phone-state", state });
     },
@@ -56,6 +61,7 @@ chrome.runtime.onMessage.addListener((m: Msg, _sender, reply: (r: Reply) => void
   if (m.to !== "offscreen") return false;
   switch (m.type) {
     case "start":
+      phoneStarted = true;
       phone.setSettings(m.settings);
       phone.start(m.login, m.socket).then(() => {
         micPermission().then((mic) => phone.setMic(mic));

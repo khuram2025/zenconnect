@@ -21,7 +21,7 @@ function wav(ms = 600) {
   return b;
 }
 
-export async function startApi({ tenant, users, wssUrl, voicemail = {}, collab: withCollab = false }) {
+export async function startApi({ tenant, users, wssUrl, voicemail = {}, collab: withCollab = false, collabProxy = null }) {
   // Presence and team chat (services/collab behind /svc/collab); off = "not installed" like an older console.
   const collab = withCollab ? createCollab({ tenant, users }) : null;
   const peerJs = (await build({ entryPoints: [join(here, "peer.ts")], bundle: true, write: false, format: "iife", target: "chrome116", logLevel: "warning" })).outputFiles[0].text;
@@ -93,8 +93,10 @@ export async function startApi({ tenant, users, wssUrl, voicemail = {}, collab: 
     const sc = /^\/svc\/collab\/tenants\/([^/]+)\/(.+)$/.exec(path);
     if (sc) {
       // An older console (or one without collab configured) does not know the service.
-      if (!collab) return problem(res, 404, "not_found", "Service not found");
       if (sc[1] !== tenant.id) return problem(res, 404, "not_found", "Tenant not found");
+      // The real collab service (collab-real.mjs): forwarded like web-admin's proxy, with a service token.
+      if (collabProxy) return proxyCollab(req, res, u, sc[2], url, raw);
+      if (!collab) return problem(res, 404, "not_found", "Service not found");
       if (faults[`collab:${sc[2]}`]) { const f = faults[`collab:${sc[2]}`]; return problem(res, f.status, f.code, f.title ?? "Error", f.detail ?? f.code); }
       if (collab.handle(req, res, u, sc[2], url, raw)) return;
       return problem(res, 404, "not_found", "Not found");
@@ -159,6 +161,30 @@ export async function startApi({ tenant, users, wssUrl, voicemail = {}, collab: 
     }
     return problem(res, 404, "not_found", "Not found");
   });
+  async function proxyCollab(req, res, u, rest, url, raw) {
+    const headers = { authorization: `Bearer ${collabProxy.mint(u)}`, accept: req.headers.accept ?? "application/json" };
+    if (req.headers["content-type"]) headers["content-type"] = req.headers["content-type"];
+    const ac = new AbortController();
+    req.on("close", () => ac.abort());
+    res.on("close", () => ac.abort());
+    let r;
+    try {
+      r = await fetch(`${collabProxy.url}/api/v1/tenants/${tenant.id}/${rest}${url.search}`, { method: req.method, headers, body: ["GET", "HEAD"].includes(req.method) ? undefined : raw, signal: ac.signal });
+    } catch {
+      return problem(res, 503, "service_unavailable", "Service unavailable", "The collab service did not answer.");
+    }
+    const out = { "cache-control": "no-store" };
+    for (const h of ["content-type", "content-disposition"]) if (r.headers.get(h)) out[h] = r.headers.get(h);
+    res.writeHead(r.status, out);
+    if (!r.body) return res.end();
+    try {
+      for await (const chunk of r.body) res.write(chunk);
+    } catch {
+      /* either side went away */
+    }
+    res.end();
+  }
+
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
   return {

@@ -32,3 +32,6 @@ npm run e2e
 node test/e2e/popup-features.mjs
 # Presence and team chat (People, status, chats) against the API stand-in with the collab stand-in.
 node test/e2e/collab-features.mjs
+# The same features against the real services/collab (throw-away PostgreSQL + the Go service);
+# skips by itself without Go or the PostgreSQL server binaries.
+node test/e2e/collab-real.mjs
