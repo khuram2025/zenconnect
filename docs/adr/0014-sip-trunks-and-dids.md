@@ -88,3 +88,47 @@ tables directly under RLS as `zen_app`, like extensions. Tenant admins edit; sup
 - A carrier password can be replaced or cleared but never shown again, not even to tenant admins.
 - Global DID uniqueness means a number can't be configured for two tenants by mistake; the
   console reports "already in use" without saying which tenant holds it.
+
+## Addendum (migration 020): dialling rules, emergency calls, failover
+
+- **Dialling rules** (`tenant_dialing`, one row per tenant): country code, national prefix (default `0`),
+  international prefix (default `00`), emergency numbers, emergency trunk and emergency caller ID.
+  A change is announced as `zc.<tid>.pbx.dialing.updated {tenant_id}`; the provisioner resyncs.
+- **Emergency numbers** (NULL = country defaults: 971 -> 999, 998, 997, 112; otherwise 112, 911) are the
+  first rule of every tenant context, so phones, browsers and IVR transfers all reach them. They are not
+  subject to `max_channels` or dial prefixes. Trunks are tried in this order: the emergency trunk, the
+  default trunk, then every other enabled trunk; a gateway that is down fails at once.
+  Caller ID: `emergency_caller_id`, else the extension's DID, else the trunk's number.
+  pbx-control publishes `zc.<tid>.call.emergency {call_id, extension, number, trunk_id}` when the call
+  starts. `trunk_id` is the first trunk tried. Without any trunk the caller hears a message and an error
+  is logged; the call never ends in a silent 404.
+- **Outgoing numbers** are normalised to E.164 before they reach the carrier: `+...`, `00...` -> `+...`,
+  national `0...` -> `+<cc>...`, `<cc>...` -> `+...`. A prefix trunk matches the prefix on what was
+  dialled, then normalises the rest. A local number without the area code (7-10 digits) is refused
+  with `484 Address Incomplete`.
+- **Caller ID**: the display name is the trunk's `caller_id_name`, or none; it is never the extension.
+  `extension` mode sends the extension's DID: the one marked `use_as_caller_id`, else the only enabled
+  DID that rings it, else the trunk's number. `passthrough` leaves forwarded outside callers unchanged
+  and treats the tenant's own extensions like `extension` mode.
+- **Failover**: after the primary trunk (prefix or default), trunks with a `failover_order` are tried in
+  order on 5xx, 408, 480, a down gateway or a timeout. Busy (486), 404, 403/603, 484 and 410 are final.
+  A primary trunk at `max_channels` sends the call to its failover trunks; without failover trunks the
+  call is refused with 503.
+- **Inbound**: the DID is looked for in the request URI, then the To user, then the first Diversion. The
+  edge copies the Diversion number into `X-Zen-Diversion`. Each place accepts `+cc...`, `cc...`,
+  `00cc...`, national `0...` and the bare national number. The caller's number is normalised to E.164;
+  `anonymous` and names are kept. The answering phone gets `X-Zen-DID` and `P-Called-Party-ID`. When the
+  caller sends no name, the display name becomes `<caller> (<DID label or number>)`. `call.started` and
+  `call.answered` carry `did`.
+- **Transport and registration through the edge**: FreeSWITCH always talks UDP to the edge
+  (`register-proxy` and `outbound-proxy`). The trunk's transport is a parameter of the carrier URI,
+  `;transport=tcp|tls`, so the edge reaches the carrier over UDP, TCP or TLS. The edge rewrites a trunk
+  REGISTER's Contact to itself: `SIP_IP:5060`, or `5061` for TLS. The carrier's calls therefore arrive
+  at the edge, which recognises them by source address (any source port for TCP/TLS). The user and the
+  `gw` parameter are kept. FreeSWITCH's :5070 is never published to a carrier.
+- **Trunk status texts**: `cannot resolve host <h>`, `no response from carrier (timeout)`,
+  `TLS connection failed: ...` and `carrier not reachable (gateway down)`. A (re)loaded registering
+  trunk shows `registering` until FreeSWITCH reports it up or failed.
+- **Call events**: an extension calling out through a trunk is `direction: outbound`, with
+  `answered_by_extension` set to the caller once the far end answers. DID calls answered directly or
+  through a ring group set `answered_by_extension`.

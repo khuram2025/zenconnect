@@ -104,8 +104,8 @@ check_services() {
   s_pbx=$("${nb[@]}" stream info ZC_PBX --json 2>/dev/null | jq -c .config.subjects)
   info "stream subjects: ZC_CALL=$s_call ZC_PBX=$s_pbx"
   [ "$s_call" = '["zc.*.call.*"]' ] || bad+=("ZC_CALL subjects $s_call")
-  [ "$(jq -c sort <<<"$s_pbx")" = '["zc.*.pbx.did.*","zc.*.pbx.extension.*","zc.*.pbx.trunk.*"]' ] || bad+=("ZC_PBX subjects $s_pbx")
-  if [ ${#bad[@]} -eq 0 ]; then pass services "pbx-provisioner + pbx-control healthy; consumer pbx-provisioner-ext; streams capture events only (ZC_CALL zc.*.call.*, ZC_PBX zc.*.pbx.extension|trunk|did.*)"
+  [ "$(jq -c sort <<<"$s_pbx")" = '["zc.*.pbx.dialing.*","zc.*.pbx.did.*","zc.*.pbx.extension.*","zc.*.pbx.trunk.*"]' ] || bad+=("ZC_PBX subjects $s_pbx")
+  if [ ${#bad[@]} -eq 0 ]; then pass services "pbx-provisioner + pbx-control healthy; consumer pbx-provisioner-ext; streams capture events only (ZC_CALL zc.*.call.*, ZC_PBX zc.*.pbx.extension|trunk|did|dialing.*)"
   else fail services "${bad[*]}"; fi
 }
 

@@ -25,6 +25,8 @@ info() { echo "     $*"; }
 
 "$VENV/bin/python" -c "import nats, websockets" 2>/dev/null || "$VENV/bin/pip" install -q nats-py==2.10.0 websockets==15.0.1 >/dev/null
 TA=$("${DC[@]}" exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qtAX -c "SELECT id FROM tenants WHERE sip_domain = 'acme.local'")
+# call.cmd.dial to an outside number is refused (no_route) for a tenant without trunks: globex (acme may have a lab trunk)
+export ZC_NO_TRUNK_TENANT=$("${DC[@]}" exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qtAX -c "SELECT id FROM tenants WHERE sip_domain = 'globex.local'")
 spike() { timeout 600 "$VENV/bin/python" "$ROOT/tests/tools/media_spike.py" --creds "$CREDS" --tenant "$TA" "$@" 2>"$WORK/spike.err" | tail -1; }
 j() { jq -r "$1" <<<"$OUT"; }
 
