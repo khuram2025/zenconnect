@@ -6,8 +6,11 @@ import { cn } from "@/lib/cn";
 const AVATAR_TONES = ["bg-indigo-700", "bg-sky-700", "bg-emerald-700", "bg-amber-700", "bg-rose-700", "bg-violet-700", "bg-teal-700", "bg-fuchsia-700"];
 
 export function initials(name: string) {
-  // Words that start with a letter or digit, so "Carol (Support)" gives "CS".
-  const parts = name.trim().split(/\s+/).map((w) => w.replace(/^[^\p{L}\p{N}]+/u, "")).filter(Boolean);
+  // Words that start with a letter or digit, so "Carol (Support)" gives "CS". Words that are
+  // only digits (an extension, as in "Alice (1001)") are skipped unless nothing else is left.
+  const words = name.trim().split(/\s+/).map((w) => w.replace(/^[^\p{L}\p{N}]+/u, "")).filter(Boolean);
+  const named = words.filter((w) => !/^\p{N}+\P{L}*$/u.test(w));
+  const parts = named.length ? named : words;
   return ((parts[0]?.[0] ?? "") + (parts.length > 1 ? parts[parts.length - 1]![0] : "")).toUpperCase() || "?";
 }
 
