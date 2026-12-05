@@ -14,8 +14,29 @@ A Manifest V3 extension that puts the agent's ZenConnect phone in the Chrome too
   them at `chrome://extensions/shortcuts`).
 - **Recent and missed calls** with call back; missed calls show as a red badge count and a
   notification with "Call back".
+- **Presence** (services/collab, ADR 0015): the avatar in the header is your status. Pick
+  Available, Busy, Do not disturb, Be right back or Appear offline, with "reset after" (30 min to
+  this week), or go back to Automatic (follows your apps, calls and queue). Set a status message
+  with an emoji (presets such as In a meeting, At lunch) that clears itself. Being signed in keeps
+  you online as "Chrome"; 5 minutes without input (or a locked screen, from `chrome.idle`) makes
+  you Away in every app.
 - **People**: the company directory (name or extension search, Enter calls the first match,
-  arrow keys move through the list), from `GET /tenants/{tid}/directory`.
+  arrow keys move through the list), from `GET /tenants/{tid}/directory`, joined with presence
+  when collab is installed: a coloured dot per person (on a call, ringing, DND with a bar, away,
+  offline), how long they have been on a call, their status message, phone-only extensions
+  (lobby phones) with their call state, Everyone / Favourites / Available filters, a Chat button,
+  and a profile card (title, department, e-mail, queue state, apps online, Call, Chat, favourite).
+- **Chats** (team chat, services/collab): direct chats, groups and announcement channels
+  (supervisors post, members read and react). The list puts pinned chats first and shows unread
+  counts, an @ for mentions, "typing…" and the other person's presence. In a chat: messages grouped
+  by sender and day with a "New" line, **bold**, _italic_, `code` and links, @mentions with a
+  picker (arrow keys, Enter), replies, reactions, edit (Up arrow edits your last message), delete,
+  "Seen" receipts, files and pictures up to 10 MB (pick, paste or drop; pictures open full size),
+  call cards with Call back, mute, pin, close or leave, and message search. Unread messages add
+  to the toolbar badge (red when someone mentions you) and raise a desktop notification with
+  Reply and Mark as read, except in Do not disturb, for muted chats (mentions still do) and for
+  the chat on screen. Without collab on the server the extension works as before, with no Chats
+  tab.
 - **Voicemail**: your own mailbox only. Play (the worker fetches the audio with the token), mark
   read or unread, call back, delete after confirming; a new-message count on the tab.
 - **Queue** (only for people the contact center knows as agents): availability (Available, Away
@@ -65,12 +86,16 @@ one can sign in, but the popup says there is no phone.
 |------|------|-----|
 | Service worker | `src/background/service-worker.ts` | sign-in and token, starts the phone, notifications, badge, context menu, shortcuts, click-to-call registration, agent status |
 | Offscreen document | `src/offscreen/offscreen.ts` | the phone: JsSIP over WSS, WebRTC audio, ring tones. MV3 service workers stop when idle and cannot do WebRTC, so the registration lives here and stays up while signed in |
+| Presence and chat link | `src/offscreen/collab-agent.ts`, `src/core/collab-link.ts` | in the offscreen document too: holds collab's live stream (`GET /api/v1/svc/collab/tenants/{tid}/stream?client=chrome`, read with fetch because EventSource cannot send the token; reconnects after 3 s and the popup catches up with `?after=<seq>`), reports idle, keeps unread totals for the badge, decides which messages notify, plays the message chime |
 | Popup | `src/popup/popup.tsx` | sign-in form, keypad, call screen, recent calls, settings |
+| Popup: presence and chat | `src/popup/collab-store.tsx`, `presence.tsx`, `people.tsx`, `chats.tsx`, `chat-view.tsx` | loads people, presence and chats through the worker (which holds the token) and follows the live events the offscreen document relays |
 | Microphone page | `src/mic/mic.ts` | offscreen documents cannot show the permission prompt, so the grant is asked once in a tab |
 | Content script | `src/content/content.ts` | click-to-call. Registered only when it is turned on and allowed. It never edits the page: numbers are marked with the CSS Custom Highlight API and the chip lives in a closed shadow root |
-| Shared code | `src/core/` | API client, softphone engine, number parsing (unit tested) |
+| Shared code | `src/core/` | API client, softphone engine, number parsing, collab shapes and helpers (mentions, formatting, unread totals, notification rules; unit tested) |
 
-Security: the bearer token stays in `chrome.storage.local` and only the service worker uses it;
+Security: the bearer token stays in `chrome.storage.local` and only the service worker and the
+offscreen document use it (the popup asks the worker, which only forwards collab paths from a fixed
+list); message text is rendered as text, never as HTML;
 web pages can only ask the extension to dial a number. SIP digest auth uses the HA1 the server
 hands to the extension's own user, never the plain SIP password. A token the server no longer
 accepts (expired, revoked, user disabled) signs the extension out and unregisters the phone.
@@ -96,7 +121,20 @@ npm run package      # zenconnect-chrome-<version>.zip from dist/
 against the console API stand-in: sign-in by extension, the tab bar and its keys, People,
 Voicemail and Queue with their loading, empty, failure and access-denied states, who does not get
 queue controls or voicemail, and that nothing overflows the 360 px popup. `E2E_SHOTS=<dir>` saves
-a screenshot of each state.
+a screenshot of each state. That console has no collab, so it also checks the extension without
+chat.
+
+`npm run e2e:collab` (any OS) checks presence and team chat against the API stand-in with a collab
+stand-in (`test/e2e/fake-collab.mjs`, the shapes and presence rules of services/collab): the
+stream opened as Chrome, the status menu, People with presence, call states, BLF and favourites,
+direct chats, groups and announcement channels, mentions, typing, Seen, reactions, edit, delete,
+pictures, unread counts and the badge, notifications (and quiet in DND, for muted chats and the
+open chat), opening a chat from a notification, idle, reconnect with catch-up, search and sign-out.
+
+`npm run e2e:collab-real` runs the extension against the real services/collab: it starts a
+throw-away PostgreSQL with the repository's schema and migrations, builds and runs collab with a
+test key, and puts the API stand-in in front as web-admin's proxy (minted EdDSA token, piped
+stream). Needs Go and the PostgreSQL server binaries; skips without them.
 
 ## End-to-end test
 

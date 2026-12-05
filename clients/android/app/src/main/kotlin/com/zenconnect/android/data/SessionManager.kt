@@ -42,6 +42,7 @@ class SessionManager(private val g: AppGraph) {
         api = runCatching { ZenApi(s.server, g.http, t) }.getOrNull() ?: return
         _state.value = AuthState.SignedIn(s)
         if (g.settings.receiveCalls) g.phone.start()
+        g.collab.onSignedIn()
     }
 
     suspend fun signIn(server: String, email: String, password: String) {
@@ -59,6 +60,7 @@ class SessionManager(private val g: AppGraph) {
         _state.value = AuthState.SignedIn(s)
         g.settings.receiveCalls = true
         g.phone.start()
+        g.collab.onSignedIn()
         refreshAgent()
     }
 
@@ -71,6 +73,7 @@ class SessionManager(private val g: AppGraph) {
 
     suspend fun signOut(reason: String? = null) {
         g.phone.stop()
+        g.collab.onSignedOut()
         val a = api
         api = null
         if (reason == null) runCatching { a?.signOut() }

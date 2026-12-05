@@ -12,6 +12,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -292,4 +294,51 @@ func JWKSFor(pub ed25519.PublicKey, kid string) []byte {
 		"x": base64.RawURLEncoding.EncodeToString(pub),
 	}}})
 	return b
+}
+
+// LoadJWKSDir reads every *.json JWKS file in dir: the public keys of internal
+// callers that sign their own service tokens (e.g. conv-intel). A kid that
+// appears twice, here or in base, is an error.
+func LoadJWKSDir(dir string, base StaticKeys) (StaticKeys, error) {
+	out := StaticKeys{}
+	for k, v := range base {
+		out[k] = v
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
+	for _, f := range files {
+		k, err := LoadJWKSFile(f)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", f, err)
+		}
+		for kid, pub := range k {
+			if _, dup := out[kid]; dup {
+				return nil, fmt.Errorf("%s: key id %q is already used by another key", f, kid)
+			}
+			out[kid] = pub
+		}
+	}
+	return out, nil
+}
+
+// Merged combines key sources (e.g. web-admin's JWKS URL and caller keys).
+type Merged []KeySource
+
+func (m Merged) Keys(ctx context.Context) (map[string]ed25519.PublicKey, error) {
+	out := map[string]ed25519.PublicKey{}
+	for _, s := range m {
+		k, err := s.Keys(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for kid, pub := range k {
+			if _, dup := out[kid]; !dup {
+				out[kid] = pub
+			}
+		}
+	}
+	return out, nil
 }

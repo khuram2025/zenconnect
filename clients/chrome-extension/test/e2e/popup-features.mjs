@@ -11,7 +11,8 @@
 // (availability, away reasons, queues, header sync), who does NOT get queue controls or voicemail,
 // and that nothing overflows the 360 px popup.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -110,6 +111,21 @@ const fits = async (where) => {
   const w = await popup.evaluate(() => ({ doc: document.documentElement.scrollWidth, body: document.body.clientWidth }));
   assert.ok(w.doc <= 360, `${where}: content is ${w.doc}px wide in a 360px popup`);
 };
+/** axe-core, WCAG 2.1 A/AA plus the label-in-name rule QA runs (experimental, off by default). */
+const AXE = readFileSync(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8");
+const axeScan = async (where) => {
+  if (!(await popup.evaluate(() => "axe" in window))) await popup.evaluate(AXE);
+  // Colours mid-transition are not what people read: let finite animations finish first.
+  await popup.evaluate(() => Promise.all(document.getAnimations().filter((a) => a.effect?.getTiming().iterations !== Infinity).map((a) => a.finished.catch(() => {}))));
+  const found = await popup.evaluate(async () => {
+    const r = await window.axe.run(document, {
+      runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },
+      rules: { "label-content-name-mismatch": { enabled: true } },
+    });
+    return r.violations.map((v) => `${v.id}: ${v.nodes.map((n) => `${n.target.join(" ")}${n.any?.[0]?.data?.contrastRatio ? ` (${n.any[0].data.fgColor} on ${n.any[0].data.bgColor} = ${n.any[0].data.contrastRatio})` : ""}`).join(", ")}`);
+  });
+  assert.deepEqual(found, [], `axe violations on ${where}`);
+};
 const signOut = async () => {
   await tab("settings").click();
   await popup.getByRole("button", { name: "Sign out" }).click();
@@ -156,14 +172,15 @@ await step("signs in by SIP domain + extension and remembers the method (never t
   assert.ok(!JSON.stringify(stored).includes("Agent-Passw0rd!"), "password must not be stored");
 });
 
-await step("an agent gets Keypad, People, Voicemail, Recent, Queue and Settings; arrow keys move between tabs", async () => {
+await step("an agent gets Keypad, People, Voicemail, Recent and Queue (Settings is the header gear); arrow keys move between tabs", async () => {
   await until("queue tab", async () => (await tabIds()).includes("queue"));
-  assert.deepEqual(await tabIds(), ["keypad", "people", "voicemail", "recent", "queue", "settings"]);
+  // This console has no chat service (collab not installed), so there is no Chats tab.
+  assert.deepEqual(await tabIds(), ["keypad", "people", "voicemail", "recent", "queue"]);
   await tab("keypad").focus();
   await popup.keyboard.press("ArrowRight");
   assert.equal(await tab("people").getAttribute("aria-selected"), "true");
   await popup.keyboard.press("End");
-  assert.equal(await tab("settings").getAttribute("aria-selected"), "true");
+  assert.equal(await tab("queue").getAttribute("aria-selected"), "true");
   await popup.keyboard.press("Home");
   assert.equal(await tab("keypad").getAttribute("aria-selected"), "true");
   assert.equal(await popup.getByRole("tabpanel").getAttribute("aria-labelledby"), "tab-keypad");
@@ -209,6 +226,64 @@ await step("People: loading, the list, search, empty result, arrow keys", async 
   await popup.keyboard.press("ArrowUp");
   await popup.keyboard.press("ArrowUp");
   assert.equal(await popup.evaluate(() => document.activeElement?.getAttribute("data-testid")), "people-search");
+});
+
+await step("People: Enter right after typing calls the match for what is typed, never an older result", async () => {
+  // This test has no SIP server, so the popup is told the phone is ready (every way it learns the
+  // phone state is patched) and its dial requests are recorded instead of sent.
+  await popup.addInitScript(() => {
+    if (!sessionStorage.getItem("zcForceReady")) return;
+    window.__dials = [];
+    const ready = (p) => (p ? { ...p, status: "ready", error: null } : p);
+    const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = async (m, ...a) => {
+      if (m?.type === "dial") return window.__dials.push(m.number), { ok: true, data: null };
+      const r = await send(m, ...a);
+      return m?.type === "get-state" && r?.ok && r.data ? { ...r, data: { ...r.data, phone: ready(r.data.phone) } } : r;
+    };
+    const onMsg = chrome.runtime.onMessage.addListener.bind(chrome.runtime.onMessage);
+    chrome.runtime.onMessage.addListener = (fn) => onMsg((m, ...a) => fn(m?.type === "phone-state" ? { ...m, state: ready(m.state) } : m, ...a));
+    const onStore = chrome.storage.onChanged.addListener.bind(chrome.storage.onChanged);
+    chrome.storage.onChanged.addListener = (fn) => onStore((ch, area) => fn(ch.phone ? { ...ch, phone: { ...ch.phone, newValue: ready(ch.phone.newValue) } } : ch, area));
+  });
+  await popup.evaluate(() => sessionStorage.setItem("zcForceReady", "1"));
+  await popup.reload();
+  await tab("people").click();
+  const dials = () => popup.evaluate(() => window.__dials);
+  const search = popup.getByTestId("people-search");
+  const rows = popup.getByTestId("people-list").locator("li");
+  await until("full list, Bob first to call", async () => (await rows.count()) === 3);
+  await until("phone ready", async () => (await popup.getByRole("button", { name: "Call Bob Builder, extension 1002" }).getAttribute("aria-disabled")) === "false");
+  api.delays.directory = 800;
+  // QA's case: Bob is the first result, a query that matches nobody, Enter at once.
+  await search.fill("zzz");
+  await search.press("Enter");
+  await popup.getByTestId("people-empty").waitFor();
+  await sleep(1200);
+  assert.deepEqual(await dials(), [], "Enter on a query with no match calls nobody (not Bob)");
+  // A query that matches someone else: Enter at once waits for its results and calls that person.
+  await search.fill("car");
+  await search.press("Enter");
+  await until("Carol called", async () => (await dials()).length === 1);
+  await sleep(1000);
+  assert.deepEqual(await dials(), ["1003"]);
+  // Typing after Enter cancels the waiting call.
+  await search.fill("bob");
+  await search.press("Enter");
+  await search.fill("bobx");
+  await sleep(1500);
+  assert.deepEqual(await dials(), ["1003"], "a changed query cancels the waiting Enter");
+  delete api.delays.directory;
+  // With current results, Enter calls straight away.
+  await search.fill("");
+  await until("full list", async () => (await rows.count()) === 3);
+  await sleep(300);
+  await search.press("Enter");
+  await until("Bob called", async () => (await dials()).length === 2);
+  assert.deepEqual(await dials(), ["1003", "1002"]);
+  await popup.evaluate(() => sessionStorage.removeItem("zcForceReady"));
+  await popup.reload();
+  await tab("people").waitFor();
 });
 
 await step("People: a server failure offers Try again; a refusal shows access denied", async () => {
@@ -326,6 +401,20 @@ await step("no microphone and a blocked microphone get different banners with th
   await until("banner gone", async () => (await banner.count()) === 0);
 });
 
+await step("axe: no WCAG 2.1 A/AA violations on any tab; keypad names contain their letters", async () => {
+  for (const t of ["keypad", "people", "voicemail", "recent", "queue", "settings"]) {
+    await tab(t).click();
+    await sleep(300);
+    await axeScan(t);
+    await fits(t);
+  }
+  await tab("keypad").click();
+  for (const [digit, name] of [["2", "2 ABC"], ["9", "9 WXYZ"], ["0", "0 +"], ["1", "1"]]) {
+    assert.equal(await popup.locator(`[data-key="${digit}"]`).evaluate((b) => b.innerText.replace(/\s+/g, " ").trim()), name);
+    await popup.getByRole("button", { name, exact: true }).waitFor();
+  }
+});
+
 await step("a developer with an extension gets People and Voicemail but no queue controls", async () => {
   await signOut();
   await popup.getByTestId("login-email").click();
@@ -335,7 +424,7 @@ await step("a developer with an extension gets People and Voicemail but no queue
   await popup.getByTestId("extension").filter({ hasText: "1003" }).waitFor();
   await until("profile loaded", () => api.requests.some((r) => r.path.endsWith("/agent/profile")));
   await sleep(500);
-  assert.deepEqual(await tabIds(), ["keypad", "people", "voicemail", "recent", "settings"]);
+  assert.deepEqual(await tabIds(), ["keypad", "people", "voicemail", "recent"]);
   assert.equal(await popup.getByTestId("agent-state").count(), 0, "no availability control for a non-agent");
 });
 
@@ -344,9 +433,9 @@ await step("an account without an extension gets no voicemail tab", async () => 
   await popup.getByLabel("E-mail").fill("noext@acme.test");
   await popup.getByLabel("Password").fill("NoExt-Passw0rd!");
   await popup.getByRole("button", { name: "Sign in" }).click();
-  await popup.getByRole("tab", { name: /Settings/ }).waitFor();
+  await popup.getByRole("tab", { name: /Recent/ }).waitFor();
   await sleep(500);
-  assert.deepEqual(await tabIds(), ["keypad", "people", "recent", "settings"]);
+  assert.deepEqual(await tabIds(), ["keypad", "people", "recent"]);
   await tab("settings").click();
   await fits("settings");
   await shot(popup, "12-settings");

@@ -1,5 +1,5 @@
 import pg from "pg";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, symlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -118,4 +118,26 @@ export function client(app: App) {
     /** Headers a signed-in browser sends, for raw app.inject calls. */
     headers: (): Record<string, string> => ({ ...(cookie ? { cookie } : {}), "x-requested-with": "zenconnect" }),
   };
+}
+
+/**
+ * Links a directory, so a test can put a path inside a tenant's folder that really points outside it.
+ * Windows makes a junction, which needs no privilege; elsewhere a symlink.
+ */
+export function linkDir(target: string, path: string): void {
+  symlinkSync(target, path, process.platform === "win32" ? "junction" : "dir");
+}
+
+/**
+ * Symlinks a file. Windows allows file symlinks only with Developer Mode or as administrator, so
+ * there this returns false instead of failing; the directory-link checks still run.
+ */
+export function linkFile(target: string, path: string): boolean {
+  try {
+    symlinkSync(target, path, "file");
+    return true;
+  } catch (e) {
+    if (process.platform === "win32" && (e as NodeJS.ErrnoException).code === "EPERM") return false;
+    throw e;
+  }
 }

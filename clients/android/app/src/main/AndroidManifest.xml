@@ -94,5 +94,21 @@
         <receiver
             android:name=".phone.CallActionReceiver"
             android:exported="false" />
+
+        <!-- Reply and Mark as read on team chat notifications. -->
+        <receiver
+            android:name=".collab.ChatActionReceiver"
+            android:exported="false" />
+
+        <!-- Opens a downloaded chat file in another app. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

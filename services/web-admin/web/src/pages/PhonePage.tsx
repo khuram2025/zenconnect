@@ -3,7 +3,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  AlertCircle, BookUser, Headset, Lock, Mail, MailOpen, Mic, Phone, PhoneCall, RefreshCw, Search, Settings2, Trash2, Voicemail, Volume2,
+  AlertCircle, BookUser, Headset, MessageCircle, Lock, Mail, MailOpen, Mic, Phone, PhoneCall, RefreshCw, Search, Settings2, Trash2, Voicemail, Volume2,
 } from "lucide-react";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -20,6 +20,9 @@ import { InCall } from "@/components/phone/parts";
 import { useMe, useTenantId } from "@/lib/session";
 import { audioPrefs, canPickOutput, isTestDevice, listAudioDevices, micConstraints, micProblem, routeOutput, setAudioPrefs, type DeviceList } from "@/lib/audio";
 import type { Softphone } from "@/lib/softphone";
+import { useCollab, useExtensionState, usePresence } from "@/lib/collab";
+import { PresenceAvatar, presenceText } from "@/components/collab/presence";
+import { useOpenChat } from "@/components/collab/actions";
 
 // ---------------------------------------------------------------------------------------------
 // API shapes (routes/phone.ts)
@@ -206,6 +209,21 @@ function DirectoryPanel({ tid, sp }: { tid: string; sp: Softphone | null }) {
   const call = useCall(sp);
   const people = (d.data?.items ?? []).filter((x) => !x.is_me);
   const ready = !!sp && sp.enabled && sp.status === "ready" && !sp.call;
+  // Results are current only when they answer what is typed now (not the debounced or previous search).
+  const current = term === q.trim() && !d.isPlaceholderData && !d.isFetching && d.isSuccess;
+  // Enter before the results for the typed query arrive waits for them, so it never calls the
+  // first match of an older search. No match: nothing is called.
+  const [pending, setPending] = useState<string | null>(null);
+  const callFirst = () => {
+    if (people[0]) call(people[0].extension, people[0].name);
+  };
+  useEffect(() => {
+    if (pending === null) return;
+    if (d.isError) return setPending(null);
+    if (!current || term !== pending) return;
+    setPending(null);
+    callFirst();
+  }, [pending, current, term, d.isError]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="space-y-3">
@@ -217,11 +235,15 @@ function DirectoryPanel({ tid, sp }: { tid: string; sp: Softphone | null }) {
           type="search"
           autoComplete="off"
           value={q}
-          onChange={(e) => setQ(e.target.value)}
+          onChange={(e) => { setQ(e.target.value); setPending(null); }}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && people[0]) {
+            if (e.key === "Enter") {
               e.preventDefault();
-              call(people[0].extension, people[0].name);
+              if (current) callFirst();
+              else {
+                setPending(q.trim());
+                setTerm(q.trim()); // skip the debounce
+              }
             }
             if (e.key === "ArrowDown") {
               e.preventDefault();
@@ -247,24 +269,43 @@ function DirectoryPanel({ tid, sp }: { tid: string; sp: Softphone | null }) {
       ) : (
         <ul className="divide-y divide-border rounded-lg border border-border" aria-label="Directory" onKeyDown={(e) => rowKeys(e, "[data-dir-call]")} data-testid="dir-list">
           {people.map((p) => (
-            <li key={p.extension} className="flex items-center gap-3 px-3 py-2.5">
-              <Avatar name={p.name} size={32} />
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-[13.5px] font-medium">{p.name}</div>
-                <div className="truncate text-[12px] text-muted-fg">
-                  <span className="font-mono">{p.extension}</span>
-                  {p.label && <> · {p.label}</>}
-                </div>
-              </div>
-              <Button size="sm" variant="secondary" data-dir-call="" aria-label={`Call ${p.name}, extension ${p.extension}`} disabled={!ready} onClick={() => call(p.extension, p.name)}>
-                <PhoneCall className="h-3.5 w-3.5" />Call
-              </Button>
-            </li>
+            <DirectoryRow key={p.extension} p={p} ready={ready} onCall={() => call(p.extension, p.name)} />
           ))}
         </ul>
       )}
       {d.data?.truncated && <p className="text-[12px] text-muted-fg">Showing the first {d.data.items.length}. Type more to narrow it down.</p>}
     </div>
+  );
+}
+
+/** One colleague: live presence (or line state for extensions without a user), chat and call. */
+function DirectoryRow({ p, ready, onCall }: { p: DirectoryEntry; ready: boolean; onCall: () => void }) {
+  const c = useCollab();
+  const live = usePresence(c?.enabled ? p.user_id : null);
+  const line = useExtensionState(c?.enabled ? p.extension : null);
+  const { open, busy } = useOpenChat();
+  const lineText = line?.state === "on_call" ? "On a call" : line?.state === "ringing" ? "Ringing" : line?.state === "on_hold" ? "On hold" : null;
+  const status = live ? presenceText(live) : lineText;
+  return (
+    <li className="flex items-center gap-3 px-3 py-2.5">
+      {c?.enabled && p.user_id ? <PresenceAvatar userId={p.user_id} name={p.name} size={32} presence={live} /> : <Avatar name={p.name} size={32} />}
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-[13.5px] font-medium">{p.name}</div>
+        <div className="truncate text-[12px] text-muted-fg">
+          <span className="font-mono">{p.extension}</span>
+          {p.label && <> · {p.label}</>}
+          {status && <> · <span className={cn(line && line.state !== "idle" && "text-rose-600 dark:text-rose-400")}>{status}</span></>}
+        </div>
+      </div>
+      {c?.enabled && p.user_id && (
+        <Button size="sm" variant="ghost" loading={busy} aria-label={`Chat with ${p.name}`} onClick={() => void open(p.user_id!)}>
+          <MessageCircle className="h-3.5 w-3.5" />Chat
+        </Button>
+      )}
+      <Button size="sm" variant="secondary" data-dir-call="" aria-label={`Call ${p.name}, extension ${p.extension}`} disabled={!ready} onClick={onCall}>
+        <PhoneCall className="h-3.5 w-3.5" />Call
+      </Button>
+    </li>
   );
 }
 

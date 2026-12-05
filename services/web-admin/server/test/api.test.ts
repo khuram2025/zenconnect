@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalJWKSet, jwtVerify } from "jose";
-import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, makeApp } from "./helpers.js";
+import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, linkDir, linkFile, makeApp } from "./helpers.js";
 
 const suite = ADMIN_URL ? describe : describe.skip;
 
@@ -492,6 +492,46 @@ suite("live wallboard and agent desktop (simulated)", () => {
     }
   });
 
+  it("lets only platform admins reach the AI gateway's site settings, and marks them in tenant calls", async () => {
+    const seen: Array<{ method: string; url: string; auth: string }> = [];
+    const fake: Server = createServer((req, res) => {
+      if (req.url === "/healthz") return res.writeHead(200).end("{}");
+      seen.push({ method: req.method!, url: req.url!, auth: String(req.headers.authorization) });
+      req.resume();
+      req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end('{"items":[]}'));
+    });
+    await new Promise<void>((r) => fake.listen(0, "127.0.0.1", r));
+    process.env.AI_GATEWAY_URL = `http://127.0.0.1:${(fake.address() as { port: number }).port}`;
+    const claims = async () => {
+      const tok = seen.at(-1)!.auth.replace(/^Bearer /, "");
+      return (await jwtVerify(tok, createLocalJWKSet(h.issuer.jwks() as any), { issuer: "zenconnect", audience: "ai-gateway" })).payload as any;
+    };
+    try {
+      const root = rootC;
+      expect((await root.get("/svc/ai-gateway/ai/platform/credentials")).status).toBe(200);
+      expect(seen.at(-1)!.url).toBe("/api/v1/ai/platform/credentials");
+      expect(await claims()).toMatchObject({ roles: ["platform_admin"] });
+      expect((await root.post("/svc/ai-gateway/ai/platform/credentials", { name: "Site", provider: "openrouter", api_key: "k" })).status).toBe(200);
+      expect(seen.at(-1)!.method).toBe("POST");
+      // A platform admin acting in a tenant is marked as such for the gateway.
+      await root.get(`/svc/ai-gateway/tenants/${tid}/ai/settings`);
+      expect((await claims()).roles).toEqual(expect.arrayContaining(["platform_admin", "tenant_admin"]));
+      // Tenant users: their own roles only, and no site paths.
+      const n = seen.length;
+      expect((await alice.get("/svc/ai-gateway/ai/platform/credentials")).status).toBe(403);
+      expect((await alice.post("/svc/ai-gateway/ai/platform/settings", { tasks: {} })).status).toBe(403);
+      expect(seen.length).toBe(n);
+      await alice.get(`/svc/ai-gateway/tenants/${tid}/ai/settings`);
+      expect((await claims()).roles).toEqual(["agent"]);
+      // The catalog is readable by anyone signed in, read-only.
+      expect((await alice.get("/svc/ai-gateway/ai/catalog")).status).toBe(200);
+      expect((await alice.post("/svc/ai-gateway/ai/catalog", {})).status).toBe(403);
+    } finally {
+      delete process.env.AI_GATEWAY_URL;
+      await new Promise((r) => fake.close(r));
+    }
+  });
+
   it("plays recordings only to the right people, from the tenant's own folder, with ranges", async () => {
     const dir = mkdtempSync(join(tmpdir(), "zc-rec-"));
     const fsDir = "/var/lib/freeswitch/recordings";
@@ -500,7 +540,9 @@ suite("live wallboard and agent desktop (simulated)", () => {
     const wav = Buffer.concat([Buffer.from("RIFF0000WAVE"), Buffer.alloc(988, 7)]);
     writeFileSync(join(dir, "acme.test", "20261203", "a.wav"), wav);
     writeFileSync(join(dir, "other.test", "20261203", "b.wav"), wav);
-    symlinkSync(join(dir, "other.test", "20261203", "b.wav"), join(dir, "acme.test", "20261203", "link.wav"));
+    // Two ways out of the tenant's folder: a symlinked file, and a linked folder (a junction on Windows).
+    const fileLink = linkFile(join(dir, "other.test", "20261203", "b.wav"), join(dir, "acme.test", "20261203", "link.wav"));
+    linkDir(join(dir, "other.test", "20261203"), join(dir, "acme.test", "linked"));
     const cdr = async (path: string | null, from: string, to: string) =>
       (await dbi.admin.query(
         `INSERT INTO cdrs (tenant_id, call_uuid, caller_id_number, destination_number, start_stamp, end_stamp, duration, billsec, recording_path)
@@ -511,6 +553,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
     const others = await cdr(`${fsDir}/acme.test/20261203/a.wav`, "+97150000", "1002");
     const foreign = await cdr(`${fsDir}/other.test/20261203/b.wav`, "+97150000", "1001");
     const link = await cdr(`${fsDir}/acme.test/20261203/link.wav`, "+97150000", "1001");
+    const dirLink = await cdr(`${fsDir}/acme.test/linked/b.wav`, "+97150000", "1001");
     const escape = await cdr(`${fsDir}/acme.test/../other.test/20261203/b.wav`, "+97150000", "1001");
     const none = await cdr(null, "+97150000", "1001");
     const url = (id: string) => `/tenants/${tid}/cdrs/${id}/recording`;
@@ -533,7 +576,7 @@ suite("live wallboard and agent desktop (simulated)", () => {
       // An agent hears only calls their extension was on.
       expect((await alice.get(url(others))).status).toBe(403);
       // Files outside the tenant's own folder are refused, including through a symlink or "..".
-      for (const id of [foreign, link, escape]) expect((await alice.get(url(id))).body.code).toBe("recording_missing");
+      for (const id of [foreign, dirLink, escape, ...(fileLink ? [link] : [])]) expect((await alice.get(url(id))).body.code).toBe("recording_missing");
       expect((await alice.get(url(none))).body.code).toBe("not_recorded");
       expect((await alice.get(url("999999"))).status).toBe(404);
       expect((await alice.get(`/tenants/${tid}/cdrs/abc/recording`)).status).toBe(404);

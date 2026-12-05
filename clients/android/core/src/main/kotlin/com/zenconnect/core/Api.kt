@@ -132,8 +132,8 @@ class ZenApi(baseUrl: String, private val client: OkHttpClient, @Volatile var to
         return call("POST", "tenants/$tid/agent/dial", body.toString().toRequestBody(JSON))
     }
 
-    internal suspend inline fun <reified T> call(method: String, path: String, body: RequestBody? = null, auth: Boolean = true): T {
-        val text = callRaw(method, path, body, auth)
+    internal suspend inline fun <reified T> call(method: String, path: String, body: RequestBody? = null, auth: Boolean = true, query: Map<String, String?> = emptyMap()): T {
+        val text = callRaw(method, path, body, auth, query)
         return try {
             json.decodeFromString<T>(text)
         } catch (e: Exception) {
@@ -141,17 +141,36 @@ class ZenApi(baseUrl: String, private val client: OkHttpClient, @Volatile var to
         }
     }
 
-    suspend fun callRaw(method: String, path: String, body: RequestBody? = null, auth: Boolean = true): String = withContext(Dispatchers.IO) {
-        val url = base.newBuilder().addPathSegments("api/v1").addPathSegments(path).build()
+    suspend fun callRaw(method: String, path: String, body: RequestBody? = null, auth: Boolean = true, query: Map<String, String?> = emptyMap()): String =
+        String(callBytes(method, path, body, auth, query))
+
+    /** [path] is under /api/v1/ and may hold %-encoded segments; [query] values are encoded here. */
+    fun url(path: String, query: Map<String, String?> = emptyMap()): HttpUrl {
+        val b = base.newBuilder().addPathSegments("api/v1").addEncodedPathSegments(path)
+        for ((k, v) in query) if (v != null) b.addQueryParameter(k, v)
+        return b.build()
+    }
+
+    /** Builds an authorized request (also used for the collab live stream and file downloads). */
+    fun request(url: HttpUrl, method: String = "GET", body: RequestBody? = null, auth: Boolean = true, accept: String = "application/json"): Request {
         val b = Request.Builder().url(url).method(method, if (method == "GET") null else body ?: ByteArray(0).toRequestBody(null))
-            .header("Accept", "application/json")
+            .header("Accept", accept)
             // web-admin refuses unsafe requests without a bearer token unless this header is set (CSRF guard).
             .header("X-Requested-With", "zenconnect")
         if (auth) token?.let { b.header("Authorization", "Bearer $it") }
+        return b.build()
+    }
+
+    val http: OkHttpClient get() = client
+
+    suspend fun callBytes(method: String, path: String, body: RequestBody? = null, auth: Boolean = true, query: Map<String, String?> = emptyMap()): ByteArray = withContext(Dispatchers.IO) {
+        val url = url(path, query)
+        val req = request(url, method, body, auth)
         try {
-            client.newCall(b.build()).execute().use { res ->
-                val text = res.body?.string().orEmpty()
-                if (res.isSuccessful) return@withContext text
+            client.newCall(req).execute().use { res ->
+                val bytes = res.body?.bytes() ?: ByteArray(0)
+                if (res.isSuccessful) return@withContext bytes
+                val text = String(bytes)
                 val p = runCatching { json.decodeFromString<Problem>(text) }.getOrNull()
                 val msg = p?.detail ?: p?.title ?: when (res.code) {
                     401 -> "Your sign-in has ended. Sign in again."

@@ -44,13 +44,14 @@ const zc = <T,>(fn: (z: any) => T | Promise<T>): Promise<T> => app.evaluate(asyn
 
 const peerState = () => peer.evaluate(() => (window as any).peer.state());
 
-/** Opens the Phone page from the sidebar; below 1024 px the sidebar is behind "Open navigation". */
-async function openPhonePage(page: Page): Promise<void> {
-  const link = page.getByRole("link", { name: "Phone", exact: true });
+/** Opens a page from the sidebar; below 1024 px the sidebar is behind "Open navigation". */
+async function openPage(page: Page, name: string, url: RegExp): Promise<void> {
+  const link = page.getByRole("link", { name, exact: true });
   if (!(await link.first().isVisible())) await page.getByRole("button", { name: "Open navigation" }).click();
   await link.filter({ visible: true }).first().click();
-  await expect(page).toHaveURL(/\/t\/t1\/phone/);
+  await expect(page).toHaveURL(url);
 }
+const openPhonePage = (page: Page) => openPage(page, "Phone", /\/t\/t1\/phone/);
 
 async function consolePage(): Promise<Page> {
   await expect.poll(() => app.windows().find((w) => w.url().startsWith(fake.origin)) !== undefined, { timeout: 30_000 }).toBe(true);
@@ -254,6 +255,44 @@ test.describe.serial("ZenConnect desktop", () => {
     await expect.poll(async () => (await peerState()).ended).toBe(ended + 1);
   });
 
+  test("Enter right after typing a search calls the match for that search, never an older result", async () => {
+    const page = await consolePage();
+    await page.getByTestId("phone-tab-directory").click();
+    const search = page.getByTestId("dir-search");
+    const list = page.getByTestId("dir-list");
+    await search.fill("");
+    await expect(list.locator("li").first()).toContainText("Omar Caller");
+    const invites = () => fake.sipLog.filter((l) => l.startsWith("INVITE 1001->")).length;
+    const before = invites();
+    const peerBefore = await peerState();
+    fake.phone.directoryDelayMs = 800;
+    try {
+      // QA's case: Omar is the first result, a query that matches nobody, Enter at once.
+      await search.fill("zzz");
+      await search.press("Enter");
+      await expect(page.getByText(/No one matches|No match/i).first()).toBeVisible();
+      await page.waitForTimeout(1000);
+      expect(invites()).toBe(before);
+      expect(await zc((z) => z.phone.call)).toBeNull();
+      // Typing after Enter cancels the waiting call.
+      await search.fill("omar");
+      await search.press("Enter");
+      await search.fill("omarx");
+      await page.waitForTimeout(1500);
+      expect(invites()).toBe(before);
+      // A query that matches: Enter at once waits for its results, then calls that person.
+      await search.fill("lobby");
+      await search.press("Enter");
+      await expect.poll(() => fake.sipLog.includes("INVITE 1001->1003")).toBe(true);
+      expect(invites()).toBe(before + 1);
+      await zc((z) => z.hotkey("hangup"));
+      await expect.poll(() => zc((z) => z.phone.call)).toBeNull();
+      expect((await peerState()).ended).toBe(peerBefore.ended);
+    } finally {
+      fake.phone.directoryDelayMs = 0;
+    }
+  });
+
   test("no microphone and a blocked microphone are told apart, and neither rings the other phone", async () => {
     const page = await consolePage();
     const invites = () => fake.sipLog.filter((l) => l === "INVITE 1001->1002").length;
@@ -340,6 +379,48 @@ test.describe.serial("ZenConnect desktop", () => {
     await expect.poll(() => fake.phone.agent.reason).toBe("lunch");
     await expect(cc.getByTestId("agent-state")).toHaveText("Away (lunch)");
     await shot(page, "phone-call-center");
+  });
+
+  test("axe: no WCAG 2.1 A/AA violations on the Phone page, the dock keypad and the agent desktop", async () => {
+    const page = await consolePage();
+    const scan = async (where: string) => {
+      if (!(await page.evaluate(() => "axe" in window))) await page.addScriptTag({ path: require.resolve("axe-core/axe.min.js") });
+      // Colours mid-transition (a popover fading in) are not what people read: let finite animations finish first.
+      await page.evaluate(() => Promise.all(document.getAnimations().filter((a) => a.effect?.getTiming().iterations !== Infinity).map((a) => a.finished.catch(() => {}))));
+      const found = await page.evaluate(async () => {
+        const r = await (window as any).axe.run(document, {
+          runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },
+          // Off by default in axe (experimental); QA runs it: names must contain the visible label.
+          rules: { "label-content-name-mismatch": { enabled: true } },
+        });
+        return r.violations.map((v: any) => `${v.id}: ${v.nodes.map((n: any) => `${n.target.join(" ")}${n.any?.[0]?.data?.contrastRatio ? ` (${n.any[0].data.fgColor} on ${n.any[0].data.bgColor} = ${n.any[0].data.contrastRatio})` : ""}`).join(", ")}`);
+      });
+      expect(found, `axe violations on ${where}`).toEqual([]);
+    };
+    for (const t of ["directory", "voicemail", "settings"]) {
+      await page.getByTestId(`phone-tab-${t}`).click();
+      await scan(`Phone > ${t}`);
+    }
+    // The dock's keypad: each key's name contains what the key shows ("2 ABC" when the letters show).
+    await page.getByTestId("phone-dock").click();
+    const keys = page.getByRole("dialog").locator("button").filter({ hasText: /^\d/ });
+    await expect(keys).toHaveCount(10);
+    for (let i = 0; i < 10; i++) {
+      const key = keys.nth(i);
+      await expect(key).toHaveAccessibleName((await key.innerText()).replace(/\s+/g, " ").trim());
+    }
+    await scan("phone dock");
+    await page.keyboard.press("Escape");
+    await openPage(page, "Agent desktop", /\/t\/t1\/agent/);
+    await expect(page.getByText("Sam Waiting").first()).toBeAttached(); // live data arrived (the column is hidden below 1024 px)
+    // The waiting-callers list scrolls, so it takes keyboard focus (the column is hidden below 1024 px).
+    const waitingList = page.getByRole("region", { name: "Waiting callers" });
+    if (await waitingList.isVisible()) {
+      await waitingList.focus();
+      await expect(waitingList).toBeFocused();
+    }
+    await scan("agent desktop");
+    await openPhonePage(page);
   });
 
   test("signs in with company + extension instead of e-mail", async () => {

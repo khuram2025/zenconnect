@@ -33,6 +33,8 @@ export interface FakeAppliance {
     agent: { state: string; reason: string | null; since: string };
     voicemail: Array<{ id: string; created_at: string; read_at: string | null; caller_name: string; caller_number: string; duration_seconds: number }>;
     audioFetches: number;
+    /** Slows the directory search down, to test keys pressed before the results arrive. */
+    directoryDelayMs: number;
   };
   close(): Promise<void>;
 }
@@ -118,6 +120,7 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
     agent: { state: "logged_out", reason: null, since: new Date().toISOString() },
     voicemail: [{ id: "5b7c2f1e-0a1b-4c2d-8e3f-405162738495", created_at: new Date(Date.now() - 600_000).toISOString(), read_at: null, caller_name: "Omar Caller", caller_number: "1002", duration_seconds: 8 }],
     audioFetches: 0,
+    directoryDelayMs: 0,
   };
   const me = {
     user: { id: "u-1001", tenant_id: "t1", email: users["1001"]!.email, display_name: users["1001"]!.name, roles: ["agent"], sip_subscriber_id: "s-1001", extension: "1001" },
@@ -135,7 +138,7 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
     const p = url.pathname;
     let body = "";
     req.on("data", (d) => (body += d));
-    req.on("end", () => {
+    req.on("end", async () => {
       if (p === "/healthz") return void res.end("ok");
       if (p === "/ca.crt") {
         if (opts.publishCa === false) return json(res, 404, { code: "not_found" });
@@ -174,6 +177,7 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
         }
         if (p === "/api/v1/tenants/t1/directory" && req.method === "GET") {
           const q = (url.searchParams.get("q") ?? "").toLowerCase();
+          if (phone.directoryDelayMs) await new Promise((r) => setTimeout(r, phone.directoryDelayMs));
           const all = [
             { extension: "1001", name: users["1001"]!.name, label: null, is_me: true, user_id: "u-1001" },
             { extension: "1002", name: users["1002"]!.name, label: "Front desk", is_me: false, user_id: "u-1002" },
@@ -212,6 +216,23 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
           if (!["available", "away", "logged_out"].includes(b.state)) return json(res, 422, { code: "validation", title: "Invalid state" });
           phone.agent = { state: b.state, reason: b.state === "away" ? (b.reason ?? "other") : null, since: new Date().toISOString() };
           return json(res, 200, { ok: true, pending: false, state: b.state });
+        }
+        if (p === "/api/v1/tenants/t1/live/stream") {
+          // The agent desktop's live view: one snapshot (an agent, a queue, callers waiting), then the stream stays open.
+          const t = Date.now();
+          const waiting = ["Sam Waiting", "Lee Caller", "Kim Customer"].map((name, i) => ({
+            call_uuid: `w${i}`, caller_id_number: `+9715000000${i}`, caller_name: name, queue: "Support", queue_id: "q1", language: "en",
+            direction: "inbound", state: "queued", agent_extension: null, started_at: t - 60_000, queued_at: t - 30_000 * (i + 1),
+            answered_at: null, ended_at: null, sentiment: null, topic: null,
+          }));
+          const snap = {
+            server_time: t, simulated: false, alerts: [], calls: waiting,
+            agents: [{ extension: "1001", name: users["1001"]!.name, state: "available", since: t, call_uuid: null, handled: 3, talk_seconds: 300, simulated_human: false, reason: null }],
+            queues: [{ id: "q1", name: "Support", waiting: waiting.length, longest_wait_since: t - 90_000, offered: 10, answered: 8, abandoned: 1, answered_in_sla: 7, sla_seconds: 20, handle_seconds: 1200 }],
+          };
+          res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+          res.write(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+          return;
         }
         return json(res, 404, { code: "not_found", title: "Not found in the fake appliance" });
       }

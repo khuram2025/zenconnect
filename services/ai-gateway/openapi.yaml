@@ -164,6 +164,142 @@ paths:
                   output_tokens: { type: integer }
                   requests: { type: integer }
                   monthly_budget_usd: { type: number }
+  # ---- AI provider keys and per-task model choices (ADR 0016) ----
+  /api/v1/ai/catalog:
+    get:
+      summary: Providers, models and per-task recommendations (researched on as_of)
+      description: Any signed-in user or service. Advice only; what is used is in the settings below.
+      responses:
+        "200": { description: Catalog, content: { application/json: { schema: { type: object } } } }
+  /api/v1/tenants/{tenant_id}/ai/settings:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: A company's AI settings and where each task's calls go now
+      description: tenant_admin or platform_admin. 503 settings_unavailable when the gateway has no database.
+      responses:
+        "200": { description: Settings, content: { application/json: { schema: { $ref: "#/components/schemas/TenantAISettings" } } } }
+        "503": { $ref: "#/components/responses/Problem" }
+    put:
+      summary: Change task picks and fallback; site admins also managed_by, allow_own_keys, granted_credentials
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                tasks: { $ref: "#/components/schemas/AITasks" }
+                fallback_to_platform: { type: boolean }
+                managed_by: { type: string, enum: [tenant, platform], description: site admin only }
+                allow_own_keys: { type: boolean, description: site admin only }
+                granted_credentials: { type: array, items: { type: string, format: uuid }, description: site admin only }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/TenantAISettings" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/ai/credentials:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: The company's own keys and the site keys it may use (never the key itself)
+      responses:
+        "200": { description: Keys, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/AICredential" } } } } } } }
+    post:
+      summary: Add a key (encrypted before it is stored)
+      requestBody:
+        content: { application/json: { schema: { $ref: "#/components/schemas/AICredentialInput" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/AICredential" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "503": { description: "secrets_key_missing: AI_GATEWAY_SECRETS_KEYS is not set", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+  /api/v1/tenants/{tenant_id}/ai/credentials/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    patch:
+      summary: Rename, change address or replace the key (a new key or address resets the test status)
+      requestBody:
+        content: { application/json: { schema: { $ref: "#/components/schemas/AICredentialInput" } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/AICredential" } } } }
+    delete:
+      summary: Remove a key (409 credential_in_use lists the tasks that still use it)
+      responses:
+        "204": { description: Deleted }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/ai/credentials/{id}/test:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: Check the key with a free read-only call and store the provider's model list
+      responses:
+        "200":
+          description: Result (ok false with a detail when the provider refused)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  detail: { type: string }
+                  models_count: { type: integer }
+                  latency_ms: { type: integer }
+                  credential: { $ref: "#/components/schemas/AICredential" }
+  /api/v1/tenants/{tenant_id}/ai/credentials/{id}/models:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      summary: Model ids the provider listed at the last test
+      responses:
+        "200": { description: Models, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { type: string } } } } } } }
+  /api/v1/tenants/{tenant_id}/ai/speech/{task}:
+    parameters:
+      - { $ref: "#/components/parameters/TenantId" }
+      - { name: task, in: path, required: true, schema: { type: string, enum: [stt-live, stt-batch, tts] } }
+    get:
+      summary: Speech provider choices with the decrypted key, for conv-intel and voice-agent only
+      description: Service tokens with sub service:conv-intel or service:voice-agent. Cache about 60 s; never log api_key.
+      responses:
+        "200":
+          description: Targets in preference order
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task: { type: string }
+                  targets:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        credential_id: { type: string, format: uuid }
+                        provider: { type: string, examples: [deepgram, elevenlabs, openai, openai-compatible] }
+                        model: { type: string }
+                        base_url: { type: string }
+                        api_key: { type: string }
+                        options: { type: object }
+                        locality: { type: string, enum: [cloud, local] }
+                        updated_at: { type: string, format: date-time }
+        "404": { description: "no_speech_settings: use the service's own configuration", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+  /api/v1/ai/platform/settings:
+    get:
+      summary: Site default picks per task and every company's AI mode (platform_admin)
+      responses:
+        "200": { description: Settings, content: { application/json: { schema: { type: object } } } }
+    put:
+      summary: Save the site default picks
+      requestBody:
+        content: { application/json: { schema: { type: object, properties: { tasks: { $ref: "#/components/schemas/AITasks" } } } } }
+      responses:
+        "200": { description: Saved }
+  /api/v1/ai/platform/credentials:
+    get:
+      summary: Site keys (platform_admin). The same {id}, {id}/test and {id}/models routes exist as for companies.
+      responses:
+        "200": { description: Keys }
+    post:
+      summary: Add a site key (shared true lets every company pick it)
+      requestBody:
+        content: { application/json: { schema: { $ref: "#/components/schemas/AICredentialInput" } } }
+      responses:
+        "201": { description: Created }
 components:
   securitySchemes:
     serviceJWT:
@@ -186,6 +322,63 @@ components:
       description: RFC 9457 problem
       content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
   schemas:
+    AITasks:
+      type: object
+      description: Task id (gateway route name, or stt-live / stt-batch / tts) to up to three targets.
+      additionalProperties:
+        type: object
+        properties:
+          targets:
+            type: array
+            maxItems: 3
+            items:
+              type: object
+              required: [credential_id, model]
+              properties:
+                credential_id: { type: string, format: uuid }
+                model: { type: string, maxLength: 200 }
+                options: { type: object, description: "effort, reasoning_effort, reasoning, thinking_level, language, voice_id" }
+    TenantAISettings:
+      type: object
+      properties:
+        tenant_id: { type: string, format: uuid }
+        managed_by: { type: string, enum: [tenant, platform] }
+        allow_own_keys: { type: boolean }
+        granted_credentials: { type: array, items: { type: string, format: uuid } }
+        tasks: { $ref: "#/components/schemas/AITasks" }
+        fallback_to_platform: { type: boolean }
+        can_edit: { type: boolean }
+        can_add_keys: { type: boolean }
+        secrets_ready: { type: boolean }
+        effective: { type: array, items: { type: object } }
+    AICredential:
+      type: object
+      description: A stored key as the console sees it. The key itself is never returned.
+      properties:
+        id: { type: string, format: uuid }
+        scope: { type: string, enum: [tenant, platform] }
+        name: { type: string }
+        provider: { type: string }
+        provider_label: { type: string }
+        capabilities: { type: array, items: { type: string, enum: [llm, stt, tts] } }
+        base_url: { type: [string, "null"] }
+        has_key: { type: boolean }
+        key_hint: { type: string, description: last four characters }
+        shared: { type: boolean }
+        status: { type: string, enum: [untested, ok, failed] }
+        status_detail: { type: [string, "null"] }
+        tested_at: { type: [string, "null"], format: date-time }
+        models_count: { type: integer }
+        editable: { type: boolean }
+    AICredentialInput:
+      type: object
+      properties:
+        name: { type: string, maxLength: 80 }
+        provider: { type: string, description: catalog provider id (create only) }
+        api_key: { type: string, writeOnly: true }
+        base_url: { type: string, description: "azure-openai and openai-compatible only; https for company keys" }
+        options: { type: object, properties: { locality: { type: string, enum: [local, cloud] } } }
+        shared: { type: boolean, description: site keys only }
     Status:
       type: object
       properties: { status: { type: string } }

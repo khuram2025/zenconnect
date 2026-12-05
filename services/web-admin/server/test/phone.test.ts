@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decodeJwt } from "jose";
-import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, makeApp } from "./helpers.js";
+import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, linkDir, linkFile, makeApp } from "./helpers.js";
 
 const suite = ADMIN_URL ? describe : describe.skip;
 
@@ -123,7 +123,7 @@ suite("phone features for native clients and the console", () => {
     const m3 = "0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0003";
     writeFileSync(join(box, `msg_${m1}.wav`), wav);
     writeFileSync(join(dir, "default", "acme.test", "1002", `msg_${m2}.wav`), wav);
-    symlinkSync(join(dir, "default", "acme.test", "1002", `msg_${m2}.wav`), join(box, `msg_${m3}.wav`));
+    const fileLink = linkFile(join(dir, "default", "acme.test", "1002", `msg_${m2}.wav`), join(box, `msg_${m3}.wav`));
     const listed = [
       { id: m1, folder: "inbox", created_at: "2026-12-05T10:00:00Z", read_at: null, caller_name: "Bob", caller_number: "1002", duration_seconds: 7, path: `default/acme.test/1001/msg_${m1}.wav` },
       // pbx-control would never list these for 1001; web-admin must still refuse to serve them.
@@ -158,7 +158,7 @@ suite("phone features for native clients and the console", () => {
       expect((await alice.get(`/tenants/${acme}/me/voicemail/${m1}/audio`, { range: "bytes=0-9" })).status).toBe(206);
       // Someone else's box, a symlink out of the box, an unknown id, a bad id.
       expect((await alice.get(`/tenants/${acme}/me/voicemail/${m2}/audio`)).body.code).toBe("audio_missing");
-      expect((await alice.get(`/tenants/${acme}/me/voicemail/${m3}/audio`)).body.code).toBe("audio_missing");
+      if (fileLink) expect((await alice.get(`/tenants/${acme}/me/voicemail/${m3}/audio`)).body.code).toBe("audio_missing");
       expect((await alice.get(`/tenants/${acme}/me/voicemail/0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0009/audio`)).status).toBe(404);
       expect((await alice.get(`/tenants/${acme}/me/voicemail/..%2F..%2Fetc/audio`)).status).toBe(404);
 
@@ -173,6 +173,13 @@ suite("phone features for native clients and the console", () => {
       const n = asked.length;
       expect((await alice.get(`/tenants/${globex}/me/voicemail`)).status).toBe(404);
       expect(asked.length).toBe(n);
+
+      // A box that is itself a link to someone else's box (a junction on Windows) is refused too.
+      const m4 = "0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0004";
+      rmSync(box, { recursive: true, force: true });
+      linkDir(join(dir, "default", "acme.test", "1002"), box);
+      listed.push({ id: m4, folder: "inbox", created_at: "2026-12-05T07:00:00Z", read_at: null, caller_name: null, caller_number: "1003", duration_seconds: 3, path: `default/acme.test/1001/msg_${m2}.wav` });
+      expect((await alice.get(`/tenants/${acme}/me/voicemail/${m4}/audio`)).body.code).toBe("audio_missing");
     } finally {
       h.cfg.voicemailDir = null;
       bus.request = orig.request;

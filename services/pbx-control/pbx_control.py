@@ -69,7 +69,7 @@ FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemai
 RECORDINGS_DIR = ENV("RECORDINGS_DIR", "/recordings")
 PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 ESL_EVENTS = ("CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
-              "CHANNEL_HANGUP_COMPLETE BACKGROUND_JOB CUSTOM zc::queue sofia::gateway_state")
+              "CHANNEL_HANGUP_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency sofia::gateway_state")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(r"^[0-9]{3,6}$")
 QUEUE_RE = re.compile(r"^80[0-9]{2}$")
@@ -97,7 +97,7 @@ BROWSER_UA_RE = re.compile(r"ZenConnect-Console|JsSIP", re.I)
 JSSIP_ALLOW = "INVITE,ACK,CANCEL,BYE,UPDATE,MESSAGE,OPTIONS,REFER,INFO,NOTIFY"
 # sofia gateway state -> sip_trunk_status.state (ADR 0014)
 GW_STATES = {"REGED": "up", "TRYING": "registering", "REGISTER": "registering", "UNREGED": "down",
-             "UNREGISTER": "down", "FAILED": "failed", "FAIL_WAIT": "failed", "EXPIRED": "failed", "NOREG": "unknown"}
+             "UNREGISTER": "down", "DOWN": "down", "FAILED": "failed", "FAIL_WAIT": "failed", "EXPIRED": "failed", "NOREG": "unknown"}
 CAUSES = {  # FreeSWITCH hangup cause -> bridge/originate failure code
     "NO_ANSWER": "no_answer", "NO_USER_RESPONSE": "no_answer", "ALLOTTED_TIMEOUT": "timeout",
     "RECOVERY_ON_TIMER_EXPIRE": "timeout", "USER_BUSY": "busy", "CALL_REJECTED": "rejected",
@@ -391,6 +391,8 @@ class Control:
             "destination_number": urllib.parse.unquote(e.get("Caller-Destination-Number") or "") or None,
             "extensions": list(call.extensions),
         }
+        if e.get("variable_zc_did"):
+            d["did"] = e["variable_zc_did"]  # the number the caller dialled (carrier calls)
         if e.get("variable_zc_contact_id"):
             d["contact_id"] = e["variable_zc_contact_id"]
         if e.get("variable_zc_queue_id"):
@@ -446,6 +448,9 @@ class Control:
         if name == "CUSTOM" and e.get("Event-Subclass") == "zc::queue":
             asyncio.create_task(self.on_queue(e))
             return
+        if name == "CUSTOM" and e.get("Event-Subclass") == "zc::emergency":
+            asyncio.create_task(self.on_emergency(e))
+            return
         if name == "RECORD_STOP":
             asyncio.create_task(self.on_record_stop(e))
             return
@@ -463,7 +468,7 @@ class Control:
                 if call:
                     other = e.get("Other-Leg-Destination-Number")
                     call.add_ext(other)
-                    if (call.answered_by is None and not call.app_answered and call.direction == "internal"
+                    if (call.answered_by is None and not call.app_answered and call.direction in ("internal", "inbound")
                             and other and EXT_RE.match(other)):
                         call.answered_by = other
             return
@@ -477,15 +482,20 @@ class Control:
             try:
                 if not call.started and name in ("CHANNEL_CREATE", "CHANNEL_EXECUTE", "CHANNEL_ANSWER",
                                                  "CHANNEL_HANGUP_COMPLETE"):
-                    if call.direction in ("internal", "inbound") and name == "CHANNEL_CREATE":
-                        return  # wait until the tenant context has routed it (tenant vars set)
+                    if call.direction in ("internal", "inbound") and (name == "CHANNEL_CREATE" or (
+                            name == "CHANNEL_EXECUTE" and not e.get("variable_zc_tenant_id"))):
+                        return  # wait until the tenant context has routed it (tenant vars, outbound trunk set)
                     call.started = True
+                    if call.direction == "internal" and (e.get("variable_zc_trunk_id") or e.get("variable_zc_emergency")):
+                        call.direction = "outbound"  # an extension calling out through a trunk (ADR 0014)
                     d = self.common(e, call)
                     d["started_at"] = ts(e.get("Caller-Channel-Created-Time"))
                     await self.publish(call.tid, "started", d, u)
                 if not call.answered and (name == "CHANNEL_ANSWER" or (
                         name == "CHANNEL_HANGUP_COMPLETE" and as_int(e.get("Caller-Channel-Answered-Time")) > 0)):
                     call.answered = True
+                    if call.direction == "internal" and (e.get("variable_zc_trunk_id") or e.get("variable_zc_emergency")):
+                        call.direction = "outbound"
                     # a bridge that comes later (an ACD agent) did not answer this call
                     call.app_answered = name == "CHANNEL_ANSWER" and e.get("variable_current_application") not in (None, "", "bridge")
                     if name == "CHANNEL_ANSWER" and u in self.dials:
@@ -550,11 +560,22 @@ class Control:
             log.error("hold event failed: %s", ex)
 
     @staticmethod
-    def gateway_error(e, state):
+    def gateway_error(e, state, host=None):
         """A readable reason for the console, e.g. "403 Forbidden from carrier"."""
         code, phrase = e.get("Status") or "", (e.get("Phrase") or "").strip()
         if state in ("up", "registering", "unknown") or (state == "down" and not code):
             return None
+        # reasons the edge words itself (kamailio PBX_REGISTER_FAILED / RELAY)
+        if phrase == "cannot resolve host":
+            return f"cannot resolve host {host}" if host else phrase
+        if phrase.endswith("cannot connect") and host:
+            return f"{phrase} to {host}"[:200]
+        if phrase.startswith(("TLS connection failed", "cannot connect")):
+            return phrase[:200]
+        if "no response from carrier" in phrase.lower():
+            return "no response from carrier (timeout)"
+        if code == "478" or "unresolvable" in phrase.lower():
+            return f"cannot resolve host {host}" if host else "cannot resolve the carrier's host"
         if code.isdigit() and code not in ("408", "503") or (code == "503" and phrase and phrase != "Service Unavailable"):
             return f"{code} {phrase or 'error'} from carrier"[:200]
         if code == "408" or "timeout" in phrase.lower() or not code:
@@ -574,7 +595,11 @@ class Control:
         if raw == "NOREG":  # ip-mode trunk: OPTIONS ping tells whether the carrier answers
             ping = (e.get("Ping-Status") or "").upper()
             state = "up" if ping == "UP" else "down" if ping == "DOWN" else "unknown"
-        err = self.gateway_error(e, state)
+        err = self.gateway_error(e, state, tr.get("host"))
+        if raw == "DOWN" and not err:
+            err = "carrier not reachable (gateway down)"
+        if state == "failed" and not err:
+            err = "carrier did not accept the registration"
         if state == "down" and raw == "NOREG":
             err = "carrier does not answer OPTIONS"
         last = getattr(self, "_gw_last", {})
@@ -641,6 +666,21 @@ class Control:
         await self.publish(leg["tid"], "bridge_failed", {
             "call_id": leg["call_id"], "contact_id": leg["contact_id"], "queue_id": leg["queue_id"],
             "extension": leg["extension"], "cause": cause}, leg["call_id"])
+
+    async def on_emergency(self, e):
+        """zc.<tid>.call.emergency: an extension dialled an emergency number (published at once, before
+        the carrier answers; trunk_id is the first trunk tried, null if the tenant has none)."""
+        tid, call_id = tenant_of(e), e.get("Unique-ID")
+        if not tid or not call_id:
+            return
+        ext = e.get("variable_zc_caller_ext") or e.get("variable_sip_from_user") or e.get("Caller-Caller-ID-Number")
+        try:
+            await self.publish(tid, "emergency", {"call_id": call_id, "extension": ext,
+                                                  "number": e.get("zc_number") or e.get("variable_zc_dial"),
+                                                  "trunk_id": e.get("zc_trunk") or None}, call_id)
+            log.warning("emergency call %s from %s to %s", call_id, ext, e.get("zc_number"))
+        except Exception as ex:  # noqa: BLE001
+            log.error("emergency event failed: %s", ex)
 
     async def on_queue(self, e):
         tid, call_id = tenant_of(e), e.get("Unique-ID")
