@@ -346,6 +346,12 @@ export interface SimScenario {
   caller_number?: string;
   /** RFC 3339 time of the call; drives schedule conditions. */
   now?: string;
+  /**
+   * Force a schedule's state ("open", "closed", "holiday") whatever the time.
+   * Tests of flows that use shared schedules use this so they keep passing
+   * when the hours change.
+   */
+  schedules?: Record<string, ScheduleState>;
   language?: Lang;
   vars?: Record<string, string>;
   events: SimEvent[];
