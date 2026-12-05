@@ -45,8 +45,8 @@ class RealStackTest {
     /** SIP start lines and headers, plus the SDP lines that matter for media through RTPEngine. */
     private fun traceLine(text: String): String {
         val lines = text.lineSequence().toList()
-        val keep = setOf("a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive", "a=ice-lite", "a=rtcp-mux")
-        val sdp = lines.filter { l -> l.startsWith("m=") || l.startsWith("c=") || l.startsWith("a=setup") || l.startsWith("a=candidate") || l.startsWith("a=group") || l in keep }
+        val blank = lines.indexOfFirst { it.isBlank() }
+        val sdp = if (blank >= 0) lines.drop(blank + 1).filter { it.isNotBlank() && !it.startsWith("a=rtcp-fb") && !it.startsWith("a=extmap") } else emptyList()
         return (lines.take(10) + sdp).joinToString(" | ")
     }
 

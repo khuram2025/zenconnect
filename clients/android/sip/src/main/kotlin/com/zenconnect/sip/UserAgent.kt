@@ -621,6 +621,7 @@ class UserAgent(
                         try {
                             media?.applyAnswer(r.body, provisional = false)
                         } catch (e: Exception) {
+                            listener.onTrace(false, "# answer not applied: ${e.message}")
                             mediaOk = false
                         }
                     }
