@@ -62,6 +62,16 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
   `?download=1` for a file) from the read-only recordings mount (`RECORDINGS_DIR`). Supervisors
   and tenant admins hear any call, agents only calls their extension was on; the file must sit
   under the tenant's own SIP-domain folder after symlinks are resolved; each playback is audited.
+  `GET /tenants/{tid}/calls/{call_id}/recording` is the same by pbx-control's call id (the CDR's
+  `call_uuid`), for screens that start from a transcript or a QA evaluation.
+- **Quality and recording screens** (ADR 0010, ADR 0021): Call history opens a call into its
+  recording with a transcript that follows playback (click a line to hear it), summary,
+  insights, QA scores, and the recording's retention, integrity check and legal hold
+  (services/recordings). `/t/<tid>/quality`: agent scorecards, the QA review queue (review,
+  override, dispute, resolve), transcript search and "why customers call". `/t/<tid>/recording`:
+  recording policy and transcription settings with trackers. The agent desktop shows the
+  recording state of the live call with the start / pause / resume / stop buttons the policy
+  allows.
 
 API: [`openapi.yaml`](openapi.yaml).
 

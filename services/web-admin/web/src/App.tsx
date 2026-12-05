@@ -21,6 +21,8 @@ const CampaignsPage = named(() => import("@/pages/live/CampaignsPage"), "Campaig
 const TrunksPage = named(() => import("@/pages/admin/TrunksPage"), "TrunksPage");
 const ChannelsPage = named(() => import("@/pages/admin/ChannelsPage"), "ChannelsPage");
 const DevicesPage = named(() => import("@/pages/admin/DevicesPage"), "DevicesPage");
+const QualityPage = named(() => import("@/pages/live/QualityPage"), "QualityPage");
+const RecordingSettingsPage = named(() => import("@/pages/admin/RecordingSettingsPage"), "RecordingSettingsPage");
 const CallsPage = named(() => import("@/pages/admin/CallsPage"), "CallsPage");
 const AuditPage = named(() => import("@/pages/admin/AuditPage"), "AuditPage");
 const TenantsPage = named(() => import("@/pages/platform/TenantsPage"), "TenantsPage");
@@ -67,6 +69,8 @@ export function App() {
           <Route path="integrations" element={<IntegrationsPage />} />
           <Route path="phones" element={<DevicesPage />} />
           <Route path="calls" element={<CallsPage />} />
+          <Route path="quality" element={<QualityPage />} />
+          <Route path="recording" element={<RecordingSettingsPage />} />
           <Route path="audit" element={<AuditPage />} />
           <Route path="wallboard" element={<WallboardPage />} />
           <Route path="reports" element={<ReportsPage />} />

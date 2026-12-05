@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { AlertCircle, Download, Loader2, Pause, Play } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { duration } from "@/lib/format";
@@ -10,8 +10,18 @@ const SPEEDS = [1, 1.25, 1.5, 2];
  * The browser fetches it with the session cookie and byte ranges, so seeking works without
  * downloading the whole file. When the file can't play, the server's reason is shown.
  */
-export function RecordingPlayer({ src, fallbackSeconds, autoPlay }: { src: string; fallbackSeconds?: number; autoPlay?: boolean }) {
+export interface PlayerHandle { seek: (seconds: number) => void }
+
+export function RecordingPlayer({ src, fallbackSeconds, autoPlay, onTime, handle }: {
+  src: string; fallbackSeconds?: number; autoPlay?: boolean;
+  /** Called as playback moves (seconds), e.g. to highlight the transcript line being heard. */
+  onTime?: (seconds: number) => void;
+  /** Lets a transcript line jump the player to its time. */
+  handle?: MutableRefObject<PlayerHandle | null>;
+}) {
   const el = useRef<HTMLAudioElement>(null);
+  const onTimeRef = useRef(onTime);
+  onTimeRef.current = onTime;
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(true);
   const [pos, setPos] = useState(0);
@@ -42,7 +52,10 @@ export function RecordingPlayer({ src, fallbackSeconds, autoPlay }: { src: strin
       }
       setError("Your browser could not play this recording.");
     };
-    const onTime = () => setPos(a.currentTime);
+    const onTime = () => {
+      setPos(a.currentTime);
+      onTimeRef.current?.(a.currentTime);
+    };
     const onPlay = () => setPlaying(true);
     const onPause = () => setPlaying(false);
     a.addEventListener("loadedmetadata", onMeta);
@@ -60,6 +73,21 @@ export function RecordingPlayer({ src, fallbackSeconds, autoPlay }: { src: strin
       a.removeEventListener("ended", onPause);
     };
   }, [src, autoPlay]);
+
+  useEffect(() => {
+    if (!handle) return;
+    handle.current = {
+      seek: (t) => {
+        const a = el.current;
+        if (!a) return;
+        a.currentTime = Math.max(0, t);
+        a.play().catch(() => {});
+      },
+    };
+    return () => {
+      handle.current = null;
+    };
+  }, [handle]);
 
   if (error) {
     return (
