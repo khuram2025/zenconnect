@@ -1,13 +1,19 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { Ctx } from "../app.js";
 import { hashPassword, passwordProblem, verifyPassword } from "../auth/password.js";
-import { isPlatformAdmin, requireUser } from "../auth/principal.js";
+import { isPlatformAdmin, requireUser, type Principal } from "../auth/principal.js";
 import { Problem, badRequest } from "../lib/problem.js";
 import { parse, z } from "../lib/validate.js";
 
 export const SESSION_COOKIE = "zc_session";
 
 const Login = z.object({ email: z.string().trim().min(3).max(254), password: z.string().min(1).max(256) });
+/** Native clients that may ask for a bearer token. */
+export const TOKEN_CLIENTS = ["chrome-extension", "android", "desktop"] as const;
+const TokenLogin = Login.extend({
+  client: z.enum(TOKEN_CLIENTS),
+  device_name: z.string().trim().max(120).optional(),
+});
 const ChangePassword = z.object({ current_password: z.string().min(1), new_password: z.string() });
 
 export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
@@ -19,33 +25,20 @@ export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
     maxAge: ctx.cfg.sessionTtlSeconds,
   };
 
-  api.post(
-    "/auth/login",
-    { config: { rateLimit: { max: 10, timeWindow: "1 minute", keyGenerator: (r) => r.ip } } },
-    async (req, reply) => {
-      const body = parse(Login, req.body);
-      const r = await ctx.db.platform((c) => c.query("SELECT * FROM auth_find_user($1)", [body.email]));
-      const u = r.rows[0];
-      const ok = await verifyPassword(u?.password_hash ?? null, body.password);
-      if (!u || !ok || u.disabled) {
-        throw new Problem(401, "invalid_credentials", "Sign-in failed", "The e-mail or password is not correct");
-      }
-      await ctx.db.platform((c) => c.query("SELECT auth_record_login($1)", [u.id]));
-      const token = await ctx.sessions.create({ user_id: u.id, created_at: Date.now() });
-      reply.setCookie(SESSION_COOKIE, token, cookieOpts);
-      return { ok: true };
-    },
-  );
+  /** Checks e-mail and password; returns the user id. Same answer for every kind of failure. */
+  const checkLogin = async (email: string, password: string): Promise<string> => {
+    const r = await ctx.db.platform((c) => c.query("SELECT * FROM auth_find_user($1)", [email]));
+    const u = r.rows[0];
+    const ok = await verifyPassword(u?.password_hash ?? null, password);
+    if (!u || !ok || u.disabled) {
+      throw new Problem(401, "invalid_credentials", "Sign-in failed", "The e-mail or password is not correct");
+    }
+    await ctx.db.platform((c) => c.query("SELECT auth_record_login($1)", [u.id]));
+    return u.id as string;
+  };
 
-  api.post("/auth/logout", async (req, reply) => {
-    if (req.sessionToken) await ctx.sessions.destroy(req.sessionToken);
-    reply.clearCookie(SESSION_COOKIE, { path: "/" });
-    return reply.status(204).send();
-  });
-
-  // The signed-in user and the tenants they can open.
-  api.get("/auth/me", async (req) => {
-    const p = requireUser(req);
+  /** The signed-in user (with their own extension number) and the tenants they can open. */
+  const whoAmI = async (p: Principal) => {
     let tenants: Array<{ id: string; slug: string; name: string; sip_domain: string | null }>;
     if (isPlatformAdmin(p)) {
       const r = await ctx.db.platform((c) =>
@@ -64,7 +57,48 @@ export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
       extension = r.rows[0]?.username ?? null;
     }
     return { user: { ...p, extension }, tenants };
+  };
+
+  const loginLimit = { config: { rateLimit: { max: 10, timeWindow: "1 minute", keyGenerator: (r: FastifyRequest) => r.ip } } };
+
+  api.post("/auth/login", loginLimit, async (req, reply) => {
+    const body = parse(Login, req.body);
+    const userId = await checkLogin(body.email, body.password);
+    const token = await ctx.sessions.create({ user_id: userId, created_at: Date.now() });
+    reply.setCookie(SESSION_COOKIE, token, cookieOpts);
+    return { ok: true };
   });
+
+  // Sign-in for native clients (Chrome extension, Android, desktop): a bearer token instead of
+  // the browser cookie. It is the same kind of session (same store, roles and sign-out on
+  // disable) with a longer sliding idle lifetime, so a phone stays registered for calls.
+  api.post("/auth/token", loginLimit, async (req, reply) => {
+    const body = parse(TokenLogin, req.body);
+    const userId = await checkLogin(body.email, body.password);
+    const ttl = ctx.cfg.clientTokenTtlSeconds;
+    const token = await ctx.sessions.create({ user_id: userId, created_at: Date.now(), client: body.client, device_name: body.device_name, ttl });
+    const r = await ctx.db.platform((c) => c.query("SELECT * FROM auth_load_user($1)", [userId]));
+    const u = r.rows[0];
+    const p: Principal = { id: u.id, tenant_id: u.tenant_id, email: u.email, display_name: u.display_name, roles: u.roles, sip_subscriber_id: u.sip_subscriber_id };
+    req.log.info({ user: userId, client: body.client }, "client token issued");
+    reply.header("Cache-Control", "no-store");
+    return { access_token: token, token_type: "Bearer", expires_in: ttl, ...(await whoAmI(p)) };
+  });
+
+  // Ends the session of the bearer token (or cookie) the request carries.
+  api.post("/auth/token/revoke", async (req, reply) => {
+    if (req.sessionToken) await ctx.sessions.destroy(req.sessionToken);
+    return reply.status(204).send();
+  });
+
+  api.post("/auth/logout", async (req, reply) => {
+    if (req.sessionToken) await ctx.sessions.destroy(req.sessionToken);
+    reply.clearCookie(SESSION_COOKIE, { path: "/" });
+    return reply.status(204).send();
+  });
+
+  // The signed-in user and the tenants they can open.
+  api.get("/auth/me", async (req) => whoAmI(requireUser(req)));
 
   api.post(
     "/auth/password",

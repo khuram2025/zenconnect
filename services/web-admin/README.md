@@ -87,6 +87,15 @@ npm run build && npm start  # one process on :8090
 Set `ZC_BOOTSTRAP_ADMIN_EMAIL` and `ZC_BOOTSTRAP_ADMIN_PASSWORD` for the first start; the first
 platform admin is created only if none exists.
 
+## Native clients
+
+The Chrome extension, Android app and desktop app sign in with `POST /api/v1/auth/token`
+(`{email, password, client, device_name?}`) and get `{access_token, token_type: "Bearer",
+expires_in, user, tenants}`. They then send `Authorization: Bearer <access_token>` on every call
+(no cookie, no `X-Requested-With`). It is the same session as the console's cookie, with a sliding
+idle lifetime of `CLIENT_TOKEN_TTL_DAYS` (default 30) so a phone stays registered for calls;
+`POST /api/v1/auth/token/revoke` signs it out, and disabling the user ends it.
+
 ## Tests
 
 ```sh

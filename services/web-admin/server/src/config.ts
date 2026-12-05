@@ -9,6 +9,8 @@ export interface Config {
   jwtPrivateKeyPem: string | null;
   cookieSecure: boolean;
   sessionTtlSeconds: number;
+  /** Idle lifetime of bearer tokens for native clients (extension, Android, desktop); sliding. */
+  clientTokenTtlSeconds: number;
   bootstrapAdmin: { email: string; password: string; name: string } | null;
   liveSimulator: boolean;
   /** ACD base URL; the live screens load its wallboard snapshot on first use. */
@@ -55,6 +57,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       : null,
     cookieSecure: env.COOKIE_SECURE ? env.COOKIE_SECURE !== "false" : production,
     sessionTtlSeconds: int(env.SESSION_TTL_HOURS, 12) * 3600,
+    clientTokenTtlSeconds: int(env.CLIENT_TOKEN_TTL_DAYS, 30) * 86400,
     bootstrapAdmin:
       env.ZC_BOOTSTRAP_ADMIN_EMAIL && env.ZC_BOOTSTRAP_ADMIN_PASSWORD
         ? {
