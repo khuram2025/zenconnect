@@ -1,11 +1,6 @@
 // ZenConnect Android app. The SIP stack (:sip), API client (:core) and the fake SIP server used in
 // tests (:fakesip) are plain Kotlin/JVM, so they build and test anywhere. The Android app (:app)
 // is included only where an Android SDK is installed (CI, Android Studio).
-// On CI, Maven Central often answers 429 to shared GitHub runners: use Google's official
-// Maven Central mirror first there.
-val centralMirror = "https://maven-central.storage-download.googleapis.com/maven2/"
-val onCi = System.getenv("CI") == "true"
-
 pluginManagement {
     repositories {
         if (System.getenv("CI") == "true") maven("https://maven-central.storage-download.googleapis.com/maven2/")
@@ -21,6 +16,11 @@ pluginManagement {
         id("org.jetbrains.kotlin.plugin.serialization") version "2.2.20"
     }
 }
+
+// On CI, Maven Central often answers 429 to shared GitHub runners: use Google's official
+// Maven Central mirror first there.
+val centralMirror = "https://maven-central.storage-download.googleapis.com/maven2/"
+val onCi = System.getenv("CI") == "true"
 
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
