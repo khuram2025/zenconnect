@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -29,11 +30,32 @@ func env(k, def string) string {
 }
 
 func main() {
+	// Container health check (the image has no shell or curl): collab -healthcheck
+	if len(os.Args) > 1 && os.Args[1] == "-healthcheck" {
+		os.Exit(healthcheck())
+	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	if err := run(log); err != nil {
 		log.Error("collab stopped", "err", err)
 		os.Exit(1)
 	}
+}
+
+func healthcheck() int {
+	addr := env("COLLAB_ADDR", "127.0.0.1:8107")
+	if strings.HasPrefix(addr, ":") {
+		addr = "127.0.0.1" + addr
+	}
+	c := &http.Client{Timeout: 2 * time.Second}
+	res, err := c.Get("http://" + addr + "/healthz")
+	if err != nil {
+		return 1
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != 200 {
+		return 1
+	}
+	return 0
 }
 
 func run(log *slog.Logger) error {
