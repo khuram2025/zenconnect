@@ -5,6 +5,8 @@ package com.zenconnect.android.ui.collab
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -246,7 +248,7 @@ fun StatusSheet(onDismiss: () -> Unit) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet, modifier = Modifier.testTag("status_sheet")) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             val p = me?.presence
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Avatar(me?.user?.name ?: "", me?.user?.userId ?: "me", size = 48.dp, availability = p?.availability)
@@ -352,7 +354,7 @@ fun PersonSheet(person: Person, onDismiss: () -> Unit, onChat: (Person) -> Unit,
     val now = rememberNow()
     val scope = rememberCoroutineScope()
     ModalBottomSheet(onDismissRequest = onDismiss, modifier = Modifier.testTag("person_sheet")) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Avatar(p.name, p.userId, size = 88.dp, availability = pres?.availability)
             Spacer(Modifier.height(12.dp))
             Text(p.name, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
