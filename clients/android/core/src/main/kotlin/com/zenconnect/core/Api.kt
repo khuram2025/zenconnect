@@ -145,6 +145,8 @@ class ZenApi(baseUrl: String, private val client: OkHttpClient, @Volatile var to
         val url = base.newBuilder().addPathSegments("api/v1").addPathSegments(path).build()
         val b = Request.Builder().url(url).method(method, if (method == "GET") null else body ?: ByteArray(0).toRequestBody(null))
             .header("Accept", "application/json")
+            // web-admin refuses unsafe requests without a bearer token unless this header is set (CSRF guard).
+            .header("X-Requested-With", "zenconnect")
         if (auth) token?.let { b.header("Authorization", "Bearer $it") }
         try {
             client.newCall(b.build()).execute().use { res ->

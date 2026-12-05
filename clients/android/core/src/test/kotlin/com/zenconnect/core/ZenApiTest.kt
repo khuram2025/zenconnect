@@ -65,6 +65,7 @@ class ZenApiTest {
         val body = req.body.readUtf8()
         assertTrue(body, body.contains("\"client\":\"android\"") && body.contains("\"device_name\":\"Pixel\""))
         assertNull(req.getHeader("Authorization"))
+        assertEquals("zenconnect", req.getHeader("X-Requested-With"))
     }
 
     @Test fun bearerTokenAndProblemDetails() = runBlocking {
