@@ -126,6 +126,10 @@ func (g *Gemini) body(req ai.Request) map[string]any {
 	if req.JSONMode {
 		gen["responseMimeType"] = "application/json"
 	}
+	// Gemini 3+ thinking depth: low | medium | high (| xhigh on Gemini 4).
+	if lvl := optString(req.Options, "thinking_level", ""); lvl != "" {
+		gen["thinkingConfig"] = map[string]any{"thinkingLevel": lvl}
+	}
 	if len(gen) > 0 {
 		b["generationConfig"] = gen
 	}

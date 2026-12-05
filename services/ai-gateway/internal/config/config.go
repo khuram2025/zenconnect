@@ -89,6 +89,10 @@ type Target struct {
 	Provider string         `json:"provider"`
 	Model    string         `json:"model"`
 	Options  map[string]any `json:"options,omitempty"`
+	// Instance is set for targets that come from admin-console settings (a
+	// tenant or platform key) rather than the policy file; Provider is then
+	// "cred:<credential id>", which keys the circuit breaker.
+	Instance ai.Provider `json:"-"`
 }
 
 // Fallback is the deterministic, non-AI next step when every target fails,
