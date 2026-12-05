@@ -282,7 +282,8 @@ function ScheduleDialog({ tid, schedule, onClose }: { tid: string; schedule?: Sc
   const [importing, setImporting] = useState(false);
   const zones = useMemo(timezones, []);
 
-  const draft = useMemo(() => ({ timezone, weekly: toWeekly(days), holidays }), [timezone, days, holidays]);
+  // "estimated" is a display hint from the holiday packs; the service refuses unknown fields.
+  const draft = useMemo(() => ({ timezone, weekly: toWeekly(days), holidays: holidays.map(({ estimated: _e, ...h }) => h) }), [timezone, days, holidays]);
   const [debounced, setDebounced] = useState(draft);
   useEffect(() => {
     const t = setTimeout(() => setDebounced(draft), 400);
@@ -296,7 +297,7 @@ function ScheduleDialog({ tid, schedule, onClose }: { tid: string; schedule?: Sc
 
   const save = useMutation({
     mutationFn: () => {
-      const body = { name: name.trim(), description: description.trim() || null, ...draft, holidays: holidays.map(({ estimated: _e, ...h }) => h) };
+      const body = { name: name.trim(), description: description.trim() || null, ...draft };
       return schedule ? ivr<ScheduleRecord>(tid, `schedules/${schedule.id}`, { method: "PUT", body }) : ivr<ScheduleRecord>(tid, "schedules", { method: "POST", body });
     },
     onSuccess: (r) => {
