@@ -98,13 +98,27 @@ export interface CollectDtmfNode extends NodeBase {
    * never sent to AI nodes and never spoken back (PCI DSS).
    */
   sensitive?: boolean;
+  /**
+   * Menu mode only: the caller may dial an internal extension instead of a
+   * menu key. Digits that are not an option and match ^[0-9]{3,6}$ ring that
+   * extension for `timeout_s`, then go to `on_failure`.
+   */
+  direct_dial?: DirectDial;
+  /** How long to wait for another digit once one has been pressed (default 2000). */
+  inter_digit_timeout_ms?: number;
+}
+
+export interface DirectDial {
+  timeout_s: number;
+  on_failure: string;
 }
 
 export type ConditionOp = "eq" | "neq" | "in" | "exists" | "not_exists" | "gt" | "lt" | "matches";
 
 export type Condition =
   | { var: string; op: ConditionOp; value?: string | number | boolean | Array<string | number> }
-  | { schedule: string; is: "open" | "closed" }
+  /** "closed" is true on holidays too; "holiday" only on holidays (and closed_dates). */
+  | { schedule: string; is: "open" | "closed" | "holiday" }
   | { all: Condition[] }
   | { any: Condition[] }
   | { not: Condition };
@@ -121,7 +135,11 @@ export interface ConditionNode extends NodeBase {
   else: string;
 }
 
-export type RouteTarget = { kind: "queue"; queue: string } | { kind: "extension"; extension: string };
+export type RouteTarget =
+  | { kind: "queue"; queue: string }
+  | { kind: "extension"; extension: string }
+  /** Straight to the mailbox of this extension. */
+  | { kind: "voicemail"; extension: string };
 
 /**
  * Hand the call to a queue or extension. On success the call leaves the flow.
@@ -213,13 +231,53 @@ export interface ScheduleWindow {
   close: string;
 }
 
+export interface TimeRange {
+  open: string;
+  close: string;
+}
+
+/**
+ * A day (or run of days) off. Without `hours` the business is closed all day;
+ * with `hours` it opens only then (e.g. a half day before a holiday).
+ */
+export interface Holiday {
+  name: string;
+  /** "YYYY-MM-DD", first day. */
+  date: string;
+  /** "YYYY-MM-DD", last day (inclusive). Defaults to `date`. */
+  end_date?: string;
+  /** "yearly" repeats on the same month and day every year. */
+  recurring?: "yearly";
+  hours?: TimeRange[];
+}
+
+/** A manual switch that beats the weekly hours and holidays until `until` (or until removed). */
+export interface ScheduleOverride {
+  mode: "open" | "closed" | "holiday";
+  /** RFC 3339. Absent: stays on until someone turns it off. */
+  until?: string;
+  reason?: string;
+}
+
 export interface Schedule {
   /** IANA zone, e.g. "Asia/Dubai". */
   timezone: string;
   weekly: ScheduleWindow[];
   /** "YYYY-MM-DD" dates that are closed all day. */
   closed_dates?: string[];
+  holidays?: Holiday[];
+  override?: ScheduleOverride;
+  /**
+   * Id of a shared business-hours schedule of the tenant. When set, the
+   * service and the runtime use that schedule's current hours, holidays and
+   * override; the other fields here are a snapshot taken when the flow was saved.
+   */
+  ref?: string;
+  /** Name of the shared schedule (informational). */
+  ref_name?: string;
 }
+
+export type ScheduleState = "open" | "closed" | "holiday";
 
 /**
  * Emergency numbers bypass the IVR: whatever node the caller is in, dialling
@@ -260,6 +318,8 @@ export interface Flow {
   start: string;
   emergency: EmergencyConfig;
   schedules?: Record<string, Schedule>;
+  /** Text-to-speech voice per language, honoured when the runtime has it. */
+  voice?: Record<Lang, string>;
   variables?: Record<string, VariableDecl>;
   nodes: FlowNode[];
   tests?: FlowTest[];

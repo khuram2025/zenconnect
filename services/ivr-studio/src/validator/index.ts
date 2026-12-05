@@ -305,7 +305,7 @@ function checkReferences(flow: Flow, ctx: ValidationContext, nodes: NodeMap, add
     if (n.type === "route" && n.target) {
       if (n.target.kind === "queue" && ctx.queues && !ctx.queues.includes(n.target.queue))
         add("warning", "unknown_queue", `"${n.id}" routes to queue "${n.target.queue}", which does not exist yet.`, n.id, `${p(n.id)}.target`);
-      if (n.target.kind === "extension" && ctx.extensions && !ctx.extensions.includes(n.target.extension))
+      if ((n.target.kind === "extension" || n.target.kind === "voicemail") && ctx.extensions && !ctx.extensions.includes(n.target.extension))
         add("warning", "unknown_extension", `"${n.id}" routes to extension ${n.target.extension}, which does not exist.`, n.id, `${p(n.id)}.target`);
     }
     if (n.type === "ai_agent" && ctx.agents && !ctx.agents.includes(n.agent))
