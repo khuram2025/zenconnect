@@ -4,51 +4,13 @@ import { duration, formatNumber, initialsOf, isTestDevice, micProblem, normalize
 import type { AcdState, AgentProfile, AwayReason, BackgroundState, CallLogEntry, Credentials, DirectoryEntry, DirectoryResult, Msg, PhoneCommand, PhoneState, Reply, SettableState, Settings, VoicemailBox, VoicemailMessage } from "../core/types";
 import { AWAY_REASONS, IDLE_PHONE } from "../core/types";
 import * as I from "./icons";
+import { ChatsView } from "./chats";
+import { useCollab, type Collab } from "./collab-store";
+import { PeopleView } from "./people";
+import { Avatar, presenceText, StatusMenu } from "./presence";
+import { cls, ErrorState, errCode, errText, listKeys, rovingKey, send, Skeleton, useNow, when } from "./shared";
 
-// ---------------------------------------------------------------------------------------------
-// Messaging
-// ---------------------------------------------------------------------------------------------
-
-/** An error from the worker, with the server's problem code when there was one. */
-class SendError extends Error {
-  constructor(message: string, public code?: string) {
-    super(message);
-  }
-}
-
-async function send<T>(m: Msg): Promise<T> {
-  const r = (await chrome.runtime.sendMessage(m)) as Reply<T> | undefined;
-  if (!r) throw new SendError("ZenConnect is starting. Try again.");
-  if (!r.ok) throw new SendError(r.error, r.code);
-  return r.data as T;
-}
 const command = (c: PhoneCommand) => send<PhoneState>({ to: "background", type: "command", command: c });
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
-const errCode = (e: unknown) => (e instanceof SendError ? e.code : undefined);
-
-function useNow(active: boolean) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!active) return;
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [active]);
-  return now;
-}
-
-const cls = (...c: Array<string | false | null | undefined>) => c.filter(Boolean).join(" ");
-
-/** Arrow-key handling for a row of buttons with one tab stop (tabs, radio groups). */
-function rovingKey<T>(e: KeyboardEvent, items: T[], current: number, go: (item: T, index: number) => void) {
-  let n = -1;
-  if (e.key === "ArrowRight" || e.key === "ArrowDown") n = (current + 1) % items.length;
-  else if (e.key === "ArrowLeft" || e.key === "ArrowUp") n = (current - 1 + items.length) % items.length;
-  else if (e.key === "Home") n = 0;
-  else if (e.key === "End") n = items.length - 1;
-  if (n < 0) return;
-  e.preventDefault();
-  go(items[n]!, n);
-}
 
 // ---------------------------------------------------------------------------------------------
 // App
@@ -261,7 +223,7 @@ const reasonText = (r: string | null | undefined) => (r ? (REASON_LABEL as Recor
 // Signed in
 // ---------------------------------------------------------------------------------------------
 
-type Tab = "keypad" | "people" | "voicemail" | "recent" | "queue" | "settings";
+type Tab = "keypad" | "people" | "chats" | "voicemail" | "recent" | "queue" | "settings";
 
 function Main({ st, setSt }: { st: BackgroundState; setSt: (s: BackgroundState) => void }) {
   const auth = st.auth!;
@@ -278,6 +240,35 @@ function Main({ st, setSt }: { st: BackgroundState; setSt: (s: BackgroundState) 
   const key = tid && ext ? `calls:${tid}:${ext}` : null;
   const agent = useAgentProfile(!!tid, phone.call?.state);
   const eligible = !!agent.profile?.eligible;
+  const collab = useCollab(tid, auth.user.id);
+  const [chatId, setChatId] = useState<string | null>(null);
+  const chatsOn = !!tid && collab.status !== "unavailable" && collab.status !== "off";
+
+  // A chat notification (or "Reply") opens the popup on that conversation.
+  useEffect(() => {
+    const take = (id: unknown) => {
+      if (typeof id !== "string") return;
+      chrome.storage.session.remove("openChat");
+      setTab("chats");
+      setChatId(id);
+    };
+    chrome.storage.session.get("openChat").then((v) => take(v.openChat));
+    const on = (ch: Record<string, chrome.storage.StorageChange>, area: string) => {
+      if (area === "session" && ch.openChat?.newValue) take(ch.openChat.newValue);
+    };
+    chrome.storage.onChanged.addListener(on);
+    return () => chrome.storage.onChanged.removeListener(on);
+  }, []);
+
+  const chatWith = async (userId: string) => {
+    try {
+      const c = await collab.openDirect(userId);
+      setTab("chats");
+      setChatId(c.id);
+    } catch (e) {
+      flash(errText(e));
+    }
+  };
 
   useEffect(() => {
     if (!key) return;
@@ -310,16 +301,16 @@ function Main({ st, setSt }: { st: BackgroundState; setSt: (s: BackgroundState) 
   const tabs = useMemo(() => {
     const t: Array<{ id: Tab; label: string; icon: ReactNode; badge?: number }> = [{ id: "keypad", label: "Keypad", icon: <I.Grid /> }];
     if (tid) t.push({ id: "people", label: "People", icon: <I.Users /> });
+    if (chatsOn) t.push({ id: "chats", label: "Chats", icon: <I.Chat />, badge: collab.summary.unread });
     if (tid && ext) t.push({ id: "voicemail", label: "Voicemail", icon: <I.Voicemail />, badge: vmNew });
     t.push({ id: "recent", label: "Recent", icon: <I.Clock />, badge: missed });
     if (eligible) t.push({ id: "queue", label: "Queue", icon: <I.Headset /> });
-    t.push({ id: "settings", label: "Settings", icon: <I.Gear /> });
     return t;
-  }, [tid, ext, vmNew, missed, eligible]);
+  }, [tid, ext, vmNew, missed, eligible, chatsOn, collab.summary.unread]);
 
   // A tab that went away (the user stopped being an agent) falls back to the keypad.
   useEffect(() => {
-    if (!tabs.some((t) => t.id === tab)) setTab("keypad");
+    if (tab !== "settings" && !tabs.some((t) => t.id === tab)) setTab("keypad");
   }, [tabs, tab]);
 
   const flash = (m: string) => {
@@ -344,9 +335,10 @@ function Main({ st, setSt }: { st: BackgroundState; setSt: (s: BackgroundState) 
   const tabRefs = useRef<Partial<Record<Tab, HTMLButtonElement | null>>>({});
   const tabIndex = tabs.findIndex((t) => t.id === tab);
 
+  const inChat = !phone.call && tab === "chats" && !!chatId;
   return (
-    <div className="main">
-      <Header st={st} agent={agent} onError={flash} />
+    <div className={cls("main", inChat && "chat-open")}>
+      <Header st={st} agent={agent} collab={collab} onError={flash} settingsOpen={tab === "settings"} onSettings={() => setTab(tab === "settings" ? "keypad" : "settings")} />
       <PhoneBanner phone={phone} hasExtension={!!ext} />
       {phone.call ? (
         <CallView phone={phone} run={run} onError={flash} />
@@ -369,17 +361,18 @@ function Main({ st, setSt }: { st: BackgroundState; setSt: (s: BackgroundState) 
               >
                 {t.icon}
                 <span>{t.label}</span>
-                {!!t.badge && <span className="badge" aria-label={t.id === "recent" ? `${t.badge} missed` : `${t.badge} new`}>{t.badge > 99 ? "99+" : t.badge}</span>}
+                {!!t.badge && <span className={cls("badge", t.id === "chats" && !collab.summary.mentions && "info")} aria-label={t.id === "recent" ? `${t.badge} missed` : t.id === "chats" ? `${t.badge} unread` : `${t.badge} new`} data-testid={`badge-${t.id}`}>{t.badge > 99 ? "99+" : t.badge}</span>}
               </button>
             ))}
           </nav>
-          <div className="body" role="tabpanel" id="panel" aria-labelledby={`tab-${tab}`}>
+          <div className={cls("body", inChat && "body-chat")} role="tabpanel" id="panel" aria-labelledby={`tab-${tab}`}>
             {tab === "keypad" && <Dialer ready={ready} onDial={dial} autoFocus={focusPanel} />}
-            {tab === "people" && <PeopleView ready={ready} hasExtension={!!ext} onDial={dial} autoFocus={focusPanel} />}
+            {tab === "people" && <PeopleView ready={ready} hasExtension={!!ext} onDial={dial} onChat={chatWith} autoFocus={focusPanel} collab={collab} onError={flash} />}
+            {tab === "chats" && <ChatsView collab={collab} openId={chatId} setOpenId={setChatId} ready={ready} onDial={dial} onError={flash} autoFocus={focusPanel} />}
             {tab === "voicemail" && <VoicemailView ready={ready} speakerId={st.settings.speakerId} onDial={dial} />}
             {tab === "recent" && <Recent log={log} seen={seen} onDial={dial} />}
             {tab === "queue" && <QueueView agent={agent} />}
-            {tab === "settings" && <SettingsView st={st} onSignedOut={() => setSt({ ...st, auth: null, phone: IDLE_PHONE })} />}
+            {tab === "settings" && <SettingsView st={st} collab={collab} onSignedOut={() => setSt({ ...st, auth: null, phone: IDLE_PHONE })} />}
           </div>
         </>
       )}
@@ -394,7 +387,9 @@ function Main({ st, setSt }: { st: BackgroundState; setSt: (s: BackgroundState) 
 
 const HEADER_STATES: SettableState[] = ["available", "away", "logged_out"];
 
-function Header({ st, agent, onError }: { st: BackgroundState; agent: AgentApi; onError: (m: string) => void }) {
+function Header({ st, agent, collab, onError, settingsOpen, onSettings }: { st: BackgroundState; agent: AgentApi; collab: Collab; onError: (m: string) => void; settingsOpen: boolean; onSettings: () => void }) {
+  const [menu, setMenu] = useState(false);
+  const avatarBtn = useRef<HTMLButtonElement>(null);
   const auth = st.auth!;
   const phone = st.phone;
   const p = agent.profile;
@@ -411,18 +406,36 @@ function Header({ st, agent, onError }: { st: BackgroundState; agent: AgentApi; 
 
   const initials = initialsOf(auth.user.display_name);
   const dot = phone.status === "ready" ? "ok" : phone.status === "connecting" ? "wait" : phone.status === "failed" ? "bad" : "off";
+  const me = collab.status === "ready" ? collab.me : null;
+  const pres = me?.presence;
+  const msg = pres?.message ? `${pres.message_emoji ? `${pres.message_emoji} ` : ""}${pres.message}` : "";
   return (
     <header className="head">
       <div className="who">
-        <div className="avatar" aria-hidden="true">{initials}<span className={cls("dot", dot)} /></div>
+        {me ? (
+          <button ref={avatarBtn} className="avatar-btn" onClick={() => setMenu((m) => !m)} aria-haspopup="dialog" aria-expanded={menu} aria-label={`Your status: ${presenceText(pres)}. Change status`} title={`${presenceText(pres)} · change your status`} data-testid="status-button">
+            <Avatar name={auth.user.display_name} presence={pres} size="md" />
+          </button>
+        ) : (
+          <div className="avatar" aria-hidden="true">{initials}<span className={cls("dot", dot)} /></div>
+        )}
         <div className="who-text">
           <div className="name" title={auth.user.email}>{auth.user.display_name}</div>
           <div className="sub muted">
+            {me && <span className={cls("pr-text", pres && `tx-${pres.availability}`)} data-testid="header-presence">{pres?.label || ""}</span>}
+            {me && " · "}
             {auth.user.extension ? <>Ext <b data-testid="extension">{auth.user.extension}</b> · </> : null}
-            <span data-testid="phone-status">{phone.status === "ready" ? "Phone ready" : phone.status === "connecting" ? "Connecting…" : phone.status === "failed" ? "Phone offline" : "Phone off"}</span>
+            {me && phone.status === "ready" ? (
+              // With presence in the header, a ready phone is a small green handset (the text is for screen readers).
+              <span data-testid="phone-status" className="phone-ok" title="Phone ready"><I.Phone width={11} height={11} /><span className="sr-only">Phone ready</span></span>
+            ) : (
+              <span data-testid="phone-status">{phone.status === "ready" ? "Phone ready" : phone.status === "connecting" ? "Connecting…" : phone.status === "failed" ? "Phone offline" : "Phone off"}</span>
+            )}
           </div>
+          {msg && <button className="sub head-msg" onClick={() => setMenu(true)} data-testid="header-status-message">{msg}</button>}
         </div>
       </div>
+      {menu && me && <StatusMenu collab={collab} anchor={avatarBtn.current} onClose={() => setMenu(false)} onError={onError} />}
       <div className="head-actions">
         {a && (
           <select
@@ -439,6 +452,7 @@ function Header({ st, agent, onError }: { st: BackgroundState; agent: AgentApi; 
             ))}
           </select>
         )}
+        <button className={cls("icon-btn", settingsOpen && "on")} title="Settings" aria-label="Settings" aria-pressed={settingsOpen} onClick={onSettings} data-tab="settings"><I.Gear /></button>
         <button className="icon-btn" title="Open the ZenConnect console" aria-label="Open console" onClick={() => chrome.tabs.create({ url: auth.server })}><I.External /></button>
       </div>
     </header>
@@ -544,129 +558,6 @@ function Dialer({ ready, onDial, autoFocus }: { ready: boolean; onDial: (n: stri
         <I.Phone /> Call
       </button>
     </form>
-  );
-}
-
-// ---------------------------------------------------------------------------------------------
-// Shared states
-// ---------------------------------------------------------------------------------------------
-
-function Skeleton({ rows = 4, label }: { rows?: number; label: string }) {
-  return (
-    <div className="skeleton" role="status" aria-label={label} data-testid="loading">
-      {Array.from({ length: rows }, (_, i) => <div key={i} className="sk-row"><span className="sk-dot" /><span className="sk-line" /></div>)}
-    </div>
-  );
-}
-
-function ErrorState({ text, onRetry, denied }: { text: string; onRetry?: () => void; denied?: boolean }) {
-  return (
-    <div className={cls("state-msg", denied ? "denied" : "bad")} role="alert" data-testid={denied ? "access-denied" : "load-error"}>
-      <p>{denied ? "You do not have access to this." : "Could not load this."}</p>
-      <p className="fine">{text}</p>
-      {onRetry && !denied && <button className="btn" onClick={onRetry}>Try again</button>}
-    </div>
-  );
-}
-
-/** Up/Down moves between the rows' main buttons; Up from the first row goes back to `back`. */
-function listKeys(e: KeyboardEvent<HTMLElement>, back?: HTMLElement | null) {
-  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-  const rows = Array.from(e.currentTarget.querySelectorAll<HTMLElement>("[data-row]"));
-  const i = rows.indexOf(document.activeElement as HTMLElement);
-  e.preventDefault();
-  if (e.key === "ArrowDown") rows[Math.min(i + 1, rows.length - 1)]?.focus();
-  else if (i <= 0) back?.focus();
-  else rows[i - 1]?.focus();
-}
-
-// ---------------------------------------------------------------------------------------------
-// People: the company directory
-// ---------------------------------------------------------------------------------------------
-
-function PeopleView({ ready, hasExtension, onDial, autoFocus }: { ready: boolean; hasExtension: boolean; onDial: (n: string) => void; autoFocus: boolean }) {
-  const [q, setQ] = useState("");
-  const [res, setRes] = useState<DirectoryResult | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState<{ text: string; denied: boolean } | null>(null);
-  const seq = useRef(0);
-  const input = useRef<HTMLInputElement>(null);
-  const list = useRef<HTMLUListElement>(null);
-
-  const load = useCallback((query: string) => {
-    const n = ++seq.current;
-    setLoading(true);
-    send<DirectoryResult>({ to: "background", type: "directory", q: query }).then(
-      (r) => { if (n === seq.current) { setRes(r); setErr(null); } },
-      (e) => { if (n === seq.current) setErr({ text: errText(e), denied: errCode(e) === "forbidden" }); },
-    ).finally(() => { if (n === seq.current) setLoading(false); });
-  }, []);
-
-  useEffect(() => {
-    const t = setTimeout(() => load(q), q ? 250 : 0);
-    return () => clearTimeout(t);
-  }, [q, load]);
-  useEffect(() => { if (autoFocus) input.current?.focus(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const items = res?.items ?? [];
-  const canCall = (d: DirectoryEntry) => ready && !d.is_me;
-  const callFirst = () => {
-    const d = items.find(canCall);
-    if (d) onDial(d.extension);
-  };
-
-  return (
-    <div className="people">
-      <div className="search">
-        <input
-          ref={input}
-          type="search"
-          aria-label="Search people by name or extension"
-          placeholder="Search name or extension"
-          data-testid="people-search"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") { e.preventDefault(); callFirst(); }
-            if (e.key === "ArrowDown") { e.preventDefault(); list.current?.querySelector<HTMLElement>("[data-row]")?.focus(); }
-          }}
-        />
-      </div>
-      {!hasExtension && <p className="fine muted pad">Your account has no extension, so you cannot place calls from here.</p>}
-      {err ? (
-        <ErrorState text={err.text} denied={err.denied} onRetry={() => load(q)} />
-      ) : loading && !res ? (
-        <Skeleton label="Loading people" />
-      ) : items.length === 0 ? (
-        <div className="empty muted" data-testid="people-empty">{q.trim() ? `No one matches "${q.trim()}".` : "No one in your company has an extension yet."}</div>
-      ) : (
-        <ul className="calls people-list" ref={list} onKeyDown={(e) => listKeys(e, input.current)} aria-busy={loading} data-testid="people-list" aria-label="People">
-          {items.map((d) => (
-            <li key={d.extension} data-ext={d.extension}>
-              <div className="mini-avatar" aria-hidden="true">{initialsOf(d.name)}</div>
-              <div className="who-text">
-                <div className="name">{d.name}{d.is_me && <span className="tag">You</span>}</div>
-                <div className="sub muted">Ext {d.extension}{d.label ? ` · ${d.label}` : ""}</div>
-              </div>
-              {!d.is_me && (
-                // aria-disabled, not disabled: rows stay reachable with the arrow keys while the phone is offline.
-                <button
-                  data-row
-                  className="icon-btn call-back"
-                  aria-disabled={!canCall(d)}
-                  title={ready ? `Call ${d.name}` : "The phone is not ready"}
-                  aria-label={`Call ${d.name}, extension ${d.extension}`}
-                  onClick={() => canCall(d) && onDial(d.extension)}
-                >
-                  <I.Phone width={16} height={16} />
-                </button>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-      {res?.truncated && <p className="fine muted pad">Showing the first {items.length}. Type to narrow the list.</p>}
-    </div>
   );
 }
 
@@ -885,15 +776,6 @@ function QueueView({ agent }: { agent: AgentApi }) {
 // Recent calls
 // ---------------------------------------------------------------------------------------------
 
-function when(at: number): string {
-  const d = new Date(at);
-  const today = new Date();
-  if (d.toDateString() === today.toDateString()) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const y = new Date(today.getTime() - 86_400_000);
-  if (d.toDateString() === y.toDateString()) return "Yesterday";
-  return d.toLocaleDateString([], { day: "numeric", month: "short" });
-}
-
 const RESULT_TEXT: Record<CallLogEntry["result"], string> = { answered: "", missed: "Missed", declined: "Declined", no_answer: "No answer", busy: "Busy", failed: "Failed" };
 
 function Recent({ log, seen, onDial }: { log: CallLogEntry[]; seen: number; onDial: (n: string) => void }) {
@@ -1025,7 +907,7 @@ function Ctl({ label, on, disabled, onClick, children, testid }: { label: string
 // Settings
 // ---------------------------------------------------------------------------------------------
 
-function SettingsView({ st, onSignedOut }: { st: BackgroundState; onSignedOut: () => void }) {
+function SettingsView({ st, collab, onSignedOut }: { st: BackgroundState; collab: Collab; onSignedOut: () => void }) {
   const [s, setS] = useState<Settings>(st.settings);
   const [devices, setDevices] = useState<MediaDeviceInfo[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -1066,6 +948,18 @@ function SettingsView({ st, onSignedOut }: { st: BackgroundState; onSignedOut: (
         <input type="checkbox" checked={s.notifications} onChange={(e) => save({ notifications: e.target.checked })} />
         <span>Desktop notifications for incoming and missed calls</span>
       </label>
+      {collab.status === "ready" && (
+        <>
+          <label className="check">
+            <input type="checkbox" checked={s.chatNotifications} onChange={(e) => save({ chatNotifications: e.target.checked })} data-testid="chat-notifications" />
+            <span>Desktop notifications for chat messages <span className="muted">(never in Do not disturb or for muted chats, except mentions)</span></span>
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={s.chatSound} onChange={(e) => save({ chatSound: e.target.checked })} data-testid="chat-sound" />
+            <span>Play a sound for new chat messages</span>
+          </label>
+        </>
+      )}
       {devices !== null && mics.length === 0 && <div className="alert" role="alert" data-testid="no-mic">{micProblem("NotFoundError")}</div>}
       {onlyTest && <div className="banner warn" data-testid="test-mic">Only test audio devices are present. Calls send a test tone, not your voice.</div>}
       <DeviceSelect label="Microphone" value={s.micId} options={mics} onChange={(v) => save({ micId: v })} />

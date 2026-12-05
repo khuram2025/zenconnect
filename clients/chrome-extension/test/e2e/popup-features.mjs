@@ -156,14 +156,15 @@ await step("signs in by SIP domain + extension and remembers the method (never t
   assert.ok(!JSON.stringify(stored).includes("Agent-Passw0rd!"), "password must not be stored");
 });
 
-await step("an agent gets Keypad, People, Voicemail, Recent, Queue and Settings; arrow keys move between tabs", async () => {
+await step("an agent gets Keypad, People, Voicemail, Recent and Queue (Settings is the header gear); arrow keys move between tabs", async () => {
   await until("queue tab", async () => (await tabIds()).includes("queue"));
-  assert.deepEqual(await tabIds(), ["keypad", "people", "voicemail", "recent", "queue", "settings"]);
+  // This console has no chat service (collab not installed), so there is no Chats tab.
+  assert.deepEqual(await tabIds(), ["keypad", "people", "voicemail", "recent", "queue"]);
   await tab("keypad").focus();
   await popup.keyboard.press("ArrowRight");
   assert.equal(await tab("people").getAttribute("aria-selected"), "true");
   await popup.keyboard.press("End");
-  assert.equal(await tab("settings").getAttribute("aria-selected"), "true");
+  assert.equal(await tab("queue").getAttribute("aria-selected"), "true");
   await popup.keyboard.press("Home");
   assert.equal(await tab("keypad").getAttribute("aria-selected"), "true");
   assert.equal(await popup.getByRole("tabpanel").getAttribute("aria-labelledby"), "tab-keypad");
@@ -335,7 +336,7 @@ await step("a developer with an extension gets People and Voicemail but no queue
   await popup.getByTestId("extension").filter({ hasText: "1003" }).waitFor();
   await until("profile loaded", () => api.requests.some((r) => r.path.endsWith("/agent/profile")));
   await sleep(500);
-  assert.deepEqual(await tabIds(), ["keypad", "people", "voicemail", "recent", "settings"]);
+  assert.deepEqual(await tabIds(), ["keypad", "people", "voicemail", "recent"]);
   assert.equal(await popup.getByTestId("agent-state").count(), 0, "no availability control for a non-agent");
 });
 
@@ -344,9 +345,9 @@ await step("an account without an extension gets no voicemail tab", async () => 
   await popup.getByLabel("E-mail").fill("noext@acme.test");
   await popup.getByLabel("Password").fill("NoExt-Passw0rd!");
   await popup.getByRole("button", { name: "Sign in" }).click();
-  await popup.getByRole("tab", { name: /Settings/ }).waitFor();
+  await popup.getByRole("tab", { name: /Recent/ }).waitFor();
   await sleep(500);
-  assert.deepEqual(await tabIds(), ["keypad", "people", "recent", "settings"]);
+  assert.deepEqual(await tabIds(), ["keypad", "people", "recent"]);
   await tab("settings").click();
   await fits("settings");
   await shot(popup, "12-settings");
