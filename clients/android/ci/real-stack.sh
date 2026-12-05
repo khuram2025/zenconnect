@@ -46,5 +46,5 @@ if [ "$ready" = 1 ]; then
 fi
 rc=0
 wait "$test_pid" || rc=$?
-grep -E "RealStackTest|ZenPhone|ZenTelecom|ZenMedia|AndroidRuntime" app/build/logcat-real.txt | tail -80 || true
+grep -E "RealStackTest|ZenPhone|ZenTelecom|ZenMedia|ZenSip|AndroidRuntime" app/build/logcat-real.txt | tail -150 || true
 exit "$rc"

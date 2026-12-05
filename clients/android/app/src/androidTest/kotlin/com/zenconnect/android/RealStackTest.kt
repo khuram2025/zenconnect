@@ -33,7 +33,22 @@ class RealStackTest {
     private val args = InstrumentationRegistry.getArguments()
     private val g get() = (InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as ZenApp).graph
 
-    private fun waitUntil(what: String, ms: Long, cond: () -> Boolean) = assertTrue("timed out: $what", FakeSipServer.waitFor(ms, cond))
+    private fun waitUntil(what: String, ms: Long, cond: () -> Boolean) {
+        if (FakeSipServer.waitFor(ms, cond)) return
+        val media = g.phone.engine.current
+        throw AssertionError(
+            "timed out: $what\ncall=${g.phone.call.value}\nreg=${g.phone.registration.value}\n" +
+                "ice=${media?.iceState} pc=${media?.connectionState} quality=${runBlocking { media?.quality() }}",
+        )
+    }
+
+    /** SIP start lines and headers, plus the SDP lines that matter for media through RTPEngine. */
+    private fun traceLine(text: String): String {
+        val lines = text.lineSequence().toList()
+        val keep = setOf("a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive", "a=ice-lite", "a=rtcp-mux")
+        val sdp = lines.filter { l -> l.startsWith("m=") || l.startsWith("c=") || l.startsWith("a=setup") || l.startsWith("a=candidate") || l.startsWith("a=group") || l in keep }
+        return (lines.take(10) + sdp).joinToString(" | ")
+    }
 
     @Test fun signInRegisterEchoCallAndIncomingCall() {
         val server = args.getString("zcServer")
@@ -46,6 +61,7 @@ class RealStackTest {
             g.sessions.trust(TrustStore.fromPem(pem))
         }
 
+        g.phone.sipTrace = { out, text -> Log.d("ZenSip", (if (out) "-> " else "<- ") + traceLine(text)) }
         runBlocking { g.sessions.signOut("test reset") }
         runBlocking { g.sessions.signIn(server!!, email, password) }
         val s = (g.sessions.state.value as AuthState.SignedIn).session
