@@ -20,6 +20,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/meter"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/providers"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/router"
+	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/settings"
 )
 
 const (
@@ -68,7 +69,9 @@ type harness struct {
 	seen   map[string][]ai.Request // provider -> requests
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T) *harness { return newHarnessWith(t, nil) }
+
+func newHarnessWith(t *testing.T, svc *settings.Service) *harness {
 	t.Helper()
 	cfg, err := config.Parse([]byte(policyDoc))
 	if err != nil {
@@ -100,6 +103,10 @@ func newHarness(t *testing.T) *harness {
 	s := &Server{
 		Cfg: cfg, Router: router.New(provs, nil, cfg.Providers), Meter: meter.New(cfg.Pricing), Events: h.pub,
 		Verifier: &auth.Verifier{Keys: auth.StaticKeys{"k1": pubKey}, Issuer: "zenconnect", Audience: "ai-gateway"},
+		Settings: svc,
+	}
+	if svc != nil {
+		svc.Events = h.pub
 	}
 	h.srv = httptest.NewServer(s.Handler())
 	t.Cleanup(h.srv.Close)
