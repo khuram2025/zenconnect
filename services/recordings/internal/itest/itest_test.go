@@ -62,6 +62,7 @@ type fakePBX struct {
 	cmds    map[string][]string // call -> actions received
 	roles   map[string][]string // call -> channel roles
 	gone    map[string]bool     // calls that have hung up
+	pci     map[string]bool     // calls in a payment pause (pbx-control call.cmd.pci_pause)
 }
 
 func (p *fakePBX) handle(msg *nats.Msg) {
@@ -109,6 +110,10 @@ func (p *fakePBX) handle(msg *nats.Msg) {
 	case "pause", "resume", "stop":
 		if st == "" || st == "stopped" {
 			reply(map[string]any{"ok": false, "code": "not_recording", "message": "not recording"})
+			return
+		}
+		if p.pci[c] && env.Data.Action == "resume" {
+			reply(map[string]any{"ok": false, "code": "pci_paused", "state": "paused", "pci": true, "message": "a payment pause holds the recording"})
 			return
 		}
 		p.state[c] = map[string]string{"pause": "paused", "resume": "recording", "stop": "stopped"}[env.Data.Action]
@@ -166,7 +171,7 @@ func setup(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e.pbx = &fakePBX{domains: map[string]string{e.a.id: e.a.domain, e.b.id: e.b.domain}, state: map[string]string{},
-		cmds: map[string][]string{}, roles: map[string][]string{}, gone: map[string]bool{}}
+		cmds: map[string][]string{}, roles: map[string][]string{}, gone: map[string]bool{}, pci: map[string]bool{}}
 	if _, err := e.nc.Subscribe("zc.*.call.cmd.recording", e.pbx.handle); err != nil {
 		t.Fatal(err)
 	}
@@ -379,6 +384,16 @@ func TestRecordingsEndToEnd(t *testing.T) {
 	if code != 200 || st["state"] != "paused" || ctl["resume"] != true || ctl["stop"] != false {
 		t.Fatalf("agent call state: %d %v", code, st)
 	}
+	// While a payment pause masks the call, a resume is refused until the payment step ends.
+	e.pbx.mu.Lock()
+	e.pbx.pci[direct] = true
+	e.pbx.mu.Unlock()
+	if code, body := e.do("POST", "/api/v1/tenants/"+A+"/calls/"+direct+"/recording", agent1, map[string]any{"action": "resume"}); code != 409 || body["code"] != "payment_pause" {
+		t.Fatalf("resume during a payment pause: %d %v", code, body)
+	}
+	e.pbx.mu.Lock()
+	e.pbx.pci[direct] = false
+	e.pbx.mu.Unlock()
 	if code, body := e.do("POST", "/api/v1/tenants/"+A+"/calls/"+direct+"/recording", agent1, map[string]any{"action": "resume"}); code != 200 || body["status"] != "recording" {
 		t.Fatalf("resume: %d %v", code, body)
 	}
@@ -389,7 +404,7 @@ func TestRecordingsEndToEnd(t *testing.T) {
 		t.Fatalf("supervisor stop: %d", code)
 	}
 	e.waitEvent("stopped", direct)
-	if got := e.pbx.actions(direct); strings.Join(got, ",") != "start,pause,resume,stop" {
+	if got := e.pbx.actions(direct); strings.Join(got, ",") != "start,pause,resume,resume,stop" { // the first resume was refused (payment pause)
 		t.Fatalf("commands sent: %v", got)
 	}
 

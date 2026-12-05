@@ -52,7 +52,12 @@ Request `{call_id, action: start|pause|resume|stop, reason?: policy|on_demand}`.
   right = the other side. Idempotent: an existing recording (also one the dialplan started)
   answers `already: true`. A stopped recording is not restarted (`stopped`).
 - `pause` / `resume` are `uuid_record mask` / `unmask` (silence in the file, length kept).
-  `resume` is refused with `pci_pause` while a payment pause (`call.cmd.pci_pause`) holds the call.
+  A payment pause (`call.cmd.pci_pause`) masks the recording on its own and is tracked apart from
+  the agent's pause (`zc_pci_paused` and `zc_rec_state`). While it holds, `pause` is noted and
+  answers `{state: "paused", pci: true}`, and `resume` is refused with `pci_paused`
+  (`{state: "paused", pci: true}`; the recordings API answers 409 `payment_pause`).
+  `pci_resume` unmasks only when `zc_rec_state` is `recording`, so an agent's pause or stop
+  outlasts the payment step.
 - `stop` on a call that is not recording answers `not_recording`.
 - Reply `{ok, path (relative to the volume), state (recording|paused|stopped), already, channel_roles}`.
 
@@ -76,7 +81,13 @@ Tenant admins place a legal hold (reason required) or lift it. A held recording 
 by retention or by hand (409 `legal_hold`). Admins may delete a recording; retention deletes
 `ready`/`missing` recordings older than `retention_days` hourly. Only files that have a row are
 ever deleted. The service mounts the recordings volume read-write and, because FreeSWITCH owns the
-directories (750), runs as root with every capability dropped except `DAC_OVERRIDE`.
+directories (750, group 101 read-only), runs as root with every capability dropped except
+`DAC_OVERRIDE` (a non-root user in group 101 could not delete files). The filesystem therefore
+does not stop it from touching files it has not indexed: "only indexed files are deleted" and
+"only under the tenant's own directory" are enforced by the service's code (path checks against
+the row and the tenant's SIP domain, symlinks resolved), and its container is read-only with
+`no-new-privileges`. A dedicated owner for the volume (FreeSWITCH writing with a group that grants
+write to the recordings service) would let it run unprivileged; that is a phone-system change for later.
 
 ### 6. Events (domain `recording`, stream `ZC_RECORDING` capturing `zc.*.recording.*`)
 

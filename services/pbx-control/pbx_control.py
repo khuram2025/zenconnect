@@ -989,9 +989,12 @@ class Control:
             return err
         rec = await self.esl.api(f"uuid_getvar {call_id} zen_recording")
         masked = False
-        if rec and rec.startswith("/"):
+        # Unmask only a recording that is meant to be running: an agent's own pause
+        # (zc_rec_state "paused") or stop outlasts the payment pause.
+        rec_state = await self.getvar(call_id, "zc_rec_state")
+        if rec and rec.startswith("/") and (pause or rec_state in (None, "", "recording")):
             out = await self.esl.api(f"uuid_record {call_id} {'mask' if pause else 'unmask'} {rec}")
-            masked = out.startswith("+OK")
+            masked = pause and out.startswith("+OK")
         n = 0
         for sid in self.call_streams(call_id):
             if pause:
@@ -1348,10 +1351,16 @@ class Control:
             await self.esl.api(f"uuid_setvar {call_id} zc_rec_state stopped")
             return {"ok": True, "path": rel(cur), "state": "stopped"}
         want = "paused" if action == "pause" else "recording"
+        if await self.getvar(call_id, "zc_pci_paused") == "true":
+            # The audio is masked by a payment pause. A pause is noted, so pci_resume
+            # leaves it masked; a resume has to wait for pci_resume.
+            if action == "resume":
+                return {"ok": False, "code": "pci_paused", "state": "paused", "pci": True,
+                        "message": "a payment pause holds the recording; it resumes with pci_resume"}
+            await self.esl.api(f"uuid_setvar {call_id} zc_rec_state paused")
+            return {"ok": True, "path": rel(cur), "state": "paused", "pci": True, "already": state == "paused"}
         if state == want:
             return {"ok": True, "path": rel(cur), "state": state, "already": True}
-        if action == "resume" and await self.getvar(call_id, "zc_pci_paused") == "true":
-            return {"ok": False, "code": "pci_paused", "message": "a payment pause holds the recording; it resumes with pci_resume"}
         out = await self.esl.api(f"uuid_record {call_id} {'mask' if action == 'pause' else 'unmask'} {cur}")
         if not out.startswith("+OK"):
             return {"ok": False, "code": "failed", "message": f"the recording did not {action}"}

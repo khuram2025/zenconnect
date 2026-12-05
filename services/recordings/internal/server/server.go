@@ -472,6 +472,8 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 		problem(w, 409, "not_recording", "The call is not being recorded", "")
 	case errors.Is(err, engine.ErrState):
 		problem(w, 409, "wrong_state", "The recording is not in a state for this", "")
+	case errors.Is(err, engine.ErrPCIPaused):
+		problem(w, 409, "payment_pause", "Recording is held by a payment pause", "It resumes by itself when the payment step ends.")
 	case errors.Is(err, engine.ErrNoPhoneSystem):
 		problem(w, 503, "phone_system_unavailable", "Phone system not connected", "")
 	case errors.Is(err, engine.ErrCommand):

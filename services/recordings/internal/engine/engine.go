@@ -177,6 +177,10 @@ func (e *Engine) applyPolicy(ctx context.Context, c Call) bool {
 // ErrCommand wraps a refusal or failure from pbx-control.
 var ErrCommand = errors.New("phone system refused")
 
+// ErrPCIPaused means a payment pause masks the recording; it resumes when the
+// payment step ends (pbx-control pci_resume), not on request.
+var ErrPCIPaused = errors.New("recording held by a payment pause")
+
 // ErrNoPhoneSystem means there is no NATS connection to pbx-control.
 var ErrNoPhoneSystem = errors.New("phone system not connected")
 
@@ -189,6 +193,9 @@ func (e *Engine) command(ctx context.Context, tid, callID string, action policy.
 		return r, fmt.Errorf("%w: %v", ErrCommand, err)
 	}
 	if !r.OK {
+		if r.Code == "pci_paused" {
+			return r, ErrPCIPaused
+		}
 		return r, fmt.Errorf("%w: %s: %s", ErrCommand, r.Code, r.Message)
 	}
 	return r, nil
