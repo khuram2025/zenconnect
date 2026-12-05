@@ -32,7 +32,12 @@ export async function startKamailio({ domain, users, wssPort, wsPort, carrier })
     .replaceAll("__DIR__", dir)
     .replace("__CREDS__", creds);
   writeFileSync(join(dir, "kamailio.cfg"), cfg);
-  execFileSync("kamailio", ["-c", "-f", join(dir, "kamailio.cfg")], { stdio: "pipe" });
+  try {
+    // -Y: runtime dir in our temp dir, so this works without root (CI runners).
+    execFileSync("kamailio", ["-c", "-f", join(dir, "kamailio.cfg"), "-Y", dir], { stdio: "pipe" });
+  } catch (e) {
+    throw new Error(`kamailio config check failed:\n${String(e.stderr ?? e)}`);
+  }
   const log = [];
   const proc = spawn("kamailio", ["-DD", "-E", "-f", join(dir, "kamailio.cfg"), "-Y", dir, "-m", "64", "-M", "8", "-P", join(dir, "kamailio.pid")], { stdio: ["ignore", "pipe", "pipe"] });
   const onData = (d) => log.push(...String(d).split("\n").filter(Boolean));
