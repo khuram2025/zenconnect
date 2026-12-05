@@ -116,7 +116,7 @@ export class GatewayFlowGenerator implements FlowGenerator {
   }
 }
 
-function outputText(p: Record<string, unknown>): string | undefined {
+export function outputText(p: Record<string, unknown>): string | undefined {
   if (typeof p.output_text === "string") return p.output_text;
   const choices = p.choices as Array<{ message?: { content?: unknown } }> | undefined;
   const c = choices?.[0]?.message?.content;

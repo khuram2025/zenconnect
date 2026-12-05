@@ -38,3 +38,34 @@ describe("browser phone helpers (web/src/lib/softphone.ts)", () => {
     expect(gradeOf(estimateMos(600, 80, 15))).toBe("poor");
   });
 });
+
+describe("microphone diagnostics (web/src/lib/audio.ts)", () => {
+  it("tells Chromium's fake capture devices from real microphones", async () => {
+    const { isTestDevice } = await import("../../web/src/lib/audio");
+    expect(isTestDevice("Fake Default Audio Input")).toBe(true);
+    expect(isTestDevice("fake audio input 1")).toBe(true);
+    expect(isTestDevice("Microphone (Realtek(R) Audio)")).toBe(false);
+    expect(isTestDevice("Remote Audio")).toBe(false);
+    expect(isTestDevice("")).toBe(false);
+    expect(isTestDevice(null)).toBe(false);
+  });
+  it("explains each getUserMedia failure in words a person can act on", async () => {
+    const { micProblem } = await import("../../web/src/lib/audio");
+    expect(micProblem("NotFoundError")).toMatch(/No microphone found.*Remote Desktop/);
+    expect(micProblem("NotAllowedError")).toMatch(/blocked/);
+    expect(micProblem("NotReadableError")).toMatch(/Another app/);
+    expect(micProblem(undefined)).toBe("The microphone could not be used.");
+  });
+  it("tells no microphone apart from a blocked one", async () => {
+    const { micIssue, micProblem } = await import("../../web/src/lib/audio");
+    expect(micIssue("NotFoundError")).toBe("missing");
+    expect(micIssue("DevicesNotFoundError")).toBe("missing");
+    expect(micIssue("NotAllowedError")).toBe("blocked");
+    expect(micIssue("PermissionDeniedError")).toBe("blocked");
+    expect(micIssue("NotReadableError")).toBe("busy");
+    expect(micIssue("Weird")).toBe("other");
+    expect(micProblem("missing")).not.toMatch(/blocked/i);
+    expect(micProblem("missing")).toMatch(/Record from this computer/);
+    expect(new Set(["missing", "blocked", "busy"].map((k) => micProblem(k))).size).toBe(3);
+  });
+});

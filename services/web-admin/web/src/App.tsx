@@ -27,6 +27,7 @@ const TenantsPage = named(() => import("@/pages/platform/TenantsPage"), "Tenants
 const AdminsPage = named(() => import("@/pages/platform/AdminsPage"), "AdminsPage");
 const WallboardPage = named(() => import("@/pages/live/WallboardPage"), "WallboardPage");
 const AgentDesktopPage = named(() => import("@/pages/live/AgentDesktopPage"), "AgentDesktopPage");
+const PhonePage = named(() => import("@/pages/PhonePage"), "PhonePage");
 
 export function App() {
   const { data: me, isLoading } = useMe();
@@ -73,6 +74,7 @@ export function App() {
           <Route path="campaigns" element={<CampaignsPage />} />
           <Route path="channels" element={<ChannelsPage />} />
           <Route path="agent" element={<AgentDesktopPage />} />
+          <Route path="phone" element={<PhonePage />} />
         </Route>
         <Route path="*" element={<NotFoundPage />} />
       </Route>

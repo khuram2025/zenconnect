@@ -152,6 +152,11 @@ export function InCall({ sp, now, compactKeys }: { sp: Softphone; now: number; c
               : <>In call · <span className="font-mono tabular">{duration((now - (c.answeredAt ?? now)) / 1000)}</span></>}
           </div>
           {talking && <div className="mt-0.5"><QualityIndicator q={sp.quality} /></div>}
+          {talking && c.mic && (
+            <div className="mt-0.5 truncate text-[11.5px] text-muted-fg" data-testid="call-mic" title={c.mic.label}>
+              {c.mic.test ? "Test audio (not a real microphone)" : `Mic: ${c.mic.label}`}
+            </div>
+          )}
         </div>
       </div>
 

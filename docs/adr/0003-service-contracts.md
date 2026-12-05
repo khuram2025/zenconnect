@@ -36,7 +36,8 @@ zc.<tenant_id>.<domain>.<event>
   `agent`, `queue`, `ivr`, `ai`, `admin`, `audit`, `integration` (ADR 0006),
   `voice` (AI voice agent sessions, ADR 0011), `dialer` (outbound campaigns,
   ADR 0012), `conversation` (chat, WhatsApp and email, ADR 0009), `insight`
-  (ADR 0010), `recording` (call recordings, ADR 0021).
+  (ADR 0010), `collab` (presence and internal team chat, ADR 0015),
+  `recording` (call recordings, ADR 0021).
 - `event` is one or more lower-case, dot-separated tokens, past tense for
   facts: `call.answered`, `extension.created`, `flow.published`,
   `agent.state_changed`. Use `snake_case` inside a token.
@@ -177,6 +178,7 @@ structured mode, plus two extension attributes:
 | conv-intel (API, media and STT WebSockets) | 8102 |
 | reporting | 8104 |
 | dialer (outbound campaigns) | 8105 |
+| collab (presence and team chat) | 8107 |
 | recordings (recording policy, index, legal hold, retention) | 8108 |
 
 Dev data stores stay on `127.0.0.1` (ADR 0001).
