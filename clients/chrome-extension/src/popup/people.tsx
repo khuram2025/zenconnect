@@ -42,6 +42,10 @@ export function PeopleView({ ready, hasExtension, onDial, onChat, autoFocus, col
 }) {
   const [q, setQ] = useState("");
   const [res, setRes] = useState<DirectoryResult | null>(null);
+  /** The query the shown directory results answer; Enter acts only on results for what is typed now. */
+  const [resQ, setResQ] = useState<string | null>(null);
+  /** Enter pressed before the results for this query arrived. */
+  const [pending, setPending] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<{ text: string; denied: boolean } | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
@@ -55,8 +59,8 @@ export function PeopleView({ ready, hasExtension, onDial, onChat, autoFocus, col
     const n = ++seq.current;
     setLoading(true);
     send<DirectoryResult>({ to: "background", type: "directory", q: query }).then(
-      (r) => { if (n === seq.current) { setRes(r); setErr(null); } },
-      (e) => { if (n === seq.current) setErr({ text: errText(e), denied: errCode(e) === "forbidden" }); },
+      (r) => { if (n === seq.current) { setRes(r); setResQ(query); setErr(null); } },
+      (e) => { if (n === seq.current) { setPending(null); setErr({ text: errText(e), denied: errCode(e) === "forbidden" }); } },
     ).finally(() => { if (n === seq.current) setLoading(false); });
   }, []);
 
@@ -105,6 +109,18 @@ export function PeopleView({ ready, hasExtension, onDial, onChat, autoFocus, col
     const r = shown.find(canCall);
     if (r?.extension) onDial(r.extension);
   };
+  // Enter on a query whose results have not arrived yet waits for them, so it never calls the
+  // first match of an older search. No match: nothing is called.
+  const enter = () => {
+    if (!loading && resQ === q) return callFirst();
+    setPending(q);
+    load(q);
+  };
+  useEffect(() => {
+    if (pending === null || loading || resQ !== pending) return;
+    setPending(null);
+    if (pending === q) callFirst();
+  }, [pending, loading, resQ]); // eslint-disable-line react-hooks/exhaustive-deps
   const toggleFav = (r: Row) => {
     if (!r.userId || !r.person) return;
     collab.setFavorite(r.userId, !r.person.favorite).catch((e) => onError(errText(e)));
@@ -170,9 +186,9 @@ export function PeopleView({ ready, hasExtension, onDial, onChat, autoFocus, col
           placeholder={live ? "Search people" : "Search name or extension"}
           data-testid="people-search"
           value={q}
-          onChange={(e) => setQ(e.target.value)}
+          onChange={(e) => { setQ(e.target.value); setPending(null); }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") { e.preventDefault(); callFirst(); }
+            if (e.key === "Enter") { e.preventDefault(); enter(); }
             if (e.key === "ArrowDown") { e.preventDefault(); list.current?.querySelector<HTMLElement>("[data-row]")?.focus(); }
           }}
         />
