@@ -304,6 +304,28 @@ await step("Queue: a wrap-up shows Finish wrap-up, which makes the agent availab
   await shot(popup, "11-queue-available");
 });
 
+await step("no microphone and a blocked microphone get different banners with their own fix", async () => {
+  const phone = (await sw.evaluate(() => chrome.storage.session.get("phone"))).phone;
+  const show = (micIssue) => sw.evaluate((state) => chrome.runtime.sendMessage({ to: "ui", type: "phone-state", state }).catch(() => {}), { ...phone, status: "ready", error: null, micIssue });
+  const banner = popup.getByTestId("mic-issue");
+  await show("missing");
+  await until("missing banner", async () => (await banner.getAttribute("data-issue").catch(() => null)) === "missing");
+  const missing = await banner.innerText();
+  assert.match(missing, /No microphone found/);
+  assert.match(missing, /Record from this computer/);
+  assert.doesNotMatch(missing, /blocked/i);
+  await banner.getByRole("button", { name: /Check/ }).waitFor();
+  await fits("mic-missing");
+  await shot(popup, "13-mic-missing");
+  await show("blocked");
+  await until("blocked banner", async () => (await banner.getAttribute("data-issue").catch(() => null)) === "blocked");
+  assert.match(await banner.innerText(), /Microphone blocked/);
+  await banner.getByRole("button", { name: /Allow/ }).waitFor();
+  await shot(popup, "14-mic-blocked");
+  await show(null);
+  await until("banner gone", async () => (await banner.count()) === 0);
+});
+
 await step("a developer with an extension gets People and Voicemail but no queue controls", async () => {
   await signOut();
   await popup.getByTestId("login-email").click();

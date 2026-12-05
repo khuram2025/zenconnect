@@ -38,21 +38,38 @@ export function isTestDevice(label: string | null | undefined): boolean {
   return !!label && /^fake\b/i.test(label.trim());
 }
 
-/** What went wrong with the microphone, from a getUserMedia error name. */
-export function micProblem(name: string | undefined | null): string {
+/** Why getUserMedia failed: no input device, permission denied, device busy or off, or other. */
+export type MicIssue = "missing" | "blocked" | "busy" | "other";
+
+export function micIssue(name: string | undefined | null): MicIssue {
   switch (name) {
     case "NotFoundError":
     case "DevicesNotFoundError":
     case "OverconstrainedError":
-      return "No microphone found. Connect one, or in Remote Desktop turn on microphone redirection, then try again.";
+      return "missing";
     case "NotAllowedError":
     case "PermissionDeniedError":
     case "SecurityError":
-      return "Microphone blocked. Allow microphone access for this app or site, then try again.";
+      return "blocked";
     case "NotReadableError":
     case "TrackStartError":
     case "AbortError":
-      return "The microphone could not start. Another app may be using it, or Windows privacy settings block it.";
+      return "busy";
+    default:
+      return "other";
+  }
+}
+
+/** What went wrong with the microphone and what to do, from a getUserMedia error name or a MicIssue. */
+export function micProblem(name: string | undefined | null): string {
+  const issue = name === "missing" || name === "blocked" || name === "busy" || name === "other" ? name : micIssue(name);
+  switch (issue) {
+    case "missing":
+      return "No microphone found. Connect a headset, or in Remote Desktop turn on microphone redirection (Local resources, Remote audio, Record from this computer), then try again.";
+    case "blocked":
+      return "Microphone blocked. Allow microphone access for this app or site, then try again.";
+    case "busy":
+      return "The microphone could not start. Another app may be using it, or Windows privacy settings (Microphone access) block it.";
     default:
       return "The microphone could not be used.";
   }

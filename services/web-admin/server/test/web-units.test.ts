@@ -56,4 +56,16 @@ describe("microphone diagnostics (web/src/lib/audio.ts)", () => {
     expect(micProblem("NotReadableError")).toMatch(/Another app/);
     expect(micProblem(undefined)).toBe("The microphone could not be used.");
   });
+  it("tells no microphone apart from a blocked one", async () => {
+    const { micIssue, micProblem } = await import("../../web/src/lib/audio");
+    expect(micIssue("NotFoundError")).toBe("missing");
+    expect(micIssue("DevicesNotFoundError")).toBe("missing");
+    expect(micIssue("NotAllowedError")).toBe("blocked");
+    expect(micIssue("PermissionDeniedError")).toBe("blocked");
+    expect(micIssue("NotReadableError")).toBe("busy");
+    expect(micIssue("Weird")).toBe("other");
+    expect(micProblem("missing")).not.toMatch(/blocked/i);
+    expect(micProblem("missing")).toMatch(/Record from this computer/);
+    expect(new Set(["missing", "blocked", "busy"].map((k) => micProblem(k))).size).toBe(3);
+  });
 });

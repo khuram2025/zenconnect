@@ -445,12 +445,53 @@ function Header({ st, agent, onError }: { st: BackgroundState; agent: AgentApi; 
   );
 }
 
+/** Number of microphones Chrome can see (null until known). Re-checked when devices change. */
+function useMicCount(): [number | null, () => void] {
+  const [n, setN] = useState<number | null>(null);
+  const check = useCallback(() => {
+    navigator.mediaDevices?.enumerateDevices().then((d) => setN(d.filter((x) => x.kind === "audioinput").length)).catch(() => setN(null));
+  }, []);
+  useEffect(() => {
+    check();
+    navigator.mediaDevices?.addEventListener("devicechange", check);
+    return () => navigator.mediaDevices?.removeEventListener("devicechange", check);
+  }, [check]);
+  return [n, check];
+}
+
+const openMicPage = () => chrome.tabs.create({ url: chrome.runtime.getURL("mic.html") });
+
 function PhoneBanner({ phone, hasExtension }: { phone: PhoneState; hasExtension: boolean }) {
+  const [mics, recheck] = useMicCount();
+  const dismissMic = () => command({ cmd: "dismiss-mic" }).catch(() => {});
   if (phone.status === "failed" || (!hasExtension && phone.error)) {
     return (
       <div className="banner bad" role="alert">
         <span>{phone.error ?? "The phone is offline."}</span>
         {hasExtension && <button className="link" onClick={() => send({ to: "background", type: "reconnect" }).catch(() => {})}>Reconnect</button>}
+      </div>
+    );
+  }
+  // The last call could not open the microphone: why, and what to do. Distinct for no device and blocked.
+  if (hasExtension && phone.micIssue) {
+    return (
+      <div className="banner warn" role="alert" data-testid="mic-issue" data-issue={phone.micIssue}>
+        <span>{micProblem(phone.micIssue)}</span>
+        <span className="banner-actions">
+          {phone.micIssue === "blocked"
+            ? <button className="link" onClick={openMicPage}>Allow</button>
+            : <button className="link" onClick={() => { recheck(); openMicPage(); }}>Check</button>}
+          <button className="icon-btn" aria-label="Dismiss microphone warning" onClick={dismissMic}>×</button>
+        </span>
+      </div>
+    );
+  }
+  // No input device at all (e.g. a Remote Desktop session without microphone redirection), before any call.
+  if (hasExtension && mics === 0 && phone.status !== "off") {
+    return (
+      <div className="banner warn" role="status" data-testid="no-mic-banner">
+        <span>{micProblem("missing")}</span>
+        <button className="link" onClick={recheck}>Check again</button>
       </div>
     );
   }
@@ -461,10 +502,6 @@ function PhoneBanner({ phone, hasExtension }: { phone: PhoneState; hasExtension:
         <button className="link" onClick={() => chrome.tabs.create({ url: chrome.runtime.getURL("mic.html") })}>Allow</button>
       </div>
     );
-  }
-  if (hasExtension && phone.error && phone.status === "ready") {
-    // e.g. the last call could not open the microphone (missing device, busy, Remote Desktop).
-    return <div className="banner warn" role="status"><span>{phone.error}</span></div>;
   }
   return null;
 }

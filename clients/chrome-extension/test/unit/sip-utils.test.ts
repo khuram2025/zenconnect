@@ -111,3 +111,23 @@ describe("sign-in by extension and microphone diagnostics", () => {
     expect(micProblem("NotReadableError")).toMatch(/Another app/);
   });
 });
+
+describe("microphone problems are told apart", () => {
+  it("classifies getUserMedia errors as no device, blocked or busy", async () => {
+    const { micIssue } = await import("../../src/core/sip-utils");
+    expect(micIssue("NotFoundError")).toBe("missing");
+    expect(micIssue("OverconstrainedError")).toBe("missing");
+    expect(micIssue("NotAllowedError")).toBe("blocked");
+    expect(micIssue("SecurityError")).toBe("blocked");
+    expect(micIssue("NotReadableError")).toBe("busy");
+    expect(micIssue("TypeError")).toBe("other");
+  });
+  it("gives a different, actionable message for each", () => {
+    const texts = ["missing", "blocked", "busy"].map((k) => micProblem(k));
+    expect(new Set(texts).size).toBe(3);
+    expect(micProblem("missing")).toMatch(/No microphone found.*Remote Desktop.*Record from this computer/);
+    expect(micProblem("blocked")).toMatch(/blocked/);
+    expect(micProblem("missing")).not.toMatch(/blocked/i);
+    expect(micProblem("NotFoundError")).toBe(micProblem("missing"));
+  });
+});

@@ -8,6 +8,7 @@ can't do:
 | --- | --- |
 | Sign in | The console's normal sign-in page: e-mail, or company and extension, with the web password. The session cookie is kept, so the next start goes straight to the agent desktop. |
 | Phone page | The console's Phone page (`/t/<tenant>/phone`): searchable company directory with click-to-call, your own voicemail (play, read or unread, call back, delete), audio settings with a microphone test that tells real devices from test audio, the call in progress, and for contact-center agents their availability, wrap-up and queues. |
+| Microphone problems | A call that cannot open the microphone is not placed, and a toast says which problem it was: *No microphone* (no capture device, e.g. Remote Desktop without microphone redirection), *Microphone blocked* (access denied) or *Microphone unavailable* (busy). Its **Audio settings** action opens the Phone page's Settings tab. |
 | Softphone | The console's browser phone (JsSIP over `wss://<server>/sip/ws`, WebRTC audio). The app keeps it running with the window hidden or minimised. |
 | Tray icon | Shows the phone's state (ready, connecting, not connected, ringing, on a call) and missed calls. Menu: answer, decline, mute, hold, hang up, call the number on the clipboard, settings, start at sign-in, update, quit. Closing the window keeps the app in the tray. |
 | Incoming calls | When the console is not in front: an always-on-top ring window (Answer / Decline) that does not steal the keyboard, a native notification and a flashing taskbar button. The ring tone plays while minimised. |

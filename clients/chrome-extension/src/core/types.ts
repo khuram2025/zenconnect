@@ -1,5 +1,5 @@
 // Shapes shared by the service worker, the offscreen phone, the popup and the content script.
-import type { Grade } from "./sip-utils";
+import type { Grade, MicIssue } from "./sip-utils";
 
 export type PhoneStatus = "off" | "connecting" | "ready" | "failed";
 
@@ -37,6 +37,8 @@ export interface CallLogEntry {
   seconds: number;
   result: CallResult;
   reason?: string;
+  /** Set when the call failed because the microphone could not be opened. */
+  micIssue?: MicIssue;
 }
 
 /** What GET /api/v1/tenants/{tid}/agent/sip returns (services/web-admin). */
@@ -56,6 +58,8 @@ export interface PhoneState {
   quality: CallQuality | null;
   /** Microphone permission as the offscreen page sees it. */
   mic: "granted" | "denied" | "prompt" | "unknown";
+  /** The last call could not open the microphone (no device, blocked, busy); cleared by a call that could, or by Dismiss. */
+  micIssue?: MicIssue | null;
 }
 
 export const IDLE_PHONE: PhoneState = { status: "off", error: null, extension: null, call: null, quality: null, mic: "unknown" };
@@ -134,7 +138,8 @@ export type PhoneCommand =
   | { cmd: "mute" }
   | { cmd: "hold" }
   | { cmd: "dtmf"; tone: string }
-  | { cmd: "transfer"; target: string };
+  | { cmd: "transfer"; target: string }
+  | { cmd: "dismiss-mic" };
 
 /**
  * Runtime messages. `to` says which context handles it, because chrome.runtime.sendMessage

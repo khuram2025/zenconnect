@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
@@ -55,7 +55,7 @@ function useCall(sp: Softphone | null) {
       return;
     }
     try {
-      sp.dial(number);
+      sp.dial(number, name);
       toast.success(`Calling ${name ?? fmtPhone(number)}`);
     } catch (e) {
       toast.error(errorText(e));
@@ -78,7 +78,17 @@ export function PhonePage() {
   const tid = useTenantId();
   const { data: me } = useMe();
   const { phone: sp, reason } = usePhone();
-  const [tab, setTab] = useState<Tab>("directory");
+  // ?tab=voicemail|settings opens that section (the microphone-problem toast links to settings).
+  const [params, setParams] = useSearchParams();
+  const asked = params.get("tab");
+  const [tab, setTabState] = useState<Tab>(asked === "voicemail" || asked === "settings" ? asked : "directory");
+  useEffect(() => {
+    if (asked === "voicemail" || asked === "settings" || asked === "directory") setTabState(asked);
+  }, [asked]);
+  const setTab = (t: Tab) => {
+    setTabState(t);
+    if (asked) setParams({}, { replace: true });
+  };
   const vm = useQuery({
     queryKey: ["voicemail", tid],
     queryFn: () => api<{ extension: string; new: number; total: number; items: VoicemailMessage[] }>(`/tenants/${tid}/me/voicemail`),

@@ -44,6 +44,14 @@ const zc = <T,>(fn: (z: any) => T | Promise<T>): Promise<T> => app.evaluate(asyn
 
 const peerState = () => peer.evaluate(() => (window as any).peer.state());
 
+/** Opens the Phone page from the sidebar; below 1024 px the sidebar is behind "Open navigation". */
+async function openPhonePage(page: Page): Promise<void> {
+  const link = page.getByRole("link", { name: "Phone", exact: true });
+  if (!(await link.first().isVisible())) await page.getByRole("button", { name: "Open navigation" }).click();
+  await link.filter({ visible: true }).first().click();
+  await expect(page).toHaveURL(/\/t\/t1\/phone/);
+}
+
 async function consolePage(): Promise<Page> {
   await expect.poll(() => app.windows().find((w) => w.url().startsWith(fake.origin)) !== undefined, { timeout: 30_000 }).toBe(true);
   return app.windows().find((w) => w.url().startsWith(fake.origin))!;
@@ -220,8 +228,7 @@ test.describe.serial("ZenConnect desktop", () => {
   test("Phone page: search the directory and call a colleague; the call says it is test audio", async () => {
     await zc((z) => z.showMain());
     const page = await consolePage();
-    await page.getByRole("link", { name: "Phone", exact: true }).first().click();
-    await expect(page).toHaveURL(/\/t\/t1\/phone/);
+    await openPhonePage(page);
     const list = page.getByTestId("dir-list");
     await expect(list).toContainText("Omar Caller");
     await expect(list).not.toContainText("Dana Agent"); // not your own extension
@@ -245,6 +252,44 @@ test.describe.serial("ZenConnect desktop", () => {
     await zc((z) => z.hotkey("hangup"));
     await expect.poll(() => zc((z) => z.phone.call)).toBeNull();
     await expect.poll(async () => (await peerState()).ended).toBe(ended + 1);
+  });
+
+  test("no microphone and a blocked microphone are told apart, and neither rings the other phone", async () => {
+    const page = await consolePage();
+    const invites = () => fake.sipLog.filter((l) => l === "INVITE 1001->1002").length;
+    const before = invites();
+    const peerBefore = await peerState();
+    const cases = [
+      { name: "NotFoundError", title: "No microphone", text: /No microphone found.*Record from this computer/ },
+      { name: "NotAllowedError", title: "Microphone blocked", text: /Allow microphone access/ },
+    ];
+    for (const c of cases) {
+      // getUserMedia fails the way Windows does with no capture device, then the way it does when access is denied.
+      await page.evaluate((name) => {
+        const md = navigator.mediaDevices as any;
+        md.__real ??= md.getUserMedia.bind(md);
+        md.getUserMedia = () => Promise.reject(new DOMException("test", name));
+      }, c.name);
+      await page.getByTestId("phone-tab-directory").click();
+      await page.getByTestId("dir-search").fill("omar");
+      await page.getByRole("button", { name: "Call Omar Caller, extension 1002" }).click();
+      const toast = page.locator("[data-sonner-toast]").filter({ hasText: c.title });
+      await expect(toast).toBeVisible();
+      await expect(toast).toContainText("The call to Omar Caller was not placed.");
+      await expect(toast).toContainText(c.text);
+      await expect.poll(() => zc((z) => z.phone.call)).toBeNull();
+      await shot(page, `mic-${c.name}`);
+      if (c.name === "NotFoundError") {
+        await expect(toast).not.toContainText(/blocked/i);
+        // The toast's action goes to the audio settings.
+        await toast.getByRole("button", { name: "Audio settings" }).click();
+        await expect(page.getByTestId("phone-tab-settings")).toHaveAttribute("aria-selected", "true");
+      }
+    }
+    // The other phone never rang: no INVITE left this phone.
+    expect(invites()).toBe(before);
+    expect((await peerState()).ended).toBe(peerBefore.ended);
+    await page.evaluate(() => { const md = navigator.mediaDevices as any; md.getUserMedia = md.__real; });
   });
 
   test("Phone page: voicemail plays and is marked read, then unread, then deleted after confirming", async () => {

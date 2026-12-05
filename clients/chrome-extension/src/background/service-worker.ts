@@ -2,7 +2,7 @@
 // keyboard shortcuts and click-to-call. It holds no call state of its own: the phone lives in the
 // offscreen document (see offscreen.ts), and Chrome may stop this worker whenever it is idle.
 import { Api, ApiError } from "../core/api";
-import { formatNumber, normalizeNumber, normalizeServer, normalizeTenant, sipSocketUrl } from "../core/sip-utils";
+import { formatNumber, micProblem, normalizeNumber, normalizeServer, normalizeTenant, sipSocketUrl } from "../core/sip-utils";
 import type { AgentProfile, Auth, Credentials, BackgroundState, CallLogEntry, Msg, PhoneCommand, PhoneState, Reply, Settings } from "../core/types";
 import { DEFAULT_SETTINGS, IDLE_PHONE } from "../core/types";
 
@@ -238,6 +238,17 @@ async function onCallEnded(e: CallLogEntry) {
       priority: 1,
     });
   }
+  // The microphone could not open: say why (no device, blocked, busy), with the way to check it.
+  if (e.micIssue) {
+    chrome.notifications.create(`mic:${e.id}`, {
+      type: "basic",
+      iconUrl: ICON,
+      title: e.micIssue === "missing" ? "No microphone" : e.micIssue === "blocked" ? "Microphone blocked" : "Microphone unavailable",
+      message: `${e.direction === "outgoing" ? `Call to ${formatNumber(e.peer)} not placed.` : `Call from ${formatNumber(e.peer)} not answered.`} ${e.reason ?? ""}`,
+      buttons: [{ title: e.micIssue === "blocked" ? "Allow microphone" : "Check microphone" }],
+      priority: 2,
+    });
+  }
   await updateBadge();
 }
 
@@ -263,6 +274,10 @@ async function updateBadge() {
     text = "●";
     color = "#16a34a";
     title = `ZenConnect: in a call with ${p.call.peerName ?? p.call.peer}`;
+  } else if (a.user.extension && p.micIssue) {
+    text = "!";
+    color = "#d97706";
+    title = `ZenConnect: ${micProblem(p.micIssue)}`;
   } else if (a.user.extension && p.status !== "ready") {
     text = "!";
     color = "#d97706";
@@ -369,6 +384,9 @@ function onNotificationButton(id: string, button: number) {
   if (id.startsWith("call:")) {
     command({ cmd: button === 0 ? "answer" : "decline" }).catch(() => {});
     chrome.notifications.clear(id);
+  } else if (id.startsWith("mic:")) {
+    chrome.notifications.clear(id);
+    chrome.tabs.create({ url: chrome.runtime.getURL("mic.html") }).catch(() => {});
   } else if (id.startsWith("missed:")) {
     chrome.notifications.clear(id);
     getAuth().then(async (a) => {
@@ -386,6 +404,7 @@ chrome.notifications.onButtonClicked.addListener(onNotificationButton);
 
 chrome.notifications.onClicked.addListener((id) => {
   if (id.startsWith("call:") || id.startsWith("missed:")) chrome.action.openPopup?.().catch(() => {});
+  if (id.startsWith("mic:")) chrome.tabs.create({ url: chrome.runtime.getURL("mic.html") }).catch(() => {});
 });
 
 chrome.commands.onCommand.addListener((name) => {

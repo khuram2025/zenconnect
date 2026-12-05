@@ -28,6 +28,11 @@ A Manifest V3 extension that puts the agent's ZenConnect phone in the Chrome too
 - **Settings**: microphone, speaker and ringer device, notifications on/off, click-to-call on/off.
   With no microphone (common over Remote Desktop) it says so; Chromium's fake capture device is
   labelled test audio, and so is the in-call microphone line.
+- **Microphone problems are told apart.** When a call cannot open the microphone the popup, the
+  toolbar badge (amber "!") and a notification say which problem it is, each with its own fix:
+  *No microphone found* (connect a headset, or turn on Remote Desktop microphone redirection;
+  **Check** re-reads the devices), *Microphone blocked* (**Allow** opens the permission page) or
+  *busy* (another app has it). No call is placed, so the other phone never rings.
 
 ![Keypad](docs/keypad.png) ![In a call](docs/in-call.png) ![Click-to-call](docs/click-to-call.png)
 

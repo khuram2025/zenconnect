@@ -5,7 +5,7 @@ import type { RTCSessionEvent } from "jssip/lib/UA";
 import { api } from "@/lib/api";
 import { estimateMos, gradeOf, parseIdentity, type Grade } from "./sip-utils";
 import { hostHandlesAlerts } from "./host-bridge";
-import { audioPrefs, isTestDevice, micConstraints, micProblem, routeOutput } from "./audio";
+import { audioPrefs, isTestDevice, micConstraints, micIssue, micProblem, routeOutput, type MicIssue } from "./audio";
 
 /**
  * Browser softphone (WebRTC over SIP WebSocket) for the signed-in user's own extension.
@@ -51,6 +51,8 @@ export interface CallLogEntry {
   seconds: number;
   result: CallResult;
   reason?: string;
+  /** Set when the call failed because the microphone could not be opened. */
+  micIssue?: MicIssue;
 }
 
 interface SipLogin { extension: string; sip_domain: string; ha1: string; display_name: string; wss_url: string | null }
@@ -227,10 +229,10 @@ export function useSoftphone(tid: string, available: boolean) {
   const patch = useCallback((p: Partial<PhoneCall>) => setCall((c) => (c ? { ...c, ...p } : c)), []);
 
   const attach = useCallback(
-    (s: RTCSession, direction: PhoneCall["direction"], dialled?: string) => {
+    (s: RTCSession, direction: PhoneCall["direction"], dialled?: string, dialledName?: string) => {
       session.current = s;
       let peer = dialled ?? s.remote_identity?.uri?.user ?? "unknown";
-      let peerName = s.remote_identity?.display_name || null;
+      let peerName = dialledName || s.remote_identity?.display_name || null;
       const startedAt = Date.now();
       let answeredAt: number | null = null;
       let declinedByMe = false;
@@ -240,7 +242,7 @@ export function useSoftphone(tid: string, available: boolean) {
       // getUserMedia's own error says whether the microphone is missing, blocked or busy.
       let micError: string | null = null;
       s.on("getusermediafailed", (e: unknown) => {
-        micError = micProblem((e as { name?: string } | null)?.name);
+        micError = (e as { name?: string } | null)?.name ?? "Error";
       });
       const readMic = () => {
         const t = s.connection?.getSenders().find((x) => x.track?.kind === "audio")?.track;
@@ -328,14 +330,21 @@ export function useSoftphone(tid: string, available: boolean) {
         if (answeredAt) result = "answered";
         else if (direction === "incoming") result = declinedByMe ? "declined" : "missed";
         else ({ result, reason } = failText(cause));
+        let mic: MicIssue | undefined;
         if (micError && !answeredAt) {
           result = "failed";
-          reason = micError;
+          mic = micIssue(micError);
+          reason = micProblem(mic);
         }
-        addLog({ id: s.id, direction, peer, peerName, at: startedAt, seconds, result, reason });
+        addLog({ id: s.id, direction, peer, peerName, at: startedAt, seconds, result, reason, ...(mic ? { micIssue: mic } : {}) });
       };
       s.on("ended", () => end());
-      s.on("failed", (e: { cause?: string; originator?: string }) => end(e.originator === "local" && e.cause === JsSIP.C.causes.CANCELED ? JsSIP.C.causes.CANCELED : e.cause));
+      s.on("failed", (e: { cause?: string; originator?: string }) => {
+        const cause = e.originator === "local" && e.cause === JsSIP.C.causes.CANCELED ? JsSIP.C.causes.CANCELED : e.cause;
+        // JsSIP emits "failed" just before "getusermediafailed", which carries the error name: wait for it.
+        if (cause === JsSIP.C.causes.USER_DENIED_MEDIA_ACCESS) setTimeout(() => end(cause), 0);
+        else end(cause);
+      });
       (s as unknown as { __decline: () => void }).__decline = () => { declinedByMe = true; };
     },
     [patch, addLog],
@@ -461,12 +470,12 @@ export function useSoftphone(tid: string, available: boolean) {
       setLog([]);
       if (logKey) store.set(logKey, []);
     },
-    dial(target: string) {
+    dial(target: string, name?: string) {
       if (!ua.current || status !== "ready" || !login) throw new Error("The browser phone is not connected");
       if (session.current) throw new Error("Finish the current call first");
       const clean = target.replace(/[\s()-]/g, "");
       const s = ua.current.call(`sip:${clean}@${login.sip_domain}`, mediaOptions);
-      attach(s, "outgoing", clean);
+      attach(s, "outgoing", clean, name);
     },
     answer() {
       ring.current.stop();
