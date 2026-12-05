@@ -5,6 +5,7 @@ import type { RTCSessionEvent } from "jssip/lib/UA";
 import { api } from "@/lib/api";
 import { estimateMos, gradeOf, parseIdentity, type Grade } from "./sip-utils";
 import { hostHandlesAlerts } from "./host-bridge";
+import { audioPrefs, isTestDevice, micConstraints, micIssue, micProblem, routeOutput, type MicIssue } from "./audio";
 
 /**
  * Browser softphone (WebRTC over SIP WebSocket) for the signed-in user's own extension.
@@ -27,6 +28,8 @@ export interface PhoneCall {
   answeredAt: number | null;
   muted: boolean;
   held: boolean;
+  /** The microphone this call sends (its label), and whether it is test media rather than a real device. */
+  mic: { label: string; test: boolean } | null;
 }
 
 export interface CallQuality {
@@ -48,6 +51,8 @@ export interface CallLogEntry {
   seconds: number;
   result: CallResult;
   reason?: string;
+  /** Set when the call failed because the microphone could not be opened. */
+  micIssue?: MicIssue;
 }
 
 interface SipLogin { extension: string; sip_domain: string; ha1: string; display_name: string; wss_url: string | null }
@@ -175,7 +180,7 @@ function failText(cause: string | undefined): { result: CallResult; reason: stri
     case JsSIP.C.causes.REJECTED: return { result: "declined", reason: "Declined" };
     case JsSIP.C.causes.NOT_FOUND: return { result: "failed", reason: "Number not found" };
     case JsSIP.C.causes.ADDRESS_INCOMPLETE: return { result: "failed", reason: "Incomplete number" };
-    case JsSIP.C.causes.USER_DENIED_MEDIA_ACCESS: return { result: "failed", reason: "Microphone blocked. Allow it in the browser" };
+    case JsSIP.C.causes.USER_DENIED_MEDIA_ACCESS: return { result: "failed", reason: micProblem(null) };
     case JsSIP.C.causes.CANCELED: return { result: "no_answer", reason: "Cancelled" };
     default: return { result: "failed", reason: cause ?? "Call failed" };
   }
@@ -224,16 +229,25 @@ export function useSoftphone(tid: string, available: boolean) {
   const patch = useCallback((p: Partial<PhoneCall>) => setCall((c) => (c ? { ...c, ...p } : c)), []);
 
   const attach = useCallback(
-    (s: RTCSession, direction: PhoneCall["direction"], dialled?: string) => {
+    (s: RTCSession, direction: PhoneCall["direction"], dialled?: string, dialledName?: string) => {
       session.current = s;
       let peer = dialled ?? s.remote_identity?.uri?.user ?? "unknown";
-      let peerName = s.remote_identity?.display_name || null;
+      let peerName = dialledName || s.remote_identity?.display_name || null;
       const startedAt = Date.now();
       let answeredAt: number | null = null;
       let declinedByMe = false;
       let statsTimer: ReturnType<typeof setInterval> | null = null;
       setQuality(null);
-      setCall({ id: s.id, direction, peer, peerName, state: direction === "incoming" ? "ringing" : "dialing", startedAt, answeredAt: null, muted: false, held: false });
+      setCall({ id: s.id, direction, peer, peerName, state: direction === "incoming" ? "ringing" : "dialing", startedAt, answeredAt: null, muted: false, held: false, mic: null });
+      // getUserMedia's own error says whether the microphone is missing, blocked or busy.
+      let micError: string | null = null;
+      s.on("getusermediafailed", (e: unknown) => {
+        micError = (e as { name?: string } | null)?.name ?? "Error";
+      });
+      const readMic = () => {
+        const t = s.connection?.getSenders().find((x) => x.track?.kind === "audio")?.track;
+        if (t) patch({ mic: { label: t.label || "Microphone", test: isTestDevice(t.label) } });
+      };
 
       if (direction === "incoming") {
         ring.current.start();
@@ -257,7 +271,7 @@ export function useSoftphone(tid: string, available: boolean) {
         const stream = new MediaStream();
         pc.getReceivers().forEach((r) => r.track && stream.addTrack(r.track));
         audio.current.srcObject = stream;
-        audio.current.play().catch(() => {});
+        void routeOutput(audio.current, audioPrefs().output).then(() => audio.current?.play().catch(() => {}));
       };
       s.on("peerconnection", (e: { peerconnection: RTCPeerConnection }) => e.peerconnection.addEventListener("track", playRemote));
       // Early media (183 with SDP): the network plays its own ringback or announcement.
@@ -285,6 +299,7 @@ export function useSoftphone(tid: string, available: boolean) {
         playRemote();
         answeredAt = Date.now();
         patch({ state: "talking", answeredAt });
+        readMic();
         if (!statsTimer) startStats();
       });
       s.on("hold", () => patch({ held: true }));
@@ -315,10 +330,21 @@ export function useSoftphone(tid: string, available: boolean) {
         if (answeredAt) result = "answered";
         else if (direction === "incoming") result = declinedByMe ? "declined" : "missed";
         else ({ result, reason } = failText(cause));
-        addLog({ id: s.id, direction, peer, peerName, at: startedAt, seconds, result, reason });
+        let mic: MicIssue | undefined;
+        if (micError && !answeredAt) {
+          result = "failed";
+          mic = micIssue(micError);
+          reason = micProblem(mic);
+        }
+        addLog({ id: s.id, direction, peer, peerName, at: startedAt, seconds, result, reason, ...(mic ? { micIssue: mic } : {}) });
       };
       s.on("ended", () => end());
-      s.on("failed", (e: { cause?: string; originator?: string }) => end(e.originator === "local" && e.cause === JsSIP.C.causes.CANCELED ? JsSIP.C.causes.CANCELED : e.cause));
+      s.on("failed", (e: { cause?: string; originator?: string }) => {
+        const cause = e.originator === "local" && e.cause === JsSIP.C.causes.CANCELED ? JsSIP.C.causes.CANCELED : e.cause;
+        // JsSIP emits "failed" just before "getusermediafailed", which carries the error name: wait for it.
+        if (cause === JsSIP.C.causes.USER_DENIED_MEDIA_ACCESS) setTimeout(() => end(cause), 0);
+        else end(cause);
+      });
       (s as unknown as { __decline: () => void }).__decline = () => { declinedByMe = true; };
     },
     [patch, addLog],
@@ -413,7 +439,7 @@ export function useSoftphone(tid: string, available: boolean) {
   }, [login, attach, addLog]);
 
   const mediaOptions = {
-    mediaConstraints: { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false },
+    mediaConstraints: { audio: micConstraints(), video: false },
     pcConfig: { iceServers: [] as RTCIceServer[] },
     rtcOfferConstraints: { offerToReceiveAudio: true, offerToReceiveVideo: false },
   };
@@ -444,12 +470,12 @@ export function useSoftphone(tid: string, available: boolean) {
       setLog([]);
       if (logKey) store.set(logKey, []);
     },
-    dial(target: string) {
+    dial(target: string, name?: string) {
       if (!ua.current || status !== "ready" || !login) throw new Error("The browser phone is not connected");
       if (session.current) throw new Error("Finish the current call first");
       const clean = target.replace(/[\s()-]/g, "");
       const s = ua.current.call(`sip:${clean}@${login.sip_domain}`, mediaOptions);
-      attach(s, "outgoing", clean);
+      attach(s, "outgoing", clean, name);
     },
     answer() {
       ring.current.stop();

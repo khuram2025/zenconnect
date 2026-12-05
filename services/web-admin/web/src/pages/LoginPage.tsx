@@ -15,7 +15,21 @@ const FEATURES = [
   { icon: Workflow, title: "Describe an IVR, get a flow", text: "Build and test call flows in plain language, then publish with a staged rollout." },
 ];
 
+type Method = "email" | "extension";
+const REMEMBER = "zc.login";
+function remembered(): { method: Method; tenant: string } {
+  try {
+    const v = JSON.parse(localStorage.getItem(REMEMBER) ?? "{}") as { method?: string; tenant?: string };
+    return { method: v.method === "extension" ? "extension" : "email", tenant: typeof v.tenant === "string" ? v.tenant : "" };
+  } catch {
+    return { method: "email", tenant: "" };
+  }
+}
+
 export function LoginPage() {
+  const [method, setMethod] = useState<Method>(() => remembered().method);
+  const [tenant, setTenant] = useState(() => remembered().tenant);
+  const [extension, setExtension] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [show, setShow] = useState(false);
@@ -30,13 +44,25 @@ export function LoginPage() {
     setBusy(true);
     setError(null);
     try {
-      await api("/auth/login", { method: "POST", body: { email, password } });
+      const body = method === "extension" ? { tenant: tenant.trim(), extension: extension.trim(), password } : { email, password };
+      await api("/auth/login", { method: "POST", body });
+      try {
+        localStorage.setItem(REMEMBER, JSON.stringify({ method, tenant: method === "extension" ? tenant.trim() : remembered().tenant }));
+      } catch {
+        /* private mode */
+      }
       const me = await api<Me>("/auth/me");
       qc.setQueryData(["me"], me);
       const next = params.get("next");
       nav(next && next.startsWith("/") && !next.startsWith("//") ? next : homePath(me), { replace: true });
     } catch (err) {
-      setError(err instanceof ApiError ? (err.detail ?? err.title) : "Could not reach the server. Check your connection.");
+      setError(
+        err instanceof ApiError
+          ? err.errors.length && err.status === 422
+            ? err.errors.map((x) => x.message).join(". ")
+            : (err.detail ?? err.title)
+          : "Could not reach the server. Check your connection.",
+      );
     } finally {
       setBusy(false);
     }
@@ -73,18 +99,55 @@ export function LoginPage() {
         <div className="w-full max-w-[380px]">
           <Logo className="mb-10 lg:hidden" />
           <h2 className="text-[24px] font-semibold tracking-tight">Sign in</h2>
-          <p className="mt-1.5 text-[13.5px] text-muted-fg">Use the e-mail and password your administrator gave you.</p>
+          <p className="mt-1.5 text-[13.5px] text-muted-fg">Use your work e-mail, or your company and phone extension, with the password your administrator gave you.</p>
 
-          <form onSubmit={submit} className="mt-8 space-y-4" noValidate>
+          <div role="radiogroup" aria-label="Sign in with" className="mt-6 grid grid-cols-2 gap-1 rounded-lg bg-muted p-1">
+            {(["email", "extension"] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                role="radio"
+                aria-checked={method === m}
+                tabIndex={method === m ? 0 : -1}
+                data-testid={`login-${m}`}
+                onClick={() => { setMethod(m); setError(null); }}
+                onKeyDown={(e) => {
+                  if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+                    e.preventDefault();
+                    const next = m === "email" ? "extension" : "email";
+                    setMethod(next);
+                    setError(null);
+                    (e.currentTarget.parentElement?.querySelector(`[data-testid=login-${next}]`) as HTMLElement | null)?.focus();
+                  }
+                }}
+                className={`rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${method === m ? "bg-card text-fg shadow-sm" : "text-muted-fg hover:text-fg"}`}
+              >
+                {m === "email" ? "E-mail" : "Extension"}
+              </button>
+            ))}
+          </div>
+
+          <form onSubmit={submit} className="mt-6 space-y-4" noValidate>
             {error && (
               <div role="alert" className="flex items-start gap-2.5 rounded-lg border border-danger/25 bg-danger/5 px-3 py-2.5 text-[13px] text-danger">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                 {error}
               </div>
             )}
-            <Field label="Work e-mail" htmlFor="email">
-              <Input id="email" type="email" autoComplete="username" autoFocus required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" className="h-10" />
-            </Field>
+            {method === "email" ? (
+              <Field label="Work e-mail" htmlFor="email">
+                <Input id="email" type="email" autoComplete="username" autoFocus required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" className="h-10" />
+              </Field>
+            ) : (
+              <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] gap-3">
+                <Field label="Company" htmlFor="tenant" hint="Code or phone domain, e.g. acme">
+                  <Input id="tenant" autoComplete="organization" autoCapitalize="none" spellCheck={false} autoFocus={!tenant} required value={tenant} onChange={(e) => setTenant(e.target.value)} placeholder="acme" className="h-10" />
+                </Field>
+                <Field label="Extension" htmlFor="extension">
+                  <Input id="extension" inputMode="numeric" autoComplete="username" autoFocus={!!tenant} required pattern="[0-9]{3,6}" maxLength={6} value={extension} onChange={(e) => setExtension(e.target.value.replace(/\D/g, ""))} placeholder="1001" className="h-10 font-mono" />
+                </Field>
+              </div>
+            )}
             <Field label="Password" htmlFor="password">
               <div className="relative">
                 <Input id="password" type={show ? "text" : "password"} autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} className="h-10 pr-10" />
@@ -93,7 +156,7 @@ export function LoginPage() {
                 </button>
               </div>
             </Field>
-            <Button type="submit" size="lg" className="w-full" loading={busy} disabled={!email || !password}>
+            <Button type="submit" size="lg" className="w-full" loading={busy} disabled={!password || (method === "email" ? !email : !tenant.trim() || extension.length < 3)}>
               Sign in
             </Button>
           </form>

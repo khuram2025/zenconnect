@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { displayName, duration, estimateMos, initialsOf, findNumbers, formatNumber, gradeOf, normalizeNumber, normalizeServer, parseIdentity, sipSocketUrl } from "../../src/core/sip-utils";
+import { displayName, duration, estimateMos, initialsOf, findNumbers, formatNumber, gradeOf, isTestDevice, micProblem, normalizeNumber, normalizeServer, normalizeTenant, parseIdentity, sipSocketUrl } from "../../src/core/sip-utils";
 
 describe("normalizeNumber", () => {
   it.each([
@@ -92,5 +92,42 @@ describe("names", () => {
     expect(initialsOf("Bob Smith")).toBe("BS");
     expect(initialsOf("محمد علي")).toBe("مع");
     expect(initialsOf("1001")).toBe("?");
+  });
+});
+
+describe("sign-in by extension and microphone diagnostics", () => {
+  it("normalizes the company a person types", () => {
+    expect(normalizeTenant("  ACME ")).toBe("acme");
+    expect(normalizeTenant("https://Acme.Example.com/")).toBe("acme.example.com");
+  });
+  it("labels Chromium's fake capture device as test audio, not a microphone", () => {
+    expect(isTestDevice("Fake Default Audio Input")).toBe(true);
+    expect(isTestDevice("Headset Microphone (Jabra)")).toBe(false);
+    expect(isTestDevice(undefined)).toBe(false);
+  });
+  it("names the microphone problem from the getUserMedia error", () => {
+    expect(micProblem("NotFoundError")).toMatch(/No microphone found.*Remote Desktop/);
+    expect(micProblem("NotAllowedError")).toMatch(/blocked/);
+    expect(micProblem("NotReadableError")).toMatch(/Another app/);
+  });
+});
+
+describe("microphone problems are told apart", () => {
+  it("classifies getUserMedia errors as no device, blocked or busy", async () => {
+    const { micIssue } = await import("../../src/core/sip-utils");
+    expect(micIssue("NotFoundError")).toBe("missing");
+    expect(micIssue("OverconstrainedError")).toBe("missing");
+    expect(micIssue("NotAllowedError")).toBe("blocked");
+    expect(micIssue("SecurityError")).toBe("blocked");
+    expect(micIssue("NotReadableError")).toBe("busy");
+    expect(micIssue("TypeError")).toBe("other");
+  });
+  it("gives a different, actionable message for each", () => {
+    const texts = ["missing", "blocked", "busy"].map((k) => micProblem(k));
+    expect(new Set(texts).size).toBe(3);
+    expect(micProblem("missing")).toMatch(/No microphone found.*Remote Desktop.*Record from this computer/);
+    expect(micProblem("blocked")).toMatch(/blocked/);
+    expect(micProblem("missing")).not.toMatch(/blocked/i);
+    expect(micProblem("NotFoundError")).toBe(micProblem("missing"));
   });
 });
