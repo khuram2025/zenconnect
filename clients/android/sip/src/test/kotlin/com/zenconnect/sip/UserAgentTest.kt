@@ -127,6 +127,17 @@ class UserAgentTest {
         assertEquals(EndResult.MISSED, b.nextEnded().result)
     }
 
+    @Test fun callerHangsUpBeforeRingingStillCancels() {
+        val a = Phone("1001").start(); val b = Phone("1002").start()
+        a.awaitRegistered(); b.awaitRegistered()
+        val out = a.ua.call("1002")
+        b.nextIncoming()
+        // Straight away, before 180 Ringing reaches the caller: the CANCEL must still go out.
+        out.hangup()
+        assertEquals(EndResult.CANCELLED, a.nextEnded().result)
+        assertEquals(EndResult.MISSED, b.nextEnded().result)
+    }
+
     @Test fun calleeDeclines() {
         val a = Phone("1001").start(); val b = Phone("1002").start()
         a.awaitRegistered(); b.awaitRegistered()

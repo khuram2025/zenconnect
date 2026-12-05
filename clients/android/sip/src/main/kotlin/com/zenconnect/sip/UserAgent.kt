@@ -582,6 +582,12 @@ class UserAgent(
         private suspend fun onInviteResponse(req: SipRequest, r: SipResponse, offer: String) {
             if (req !== invite) return
             if (info.state == CallState.ENDED) {
+                // Hung up before any provisional response: CANCEL is allowed only now (RFC 3261 9.1).
+                if (r.status in 100..199 && cancelWanted) {
+                    cancelWanted = false
+                    sendCancel(req)
+                    return
+                }
                 // We hung up before the answer: confirm and end the dialog it created.
                 if (r.status in 200..299) {
                     learnDialog(r, uac = true)
@@ -592,9 +598,8 @@ class UserAgent(
             }
             when {
                 r.status < 200 -> {
+                    gotProvisional = true
                     if (r.status > 100) {
-                        gotProvisional = true
-                        if (cancelWanted) { sendCancel(req); return }
                         identityFrom(r)
                         if (info.state == CallState.DIALING) update { it.copy(state = CallState.RINGING_OUT) }
                         if (r.hasSdp && !earlyAnswer) {
