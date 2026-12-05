@@ -37,7 +37,13 @@ func SigningKey(path, kid string) (TokenSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	seed, err := hex.DecodeString(strings.TrimSpace(string(b)))
+	return SigningKeyHex(string(b), kid)
+}
+
+// SigningKeyHex is SigningKey with the hex Ed25519 seed given directly
+// (AI_GATEWAY_SIGNING_KEY, from an env file).
+func SigningKeyHex(hexSeed, kid string) (TokenSource, error) {
+	seed, err := hex.DecodeString(strings.TrimSpace(hexSeed))
 	if err != nil || len(seed) != ed25519.SeedSize {
 		return nil, errors.New("signing key: want a hex Ed25519 seed")
 	}

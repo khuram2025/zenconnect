@@ -1,0 +1,219 @@
+openapi: 3.1.0
+info:
+  title: ZenConnect call recordings (recordings)
+  version: 0.1.0
+  description: |
+    Recording policy, start / pause / resume / stop on live calls, the recording index
+    (SHA-256 per file), legal hold and retention. Conventions follow ADR 0003; the contract
+    is ADR 0021. Playback is served by web-admin (`GET /api/v1/tenants/{tid}/cdrs/{id}/recording`),
+    which checks access per call and audits every play. File paths are never returned.
+servers:
+  - url: http://127.0.0.1:8108
+security:
+  - serviceJWT: []
+paths:
+  /healthz:
+    get:
+      summary: Process is alive
+      security: []
+      responses:
+        "200": { description: OK }
+  /readyz:
+    get:
+      summary: Database and NATS reachable
+      security: []
+      responses:
+        "200": { description: Ready }
+        "503": { description: Not ready }
+  /api/v1/recording-policy/default:
+    get:
+      summary: The policy a tenant has before saving one
+      security: []
+      responses:
+        "200": { description: Policy, content: { application/json: { schema: { $ref: "#/components/schemas/Policy" } } } }
+
+  /api/v1/tenants/{tenant_id}/recording-policy:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: The tenant's recording policy
+      description: Agents get only `mode` and `agent_controls`.
+      responses:
+        "200":
+          description: Policy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  policy: { $ref: "#/components/schemas/Policy" }
+                  updated_at: { type: [string, "null"], format: date-time }
+                  updated_by: { type: string }
+                  is_default: { type: boolean }
+    put:
+      summary: Replace the policy (tenant_admin)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/Policy" } } } }
+      responses:
+        "200": { description: Saved }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/recordings:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Recordings, newest first
+      description: Agents see recordings of calls with their own extension (JWT `ext`).
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: direction, in: query, schema: { type: string, enum: [inbound, outbound, internal] } }
+        - { name: extension, in: query, schema: { type: string } }
+        - { name: queue_id, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, enum: [recording, paused, ready, missing, deleted] } }
+        - { name: legal_hold, in: query, schema: { type: boolean } }
+        - { name: call_id, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Recording" } }
+                  next_cursor: { type: [string, "null"] }
+
+  /api/v1/tenants/{tenant_id}/recordings/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: One recording
+      responses:
+        "200": { description: Recording, content: { application/json: { schema: { $ref: "#/components/schemas/Recording" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete the file and mark the recording deleted (tenant_admin)
+      responses:
+        "200": { description: Deleted, content: { application/json: { schema: { $ref: "#/components/schemas/Recording" } } } }
+        "409": { description: "legal_hold, or wrong_state while still recording" }
+
+  /api/v1/tenants/{tenant_id}/recordings/{id}/events:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: Audit trail of the recording (supervisor, tenant_admin)
+      responses:
+        "200": { description: Events }
+
+  /api/v1/tenants/{tenant_id}/recordings/{id}/verify:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Recompute the file's SHA-256 and compare (supervisor, tenant_admin)
+      responses:
+        "200":
+          description: Result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result: { type: string, enum: [intact, changed, missing, not_checked] }
+                  stored_sha256: { type: [string, "null"] }
+                  sha256: { type: string }
+
+  /api/v1/tenants/{tenant_id}/recordings/{id}/legal-hold:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    put:
+      summary: Place a legal hold (tenant_admin)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [reason], properties: { reason: { type: string, maxLength: 500 } } } } }
+      responses:
+        "200": { description: Held }
+        "422": { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Lift the legal hold (tenant_admin)
+      responses:
+        "200": { description: Lifted }
+
+  /api/v1/tenants/{tenant_id}/calls/{call_id}/recording:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: call_id, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: Recording state of a call and what the caller may do
+      responses:
+        "200":
+          description: State
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  live: { type: boolean }
+                  state: { type: string, enum: [none, recording, paused, stopped] }
+                  recording: { oneOf: [{ $ref: "#/components/schemas/Recording" }, { type: "null" }] }
+                  controls:
+                    type: object
+                    properties: { start: { type: boolean }, pause: { type: boolean }, resume: { type: boolean }, stop: { type: boolean } }
+    post:
+      summary: Start, pause, resume or stop the recording of a live call
+      description: Agents only on their own calls and within the policy's agent_controls.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [action], properties: { action: { type: string, enum: [start, pause, resume, stop] } } } } }
+      responses:
+        "200": { description: Recording after the action, content: { application/json: { schema: { $ref: "#/components/schemas/Recording" } } } }
+        "403": { description: The policy does not allow it }
+        "404": { description: Not a live call of the caller }
+        "409": { description: "not_recording or wrong_state" }
+        "502": { description: The phone system refused }
+
+components:
+  securitySchemes:
+    serviceJWT: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    TenantId: { name: tenant_id, in: path, required: true, schema: { type: string, format: uuid } }
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+  responses:
+    Problem:
+      description: Problem details (RFC 9457)
+      content: { application/problem+json: { schema: { type: object } } }
+  schemas:
+    Policy:
+      type: object
+      required: [mode]
+      properties:
+        mode: { type: string, enum: [always, selected, on_demand, off] }
+        directions:
+          type: object
+          properties: { inbound: { type: boolean }, outbound: { type: boolean }, internal: { type: boolean } }
+        queue_ids: { type: array, items: { type: string } }
+        extensions: { type: array, items: { type: string } }
+        exclude_extensions: { type: array, items: { type: string } }
+        agent_controls:
+          type: object
+          properties: { start: { type: boolean }, pause: { type: boolean }, stop: { type: boolean } }
+        retention_days: { type: integer, minimum: 0, maximum: 3650 }
+    Recording:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        call_id: { type: string }
+        status: { type: string, enum: [recording, paused, ready, missing, deleted] }
+        reason: { type: string, enum: [policy, on_demand, extension_setting] }
+        direction: { type: [string, "null"] }
+        channel_roles: { type: [array, "null"], items: { type: string, enum: [customer, agent, internal] } }
+        channels: { type: [integer, "null"] }
+        duration_sec: { type: [number, "null"] }
+        size_bytes: { type: [integer, "null"] }
+        sha256: { type: [string, "null"] }
+        queue_id: { type: [string, "null"] }
+        agent_extension: { type: [string, "null"] }
+        extensions: { type: array, items: { type: string } }
+        started_by: { type: [string, "null"] }
+        started_at: { type: string, format: date-time }
+        ready_at: { type: [string, "null"], format: date-time }
+        legal_hold: { type: boolean }
+        legal_hold_reason: { type: [string, "null"] }
+        legal_hold_by: { type: [string, "null"] }
+        legal_hold_at: { type: [string, "null"], format: date-time }
+        deleted_at: { type: [string, "null"], format: date-time }
+        deleted_reason: { type: [string, "null"] }
+        delete_after: { type: [string, "null"], format: date-time, description: When retention will delete it }

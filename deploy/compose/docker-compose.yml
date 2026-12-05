@@ -552,6 +552,89 @@ services:
       nats:
         condition: service_healthy
 
+  # Call recording policy, start / pause / stop on live calls, recording index, legal hold and
+  # retention (services/recordings, ADR 0021). Tells pbx-control to record calls by the tenant's policy.
+  recordings:
+    build: ../../services/recordings
+    image: zenconnect/recordings:dev
+    restart: unless-stopped
+    environment:
+      RECORDINGS_ADDR: ":8108"
+      DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      AUTH_ISSUER: zenconnect
+      AUTH_AUDIENCE: recordings
+      AUTH_JWKS_FILE: /keys/jwks.json
+      RECORDINGS_DIR: /recordings
+    volumes:
+      - ./secrets/service-jwks.json:/keys/jwks.json:ro
+      # read-write: retention and admins delete files (only files indexed in rec_recordings, each one audited)
+      - zc_recordings:/recordings
+    # FreeSWITCH owns the recordings (freeswitch:101, directories 750). Deleting a file needs write access
+    # to its directory, so this runs as root with every capability dropped except DAC_OVERRIDE.
+    user: "0:0"
+    group_add: ["101"]
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    ports:
+      - "127.0.0.1:8108:8108"
+    mem_limit: 64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
+  # Transcripts after every call (from the stereo recording, so customer and agent are labelled),
+  # summaries, call insights, AI QA scoring and the agent copilot (services/conv-intel, ADR 0010).
+  # Speech stays on the offline mock until SPEECH_PROVIDERS and a key (or a local Whisper) are set in .env.
+  conv-intel:
+    build: ../../services/conv-intel
+    image: zenconnect/conv-intel:dev
+    restart: unless-stopped
+    env_file:
+      # AI_GATEWAY_SIGNING_KEY: conv-intel's own key for the AI gateway (service-keys.sh)
+      - path: ./secrets/conv-intel.env
+        required: false
+    environment:
+      CONV_INTEL_ADDR: ":8102"
+      DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      AUTH_ISSUER: zenconnect
+      AUTH_AUDIENCE: conv-intel
+      AUTH_JWKS_FILE: /keys/jwks.json
+      # the media gateway (host network) streams live call audio here
+      MEDIA_STREAM_URL: ws://127.0.0.1:8102/media/v1/streams
+      RECORDINGS_DIR: /recordings
+      SPEECH_PROVIDERS: ${SPEECH_PROVIDERS:-mock}
+      WHISPER_URL: ${WHISPER_URL:-}
+      WHISPER_MODEL: ${WHISPER_MODEL:-}
+      WHISPER_API_KEY: ${WHISPER_API_KEY:-}
+      WHISPER_LOCALITY: ${WHISPER_LOCALITY:-local}
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+      # summaries, call insights and AI QA questions; without a reachable gateway they fall back to rules
+      AI_GATEWAY_URL: ${CONV_INTEL_AI_GATEWAY_URL:-http://ai-gateway:8091}
+      AI_GATEWAY_SIGNING_KID: conv-intel
+    volumes:
+      - ./secrets/service-jwks.json:/keys/jwks.json:ro
+      # recordings, read-only (FreeSWITCH writes them as gid 101, directories 750)
+      - zc_recordings:/recordings:ro
+    group_add: ["101"]
+    ports:
+      - "127.0.0.1:8102:8102"
+    mem_limit: 128m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
   # Dev web phone (JsSIP) over HTTPS on 8080 (open in ufw), using the edge's dev certificate.
   webphone:
     build: ./webphone
@@ -579,7 +662,8 @@ volumes:
   pgdata:
   valkeydata:
   natsdata:
-  # call recordings (FreeSWITCH writes; consumers mount read-only at /recordings)
+  # call recordings (FreeSWITCH writes; consumers mount read-only at /recordings, except the
+  # recordings service, which deletes files at the end of their retention)
   zc_recordings:
     name: zc_recordings
   # voicemail boxes (FreeSWITCH mod_voicemail writes; web-admin reads at /voicemail)

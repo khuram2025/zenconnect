@@ -10,6 +10,7 @@ import { segmentFrom, suggestionFrom } from "@server/live/projection";
 import { api, errorText, post } from "@/lib/api";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { RecordingControls } from "@/components/RecordingControls";
 import { Badge } from "@/components/ui/badge";
 import { Dialog } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/input";
@@ -314,6 +315,7 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
               <h2 className="truncate text-[17px] font-semibold tracking-tight">{call.caller_name ?? phone(call.caller_id_number)}</h2>
               <Badge tone="info"><Globe className="h-3 w-3" />{LANG_NAME[call.language] ?? call.language}</Badge>
               {call.queue && <Badge>{call.queue}</Badge>}
+              {!simulated && (call.state === "talking" || call.state === "held") && <RecordingControls tid={tid} callId={call.call_uuid} />}
             </div>
             <div className="mt-0.5 font-mono text-[12.5px] text-muted-fg">{phone(call.caller_id_number)}</div>
           </div>

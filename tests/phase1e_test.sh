@@ -6,6 +6,7 @@
 #   e1-default  register mode, carrier registrar/UAS on SIP_IP:5095, default outbound, caller ID trunk_number
 #   e1-ip       ip mode, inbound_cidrs 127.0.0.2/32, carrier UAS on 127.0.0.2:5097, dial prefix 9,
 #               caller ID extension, max_channels 1
+# The recording check (ADR 0021) needs the recordings service running (services/recordings in compose).
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,7 +29,7 @@ TRUNK_NUMBER=+97145550000
 DID_EXT=+97145551001; DID_QUEUE=+97145551002; DID_VM=+97145551003; DID_IP=+97145551004
 
 ALL=(register wrong_password did_extension did_queue did_voicemail did_refused outbound_default outbound_dial
-     outbound_prefix max_channels ip_cidr)
+     outbound_prefix max_channels ip_cidr recording)
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 declare -a SUMMARY=(); FAILED=0
 pass() { SUMMARY+=("PASS ($1) $2"); echo "PASS ($1) $2"; }
@@ -282,6 +283,56 @@ check_ip_cidr() {
   if [ $rc -eq 0 ] && [ $ru -eq 0 ] && [ "$c2" = 404 ]; then
     pass ip_cidr "ip-mode trunk: calls from its CIDR (127.0.0.2) reach its DID without credentials; a DID bound to it is not reachable from another trunk (404)"
   else fail ip_cidr "rc=$rc 1001=$ru other=$c2"; fi
+}
+
+# Call recording by policy (ADR 0021). With the default policy (record external calls), a DID call to an
+# extension, a DID call through ACD queue 8051 and an outbound call through the default trunk each give one
+# stereo WAV and one call.recording_ready, and services/recordings indexes it (ready, sha256).
+rec_of() {  # seq0 -> "call_id path channels roles reason" of each recording_ready since seq0, one per line
+  events_since "$1" | jq -r 'select(.event.type == "zc.call.recording_ready") | .event.data
+    | "\(.call_id) \(.path) \(.channels) \((.channel_roles // []) | join(",")) \(.reason)"'
+}
+rec_verify() {  # label seq0 roles -> sets REC_OK=1 and prints one line
+  local lines n cid path ch roles reason row size
+  lines=$(rec_of "$2"); n=$(grep -c . <<<"$lines")
+  read -r cid path ch roles reason <<<"$(head -1 <<<"$lines")"
+  size=$("${DC[@]}" exec -T freeswitch stat -c %s "/var/lib/freeswitch/recordings/$path" </dev/null 2>/dev/null || echo 0)
+  row=$(app_tx "$TA" "SELECT status || '|' || length(coalesce(sha256, '')) || '|' || reason FROM rec_recordings WHERE call_id = '$cid'")
+  info "$1: recording_ready x$n call $cid channels $ch roles $roles reason $reason, file ${size} bytes, index '$row'"
+  if [ "$n" = 1 ] && [ "$ch" = 2 ] && [ "$roles" = "$3" ] && [ "$reason" = policy ] && [ "${size:-0}" -gt 44 ] \
+     && [ "$row" = "ready|64|policy" ]; then echo ok; else echo bad; fi
+}
+check_recording() {
+  if [ -z "$("${DC[@]}" ps -q --status running recordings 2>/dev/null)" ]; then
+    fail recording "the recordings service is not running"; return
+  fi
+  admin_sql "DELETE FROM rec_policies WHERE tenant_id = '$TA'" >/dev/null   # default policy
+  local r1 r2 r3 s agent q
+  stop_registrar
+  reg_ready 1001 25081 || { fail recording "1001 could not register"; return; }
+  uas uas_answer.xml 25081 27030 rec_ext; local u=$!
+  s=$(zc last-seq ZC_CALL)
+  carrier_call "$DID_EXT" "$IP" 5095 rec_did 4000; wait $u; sleep 3
+  r1=$(rec_verify "DID -> extension 1001" "$s" customer,agent | tail -1)
+
+  agent=$(acd_api GET /agents | jq -r '.items[] | select(.extension == "1001") | .id')
+  q=$(acd_api GET /queues | jq -r '.items[] | select(.number == "8051") | .id')
+  acd_api PUT "/agents/$agent/state" '{"state":"available"}' >/dev/null
+  reg_ready 1001 25081 || { fail recording "1001 could not register"; return; }
+  uas uas_answer.xml 25081 27030 rec_q; u=$!
+  s=$(zc last-seq ZC_CALL)
+  carrier_call "$DID_QUEUE" "$IP" 5095 rec_queue 5000; wait $u; sleep 3
+  acd_api PUT "/agents/$agent/state" '{"state":"logged_out"}' >/dev/null
+  r2=$(rec_verify "DID -> queue 8051 -> agent 1001" "$s" customer,agent | tail -1)
+
+  carrier_uas "$IP" 5095 rec_out
+  s=$(zc last-seq ZC_CALL)
+  uac 1000 "+441632960001" 25062 26000 4000; wait $CAR; sleep 3
+  r3=$(rec_verify "1000 -> +441632960001 (default trunk)" "$s" agent,customer | tail -1)
+
+  if [ "$r1" = ok ] && [ "$r2" = ok ] && [ "$r3" = ok ]; then
+    pass recording "default policy records a DID call to an extension, a DID call through the ACD and an outbound trunk call: one stereo file, one recording_ready and an indexed row (sha256) each"
+  else fail recording "did_extension=$r1 did_queue=$r2 outbound=$r3"; fi
 }
 
 echo "ZenConnect Phase 1e tests - $(date -u '+%Y-%m-%dT%H:%M:%SZ') - checks: ${CHECKS[*]}"
