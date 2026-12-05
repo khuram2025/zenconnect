@@ -115,5 +115,7 @@ export function client(app: App) {
     put: (u: string, b: unknown) => call("PUT", u, b),
     del: (u: string) => call("DELETE", u),
     login: (email: string, password: string) => call("POST", "/auth/login", { email, password }),
+    /** Headers a signed-in browser sends, for raw app.inject calls. */
+    headers: (): Record<string, string> => ({ ...(cookie ? { cookie } : {}), "x-requested-with": "zenconnect" }),
   };
 }
