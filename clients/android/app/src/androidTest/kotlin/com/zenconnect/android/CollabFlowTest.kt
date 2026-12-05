@@ -197,6 +197,17 @@ class CollabFlowTest {
         throw AssertionError("timed out waiting for: $what (store=${g.collab.store.value?.stream?.value})")
     }
 
+    /** Screenshots for reviewers (pulled into the CI artifact as app/build/screenshots). */
+    private fun shot(name: String) {
+        compose.waitForIdle()
+        Thread.sleep(400)
+        val bmp = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return
+        val dir = java.io.File(g.app.getExternalFilesDir(null), "screenshots").apply { mkdirs() }
+        java.io.File(dir, "$name.png").outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    private fun back() = androidx.test.uiautomator.UiDevice.getInstance(InstrumentationRegistry.getInstrumentation()).pressBack()
+
     private fun tagShown(tag: String) = compose.onAllNodes(hasTestTag(tag), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
     private fun textShown(tag: String, text: String) = compose.onAllNodes(hasTestTag(tag) and hasText(text, substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
     private fun sent(prefix: String) = requests.filter { it.startsWith(prefix) }
@@ -225,6 +236,12 @@ class CollabFlowTest {
         assertTrue(textShown("presence_1003", "At lunch"))
         frames.add("""{"type":"presence.changed","data":${presence(bob, "busy", "On a call", "on_call")}}""")
         waitFor("Bob on a call") { textShown("presence_1002", "On a call") }
+        shot("1-team")
+        compose.onNodeWithTag("person_1003").performClick()
+        waitFor("profile card") { tagShown("person_call") }
+        shot("2-profile")
+        back()
+        waitFor("profile closed") { !tagShown("person_sheet") }
         compose.onNodeWithTag("person_1002").performTouchInput { longClick() }
         waitFor("favourite saved") { sent("PUT $base/favorites/$bob").isNotEmpty() }
         compose.onNodeWithTag("filter_favourites").performClick()
@@ -248,6 +265,9 @@ class CollabFlowTest {
         waitFor("Bob's reply shown") { tagShown("msg_2") }
         waitFor("read on screen") { sent("POST $base/conversations/$dm/read").any { it.contains("\"seq\":2") } }
         frames.add("""{"type":"read.updated","data":{"conversation_id":"$dm","user_id":"$bob","last_read_seq":2,"last_read_at":"${java.time.Instant.now()}"}}""")
+        compose.onNodeWithTag("composer").performTextInput("Thanks! **Priority** customer, ticket `ACME-42`")
+        shot("3-chat")
+        compose.onNodeWithTag("composer").performTextClearance()
 
         // ---- A mention in a group while on another screen: unread badge and a notification
         compose.onNodeWithTag("chat_back").performClick()
@@ -259,6 +279,7 @@ class CollabFlowTest {
         waitFor("unread badge") { tagShown("unread_Night shift") && tagShown("chat_badge") }
         val nm = g.app.getSystemService(NotificationManager::class.java)
         waitFor("mention notification") { nm.activeNotifications.any { it.notification.channelId == ChatNotifications.CH_MENTIONS } }
+        shot("4-chats")
         compose.onNodeWithTag("conversation_Night shift").performClick()
         waitFor("group open") { textShown("chat_title", "Night shift") }
         waitFor("group read") { sent("POST $base/conversations/$grp/read").isNotEmpty() }
@@ -272,5 +293,6 @@ class CollabFlowTest {
         compose.onNodeWithTag("status_dnd").performClick()
         waitFor("status saved") { sent("PUT $base/me/status").any { it.contains("\"status\":\"dnd\"") } }
         waitFor("header shows DND") { textShown("my_status_line", "Do not disturb") }
+        shot("5-status")
     }
 }
