@@ -11,7 +11,8 @@
 // (availability, away reasons, queues, header sync), who does NOT get queue controls or voicemail,
 // and that nothing overflows the 360 px popup.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -109,6 +110,21 @@ const tabIds = () => popup.locator('[role="tab"]').evaluateAll((els) => els.map(
 const fits = async (where) => {
   const w = await popup.evaluate(() => ({ doc: document.documentElement.scrollWidth, body: document.body.clientWidth }));
   assert.ok(w.doc <= 360, `${where}: content is ${w.doc}px wide in a 360px popup`);
+};
+/** axe-core, WCAG 2.1 A/AA plus the label-in-name rule QA runs (experimental, off by default). */
+const AXE = readFileSync(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8");
+const axeScan = async (where) => {
+  if (!(await popup.evaluate(() => "axe" in window))) await popup.evaluate(AXE);
+  // Colours mid-transition are not what people read: let finite animations finish first.
+  await popup.evaluate(() => Promise.all(document.getAnimations().filter((a) => a.effect?.getTiming().iterations !== Infinity).map((a) => a.finished.catch(() => {}))));
+  const found = await popup.evaluate(async () => {
+    const r = await window.axe.run(document, {
+      runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },
+      rules: { "label-content-name-mismatch": { enabled: true } },
+    });
+    return r.violations.map((v) => `${v.id}: ${v.nodes.map((n) => `${n.target.join(" ")}${n.any?.[0]?.data?.contrastRatio ? ` (${n.any[0].data.fgColor} on ${n.any[0].data.bgColor} = ${n.any[0].data.contrastRatio})` : ""}`).join(", ")}`);
+  });
+  assert.deepEqual(found, [], `axe violations on ${where}`);
 };
 const signOut = async () => {
   await tab("settings").click();
@@ -325,6 +341,20 @@ await step("no microphone and a blocked microphone get different banners with th
   await shot(popup, "14-mic-blocked");
   await show(null);
   await until("banner gone", async () => (await banner.count()) === 0);
+});
+
+await step("axe: no WCAG 2.1 A/AA violations on any tab; keypad names contain their letters", async () => {
+  for (const t of ["keypad", "people", "voicemail", "recent", "queue", "settings"]) {
+    await tab(t).click();
+    await sleep(300);
+    await axeScan(t);
+    await fits(t);
+  }
+  await tab("keypad").click();
+  for (const [digit, name] of [["2", "2 ABC"], ["9", "9 WXYZ"], ["0", "0 +"], ["1", "1"]]) {
+    assert.equal(await popup.locator(`[data-key="${digit}"]`).evaluate((b) => b.innerText.replace(/\s+/g, " ").trim()), name);
+    await popup.getByRole("button", { name, exact: true }).waitFor();
+  }
 });
 
 await step("a developer with an extension gets People and Voicemail but no queue controls", async () => {

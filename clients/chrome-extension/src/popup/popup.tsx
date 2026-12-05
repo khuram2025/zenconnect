@@ -530,8 +530,10 @@ function Keypad({ onKey }: { onKey: (k: string) => void }) {
   return (
     <div className="keypad">
       {KEYS.map(([k, sub]) => (
-        <button key={k} type="button" className="key" onClick={() => onKey(k)} aria-label={k} data-key={k}>
+        <button key={k} type="button" className="key" onClick={() => onKey(k)} aria-label={k === "*" ? "star" : k === "#" ? "hash" : undefined} data-key={k}>
+          {/* Digits take their name from what the key shows ("2 ABC"), so it contains the visible label (WCAG 2.5.3). */}
           <span className="digit">{k}</span>
+          {sub && " "}
           <span className="letters">{sub}</span>
         </button>
       ))}

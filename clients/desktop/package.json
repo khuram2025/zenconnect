@@ -26,6 +26,7 @@
     "@playwright/test": "^1.65.2",
     "@types/node": "^22.20.7",
     "@types/ws": "^8.18.2",
+    "axe-core": "^4.14.1",
     "electron": "^45.6.1",
     "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
