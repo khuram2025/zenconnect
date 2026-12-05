@@ -123,7 +123,7 @@ jobs:
               if f is not None: print('\n'.join((f.text or '').splitlines()[:15]))
           PY
           done
-          grep -E "AppFlowTest|RealStackTest|ZenPhone|ZenTelecom|ZenMedia|ZenPhoneService|/SIP\(|FATAL|System.err|AndroidRuntime: (FATAL|Caused)|E/AndroidRuntime" app/build/logcat.txt | tail -250 || true
+          grep -E "AppFlowTest|RealStackTest|ZenPhone|ZenTelecom|ZenMedia|ZenPhoneService|ZenSip|FATAL|System.err|AndroidRuntime: (FATAL|Caused)|E/AndroidRuntime" app/build/logcat.txt | tail -250 || true
       - name: upload reports and logcat
         if: always()
         uses: actions/upload-artifact@v4

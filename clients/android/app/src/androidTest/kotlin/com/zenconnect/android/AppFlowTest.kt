@@ -75,13 +75,14 @@ class AppFlowTest {
     private val requests = CopyOnWriteArrayList<String>()
     private var peer: UserAgent? = null
     private val peerIncoming = LinkedBlockingQueue<Call>()
+    private val peerCalls = CopyOnWriteArrayList<Call>()
     private val g get() = (InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as ZenApp).graph
 
     private val tid = "11111111-2222-3333-4444-555555555555"
 
     @Before fun setUp() {
         runBlocking { g.sessions.signOut("test reset") }
-        g.phone.sipTrace = { out, text -> Log.d("SIP", (if (out) "-> " else "<- ") + text.lineSequence().take(12).joinToString(" | ")) }
+        g.phone.sipTrace = { out, text -> Log.d("ZenSip", (if (out) "-> " else "<- ") + text.lineSequence().take(12).joinToString(" | ")) }
         g.settings.trustedCas = emptyList()
         TrustStore.setTrusted(emptyList())
 
@@ -132,7 +133,13 @@ class AppFlowTest {
     }
 
     private fun waitUntil(what: String, ms: Long = 15_000, cond: () -> Boolean) {
-        assertTrue("timed out waiting for: $what", FakeSipServer.waitFor(ms, cond))
+        if (FakeSipServer.waitFor(ms, cond)) return
+        val sipLines = sip.log.takeLast(16).joinToString("\n  ") { m ->
+            val lines = m.lineSequence().toList()
+            lines.first() + " [" + (lines.firstOrNull { it.startsWith("CSeq", true) } ?: "") + "] " +
+                (lines.firstOrNull { it.startsWith("a=send") || it.startsWith("a=recv") || it.startsWith("a=inactive") } ?: "")
+        }
+        throw AssertionError("timed out waiting for: $what\napp call=${g.phone.call.value}\npeer calls=${peerCalls.map { it.info }}\nlast SIP messages:\n  $sipLines")
     }
 
     private fun startPeer(): UserAgent {
@@ -141,7 +148,12 @@ class AppFlowTest {
             SipAccount("1002", "acme.local", FakeSipServer.md5("1002:acme.local:peer-pw"), "Bob Peer", sip.url),
             { WebSocketTransport(sip.url, WebSocketTransport.client(OkHttpClient())) },
             { WebRtcSession(engine.factory) },
-            object : UaListener { override fun onIncomingCall(call: Call) { peerIncoming.add(call) } },
+            object : UaListener {
+                override fun onIncomingCall(call: Call) { peerCalls.add(call); peerIncoming.add(call) }
+                override fun onTrace(outgoing: Boolean, text: String) {
+                    Log.d("ZenSipPeer", (if (outgoing) "-> " else "<- ") + text.lineSequence().take(12).joinToString(" | "))
+                }
+            },
         )
         ua.start()
         waitUntil("peer registered") { ua.registration.state == RegState.REGISTERED }

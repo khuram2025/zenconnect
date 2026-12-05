@@ -846,6 +846,7 @@ class UserAgent(
                 }
                 send2xx(req, sdp)
             } catch (e: Exception) {
+                listener.onTrace(true, "# re-INVITE not accepted: $e")
                 reply(req, 488, "Not Acceptable Here")
             } finally {
                 reinviteBusy = false
@@ -885,7 +886,9 @@ class UserAgent(
                 val offer = try {
                     m.createOffer(target)
                 } catch (e: Exception) {
+                    listener.onTrace(true, "# re-INVITE offer failed: $e")
                     reinviteBusy = false
+                    holdWanted = info.held
                     return@launch
                 }
                 val req = inDialogRequest("INVITE")
@@ -897,6 +900,7 @@ class UserAgent(
                     scope.launch {
                         if (r.status in 200..299) {
                             if (r.hasSdp) runCatching { m.applyAnswer(r.body, provisional = false) }
+                                .onFailure { listener.onTrace(false, "# re-INVITE answer not applied: $it") }
                             sendAckInDialog(r.cseq.number)
                             reinviteBusy = false
                             update { it.copy(held = target) }
