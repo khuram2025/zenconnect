@@ -330,6 +330,58 @@ suite("live wallboard and agent desktop (simulated)", () => {
     }
   });
 
+  it("streams collab's live events and passes file uploads through as bytes", async () => {
+    const seen: Array<{ url: string; auth: string; ctype: string; body: Buffer }> = [];
+    const fake: Server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        seen.push({ url: req.url!, auth: String(req.headers.authorization), ctype: String(req.headers["content-type"] ?? ""), body: Buffer.concat(chunks) });
+        if (req.url!.includes("/stream")) {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(`data: ${JSON.stringify({ type: "hello", data: { connection_id: "c1" } })}\n\n`);
+          setTimeout(() => {
+            res.write(`data: ${JSON.stringify({ type: "presence.changed", data: { user_id: "u" } })}\n\n`);
+            res.end();
+          }, 30);
+          return;
+        }
+        if (req.url!.includes("/files")) {
+          res.writeHead(201, { "content-type": "application/json" });
+          return res.end(JSON.stringify({ size: Buffer.concat(chunks).length }));
+        }
+        res.writeHead(200, { "content-type": "application/json" }).end("{}");
+      });
+    });
+    await new Promise<void>((r) => fake.listen(0, "127.0.0.1", r));
+    process.env.COLLAB_URL = `http://127.0.0.1:${(fake.address() as { port: number }).port}`;
+    try {
+      const c = alice;
+      const r = await c.get(`/svc/collab/tenants/${tid}/stream?client=web`);
+      expect(r.status).toBe(200);
+      expect(String(r.headers["content-type"])).toContain("text/event-stream");
+      const text = Buffer.from(r.body as Buffer).toString("utf8");
+      expect(text).toContain('"type":"hello"');
+      expect(text).toContain('"type":"presence.changed"');
+      const last = seen.at(-1)!;
+      expect(last.url).toBe(`/api/v1/tenants/${tid}/stream?client=web`);
+      const { payload } = await jwtVerify(last.auth.replace("Bearer ", ""), createLocalJWKSet(h.issuer.jwks() as any), { issuer: "zenconnect", audience: "collab" });
+      expect(payload).toMatchObject({ tid, sub: expect.any(String) });
+
+      const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2, 255]);
+      const up = await c.post(`/svc/collab/tenants/${tid}/conversations/00000000-0000-4000-8000-000000000001/files?filename=a.png`, png, { "content-type": "image/png" });
+      expect(up.status).toBe(201);
+      expect(seen.at(-1)!.ctype).toBe("image/png");
+      expect(seen.at(-1)!.body.equals(png)).toBe(true);
+      // Signed-out callers and other tenants get no stream.
+      expect((await client(h.app).get(`/svc/collab/tenants/${tid}/stream`)).status).toBe(401);
+      expect((await c.get(`/svc/collab/tenants/00000000-0000-4000-8000-000000000000/stream`)).status).toBe(404);
+    } finally {
+      delete process.env.COLLAB_URL;
+      await new Promise((r) => fake.close(r));
+    }
+  });
+
   it("lists running preview campaigns to agents, asking the dialer as itself", async () => {
     const seen: Array<{ url: string; auth: string }> = [];
     const fake: Server = createServer((req, res) => {

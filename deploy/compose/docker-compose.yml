@@ -491,6 +491,38 @@ services:
       nats:
         condition: service_healthy
 
+  # Presence and internal team chat for agents and staff (services/collab, ADR 0015).
+  collab:
+    build: ../../services/collab
+    image: zenconnect/collab:dev
+    restart: unless-stopped
+    environment:
+      COLLAB_ADDR: ":8107"
+      COLLAB_DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      AUTH_ISSUER: zenconnect
+      AUTH_AUDIENCE: collab
+      # web-admin's signing key + the dev key for tests (web-admin-keys.sh writes secrets/service-jwks.json)
+      AUTH_JWKS_FILE: /keys/jwks.json
+    volumes:
+      - ./secrets/service-jwks.json:/keys/jwks.json:ro
+    ports:
+      - "127.0.0.1:8107:8107"
+    # distroless image: the binary checks its own /healthz
+    healthcheck:
+      test: ["CMD", "/collab", "-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    mem_limit: 64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
   # Reports, scheduled e-mails and analytics (services/reporting); no SMTP or AI gateway configured yet
   reporting:
     build: ../../services/reporting
