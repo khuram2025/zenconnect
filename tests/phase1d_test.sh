@@ -200,13 +200,14 @@ check_capacity() {
 
 check_refusals() {
   local nr ic inv tm
-  nr=$(dial "$(uuid)" "+442071234567" '{"type":"queue","value":"8051"}' | jq -r .code)
+  # no_route: globex has no trunks (acme may have a lab or test trunk that routes any number)
+  nr=$(zc request "zc.$TG.call.cmd.dial" "{\"call_id\":\"$(uuid)\",\"to_number\":\"+442071234567\",\"caller_id_number\":\"$CID\",\"on_answer\":{\"type\":\"queue\",\"value\":\"8051\"}}" | jq -r .code)
   ic=$(zc request "zc.$TA.call.cmd.dial" "{\"call_id\":\"$(uuid)\",\"to_number\":\"+999001000009\",\"caller_id_number\":\"anonymous\",\"on_answer\":{\"type\":\"queue\",\"value\":\"8051\"}}" | jq -r .code)
   inv=$(dial "$(uuid)" "+999001000009" '{"type":"ivr","value":"x"}' | jq -r .code)
   tm=$(zc request "zc.$TA.call.cmd.dial" "{\"call_id\":\"$(uuid)\",\"to_number\":\"+999001000009\",\"caller_id_number\":\"$CID\",\"on_answer\":{\"type\":\"queue\",\"value\":\"8051\"}}" "$TG" | jq -r .code)
   info "non-lab number: $nr; caller id 'anonymous': $ic; on_answer type ivr: $inv; envelope tenant != subject: $tm"
   if [ "$nr" = no_route ] && [ "$ic" = invalid_caller_id ] && [ "$inv" = invalid ] && [ "$tm" = tenant_mismatch ]; then
-    pass refusals "no_route (no trunks: only the lab prefix routes), invalid_caller_id, invalid on_answer, tenant_mismatch"
+    pass refusals "no_route (globex, no trunks: only the lab prefix routes), invalid_caller_id, invalid on_answer, tenant_mismatch"
   else fail refusals "no_route=$nr caller_id=$ic on_answer=$inv tenant=$tm"; fi
 }
 

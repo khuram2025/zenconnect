@@ -343,10 +343,11 @@ class Spike:
         await self.nc.subscribe(f"zc.{self.a.tenant}.call.started", cb=on_started)
         self.ws_server = await websockets.serve(self.rt.handler, "127.0.0.1", WS_PORT, compression=None, max_size=2 ** 20)
 
-    async def cmd(self, action, data):
-        subj = f"zc.{self.a.tenant}.call.cmd.{action}"
+    async def cmd(self, action, data, tenant=None):
+        tenant = tenant or self.a.tenant
+        subj = f"zc.{tenant}.call.cmd.{action}"
         env = {"specversion": "1.0", "id": uuid7(), "type": f"zc.call.cmd.{action}", "source": "service/media-spike",
-               "time": datetime.now(timezone.utc).isoformat(), "tenantid": self.a.tenant, "data": data}
+               "time": datetime.now(timezone.utc).isoformat(), "tenantid": tenant, "data": data}
         m = await self.nc.request(subj, json.dumps(env).encode(), timeout=10)
         return json.loads(m.data)
 
@@ -694,7 +695,8 @@ class Spike:
         res = {"play_reply": r, "hung_up_by_pbx": not c.running, "after_s": round(time.monotonic() - t0, 1),
                "prompt_packets": heard}
         c.hangup()
-        res["dial_external"] = await self.cmd("dial", {"call_id": str(uuid.uuid4()), "to_number": "+15551234567", "caller_id_number": "+97143000000", "on_answer": {"type": "queue", "value": "8000"}})  # no trunks: no_route (full dial tests: phase1d)
+        res["dial_external"] = await self.cmd("dial", {"call_id": str(uuid.uuid4()), "to_number": "+15551234567", "caller_id_number": "+97143000000", "on_answer": {"type": "queue", "value": "8000"}},
+                                         os.environ.get("ZC_NO_TRUNK_TENANT"))  # a tenant without trunks: no_route (full dial tests: phase1d)
         c2 = await self.call("1000", "9300")
         res["bad_play"] = await self.cmd("transfer", {"call_id": c2.fs_id, "target": {"type": "play", "value": "../etc/passwd"}})
         c2.hangup()
