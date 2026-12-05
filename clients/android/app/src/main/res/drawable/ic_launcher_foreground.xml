@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A handset inside a ring: the ZenConnect mark, drawn in the 108dp adaptive-icon safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#00000000" android:strokeColor="#FFFFFF" android:strokeWidth="4"
+        android:pathData="M54,30a24,24 0,1 1,0 48a24,24 0,1 1,0 -48z" />
+    <group android:translateX="42" android:translateY="42">
+        <path android:fillColor="#FFFFFF"
+            android:pathData="M4.6,10.4c1.8,3.5 4.6,6.3 8.1,8.1l2.7,-2.7c0.3,-0.3 0.8,-0.4 1.2,-0.3c1.3,0.5 2.8,0.7 4.3,0.7c0.7,0 1.2,0.5 1.2,1.2v4.3c0,0.7 -0.5,1.2 -1.2,1.2C9.4,22.9 0,13.6 0,2.2C0,1.5 0.5,1 1.2,1h4.3c0.7,0 1.2,0.5 1.2,1.2c0,1.5 0.2,2.9 0.7,4.3c0.1,0.4 0,0.9 -0.3,1.2L4.6,10.4z" />
+    </group>
+</vector>
