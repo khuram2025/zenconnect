@@ -81,6 +81,7 @@ class AppFlowTest {
 
     @Before fun setUp() {
         runBlocking { g.sessions.signOut("test reset") }
+        g.phone.sipTrace = { out, text -> Log.d("SIP", (if (out) "-> " else "<- ") + text.lineSequence().take(12).joinToString(" | ")) }
         g.settings.trustedCas = emptyList()
         TrustStore.setTrusted(emptyList())
 
@@ -160,7 +161,12 @@ class AppFlowTest {
         compose.waitUntil(15_000) { compose.onAllNodes(hasTestTag("trust")).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("fingerprint").assertExists()
         compose.onNodeWithTag("trust").performClick()
-        compose.waitUntil(20_000) { compose.onAllNodes(hasTestTag("phone_status") and hasText("Ready for calls", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        val ready = FakeSipServer.waitFor(20_000) { compose.onAllNodes(hasTestTag("phone_status") and hasText("Ready for calls", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        assertTrue(
+            "phone not ready: auth=${g.sessions.state.value} reg=${g.phone.registration.value} problem=${g.phone.problem.value} " +
+                "ext=${g.phone.extension.value} requests=$requests sipLog=${sip.log.map { it.lineSequence().first() }}",
+            ready,
+        )
         assertTrue(sip.isRegistered("1001"))
         assertEquals(1, g.settings.trustedCas.size)
     }

@@ -96,6 +96,7 @@ class PhoneController(private val app: Context, private val g: AppGraph) {
             val login = try {
                 api.sipLogin(st.session.tenant.id)
             } catch (e: ApiException) {
+                Log.w(TAG, "SIP login failed: ${e.status} ${e.message}")
                 if (e.unauthorized) g.sessions.onUnauthorized()
                 _problem.value = e.message
                 _registration.value = Registration(RegState.FAILED, e.message)
@@ -116,6 +117,7 @@ class PhoneController(private val app: Context, private val g: AppGraph) {
                 userAgent = "ZenConnect-Android/${com.zenconnect.android.BuildConfig.VERSION_NAME}",
             )
             _extension.value = account.extension
+            Log.i(TAG, "registering ${account.extension}@${account.domain} via ${account.wssUrl}")
             val logFile = File(app.filesDir, "calls-${st.session.tenant.id}-${account.extension}.json")
             callLog = CallLog(logFile).also { publishLog(it) }
             val wsClient = WebSocketTransport.client(g.http)
@@ -185,6 +187,7 @@ class PhoneController(private val app: Context, private val g: AppGraph) {
 
     private inner class Listener : UaListener {
         override fun onRegistration(reg: Registration) {
+            Log.i(TAG, "registration $reg")
             main.launch {
                 _registration.value = reg
                 if (reg.state == RegState.REGISTERED) authRetried = false
