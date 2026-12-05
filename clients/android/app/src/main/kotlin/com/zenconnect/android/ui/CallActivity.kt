@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +20,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -50,7 +50,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zenconnect.android.graph
@@ -185,9 +184,10 @@ fun CallScreen(onDone: () -> Unit) {
             text = {
                 Column {
                     Text("The caller goes straight to this extension or number, and the call ends here.")
-                    OutlinedTextField(target, { target = it }, singleLine = true, label = { Text("Extension or number") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone), modifier = Modifier.testTag("transfer_target"))
+                    OutlinedTextField(target, { target = it }, singleLine = true, label = { Text("Extension, number or name") },
+                        modifier = Modifier.testTag("transfer_target"))
                     err?.let { Text(it, color = Red) }
+                    TransferSuggestions(target) { target = it }
                 }
             },
             confirmButton = {
@@ -198,6 +198,34 @@ fun CallScreen(onDone: () -> Unit) {
             },
             dismissButton = { TextButton(onClick = { showTransfer = false }) { Text("Cancel") } },
         )
+    }
+}
+
+/** Colleagues with their presence, so the agent transfers to someone who is free. */
+@Composable
+private fun TransferSuggestions(query: String, onPick: (String) -> Unit) {
+    val st = com.zenconnect.android.ui.collab.collabStore() ?: return
+    val people by st.people.collectAsState()
+    val presence by st.presence.collectAsState()
+    val q = query.trim().lowercase()
+    val list = people.values.filter { it.extension != null && (q.isEmpty() || it.name.lowercase().contains(q) || it.extension!!.startsWith(q)) }
+        .sortedWith(compareBy({ com.zenconnect.core.collab.Availability.rank((presence[it.userId] ?: it.presence)?.availability) }, { !it.favorite }, { it.name.lowercase() }))
+        .take(5)
+    if (list.isEmpty()) return
+    Spacer(Modifier.height(8.dp))
+    for (p in list) {
+        val pres = presence[p.userId] ?: p.presence
+        Row(
+            Modifier.fillMaxWidth().clickable { onPick(p.extension!!) }.padding(vertical = 6.dp).testTag("transfer_to_${p.extension}"),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            com.zenconnect.android.ui.collab.Avatar(p.name, p.userId, size = 32.dp, availability = pres?.availability)
+            Spacer(Modifier.size(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(p.name + " · " + p.extension, fontWeight = FontWeight.Medium)
+                Text(pres?.label?.ifBlank { null } ?: com.zenconnect.android.ui.collab.availabilityName(pres?.availability), fontSize = 12.sp, color = Color.Gray)
+            }
+        }
     }
 }
 

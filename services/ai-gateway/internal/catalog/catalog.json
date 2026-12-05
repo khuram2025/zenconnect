@@ -1,0 +1,195 @@
+{
+  "as_of": "2026-12-05",
+  "note": "Recommendations were researched on the web on the as_of date. Models change monthly: re-check before relying on prices or ids, and test with your own calls (especially Gulf Arabic on 8 kHz phone audio). Prices are list prices in USD per million tokens unless a price_note says otherwise.",
+  "sources": [
+    { "title": "OpenAI API pricing", "url": "https://developers.openai.com/api/docs/pricing" },
+    { "title": "OpenAI GPT-6 Luna model page", "url": "https://developers.openai.com/docs/models/gpt-6-luna" },
+    { "title": "Opper AI model release tracker (Jun-Dec 2026)", "url": "https://opper.ai/model-releases" },
+    { "title": "OpenRouter top models and prices (Nov 2026)", "url": "https://www.teamday.ai/blog/top-ai-models-openrouter-2026" },
+    { "title": "Gemini API pricing (Dec 2026)", "url": "https://www.morphllm.com/gemini-api-pricing" },
+    { "title": "Gemini 4 Hydrogen API", "url": "https://teamorouter.com/blogs/gemini-4-flash" },
+    { "title": "Regal: best LLMs for voice AI agents (updated Nov 2026)", "url": "https://www.regal.ai/listicles/best-llms-for-voice-ai-agents" },
+    { "title": "Deepgram Nova-3 Arabic", "url": "https://deepgram.com/blog/nova-3-arabic-speech-to-text-production-grade-stt" },
+    { "title": "Deepgram Flux Multilingual", "url": "https://deepgram.com/blog/introducing-flux-multilingual" },
+    { "title": "ElevenLabs models", "url": "https://elevenlabs.io/docs/overview/models.mdx" },
+    { "title": "Arabic speech-to-text APIs (vendor-written, Oct 2026)", "url": "https://www.munsit.com/blog/best-arabic-voice-speech-to-text-apis" },
+    { "title": "Arabic TTS latency benchmark (vendor-written, Jul 2026)", "url": "https://silma.ai/blog/best-low-latency-arabic-text-to-speech-apis-for-developers-2026-benchmark" },
+    { "title": "Cekura TTS for voice agents (Oct 2026)", "url": "https://www.cekura.ai/blogs/best-tts-for-ai-voice-agents" }
+  ],
+
+  "providers": [
+    { "id": "openrouter", "label": "OpenRouter", "description": "One key for 300+ models from every major vendor, billed by OpenRouter.", "type": "openai", "base_url": "https://openrouter.ai/api/v1", "max_tokens_field": "max_tokens", "capabilities": ["llm"], "key_required": true, "key_help_url": "https://openrouter.ai/settings/keys" },
+    { "id": "openai", "label": "OpenAI", "type": "openai", "base_url": "https://api.openai.com/v1", "max_tokens_field": "max_completion_tokens", "capabilities": ["llm", "stt", "tts"], "key_required": true, "key_help_url": "https://platform.openai.com/api-keys" },
+    { "id": "anthropic", "label": "Anthropic (Claude)", "type": "anthropic", "capabilities": ["llm"], "key_required": true, "key_help_url": "https://console.anthropic.com/settings/keys" },
+    { "id": "gemini", "label": "Google Gemini (AI Studio)", "type": "gemini", "capabilities": ["llm"], "key_required": true, "key_help_url": "https://aistudio.google.com/apikey" },
+    { "id": "azure-openai", "label": "Azure OpenAI", "description": "Base URL https://<resource>.openai.azure.com/openai/v1. The model is your deployment name.", "type": "openai", "base_url_required": true, "auth_header": "api-key", "max_tokens_field": "max_completion_tokens", "capabilities": ["llm"], "key_required": true, "key_help_url": "https://portal.azure.com" },
+    { "id": "mistral", "label": "Mistral AI", "type": "openai", "base_url": "https://api.mistral.ai/v1", "max_tokens_field": "max_tokens", "capabilities": ["llm"], "key_required": true, "key_help_url": "https://console.mistral.ai/api-keys" },
+    { "id": "groq", "label": "Groq", "type": "openai", "base_url": "https://api.groq.com/openai/v1", "max_tokens_field": "max_tokens", "capabilities": ["llm"], "key_required": true, "key_help_url": "https://console.groq.com/keys" },
+    { "id": "deepseek", "label": "DeepSeek", "description": "Hosted in China; check your data-residency rules first.", "type": "openai", "base_url": "https://api.deepseek.com/v1", "max_tokens_field": "max_tokens", "capabilities": ["llm"], "key_required": true, "key_help_url": "https://platform.deepseek.com/api_keys" },
+    { "id": "xai", "label": "xAI (Grok)", "type": "openai", "base_url": "https://api.x.ai/v1", "max_tokens_field": "max_tokens", "capabilities": ["llm"], "key_required": true, "key_help_url": "https://console.x.ai" },
+    { "id": "openai-compatible", "label": "Self-hosted or other (OpenAI-compatible)", "description": "vLLM, Ollama, llama.cpp, NVIDIA NIM, Together, Fireworks or any server with an OpenAI-style /v1 API. Mark it on-premises if it runs on your own network.", "type": "openai", "base_url_required": true, "max_tokens_field": "max_tokens", "capabilities": ["llm", "stt"], "key_required": false },
+    { "id": "deepgram", "label": "Deepgram", "type": "speech", "base_url": "https://api.deepgram.com", "capabilities": ["stt", "tts"], "key_required": true, "key_help_url": "https://console.deepgram.com" },
+    { "id": "elevenlabs", "label": "ElevenLabs", "type": "speech", "base_url": "https://api.elevenlabs.io", "capabilities": ["stt", "tts"], "key_required": true, "key_help_url": "https://elevenlabs.io/app/settings/api-keys" },
+    { "id": "mock", "label": "Mock (test only)", "description": "Answers without calling anyone. Only offered when the gateway runs with AI_GATEWAY_ENABLE_MOCK_PROVIDER=1.", "type": "mock", "capabilities": ["llm"], "key_required": false, "dev_only": true }
+  ],
+
+  "models": [
+    { "id": "claude-haiku-5-5", "label": "Claude Haiku 5.5", "vendor": "Anthropic", "released": "2026-10-07", "kind": "llm", "price": { "input_per_mtok": 0.10, "output_per_mtok": 0.50 }, "ids": { "anthropic": "claude-haiku-5-5", "openrouter": "anthropic/claude-haiku-5.5" } },
+    { "id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5", "vendor": "Anthropic", "released": "2026-09-28", "kind": "llm", "price": { "input_per_mtok": 2.00, "output_per_mtok": 10.00 }, "ids": { "anthropic": "claude-sonnet-5-5", "openrouter": "anthropic/claude-sonnet-5.5" } },
+    { "id": "claude-opus-5-5", "label": "Claude Opus 5.5", "vendor": "Anthropic", "released": "2026-09-22", "kind": "llm", "price": { "input_per_mtok": 4.00, "output_per_mtok": 20.00 }, "ids": { "anthropic": "claude-opus-5-5", "openrouter": "anthropic/claude-opus-5.5" } },
+    { "id": "claude-fable-5-2", "label": "Claude Fable 5.2", "vendor": "Anthropic", "released": "2026-11-09", "kind": "llm", "price": { "input_per_mtok": 8.00, "output_per_mtok": 40.00 }, "ids": { "anthropic": "claude-fable-5-2", "openrouter": "anthropic/claude-fable-5.2" } },
+    { "id": "gpt-6-luna", "label": "GPT-6 Luna", "vendor": "OpenAI", "released": "2026-09-22", "kind": "llm", "price": { "input_per_mtok": 0.10, "output_per_mtok": 0.50 }, "ids": { "openai": "gpt-6-luna", "openrouter": "openai/gpt-6-luna" } },
+    { "id": "gpt-6.1-terra", "label": "GPT-6.1 Terra", "vendor": "OpenAI", "released": "2026-10-26", "kind": "llm", "price": { "input_per_mtok": 1.00, "output_per_mtok": 5.00 }, "ids": { "openai": "gpt-6.1-terra", "openrouter": "openai/gpt-6.1-terra" } },
+    { "id": "gpt-6.2-sol", "label": "GPT-6.2 Sol", "vendor": "OpenAI", "released": "2026-11-17", "kind": "llm", "price": { "input_per_mtok": 2.00, "output_per_mtok": 10.00 }, "ids": { "openai": "gpt-6.2-sol", "openrouter": "openai/gpt-6.2-sol" } },
+    { "id": "gpt-6.2-astra", "label": "GPT-6.2 Astra", "vendor": "OpenAI", "released": "2026-11-17", "kind": "llm", "price": { "input_per_mtok": 8.00, "output_per_mtok": 40.00 }, "ids": { "openai": "gpt-6.2-astra", "openrouter": "openai/gpt-6.2-astra" } },
+    { "id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen", "vendor": "Google", "released": "2026-11-12", "kind": "llm", "price": { "input_per_mtok": 1.50, "output_per_mtok": 7.50 }, "ids": { "gemini": "gemini-4-hydrogen", "openrouter": "google/gemini-4-hydrogen" } },
+    { "id": "gemini-4-neon", "label": "Gemini 4 Neon", "vendor": "Google", "released": "2026-11-18", "kind": "llm", "price": { "input_per_mtok": 3.00, "output_per_mtok": 15.00 }, "ids": { "gemini": "gemini-4-neon", "openrouter": "google/gemini-4-neon" } },
+    { "id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite", "vendor": "Google", "released": "2026-07-21", "kind": "llm", "price": { "input_per_mtok": 0.30, "output_per_mtok": 2.50 }, "ids": { "gemini": "gemini-3.5-flash-lite", "openrouter": "google/gemini-3.5-flash-lite" } },
+    { "id": "deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash", "vendor": "DeepSeek", "released": "2026-10-17", "kind": "llm", "price": { "input_per_mtok": 0.30, "output_per_mtok": 1.20 }, "ids": { "openrouter": "deepseek/deepseek-v4.1-flash" } },
+    { "id": "glm-5.3-flash", "label": "GLM-5.3 Flash", "vendor": "Z.ai", "released": "2026-08-26", "kind": "llm", "price": { "input_per_mtok": 0.15, "output_per_mtok": 0.50 }, "ids": { "openrouter": "z-ai/glm-5.3-flash" } },
+    { "id": "qwen4-35b-a3b", "label": "Qwen4 35B-A3B (self-hosted)", "vendor": "Alibaba (open weights)", "released": "2026-12-04", "kind": "llm", "price_note": "Runs on your own GPU server (vLLM). Check the exact model name your server reports.", "ids": { "openai-compatible": "Qwen/Qwen4-35B-A3B" } },
+
+    { "id": "deepgram-nova-3", "label": "Deepgram Nova-3", "vendor": "Deepgram", "kind": "stt", "price_note": "About $0.0048-0.0077 per minute. Arabic covers 17 regional variants (ar-AE, ar-SA, ar-QA, ar-KW, ar-EG, ...).", "ids": { "deepgram": "nova-3" } },
+    { "id": "deepgram-flux", "label": "Deepgram Flux Multilingual", "vendor": "Deepgram", "kind": "stt", "price_note": "Best end-of-turn detection, but no Arabic yet (10 languages).", "ids": { "deepgram": "flux-general-multi" } },
+    { "id": "scribe-v3-live", "label": "ElevenLabs Scribe v3 Live", "vendor": "ElevenLabs", "kind": "stt", "price_note": "90+ languages including Arabic, with turn prediction.", "ids": { "elevenlabs": "scribe_v3_live" } },
+    { "id": "scribe-v3", "label": "ElevenLabs Scribe v3", "vendor": "ElevenLabs", "kind": "stt", "price_note": "Batch (recordings). 90+ languages; ElevenLabs' most accurate model.", "ids": { "elevenlabs": "scribe_v3" } },
+    { "id": "gpt-live-transcribe", "label": "OpenAI GPT Live Transcribe", "vendor": "OpenAI", "kind": "stt", "price_note": "$0.017 per minute.", "ids": { "openai": "gpt-live-transcribe" } },
+    { "id": "whisper-large-v3", "label": "Whisper large-v3 (self-hosted)", "vendor": "OpenAI (open weights)", "kind": "stt", "price_note": "Free on your own GPU; weaker on Gulf and North African Arabic.", "ids": { "openai-compatible": "whisper-large-v3" } },
+
+    { "id": "eleven-v4-turbo", "label": "ElevenLabs v4 Turbo", "vendor": "ElevenLabs", "kind": "tts", "price_note": "About 100 ms median latency, 90+ languages including Arabic. About $40 per million characters.", "ids": { "elevenlabs": "eleven_v4_turbo" } },
+    { "id": "eleven-flash-v2-5", "label": "ElevenLabs Flash v2.5", "vendor": "ElevenLabs", "kind": "tts", "price_note": "About 100 ms, 32 languages; needs more prompting for Saudi and Khaleeji dialects.", "ids": { "elevenlabs": "eleven_flash_v2_5" } },
+    { "id": "deepgram-aura-2", "label": "Deepgram Aura-2", "vendor": "Deepgram", "kind": "tts", "price_note": "About 126 ms, about $30 per million characters. No Arabic (7 languages).", "ids": { "deepgram": "aura-2" } }
+  ],
+
+  "tasks": [
+    {
+      "id": "voice-fast", "kind": "llm", "label": "Live call handling",
+      "description": "The AI voice agent's replies while a caller is on the line. Speed comes first: every 100 ms of delay is heard as silence.",
+      "used_by": ["voice-agent"], "latency_sensitive": true,
+      "recommendations": [
+        { "tier": "recommended", "model": "claude-haiku-5-5", "options": { "anthropic": { "effort": "low" } }, "why": "Fast first token (about 0.8 s in Regal's voice benchmark), reliable tool use and instruction following, good Arabic and English, at $0.10 / $0.50." },
+        { "tier": "budget", "model": "deepseek-v4.1-flash", "why": "Fastest first token in Regal's voice benchmark (about 0.35 s) at very low cost. DeepSeek's own API is hosted in China: use it through OpenRouter and check data-residency rules." },
+        { "tier": "alternative", "model": "gpt-6-luna", "options": { "openai": { "reasoning_effort": "none" }, "openrouter": { "reasoning": { "effort": "none" } } }, "why": "OpenAI's cheapest model. Keep reasoning effort at none: OpenAI only allows tool calls in Chat Completions at that setting." },
+        { "tier": "premium", "model": "gpt-6.2-sol", "why": "Top overall score in Regal's voice benchmark, for complex multi-step calls, but about 0.9 s to first token and 20 times the cost." },
+        { "tier": "on_prem", "model": "qwen4-35b-a3b", "why": "Small active size (3B) keeps latency low on one GPU; for sites where calls must not leave the building." }
+      ],
+      "note": "Speech-to-speech models (OpenAI gpt-live-1.1, Gemini 4 Live) skip separate speech recognition and voice, but ZenConnect's voice agent uses speech-to-text, then this model, then text-to-speech."
+    },
+    {
+      "id": "default", "kind": "llm", "label": "AI agent reasoning (default)",
+      "description": "Harder turns and every feature that does not name its own task. Also the fallback for the other tasks.",
+      "used_by": ["voice-agent", "channels", "conv-intel"],
+      "recommendations": [
+        { "tier": "recommended", "model": "gpt-6.2-sol", "why": "Among the highest-scoring models at a mid price ($2 / $10), strong tool use." },
+        { "tier": "alternative", "model": "claude-sonnet-5-5", "why": "Same price class, very strong at following policies and long instructions. A good second vendor for failover." },
+        { "tier": "budget", "model": "gemini-4-hydrogen", "why": "Near-frontier quality at $1.50 / $7.50." },
+        { "tier": "on_prem", "model": "qwen4-35b-a3b", "why": "Open weights for on-premises sites." }
+      ]
+    },
+    {
+      "id": "chat-fast", "kind": "llm", "label": "Chat and WhatsApp bot",
+      "description": "Replies to customers in web chat, WhatsApp and email before (or instead of) a human agent.",
+      "used_by": ["channels"],
+      "recommendations": [
+        { "tier": "recommended", "model": "claude-haiku-5-5", "why": "Fast and cheap enough for every message, with good tone in Arabic and English." },
+        { "tier": "budget", "model": "gpt-6-luna", "options": { "openai": { "reasoning_effort": "none" }, "openrouter": { "reasoning": { "effort": "none" } } }, "why": "Same price class; a second vendor for failover." },
+        { "tier": "premium", "model": "gemini-4-hydrogen", "options": { "gemini": { "thinking_level": "low" } }, "why": "Noticeably smarter for complex requests at about 15 times the cost." }
+      ]
+    },
+    {
+      "id": "copilot", "kind": "llm", "label": "Agent assist (live copilot)",
+      "description": "Live suggestions, knowledge answers and next-best-action for human agents during calls and chats.",
+      "used_by": ["conv-intel"], "latency_sensitive": true,
+      "recommendations": [
+        { "tier": "recommended", "model": "gemini-4-hydrogen", "options": { "gemini": { "thinking_level": "low" } }, "why": "Flash-tier speed with near-frontier quality (released 2026-11-12); low thinking keeps suggestions timely." },
+        { "tier": "budget", "model": "claude-haiku-5-5", "options": { "anthropic": { "effort": "low" } }, "why": "Fifteen times cheaper; good enough for short suggestions." },
+        { "tier": "premium", "model": "claude-sonnet-5-5", "why": "Best for complex products and long knowledge articles." }
+      ]
+    },
+    {
+      "id": "call-summary", "kind": "llm", "label": "Call summaries",
+      "description": "After-call summary, disposition and action items (JSON), wrap-up and CRM notes. Runs once per call, so volume drives the cost.",
+      "used_by": ["conv-intel"],
+      "recommendations": [
+        { "tier": "recommended", "model": "claude-haiku-5-5", "why": "Accurate, well-structured summaries at $0.10 / $0.50; a 5-minute call costs a fraction of a cent." },
+        { "tier": "alternative", "model": "gpt-6.1-terra", "why": "A second vendor in the same class." },
+        { "tier": "premium", "model": "gemini-4-hydrogen", "why": "Better on long or messy calls and mixed Arabic-English speech." },
+        { "tier": "on_prem", "model": "qwen4-35b-a3b", "why": "Open weights for on-premises sites." }
+      ]
+    },
+    {
+      "id": "call-insights", "kind": "llm", "label": "Call insights",
+      "description": "Topics, call reason and action items for every call (JSON). Runs once per call alongside the summary.",
+      "used_by": ["conv-intel"],
+      "recommendations": [
+        { "tier": "recommended", "model": "claude-haiku-5-5", "why": "Reliable JSON extraction at the lowest price; insights run on every call." },
+        { "tier": "alternative", "model": "gpt-6-luna", "options": { "openai": { "reasoning_effort": "none" }, "openrouter": { "reasoning": { "effort": "none" } } }, "why": "A second vendor in the same price class." },
+        { "tier": "premium", "model": "gemini-4-hydrogen", "why": "Better topic grouping on long or mixed-language calls." },
+        { "tier": "on_prem", "model": "qwen4-35b-a3b", "why": "Open weights for on-premises sites." }
+      ]
+    },
+    {
+      "id": "qa-score", "kind": "llm", "label": "Quality scoring (auto-QA)",
+      "description": "Answers each scorecard question with quotes from the transcript (JSON). Needs careful judgement and consistent answers more than speed.",
+      "used_by": ["conv-intel"],
+      "recommendations": [
+        { "tier": "recommended", "model": "claude-sonnet-5-5", "why": "Careful, consistent judgement against long rubrics, and cites the evidence it used." },
+        { "tier": "budget", "model": "gemini-4-hydrogen", "why": "Good scoring quality at a lower price for high volumes." },
+        { "tier": "premium", "model": "claude-opus-5-5", "why": "For regulated sectors where every score is audited." }
+      ]
+    },
+    {
+      "id": "analytics", "kind": "llm", "label": "Ask your reports",
+      "description": "Turns plain-language questions (\"which queue had the worst wait last week?\") into report queries.",
+      "used_by": ["reporting"],
+      "recommendations": [
+        { "tier": "recommended", "model": "claude-sonnet-5-5", "why": "Reliable structured output and tool calls for the report query schema." },
+        { "tier": "alternative", "model": "gpt-6.2-sol", "why": "Equally strong; a second vendor for failover." },
+        { "tier": "budget", "model": "gemini-4-hydrogen", "why": "Lower price for many supervisors asking often." }
+      ]
+    },
+    {
+      "id": "ivr-author", "kind": "llm", "label": "IVR and receptionist builder",
+      "description": "Builds and edits IVR flows and the digital receptionist from a chat description. Low volume, so use the strongest model.",
+      "used_by": ["ivr-studio"],
+      "recommendations": [
+        { "tier": "recommended", "model": "claude-opus-5-5", "options": { "anthropic": { "effort": "high" } }, "why": "Strong planning and very reliable structured output for whole call flows, at half the price of the top tier." },
+        { "tier": "premium", "model": "claude-fable-5-2", "why": "Highest-scoring model available (Nov 2026) for the most complex flows." },
+        { "tier": "alternative", "model": "gpt-6.2-astra", "why": "OpenAI's strongest model; a second vendor." },
+        { "tier": "budget", "model": "claude-sonnet-5-5", "why": "Good enough for simple menus at half the price." }
+      ]
+    },
+    {
+      "id": "stt-live", "kind": "stt", "label": "Live call transcription",
+      "description": "Speech-to-text while the call is live: the voice agent's ears and the copilot's transcript.",
+      "used_by": ["conv-intel", "voice-agent"], "latency_sensitive": true,
+      "recommendations": [
+        { "tier": "recommended", "model": "deepgram-nova-3", "options": { "deepgram": { "language": "multi" } }, "why": "Low latency streaming and the widest Arabic dialect coverage (set language to ar-AE, ar-SA and so on for one dialect). Already supported by ZenConnect's transcription service." },
+        { "tier": "alternative", "model": "scribe-v3-live", "why": "90+ languages including Arabic, with turn prediction." },
+        { "tier": "alternative", "model": "gpt-live-transcribe", "why": "OpenAI's live transcription at $0.017 per minute." },
+        { "tier": "on_prem", "model": "whisper-large-v3", "why": "Free on your own GPU; test Gulf Arabic carefully." }
+      ],
+      "note": "Deepgram Flux has the best end-of-turn detection but no Arabic yet."
+    },
+    {
+      "id": "stt-batch", "kind": "stt", "label": "Recording transcription",
+      "description": "Transcribes recorded calls for QA, search and summaries, where accuracy matters more than speed.",
+      "used_by": ["conv-intel"],
+      "recommendations": [
+        { "tier": "recommended", "model": "scribe-v3", "why": "ElevenLabs' most accurate model for recorded audio, 90+ languages." },
+        { "tier": "alternative", "model": "deepgram-nova-3", "why": "Cheapest at scale with Arabic dialect codes." },
+        { "tier": "on_prem", "model": "whisper-large-v3", "why": "Free on your own GPU." }
+      ]
+    },
+    {
+      "id": "tts", "kind": "tts", "label": "AI agent voice",
+      "description": "Text-to-speech for the AI voice agent and dynamic IVR prompts.",
+      "used_by": ["voice-agent"], "latency_sensitive": true,
+      "recommendations": [
+        { "tier": "recommended", "model": "eleven-v4-turbo", "why": "About 100 ms, expressive, 90+ languages including Arabic; ElevenLabs' own pick for agents." },
+        { "tier": "budget", "model": "eleven-flash-v2-5", "why": "Lower price; weaker on Gulf dialects." },
+        { "tier": "alternative", "model": "deepgram-aura-2", "why": "Cheaper for English-only lines (no Arabic)." }
+      ]
+    }
+  ]
+}

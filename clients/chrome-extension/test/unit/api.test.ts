@@ -85,3 +85,28 @@ describe("Api", () => {
     await expect(new Api("https://pbx", "t", gone.f).voicemailAudio("tid", "id")).rejects.toMatchObject({ status: 404, code: "audio_missing" });
   });
 });
+
+describe("Api: collab through the console", () => {
+  it("calls /svc/collab/tenants/{tid}/ with the bearer token", async () => {
+    const { f, calls } = fake(200, { items: [] });
+    await new Api("https://pbx", "tok", f).collab("tid", "GET", "people?limit=500");
+    expect(calls[0]!.url).toBe("https://pbx/api/v1/svc/collab/tenants/tid/people?limit=500");
+    expect(new Headers(calls[0]!.init.headers).get("authorization")).toBe("Bearer tok");
+  });
+  it("uploads files as raw bytes with their type, and downloads them", async () => {
+    const { f, calls } = fake(201, { id: "f1", filename: "a b.png", content_type: "image/png", size: 3 });
+    const r = await new Api("https://pbx", "tok", f).collabUpload<{ id: string }>("tid", "conv", "a b.png", "image/png", new Uint8Array([1, 2, 3]));
+    expect(r.id).toBe("f1");
+    expect(calls[0]!.url).toBe("https://pbx/api/v1/svc/collab/tenants/tid/conversations/conv/files?filename=a%20b.png");
+    expect(new Headers(calls[0]!.init.headers).get("content-type")).toBe("image/png");
+    expect(calls[0]!.init.body).toBeInstanceOf(Uint8Array);
+    const get = (async () => new Response(new Uint8Array([9, 9]), { status: 200, headers: { "content-type": "image/png" } })) as unknown as typeof fetch;
+    const file = await new Api("https://pbx", "tok", get).collabFile("tid", "conv", "f1");
+    expect(file.type).toBe("image/png");
+    expect(file.bytes.byteLength).toBe(2);
+  });
+  it("reports a missing collab service with its code", async () => {
+    const { f } = fake(503, { code: "service_not_installed", detail: "The collab service is not part of this installation yet." });
+    await expect(new Api("https://pbx", "tok", f).collab("tid", "GET", "me")).rejects.toMatchObject({ status: 503, code: "service_not_installed" });
+  });
+});

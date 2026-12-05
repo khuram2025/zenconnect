@@ -9,17 +9,29 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/ai"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/auth"
+	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/catalog"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/config"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/events"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/guard"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/meter"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/policy"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/router"
+	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/settings"
 )
+
+// Catalog is the provider and model catalog shown to admins.
+func (s *Server) Catalog() *catalog.Catalog {
+	if s.Settings != nil {
+		return s.Settings.CatalogFor()
+	}
+	s.catOnce.Do(func() { s.cat = (&settings.Service{Catalog: catalog.MustLoad()}).CatalogFor() })
+	return s.cat
+}
 
 const maxBody = 1 << 20
 
@@ -33,6 +45,12 @@ type Server struct {
 	Log      *slog.Logger
 	// Ready reports dependency health for /readyz (nil = always ready).
 	Ready func() error
+	// Settings holds admin-console keys and model choices (nil without a
+	// database: the policy file alone decides routing).
+	Settings *settings.Service
+
+	catOnce sync.Once
+	cat     *catalog.Catalog
 
 	turns     atomic.Int64
 	failovers atomic.Int64
@@ -50,15 +68,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/tenants/{tenant_id}/ai/tool_authorizations", s.authed(s.authorizeTool, accessRuntime))
 	mux.HandleFunc("POST /api/v1/tenants/{tenant_id}/ai/redactions", s.authed(s.redact, accessRuntime))
 	mux.HandleFunc("GET /api/v1/tenants/{tenant_id}/ai/usage", s.authed(s.usage, accessUsage))
+	s.settingsRoutes(mux)
 	return mux
 }
 
 type access int
 
 const (
-	accessPlatform access = iota // platform admins and services
-	accessRuntime                // services, tenant_admin, developer
-	accessUsage                  // services, tenant_admin, supervisor
+	accessPlatform      access = iota // platform admins and services
+	accessRuntime                     // services, tenant_admin, developer
+	accessUsage                       // services, tenant_admin, supervisor
+	accessAny                         // any signed-in user or service
+	accessTenantAdmin                 // tenant_admin, platform admins (no services)
+	accessPlatformAdmin               // platform admins only
+	accessSpeech                      // services only (further limited per handler)
 )
 
 type ctxKey struct{}
@@ -87,6 +110,14 @@ func (s *Server) authed(h http.HandlerFunc, need access) http.HandlerFunc {
 			allowed = allowed || c.HasRole("tenant_admin") || c.HasRole("developer")
 		case accessUsage:
 			allowed = allowed || c.HasRole("tenant_admin") || c.HasRole("supervisor")
+		case accessAny:
+			allowed = true
+		case accessTenantAdmin:
+			allowed = !c.IsService() && (c.HasRole("platform_admin") || c.HasRole("tenant_admin"))
+		case accessPlatformAdmin:
+			allowed = !c.IsService() && c.HasRole("platform_admin") && c.TenantID == ""
+		case accessSpeech:
+			allowed = c.IsService()
 		}
 		if !allowed {
 			problem(w, 403, "forbidden", "Role not allowed", "", nil)
@@ -192,9 +223,30 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	routeName := req.Route
+	if routeName == "" {
+		routeName = "default"
+	}
 	route, ok := tenant.Routes[routeName]
 	if !ok {
-		routeName, route = "default", tenant.Routes["default"]
+		route = tenant.Routes["default"]
+	}
+	// Keys and models chosen in the admin console go first; the policy
+	// file's chain follows unless the company chose its own keys only.
+	if s.Settings != nil {
+		dyn, withBuiltIn, err := s.Settings.Targets(r.Context(), tid, routeName)
+		if err != nil {
+			s.logger().Warn("AI settings unavailable, using the policy file", "tenant_id", tid, "err", err)
+		}
+		if len(dyn) > 0 {
+			if withBuiltIn {
+				dyn = append(dyn, route.Targets...)
+			}
+			route.Targets = dyn
+			ok = true
+		}
+	}
+	if !ok {
+		routeName = "default"
 	}
 	maxOut := req.MaxOutputTokens
 	if l := tenant.Limits.MaxOutputTokens; l > 0 && (maxOut == 0 || maxOut > l) {
