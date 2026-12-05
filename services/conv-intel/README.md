@@ -23,6 +23,18 @@ pbx-control ── zc.<tid>.call.ended ──▶ conv-intel: summary (AI gateway
 
 Tenants can instead choose `post_call` mode: no live copilot; the recording
 is transcribed when `call.recording_ready` arrives, then summarised and scored.
+
+Every recorded call gets a labelled transcript, live mode included: the
+recordings service (ADR 0021) records calls in stereo and `recording_ready`
+carries `channel_roles` (`customer,agent`, or `agent,customer` when an
+extension called out). Live listen audio is mono today, so live lines have
+speaker `unknown`; after `call.ended` conv-intel holds the summary and QA
+for up to 3 minutes, transcribes the stereo file per channel, replaces the
+live lines, and only then summarises, scores and computes insights. The
+tenant setting `recording_transcripts` (`replace_mono` default, `always`,
+`never`) controls this. Calls nobody followed live (no copilot, a DID call
+answered by a desk phone) are picked up from the recording too; calls
+between two extensions are not analysed.
 Chats, WhatsApp and e-mail from the channels service arrive as
 `zc.<tid>.conversation.*` events (ADR 0009) on stream `ZC_CONVERSATION`
 (durable consumer `conv-intel-conversations`): each message becomes a
@@ -44,6 +56,8 @@ for text. Anything else can be fed as text through
 | After-call summary | Route `call-summary` returns summary, disposition from the tenant's codes and CRM-ready fields. Without a model it falls back to an extractive summary (first customer line, last agent line, follow-up promise, keyword disposition). The agent edits and confirms it in the wrap-up form; `insight.summary_confirmed` is what CRM sync should use. |
 | Auto-QA | Versioned scorecards: weighted sections and criteria answered by rules (`phrase`, `phrase_absent`, `silence`, `talk_ratio`, `sentiment_end`) or by a model (`ai`, route `qa-score`) that must quote the transcript; quotes not found are flagged for review. Auto-fail criteria, N/A handling, a starter scorecard in English and Arabic (`GET /api/v1/scorecards/template`). |
 | Human oversight | Every evaluation keeps who did what: `scored`, `rescored`, `reviewed`, `disputed`, `resolved`, append-only. Agents see and dispute only their own; supervisors review or resolve with per-criterion overrides; calibration shows how often reviewers change each automatic answer. `qa_requires_review` keeps AI answers provisional for EU tenants. |
+| Call insights | After the summary: talk time per side, agent talk ratio, silence, overtalk, interruptions, longest monologue (from line timing), why the customer called, topics and promised follow-ups (route `call-insights`, or rules without a model), and tracker hits (tenant phrase lists in English and Arabic: cancellation, complaint, billing, technical, sales interest, agent empathy by default). Published as `insight.insights_generated`. |
+| Search and scorecards | `GET .../transcripts/search?q=` finds calls and chats by what was said (all words, English and Arabic, matches marked « »; agents only their own). `GET .../quality/agents` is the agent scorecard: average score, pass rate, auto-fails, disputes, per-section scores and the previous period. `GET .../insights/overview` gives supervisors top reasons, topics, trackers and dispositions. |
 | Data | Tenant tables with `FORCE` row-level security; cross-tenant scans only through `SECURITY DEFINER` functions returning ids. Durable post-call jobs (retry with backoff, 6 attempts). Retention purge per tenant (`retention_days`, default 90). |
 
 ## Run it
@@ -84,9 +98,9 @@ No AI or speech API key exists and there is no GPU, so:
 - **Live audio from the real phone system** comes from the telephony
   thread's media gateway (ADR 0004 section 7), which for now sends listen
   audio as mono mixed only (stock FreeSWITCH eavesdrop cannot split the legs).
-  Live calls therefore get speaker "unknown", no customer sentiment, and QA
-  flagged for review, until the gateway gets stereo or diarisation exists
-  here. Tested with a stand-in gateway only.
+  Live copilot lines therefore have speaker "unknown" and no customer
+  sentiment; the stereo recording replaces them after the call (see above).
+  Tested with a stand-in gateway only.
 - Docker image build not run here (no Docker daemon in this container; CI builds it).
 
 ## Not done yet
@@ -95,4 +109,4 @@ No AI or speech API key exists and there is no GPU, so:
 - Supervisor features: live "join this call" ranking, coaching plans, QA sampling rules.
 - Service-to-service token for the AI gateway (ADR 0003 has none yet; dev uses `AI_GATEWAY_TOKEN` or a signing key registered in the gateway's JWKS).
 - Embedding search for knowledge (full-text only today); URL / PDF / Confluence import.
-- Compose entry (telephony thread owns `deploy/compose`).
+- Mid-call recording stops: `recording_ready` then arrives while the call is live and is retried for about 25 s only.

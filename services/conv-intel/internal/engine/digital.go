@@ -149,7 +149,7 @@ func (e *Engine) onConversationEnded(ctx context.Context, ev events.Conversation
 	if err != nil {
 		return err
 	}
-	return e.endConversation(ctx, ev.TenantID, conv, st, parseTime("", ev.Time), st.Mode != "off")
+	return e.endConversation(ctx, ev.TenantID, conv, st, parseTime("", ev.Time), st.Mode != "off", time.Time{})
 }
 
 func parseTime(s string, fallback time.Time) time.Time {

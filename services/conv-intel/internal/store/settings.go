@@ -26,6 +26,23 @@ type Settings struct {
 	QARequiresReview    bool    `json:"qa_requires_review"`
 	NegativeSentimentAt float64 `json:"negative_sentiment_at"`
 	SilenceAlertSeconds int     `json:"silence_alert_seconds"`
+	// RecordingTranscripts: when a call's stereo recording arrives, "replace_mono"
+	// (default) transcribes it when the live transcript has no speaker labels
+	// or is missing, "always" always uses the recording, "never" keeps the live one.
+	// In post_call mode the recording is always the source.
+	RecordingTranscripts string `json:"recording_transcripts"`
+	// Trackers are phrases to count on every call (cancellation intent,
+	// competitor names, complaints...), shown per call and across calls.
+	Trackers []Tracker `json:"trackers"`
+}
+
+// Tracker is a named list of phrases spotted in transcripts.
+type Tracker struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Kind    string   `json:"kind"`    // topic, risk, competitor, compliance, sales
+	Speaker string   `json:"speaker"` // any, customer, agent
+	Phrases []string `json:"phrases"`
 }
 
 // Disposition is a wrap-up code.
@@ -68,8 +85,23 @@ func DefaultSettings() Settings {
 				Phrases:       []string{"call is recorded", "call may be recorded", "being recorded", "recorded for quality", "المكالمة مسجلة", "يتم تسجيل المكالمة", "المكالمة قد تكون مسجلة"},
 				WithinSeconds: 60},
 		},
-		NegativeSentimentAt: -0.5,
-		SilenceAlertSeconds: 30,
+		NegativeSentimentAt:  -0.5,
+		SilenceAlertSeconds:  30,
+		RecordingTranscripts: "replace_mono",
+		Trackers: []Tracker{
+			{ID: "cancellation", Name: "Cancellation intent", Kind: "risk", Speaker: "customer",
+				Phrases: []string{"cancel", "terminate", "close my account", "switch provider", "leave you", "الغي", "ألغي", "إلغاء", "الغاء", "أبي أطلع", "انهي العقد"}},
+			{ID: "complaint", Name: "Complaint", Kind: "risk", Speaker: "customer",
+				Phrases: []string{"complaint", "complain", "unacceptable", "not happy", "terrible", "worst", "شكوى", "زعلان", "مو معقول", "سيء"}},
+			{ID: "billing", Name: "Billing and payment", Kind: "topic", Speaker: "any",
+				Phrases: []string{"bill", "invoice", "charge", "refund", "payment", "overcharged", "فاتورة", "رسوم", "استرجاع", "دفع", "خصم"}},
+			{ID: "technical", Name: "Technical problem", Kind: "topic", Speaker: "customer",
+				Phrases: []string{"not working", "doesn't work", "broken", "error", "keeps dropping", "slow", "ما يشتغل", "خربان", "عطل", "بطيء", "ينقطع"}},
+			{ID: "sales_interest", Name: "Buying interest", Kind: "sales", Speaker: "customer",
+				Phrases: []string{"upgrade", "new plan", "how much", "price", "offer", "ترقية", "باقة جديدة", "كم السعر", "عرض"}},
+			{ID: "empathy", Name: "Agent empathy", Kind: "compliance", Speaker: "agent",
+				Phrases: []string{"i understand", "i'm sorry", "i apologize", "sorry for the inconvenience", "أفهمك", "اعتذر", "آسف", "نعتذر"}},
+		},
 	}
 }
 
@@ -99,6 +131,12 @@ func (s *Settings) Fill() {
 	}
 	if s.SilenceAlertSeconds == 0 {
 		s.SilenceAlertSeconds = d.SilenceAlertSeconds
+	}
+	if s.RecordingTranscripts == "" {
+		s.RecordingTranscripts = d.RecordingTranscripts
+	}
+	if s.Trackers == nil {
+		s.Trackers = d.Trackers
 	}
 }
 
@@ -139,6 +177,31 @@ func (s *Settings) Validate() error {
 	}
 	if s.SilenceAlertSeconds < 5 || s.SilenceAlertSeconds > 600 {
 		errs = append(errs, "silence_alert_seconds: 5-600")
+	}
+	switch s.RecordingTranscripts {
+	case "replace_mono", "always", "never":
+	default:
+		errs = append(errs, "recording_transcripts: replace_mono, always or never")
+	}
+	if len(s.Trackers) > 50 {
+		errs = append(errs, "trackers: at most 50")
+	}
+	tseen := map[string]bool{}
+	for i, t := range s.Trackers {
+		switch {
+		case t.ID == "" || len(t.ID) > 60 || tseen[t.ID]:
+			errs = append(errs, fmt.Sprintf("trackers[%d].id: unique, 1-60 characters", i))
+		case t.Name == "" || len(t.Name) > 80:
+			errs = append(errs, fmt.Sprintf("trackers[%d].name: 1-80 characters", i))
+		case len(t.Phrases) == 0 || len(t.Phrases) > 100:
+			errs = append(errs, fmt.Sprintf("trackers[%d].phrases: 1-100", i))
+		}
+		switch t.Speaker {
+		case "", "any", "customer", "agent":
+		default:
+			errs = append(errs, fmt.Sprintf("trackers[%d].speaker: any, customer or agent", i))
+		}
+		tseen[t.ID] = true
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("%s", strings.Join(errs, "; "))

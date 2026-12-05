@@ -84,6 +84,9 @@ func (e *Engine) PostCall(ctx context.Context, tid, convID string) error {
 	if err := e.summarize(ctx, tid, conv, segs, st); err != nil {
 		return fmt.Errorf("summary: %w", err)
 	}
+	if err := e.insights(ctx, tid, conv, segs, st); err != nil {
+		return fmt.Errorf("insights: %w", err)
+	}
 	if err := e.evaluate(ctx, tid, conv, segs, st); err != nil {
 		return fmt.Errorf("qa: %w", err)
 	}
@@ -344,35 +347,99 @@ func (e *Engine) PublishEvaluation(tid string, ev store.Evaluation) {
 
 // ---------- recordings ----------
 
+// errNotYet asks for the event again later (the call has not ended yet).
+var errNotYet = errors.New("not yet")
+
+// onRecording turns a finished recording into the call's transcript: always
+// in post_call mode, and in live mode when the live transcript has no
+// speaker labels (mono listen audio) or is missing, so QA and sentiment get
+// customer and agent lines (recording_transcripts setting).
 func (e *Engine) onRecording(ctx context.Context, ev events.CallEvent) error {
-	conv, err := e.Store.ConversationByCall(ctx, ev.TenantID, ev.Data.CallID)
-	if err != nil {
-		return err
-	}
 	st, err := e.Store.Settings(ctx, ev.TenantID)
 	if err != nil {
 		return err
 	}
-	if st.Mode != "post_call" || e.RecordingsDir == "" || e.Speech == nil {
+	if st.Mode == "off" || e.RecordingsDir == "" || e.Speech == nil {
 		return nil
 	}
-	segs, err := e.Store.Segments(ctx, ev.TenantID, conv.ID)
-	if err != nil || len(segs) > 0 {
+	conv, err := e.Store.ConversationByCall(ctx, ev.TenantID, ev.Data.CallID)
+	if errors.Is(err, store.ErrNotFound) {
+		if ev.Data.Direction == "internal" || roleOf(ev.Data.ChannelRoles, 0) == "internal" {
+			return nil // calls between extensions are not analysed
+		}
+		conv, err = e.Store.UpsertConversation(ctx, ev.TenantID, store.NewConversation{
+			CallID: ev.Data.CallID, Direction: ev.Data.Direction, StartedAt: ev.Time})
+	}
+	if err != nil {
 		return err
+	}
+	if conv.Status == "live" && st.Mode == "live" {
+		return errNotYet // live lines may still arrive; take the recording after call.ended
+	}
+	segs, err := e.Store.Segments(ctx, ev.TenantID, conv.ID)
+	if err != nil {
+		return err
+	}
+	if !useRecording(st, segs, ev.Data.Channels) {
+		return nil
 	}
 	path, err := safeJoin(e.RecordingsDir, ev.Data.Path)
 	if err != nil {
 		e.Log.Warn("recording path rejected", "call_id", conv.CallID, "err", err)
 		return nil
 	}
+	roles := ev.Data.ChannelRoles
+	e.Log.Info("transcribing recording", "call_id", conv.CallID, "segments", len(segs))
 	go func() {
 		tctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		if err := e.TranscribeRecording(tctx, ev.TenantID, conv, path, st); err != nil {
+		if len(segs) > 0 {
+			if err := e.Store.ReplaceTranscript(tctx, ev.TenantID, conv.ID, "recording"); err != nil {
+				e.Log.Warn("replace transcript", "call_id", conv.CallID, "err", err)
+				return
+			}
+		}
+		if err := e.TranscribeRecording(tctx, ev.TenantID, conv, path, st, roles); err != nil {
 			e.Log.Warn("recording transcription", "call_id", conv.CallID, "err", err)
 		}
 	}()
 	return nil
+}
+
+// useRecording decides whether a recording replaces (or provides) the transcript.
+func useRecording(st store.Settings, segs []store.Segment, channels int) bool {
+	if len(segs) == 0 {
+		return true
+	}
+	if st.Mode == "post_call" {
+		return false // already transcribed (a redelivered event)
+	}
+	if channels != 2 {
+		return false // a mono recording is no better than the live transcript
+	}
+	switch st.RecordingTranscripts {
+	case "always":
+		return true
+	case "never":
+		return false
+	}
+	return mixedTranscript(segs)
+}
+
+func mixedTranscript(segs []store.Segment) bool {
+	for _, s := range segs {
+		if s.Speaker == "unknown" {
+			return true
+		}
+	}
+	return false
+}
+
+func roleOf(roles []string, i int) string {
+	if i < len(roles) {
+		return roles[i]
+	}
+	return ""
 }
 
 func safeJoin(dir, rel string) (string, error) {
@@ -386,9 +453,11 @@ func safeJoin(dir, rel string) (string, error) {
 	return p, nil
 }
 
-// TranscribeRecording transcribes a stereo (caller left, agent right) or
-// mono WAV recording, stores the transcript and queues the post-call job.
-func (e *Engine) TranscribeRecording(ctx context.Context, tid string, conv store.Conversation, path string, st store.Settings) error {
+// TranscribeRecording transcribes a stereo or mono WAV recording, stores
+// the transcript and queues the post-call job. roles says what each channel
+// holds, left first (call.recording_ready channel_roles); without it the
+// left channel is the customer.
+func (e *Engine) TranscribeRecording(ctx context.Context, tid string, conv store.Conversation, path string, st store.Settings, roles []string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -404,6 +473,9 @@ func (e *Engine) TranscribeRecording(ctx context.Context, tid string, conv store
 	case 2:
 		l, r := speech.Deinterleave(pcm)
 		chans = [][]int16{l, r}
+		if roleOf(roles, 0) == "agent" && roleOf(roles, 1) == "customer" {
+			labels = []string{"agent", "customer"} // an extension called out: its phone is the A-leg
+		}
 	case 1:
 		chans, labels = [][]int16{pcm}, []string{"unknown"}
 	default:
@@ -451,7 +523,7 @@ func (e *Engine) TranscribeRecording(ctx context.Context, tid string, conv store
 			return err
 		}
 	}
-	if err := e.Store.EndConversation(ctx, tid, conv.ID, time.Now(), nil, conv.Redactions, true); err != nil {
+	if err := e.Store.EndConversation(ctx, tid, conv.ID, time.Now(), nil, conv.Redactions, true, time.Time{}); err != nil {
 		return err
 	}
 	e.Kick()
@@ -479,7 +551,7 @@ func (e *Engine) recoverLoop(ctx context.Context) {
 				if err != nil {
 					continue
 				}
-				_ = e.endConversation(ctx, c.TenantID, conv, st, c.UpdatedAt, st.Mode != "off")
+				_ = e.endConversation(ctx, c.TenantID, conv, st, c.UpdatedAt, st.Mode != "off", time.Time{})
 			}
 		}
 		select {

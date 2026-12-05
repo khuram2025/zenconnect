@@ -91,12 +91,22 @@ func New(st *store.Store, pub events.Publisher, log *slog.Logger) *Engine {
 func (e *Engine) OnCallEvent(ctx context.Context, ev events.CallEvent) bool {
 	var err error
 	switch ev.Name {
+	case "answered":
+		// A person answered directly (an extension, or the agent's own outbound call): follow it
+		// like an ACD bridge. Calls answered by the queue, IVR or voicemail have no extension here.
+		if ev.Data.AnsweredBy != nil && *ev.Data.AnsweredBy != "" && ev.Data.Direction != "internal" {
+			ev.Data.Extension = *ev.Data.AnsweredBy
+			err = e.onBridged(ctx, ev)
+		}
 	case "bridged":
 		err = e.onBridged(ctx, ev)
 	case "ended":
 		err = e.onEnded(ctx, ev)
 	case "recording_ready":
 		err = e.onRecording(ctx, ev)
+	}
+	if errors.Is(err, errNotYet) {
+		return false
 	}
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		e.Log.Error("call event", "event", ev.Name, "tenant", ev.TenantID, "call_id", ev.Data.CallID, "err", err)
@@ -155,11 +165,23 @@ func (e *Engine) onEnded(ctx context.Context, ev events.CallEvent) error {
 	if t, err := time.Parse(time.RFC3339Nano, ev.Data.EndedAt); err == nil {
 		ended = t
 	}
-	return e.endConversation(ctx, ev.TenantID, conv, st, ended, st.Mode == "live")
+	var runAt time.Time
+	if st.Mode == "live" && ev.Data.Recording && st.RecordingTranscripts != "never" && e.RecordingsDir != "" {
+		// A stereo recording is on its way and will give a better transcript: hold the summary and
+		// QA for it (they run anyway if it never comes).
+		segs, err := e.Store.Segments(ctx, ev.TenantID, conv.ID)
+		if err == nil && (len(segs) == 0 || st.RecordingTranscripts == "always" || mixedTranscript(segs)) {
+			runAt = time.Now().Add(RecordingWait)
+		}
+	}
+	return e.endConversation(ctx, ev.TenantID, conv, st, ended, st.Mode == "live", runAt)
 }
 
+// RecordingWait is how long post-call work waits for a call's recording.
+var RecordingWait = 3 * time.Minute
+
 // endConversation closes live state and queues the post-call job.
-func (e *Engine) endConversation(ctx context.Context, tid string, conv store.Conversation, st store.Settings, ended time.Time, queue bool) error {
+func (e *Engine) endConversation(ctx context.Context, tid string, conv store.Conversation, st store.Settings, ended time.Time, queue bool, runAt time.Time) error {
 	e.mu.Lock()
 	lc := e.live[key(tid, conv.CallID)]
 	delete(e.live, key(tid, conv.CallID))
@@ -188,10 +210,10 @@ func (e *Engine) endConversation(ctx context.Context, tid string, conv store.Con
 	} else if conv.Redactions != nil {
 		red = conv.Redactions
 	}
-	if err := e.Store.EndConversation(ctx, tid, conv.ID, ended, sent, red, queue); err != nil {
+	if err := e.Store.EndConversation(ctx, tid, conv.ID, ended, sent, red, queue, runAt); err != nil {
 		return err
 	}
-	if queue {
+	if queue && runAt.IsZero() {
 		e.Kick()
 	}
 	return nil
@@ -455,7 +477,7 @@ func (e *Engine) EndAPIConversation(ctx context.Context, tid, callID string) err
 	if err != nil {
 		return err
 	}
-	return e.endConversation(ctx, tid, conv, st, time.Now(), st.Mode != "off")
+	return e.endConversation(ctx, tid, conv, st, time.Now(), st.Mode != "off", time.Time{})
 }
 
 // Kick wakes the post-call worker.
