@@ -80,7 +80,8 @@ class WebRtcSession(private val factory: PeerConnectionFactory) : MediaSession {
     private val source: AudioSource = factory.createAudioSource(MediaConstraints())
     private val track: AudioTrack = factory.createAudioTrack("zc-audio", source)
     private val pc: PeerConnection
-    private val transceiver: RtpTransceiver
+    /** The audio transceiver in use. Made by our offer, or taken from the remote offer when we answer. */
+    @Volatile private var transceiver: RtpTransceiver? = null
     private var prevLost = 0L
     private var prevReceived = 0L
 
@@ -93,11 +94,29 @@ class WebRtcSession(private val factory: PeerConnectionFactory) : MediaSession {
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.DISABLED
         }
         pc = factory.createPeerConnection(cfg, Observer()) ?: throw IllegalStateException("WebRTC could not start")
-        transceiver = pc.addTransceiver(
-            MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
-            RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV, listOf("zc")),
-        )
-        transceiver.sender.setTrack(track, false)
+    }
+
+    /** For our own offer: reuse the call's transceiver, or add one carrying the microphone track. */
+    private fun offerTransceiver(): RtpTransceiver = transceiver ?: pc.addTransceiver(
+        MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
+        RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV, listOf("zc")),
+    ).also {
+        it.sender.setTrack(track, false)
+        transceiver = it
+    }
+
+    /**
+     * After setRemoteDescription(offer): the offer's audio m-line has its own transceiver. One added
+     * earlier with addTransceiver is never matched to a remote offer (JSEP only reuses addTrack ones),
+     * so take the one the offer made and put the microphone on it; otherwise we would answer with a
+     * sender that has no track and the caller would hear nothing.
+     */
+    private fun answerTransceiver(): RtpTransceiver {
+        val t = pc.transceivers.firstOrNull { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO && it.mid != null && !it.isStopped }
+            ?: return offerTransceiver()
+        if (t.sender.track() == null) t.sender.setTrack(track, false)
+        transceiver = t
+        return t
     }
 
     private inner class Observer : PeerConnection.Observer {
@@ -149,13 +168,13 @@ class WebRtcSession(private val factory: PeerConnectionFactory) : MediaSession {
         return pc.localDescription?.description ?: throw IllegalStateException("no local description")
     }
 
-    private fun direction(hold: Boolean) {
-        transceiver.setDirection(if (hold) RtpTransceiver.RtpTransceiverDirection.SEND_ONLY else RtpTransceiver.RtpTransceiverDirection.SEND_RECV)
+    private fun direction(t: RtpTransceiver, hold: Boolean) {
+        t.setDirection(if (hold) RtpTransceiver.RtpTransceiverDirection.SEND_ONLY else RtpTransceiver.RtpTransceiverDirection.SEND_RECV)
     }
 
     override suspend fun createOffer(hold: Boolean): String {
         check(!closed) { "closed" }
-        direction(hold)
+        direction(offerTransceiver(), hold)
         gatherWaiter = CompletableDeferred()
         val sdp = create(true)
         set(true, sdp)
@@ -174,7 +193,7 @@ class WebRtcSession(private val factory: PeerConnectionFactory) : MediaSession {
             set(true, SessionDescription(SessionDescription.Type.ROLLBACK, ""))
         }
         set(false, SessionDescription(SessionDescription.Type.OFFER, sdp))
-        direction(hold)
+        direction(answerTransceiver(), hold)
         gatherWaiter = CompletableDeferred()
         val answer = create(false)
         set(true, answer)
@@ -187,7 +206,7 @@ class WebRtcSession(private val factory: PeerConnectionFactory) : MediaSession {
 
     override fun sendDtmf(tone: Char): Boolean {
         if (closed) return false
-        val d = transceiver.sender.dtmf() ?: return false
+        val d = transceiver?.sender?.dtmf() ?: return false
         if (!d.canInsertDtmf()) return false
         return d.insertDtmf(tone.toString(), 100, 70)
     }

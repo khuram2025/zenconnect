@@ -200,9 +200,13 @@ class AppFlowTest {
         val telecom = TelecomBridge.current != null
         Log.i("AppFlowTest", "Telecom self-managed connection: $telecom")
 
+        var lastLog = 0L
         waitUntil("audio flowing (DTLS-SRTP up, packets both ways)", 20_000) {
             val q = runBlocking { g.phone.engine.current?.quality() }
-            Log.i("AppFlowTest", "quality $q")
+            if (System.currentTimeMillis() - lastLog > 1000) {
+                lastLog = System.currentTimeMillis()
+                Log.i("AppFlowTest", "quality $q")
+            }
             q != null && q.dtlsConnected && q.packetsIn > 25 && q.packetsOut > 25
         }
         val q = runBlocking { g.phone.engine.current?.quality() }!!
