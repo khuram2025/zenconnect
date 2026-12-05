@@ -25,8 +25,8 @@ win:
       arch: [x64]
     - target: msi
       arch: [x64]
-  artifactName: ZenConnect-Setup-${version}.${ext}
 nsis:
+  artifactName: ZenConnect-Setup-${version}.${ext}
   oneClick: true
   perMachine: false
   createDesktopShortcut: true
