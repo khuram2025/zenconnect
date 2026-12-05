@@ -74,9 +74,11 @@ export function Keypad({ onKey, compact }: { onKey: (k: string) => void; compact
             "flex flex-col items-center justify-center rounded-lg border border-border bg-card font-medium transition-colors hover:bg-muted active:bg-muted/70",
             compact ? "h-9 text-[15px]" : "h-11 text-[17px]",
           )}
-          aria-label={k === "*" ? "star" : k === "#" ? "hash" : k}
+          // Digits take their name from what the key shows ("2 ABC"), so it contains the visible label (WCAG 2.5.3).
+          aria-label={k === "*" ? "star" : k === "#" ? "hash" : undefined}
         >
           <span className="leading-none tabular">{k}</span>
+          {!compact && sub && " "}
           {!compact && <span className="mt-0.5 h-2.5 text-[8.5px] font-semibold tracking-[0.12em] text-muted-fg">{sub}</span>}
         </button>
       ))}

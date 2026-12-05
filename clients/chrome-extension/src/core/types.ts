@@ -1,4 +1,5 @@
 // Shapes shared by the service worker, the offscreen phone, the popup and the content script.
+import type { ChatSummary, CollabEvent, LinkStatus } from "./collab";
 import type { Grade, MicIssue } from "./sip-utils";
 
 export type PhoneStatus = "off" | "connecting" | "ready" | "failed";
@@ -123,12 +124,16 @@ export type Credentials = { email: string; password: string } | { tenant: string
 export interface Settings {
   clickToCall: boolean;
   notifications: boolean;
+  /** Desktop notifications for chat messages (DND and muted chats stay quiet). */
+  chatNotifications: boolean;
+  /** A short chime for new chat messages. */
+  chatSound: boolean;
   micId: string | null;
   speakerId: string | null;
   ringerId: string | null;
 }
 
-export const DEFAULT_SETTINGS: Settings = { clickToCall: true, notifications: true, micId: null, speakerId: null, ringerId: null };
+export const DEFAULT_SETTINGS: Settings = { clickToCall: true, notifications: true, chatNotifications: true, chatSound: true, micId: null, speakerId: null, ringerId: null };
 
 export type PhoneCommand =
   | { cmd: "dial"; target: string }
@@ -153,6 +158,10 @@ export type Msg =
   | { to: "offscreen"; type: "get-state" }
   | { to: "offscreen"; type: "diag" }
   | { to: "offscreen"; type: "command"; command: PhoneCommand }
+  | { to: "offscreen"; type: "collab-start"; server: string; token: string; tenantId: string; userId: string; idle: boolean }
+  | { to: "offscreen"; type: "collab-stop" }
+  | { to: "offscreen"; type: "collab-idle"; idle: boolean }
+  | { to: "offscreen"; type: "collab-settings"; sound: boolean }
   // to the service worker
   | { to: "background"; type: "phone-state"; state: PhoneState }
   | { to: "background"; type: "call-ended"; entry: CallLogEntry }
@@ -172,8 +181,18 @@ export type Msg =
   | { to: "background"; type: "missed-seen" }
   | { to: "background"; type: "clear-log" }
   | { to: "background"; type: "reconnect" }
+  // presence and team chat (services/collab): `path` is relative to tenants/{tid}/
+  | { to: "background"; type: "collab"; method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE"; path: string; body?: unknown }
+  | { to: "background"; type: "collab-upload"; conversationId: string; filename: string; mime: string; base64: string }
+  | { to: "background"; type: "collab-file"; conversationId: string; fileId: string }
+  | { to: "background"; type: "collab-link"; status: LinkStatus }
+  | { to: "background"; type: "chat-summary"; summary: ChatSummary }
+  | { to: "background"; type: "chat-notify"; conversationId: string; seq: number; title: string; message: string; mention: boolean }
+  | { to: "background"; type: "collab-unauthorized" }
   // to every open page (popup)
-  | { to: "ui"; type: "phone-state"; state: PhoneState };
+  | { to: "ui"; type: "phone-state"; state: PhoneState }
+  | { to: "ui"; type: "collab-event"; event: CollabEvent }
+  | { to: "ui"; type: "collab-link"; status: LinkStatus };
 
 export type Reply<T = unknown> = { ok: true; data?: T } | { ok: false; error: string; code?: string };
 
