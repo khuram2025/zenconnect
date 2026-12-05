@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'">
+<title>Connect to ZenConnect</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <div class="brand"><img src="logo.svg" alt=""><div><h1>Connect to ZenConnect</h1><p>Enter the address of your company's ZenConnect server.</p></div></div>
+
+  <form class="card" id="addr-form">
+    <label class="field" for="addr">Server address</label>
+    <input type="text" id="addr" placeholder="e.g. 192.168.1.50 or zen.example.com" autocomplete="off" spellcheck="false" autofocus>
+    <div class="hint">Your administrator can give you this. It is the address you open the ZenConnect console at in a browser. Port 9443 is used when you leave it out.</div>
+    <div class="error hidden" id="addr-error"></div>
+    <div class="row end" style="margin-top:14px"><button type="submit" class="primary" id="connect">Connect</button></div>
+  </form>
+
+  <div class="card hidden" id="trust">
+    <h2>Approve this server's certificate</h2>
+    <p id="trust-intro">This server uses its own certificate authority, which this computer does not know yet.</p>
+    <div class="warnbox">Only continue if the fingerprint below matches the one your administrator gave you. The server shows it in <b>zenctl status</b> and in the install log.</div>
+    <dl>
+      <dt>Server</dt><dd id="t-origin"></dd>
+      <dt id="t-name-l">Certificate authority</dt><dd id="t-name"></dd>
+      <dt>Valid until</dt><dd id="t-valid"></dd>
+    </dl>
+    <div class="field">SHA-256 fingerprint</div>
+    <div class="fp" id="t-fp"></div>
+    <div class="error hidden" id="trust-error"></div>
+    <div class="row between">
+      <button type="button" id="import">Use a ca.crt file…</button>
+      <div class="row"><button type="button" id="cancel">Cancel</button><button type="button" class="primary" id="approve">Trust and continue</button></div>
+    </div>
+  </div>
+  <p class="hint" id="version"></p>
+</div>
+<script src="setup.js"></script>
+</body>
+</html>
