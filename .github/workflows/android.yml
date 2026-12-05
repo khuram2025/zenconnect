@@ -8,6 +8,7 @@ on:
     paths:
       - clients/android/**
       - .github/workflows/android.yml
+      - services/web-admin/server/src/routes/auth.ts
   push:
     branches: [main]
     paths:
@@ -122,4 +123,75 @@ jobs:
             clients/android/app/build/reports/androidTests
             clients/android/app/build/outputs/androidTest-results
             clients/android/app/build/logcat.txt
+          retention-days: 7
+
+  # The app against the real stack: web-admin sign-in, Kamailio WSS via the console, RTPEngine,
+  # FreeSWITCH echo test, and an incoming call from SIPp. Runs when the app or the stack changes.
+  real-stack:
+    name: android on the real phone system
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v5
+      # Builds the stack's images and SIPp (and frees disk, which removes the runner's Android SDK).
+      - uses: ./.github/actions/telephony-stack
+        with:
+          cache-write: 'false'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - name: start the stack (as make up)
+        env:
+          COMPOSE: docker compose -f deploy/compose/docker-compose.yml
+        run: |
+          $COMPOSE up -d --wait --wait-timeout 240 postgres valkey nats
+          bash deploy/compose/migrate.sh
+          python3 deploy/compose/provision.py
+          bash deploy/compose/certs.sh
+          bash deploy/compose/acd-dev-keys.sh
+          bash deploy/compose/web-admin-keys.sh
+          bash deploy/compose/service-keys.sh
+          $COMPOSE up -d --wait --wait-timeout 300
+          bash deploy/compose/web-admin-seed.sh
+          $COMPOSE ps
+      - name: enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: build test APKs
+        working-directory: clients/android
+        run: ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: run on emulator against the stack
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim -camera-back none -camera-front none
+          disable-animations: true
+          script: bash clients/android/ci/real-stack.sh
+      - name: stack logs
+        if: failure()
+        run: |
+          for svc in kamailio rtpengine freeswitch web-admin; do
+            echo "::group::$svc"; docker compose -f deploy/compose/docker-compose.yml logs --no-color --tail=150 "$svc"; echo "::endgroup::"
+          done
+      - name: upload reports and logcat
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-real-stack-${{ github.run_id }}
+          path: |
+            clients/android/app/build/reports/androidTests
+            clients/android/app/build/outputs/androidTest-results
+            clients/android/app/build/logcat-real.txt
           retention-days: 7
