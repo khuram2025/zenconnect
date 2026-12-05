@@ -27,6 +27,8 @@ const CallsPage = named(() => import("@/pages/admin/CallsPage"), "CallsPage");
 const AuditPage = named(() => import("@/pages/admin/AuditPage"), "AuditPage");
 const TenantsPage = named(() => import("@/pages/platform/TenantsPage"), "TenantsPage");
 const AdminsPage = named(() => import("@/pages/platform/AdminsPage"), "AdminsPage");
+const AiPage = named(() => import("@/pages/admin/AiPage"), "AiPage");
+const PlatformAiPage = named(() => import("@/pages/admin/AiPage"), "PlatformAiPage");
 const WallboardPage = named(() => import("@/pages/live/WallboardPage"), "WallboardPage");
 const AgentDesktopPage = named(() => import("@/pages/live/AgentDesktopPage"), "AgentDesktopPage");
 const TeamPage = named(() => import("@/pages/live/TeamPage"), "TeamPage");
@@ -59,6 +61,7 @@ export function App() {
         <Route path="/account" element={<AccountPage />} />
         <Route path="/platform/tenants" element={<TenantsPage />} />
         <Route path="/platform/admins" element={<AdminsPage />} />
+        <Route path="/platform/ai" element={<PlatformAiPage />} />
         <Route path="/t/:tid">
           <Route index element={<Navigate to="overview" replace />} />
           <Route path="overview" element={<OverviewPage />} />
@@ -68,6 +71,7 @@ export function App() {
           <Route path="queues" element={<QueuesPage />} />
           <Route path="ivr" element={<IvrPage />} />
           <Route path="integrations" element={<IntegrationsPage />} />
+          <Route path="ai" element={<AiPage />} />
           <Route path="phones" element={<DevicesPage />} />
           <Route path="calls" element={<CallsPage />} />
           <Route path="quality" element={<QualityPage />} />

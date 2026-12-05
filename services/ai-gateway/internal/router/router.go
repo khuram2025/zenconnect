@@ -80,12 +80,15 @@ func (r *Router) Run(ctx context.Context, route config.Route, onPremOnly bool, p
 	for _, t := range route.Targets {
 		a := Attempt{Provider: t.Provider, Model: t.Model}
 		p, ok := r.providers[t.Provider]
+		loc := r.Locality(t.Provider)
+		if t.Instance != nil {
+			p, ok, loc = t.Instance, true, t.Instance.Locality()
+		}
 		if !ok {
 			a.Outcome, a.Error = SkippedNoProvider, r.unavailable[t.Provider]
 			attempts = append(attempts, a)
 			continue
 		}
-		loc := r.Locality(t.Provider)
 		if onPremOnly && loc != ai.Local {
 			a.Outcome = SkippedOnPrem
 			attempts = append(attempts, a)
@@ -168,6 +171,13 @@ func (r *Router) breaker(name string) *breaker {
 		r.breakers[name] = b
 	}
 	return b
+}
+
+// Available reports whether a policy-file provider can be called (it has
+// its key) right now, ignoring the circuit breaker.
+func (r *Router) Available(name string) bool {
+	_, ok := r.providers[name]
+	return ok
 }
 
 // Status describes a provider for the health endpoint.

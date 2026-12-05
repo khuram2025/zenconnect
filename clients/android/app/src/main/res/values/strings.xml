@@ -5,4 +5,8 @@
     <string name="channel_ongoing">Ongoing calls</string>
     <string name="channel_status">Phone status</string>
     <string name="channel_missed">Missed calls</string>
+    <string name="channel_chat">Team chat</string>
+    <string name="channel_chat_description">Messages from colleagues</string>
+    <string name="channel_mentions">Mentions</string>
+    <string name="channel_mentions_description">Messages that mention you, also in muted chats</string>
 </resources>

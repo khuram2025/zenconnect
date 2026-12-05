@@ -2,6 +2,8 @@
 # Encryption keys for the optional services (idempotent; git-ignored secrets dir, 600 files, never printed):
 #   secrets/integrations.env  INTEGRATIONS_SECRET_KEYS (AES-256-GCM for connector credentials)
 #   secrets/channels.env      CHANNELS_SECRET_KEYS (WhatsApp/email credentials), CHANNELS_VISITOR_KEY (web chat sessions)
+#   secrets/ai-gateway.env    AI_GATEWAY_SECRETS_KEYS (AI provider keys saved in the console)
+#   secrets/ai-gateway-callers/  public JWKS files of services that sign their own AI gateway tokens
 #   secrets/conv-intel.env    AI_GATEWAY_SIGNING_KEY: conv-intel's own Ed25519 key (hex seed) for calling the AI
 #                             gateway; its public JWKS goes to secrets/ai-gateway-callers/conv-intel.json (644)
 # Losing these makes the stored credentials unreadable: back them up with the rest of secrets/.
@@ -19,15 +21,19 @@ if [ ! -s secrets/channels.env ]; then
   { printf 'CHANNELS_SECRET_KEYS=k1:%s\n' "$(key)"; printf 'CHANNELS_VISITOR_KEY=%s\n' "$(key)"; } > secrets/channels.env
   echo "created secrets/channels.env"
 fi
-chmod 600 secrets/integrations.env secrets/channels.env
+if [ ! -s secrets/ai-gateway.env ]; then
+  printf 'AI_GATEWAY_SECRETS_KEYS=k1:%s\n' "$(key)" > secrets/ai-gateway.env
+  echo "created secrets/ai-gateway.env"
+fi
+mkdir -p secrets/ai-gateway-callers
+chmod 755 secrets/ai-gateway-callers
+chmod 600 secrets/integrations.env secrets/channels.env secrets/ai-gateway.env
 if [ ! -s secrets/conv-intel.env ]; then
   der=$(openssl genpkey -algorithm ed25519 -outform DER 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
   printf 'AI_GATEWAY_SIGNING_KEY=%s\n' "${der: -64}" > secrets/conv-intel.env
   echo "created secrets/conv-intel.env"
 fi
 chmod 600 secrets/conv-intel.env
-mkdir -p secrets/ai-gateway-callers
-chmod 755 secrets/ai-gateway-callers
 python3 - secrets/conv-intel.env secrets/ai-gateway-callers/conv-intel.json <<'PY'
 import base64, json, os, subprocess, sys
 src, out = sys.argv[1:3]

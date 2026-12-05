@@ -90,6 +90,8 @@ class RealStackTest {
         Thread.sleep(1000)
         InstrumentationRegistry.getInstrumentation().runOnMainSync { g.phone.hangup() }
         waitUntil("idle", 10_000) { g.phone.call.value == null }
+        // The call clears on the main thread just before the log entry is published.
+        waitUntil("call logged", 5_000) { g.phone.log.value.isNotEmpty() }
         assertEquals("answered", g.phone.log.value.first().result)
 
         // ---- incoming: the host calls this extension with SIPp and expects an answer

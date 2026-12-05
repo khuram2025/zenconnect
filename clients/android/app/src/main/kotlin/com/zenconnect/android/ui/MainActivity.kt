@@ -21,6 +21,8 @@ class MainActivity : ComponentActivity() {
     /** A number handed to us (tel: link, "call back" on a missed-call notification). */
     private val dialRequest = mutableStateOf<String?>(null)
     private val tabRequest = mutableStateOf<String?>(null)
+    /** A team chat to open (from a chat notification). */
+    private val chatRequest = mutableStateOf<String?>(null)
 
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
 
@@ -35,7 +37,7 @@ class MainActivity : ComponentActivity() {
                     is AuthState.SignedOut -> SignInScreen()
                     is AuthState.SignedIn -> {
                         LaunchedEffect(Unit) { askPermissions() }
-                        HomeScreen(dialRequest, tabRequest)
+                        HomeScreen(dialRequest, tabRequest, chatRequest)
                     }
                 }
             }
@@ -62,6 +64,7 @@ class MainActivity : ComponentActivity() {
         intent ?: return
         intent.getStringExtra(EXTRA_DIAL)?.let { dialRequest.value = it }
         intent.getStringExtra(EXTRA_TAB)?.let { tabRequest.value = it }
+        intent.getStringExtra(EXTRA_CHAT)?.let { chatRequest.value = it }
         val data = intent.data
         if (data != null && (data.scheme == "tel" || data.scheme == "sip")) {
             dialRequest.value = data.schemeSpecificPart?.substringBefore('@')?.substringBefore(';')
@@ -84,5 +87,6 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_DIAL = "dial"
         const val EXTRA_TAB = "tab"
+        const val EXTRA_CHAT = "chat"
     }
 }
