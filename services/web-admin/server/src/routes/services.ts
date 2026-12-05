@@ -148,6 +148,17 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
   await api.register(async (svc) => {
     // Pass CSV and plain-text bodies through (e.g. dialer list imports).
     svc.addContentTypeParser(["text/csv", "text/plain"], { parseAs: "string", bodyLimit: 10 * 1024 * 1024 }, (_req, body, done) => done(null, body));
+    // JSON as usual, but an empty body (curl -X DELETE -H 'Content-Type: application/json') is no body.
+    svc.removeContentTypeParser("application/json");
+    svc.addContentTypeParser("application/json", { parseAs: "string", bodyLimit: 10 * 1024 * 1024 }, (_req, body, done) => {
+      const text = String(body);
+      if (!text.trim()) return done(null, undefined);
+      try {
+        done(null, JSON.parse(text));
+      } catch {
+        done(Object.assign(new Error("The request body is not valid JSON"), { statusCode: 400 }), undefined);
+      }
+    });
     // Any other body (file uploads: images, PDFs, octet-stream) passes through as bytes.
     svc.addContentTypeParser("*", { parseAs: "buffer", bodyLimit: 10 * 1024 * 1024 }, (_req, body, done) => done(null, body));
 

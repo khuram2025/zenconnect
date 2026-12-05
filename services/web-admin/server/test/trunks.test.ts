@@ -32,6 +32,9 @@ suite("SIP trunks and DID numbers (ADR 0014)", () => {
     acme = (await root.post("/platform/tenants", { name: "Acme", slug: "acme", sip_domain: "acme.test" })).body.id;
     globex = (await root.post("/platform/tenants", { name: "Globex", slug: "globex", sip_domain: "globex.test" })).body.id;
     await root.post(`/tenants/${acme}/extensions`, { extension: "1001", display_name: "Alice" });
+    await root.post(`/tenants/${acme}/extensions`, { extension: "1002", display_name: "Bob" });
+    await root.post(`/tenants/${globex}/extensions`, { extension: "1001", display_name: "Gina" });
+    await dbi.admin.query("INSERT INTO acd_queues (tenant_id, name, display_name, number) VALUES ($1, 'sales', 'Sales', '8001')", [acme]);
   });
   afterAll(async () => {
     await h?.close();
@@ -111,7 +114,13 @@ suite("SIP trunks and DID numbers (ADR 0014)", () => {
     expect(noExt.body.errors[0].field).toBe("target_value");
     const badQ = await root.post(`/tenants/${acme}/dids`, { e164: "+97142345679", target_type: "queue", target_value: "sales" });
     expect(badQ.body.errors[0].field).toBe("target_value");
-    const taken = await root.post(`/tenants/${globex}/dids`, { e164: "+97142345678", target_type: "ivr", target_value: "main" });
+    const noQ = await root.post(`/tenants/${acme}/dids`, { e164: "+97142345679", target_type: "queue", target_value: "8002" });
+    expect(noQ.body.errors[0]).toEqual({ field: "target_value", message: "There is no queue 8002" });
+    const otherTenantsQ = await root.post(`/tenants/${globex}/dids`, { e164: "+97142345679", target_type: "queue", target_value: "8001" });
+    expect(otherTenantsQ.body.errors[0].field).toBe("target_value");
+    const noFlow = await root.post(`/tenants/${acme}/dids`, { e164: "+97142345679", target_type: "ivr", target_value: "main" });
+    expect(noFlow.body.errors[0]).toEqual({ field: "target_value", message: "Choose one of your IVR flows" });
+    const taken = await root.post(`/tenants/${globex}/dids`, { e164: "+97142345678", target_type: "extension", target_value: "1001" });
     expect(taken.status).toBe(409);
     expect(taken.body.errors[0]).toEqual({ field: "e164", message: "This number is already in use on this system" });
     expect((await root.get(`/tenants/${globex}/dids`)).body.items).toEqual([]);
@@ -119,12 +128,83 @@ suite("SIP trunks and DID numbers (ADR 0014)", () => {
     expect(moved.body).toMatchObject({ target_type: "queue", target_value: "8001" });
   });
 
+  it("dialling settings: defaults until saved, then numbers can be typed the local way", async () => {
+    const d0 = await root.get(`/tenants/${acme}/dialing`);
+    expect(d0.body).toMatchObject({ configured: false, country_code: null, emergency_numbers: null, default_emergency_numbers: ["112", "911"] });
+    // Without a country only international forms work, and +00… from the old form is repaired.
+    const local = await root.post(`/tenants/${acme}/dids`, { e164: "04 234 5600", target_type: "extension", target_value: "1001" });
+    expect(local.body.errors[0].field).toBe("e164");
+    const old = await root.post(`/tenants/${acme}/dids`, { e164: "+00971 4 234 5600", target_type: "extension", target_value: "1001" });
+    expect(old.body.e164).toBe("+97142345600");
+
+    h.events.length = 0;
+    const bad = await root.put(`/tenants/${acme}/dialing`, { country_code: "0971", national_prefix: "0", international_prefix: "00", emergency_numbers: [], emergency_trunk_id: null, emergency_caller_id: null });
+    expect(bad.status).toBe(422);
+    expect(bad.body.errors.map((e: { field: string }) => e.field).sort()).toEqual(["country_code", "emergency_numbers"]);
+    const saved = await root.put(`/tenants/${acme}/dialing`, {
+      country_code: "971", national_prefix: "0", international_prefix: "00", emergency_numbers: null, emergency_trunk_id: trunk, emergency_caller_id: "04 234 5600",
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.body).toMatchObject({ configured: true, country_code: "971", emergency_caller_id: "+97142345600", emergency_trunk_id: trunk, default_emergency_numbers: ["999", "998", "997", "112"] });
+    expect(h.events).toEqual([expect.objectContaining({ subject: `zc.${acme}.pbx.dialing.updated`, data: { tenant_id: acme } })]);
+    // Another tenant still has nothing set.
+    expect((await root.get(`/tenants/${globex}/dialing`)).body.configured).toBe(false);
+
+    const n = await root.post(`/tenants/${acme}/dids`, { e164: "(04) 234-5601", target_type: "extension", target_value: "1001" });
+    expect(n.body.e164).toBe("+97142345601");
+    const intl = await root.patch(`/tenants/${acme}/dids/${n.body.id}`, { e164: "00971 4 234 5602" });
+    expect(intl.body.e164).toBe("+97142345602");
+    const tr = await root.patch(`/tenants/${acme}/trunks/${trunk}`, { caller_id_number: "042345600", caller_id_name: "Acme Support" });
+    expect(tr.body).toMatchObject({ caller_id_number: "+97142345600", caller_id_name: "Acme Support" });
+    const inj = await root.patch(`/tenants/${acme}/trunks/${trunk}`, { caller_id_name: 'x" <sip:evil>' });
+    expect(inj.body.errors[0].field).toBe("caller_id_name");
+    await root.put(`/tenants/${acme}/dialing`, { country_code: "971", national_prefix: "0", international_prefix: "00", emergency_numbers: ["999", "999", "112"], emergency_trunk_id: null, emergency_caller_id: null });
+    expect((await root.get(`/tenants/${acme}/dialing`)).body.emergency_numbers).toEqual(["999", "112"]);
+  });
+
+  it("one caller-ID number per extension; choosing another hands it over", async () => {
+    const a = (await root.post(`/tenants/${acme}/dids`, { e164: "+97142345610", target_type: "extension", target_value: "1002", use_as_caller_id: true })).body;
+    expect(a.use_as_caller_id).toBe(true);
+    h.events.length = 0;
+    const b = (await root.post(`/tenants/${acme}/dids`, { e164: "+97142345611", target_type: "extension", target_value: "1002", use_as_caller_id: true })).body;
+    expect(b.use_as_caller_id).toBe(true);
+    const list = (await root.get(`/tenants/${acme}/dids`)).body.items;
+    expect(list.find((d: { id: string }) => d.id === a.id).use_as_caller_id).toBe(false);
+    expect(h.events.map((e) => e.subject)).toEqual([`zc.${acme}.pbx.did.created`, `zc.${acme}.pbx.did.updated`]);
+    expect(h.events[1]!.data).toMatchObject({ did_id: a.id });
+    // Only numbers that ring an extension can be one; moving one elsewhere drops the flag.
+    const q = await root.post(`/tenants/${acme}/dids`, { e164: "+97142345612", target_type: "queue", target_value: "8001", use_as_caller_id: true });
+    expect(q.body.use_as_caller_id).toBe(false);
+    expect((await root.patch(`/tenants/${acme}/dids/${q.body.id}`, { use_as_caller_id: true })).status).toBe(422);
+    const moved = await root.patch(`/tenants/${acme}/dids/${b.id}`, { target_type: "queue", target_value: "8001" });
+    expect(moved.body.use_as_caller_id).toBe(false);
+  });
+
+  it("failover order: listed trunks are tried in order after the default", async () => {
+    const backup = (await root.post(`/tenants/${acme}/trunks`, { name: "Backup", host: "203.0.113.20", auth_mode: "ip", inbound_cidrs: ["203.0.113.20"], caller_id_mode: "extension" })).body;
+    const third = (await root.post(`/tenants/${acme}/trunks`, { name: "Third", host: "203.0.113.30", auth_mode: "ip", inbound_cidrs: ["203.0.113.30"], caller_id_mode: "extension" })).body;
+    const def = (await root.get(`/tenants/${acme}/trunks`)).body.items.find((t: { is_default_outbound: boolean }) => t.is_default_outbound);
+    expect((await root.put(`/tenants/${acme}/trunks-failover`, { trunk_ids: [def.id] })).status).toBe(422);
+    h.events.length = 0;
+    const r = await root.put(`/tenants/${acme}/trunks-failover`, { trunk_ids: [third.id, backup.id] });
+    expect(r.status).toBe(200);
+    const order = Object.fromEntries(r.body.items.map((t: { name: string; failover_order: number | null }) => [t.name, t.failover_order]));
+    expect(order).toMatchObject({ Third: 1, Backup: 2 });
+    expect(h.events.map((e) => e.subject)).toEqual([`zc.${acme}.pbx.trunk.updated`, `zc.${acme}.pbx.trunk.updated`]);
+    h.events.length = 0;
+    const r2 = await root.put(`/tenants/${acme}/trunks-failover`, { trunk_ids: [backup.id] });
+    expect(Object.fromEntries(r2.body.items.map((t: { name: string; failover_order: number | null }) => [t.name, t.failover_order]))).toMatchObject({ Third: null, Backup: 1 });
+    expect(h.events).toHaveLength(2);
+    await root.del(`/tenants/${acme}/trunks/${backup.id}`);
+    await root.del(`/tenants/${acme}/trunks/${third.id}`);
+  });
+
   it("deleting a trunk keeps its numbers on any trunk", async () => {
     h.events.length = 0;
     expect((await root.del(`/tenants/${acme}/trunks/${trunk}`)).status).toBe(204);
     expect(h.events.map((e) => e.type)).toEqual(["zc.pbx.trunk.deleted"]);
     const dids = (await root.get(`/tenants/${acme}/dids`)).body.items;
-    expect(dids).toEqual([expect.objectContaining({ e164: "+97142345678", trunk_id: null, trunk_name: null })]);
+    expect(dids.find((d: { e164: string }) => d.e164 === "+97142345678")).toMatchObject({ trunk_id: null, trunk_name: null });
     expect((await dbi.admin.query("SELECT count(*)::int AS n FROM sip_trunk_secrets")).rows[0].n).toBe(0);
   });
 

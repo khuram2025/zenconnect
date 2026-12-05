@@ -143,6 +143,9 @@ suite("web-admin API against PostgreSQL with RLS", () => {
     const id = (await dbi.admin.query("SELECT id FROM web_users WHERE email = 'temp@acme.test'")).rows[0].id;
     expect((await root.patch(`/tenants/${acme}/users/${id}`, { disabled: true })).status).toBe(200);
     expect((await c.get("/auth/me")).status).toBe(401);
+    // The console's start-up check says "not signed in" without an error status.
+    expect((await c.get("/auth/session")).status).toBe(204);
+    expect((await root.get("/auth/session")).body.user.email).toBeTruthy();
   });
 
   it("signs native clients in with a bearer token that works without cookie or CSRF header", async () => {
@@ -306,6 +309,12 @@ suite("live wallboard and agent desktop (simulated)", () => {
       const p = await c.post(`/svc/acd/tenants/${tid}/skills`, { name: "lang_ar" });
       expect(p.status).toBe(201);
       expect(JSON.parse(seen.at(-1)!.body)).toEqual({ name: "lang_ar" });
+      // A DELETE that says JSON but sends nothing (curl -H 'Content-Type: application/json') has no body.
+      const empty = await h.app.inject({ method: "DELETE", url: `/api/v1/svc/acd/tenants/${tid}/skills/s1`, headers: { ...alice.headers(), "content-type": "application/json" } });
+      expect(empty.statusCode).toBe(200);
+      expect(seen.at(-1)).toMatchObject({ method: "DELETE", body: "" });
+      const broken = await h.app.inject({ method: "POST", url: `/api/v1/svc/acd/tenants/${tid}/skills`, headers: { ...alice.headers(), "content-type": "application/json" }, payload: "{nope" });
+      expect(broken.statusCode).toBe(400);
       // CSRF header is still required through the proxy.
       expect((await c.post(`/svc/acd/tenants/${tid}/skills`, { name: "x" }, { "x-requested-with": "" })).status).toBe(403);
 

@@ -3,7 +3,7 @@
  *  - HTTPS on 127.0.0.1 with a certificate from the install's own CA (like deploy/compose/certs.sh),
  *    publishing that CA at /ca.crt
  *  - the real console (services/web-admin's built web app) with the API calls the sign-in,
- *    browser phone and Phone page make: /auth/login (e-mail, or company + extension), /auth/me,
+ *    browser phone and Phone page make: /auth/login (e-mail, or company + extension), /auth/session, /auth/me,
  *    /auth/logout, /tenants/{tid}/agent/sip, the directory, own voicemail (list, audio, read,
  *    delete) and the call-center profile (agent/profile, agent/state)
  *  - a SIP registrar and proxy on wss://…/sip/ws (RFC 7118) that challenges REGISTER (401) and
@@ -161,6 +161,11 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
           if (c) sessions.delete(c);
           res.writeHead(204, { "set-cookie": "zc_session=; Path=/; Max-Age=0" });
           return void res.end();
+        }
+        // The console's start-up check: 204 when signed out, never 401 (web-admin GET /auth/session).
+        if (p === "/api/v1/auth/session") {
+          if (!authed) { res.writeHead(204); return void res.end(); }
+          return json(res, 200, me);
         }
         if (!authed) return json(res, 401, { code: "unauthorized", title: "Sign in" });
         if (p === "/api/v1/auth/me") return json(res, 200, me);
