@@ -6,6 +6,7 @@
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { build } from "esbuild";
+import { createCollab } from "./fake-collab.mjs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,7 +21,9 @@ function wav(ms = 600) {
   return b;
 }
 
-export async function startApi({ tenant, users, wssUrl, voicemail = {} }) {
+export async function startApi({ tenant, users, wssUrl, voicemail = {}, collab: withCollab = false }) {
+  // Presence and team chat (services/collab behind /svc/collab); off = "not installed" like an older console.
+  const collab = withCollab ? createCollab({ tenant, users }) : null;
   const peerJs = (await build({ entryPoints: [join(here, "peer.ts")], bundle: true, write: false, format: "iife", target: "chrome116", logLevel: "warning" })).outputFiles[0].text;
   const tokens = new Map(); // token -> email
   // ACD agents: users with a call-center role and an extension.
@@ -40,8 +43,10 @@ export async function startApi({ tenant, users, wssUrl, voicemail = {} }) {
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
-    let body = "";
-    for await (const c of req) body += c;
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks);
+    const body = (req.headers["content-type"] ?? "").includes("json") || !raw.length ? raw.toString("utf8") : "";
     const auth = /^Bearer\s+(\S+)$/.exec(req.headers.authorization ?? "")?.[1] ?? null;
     requests.push({ method: req.method, path: url.pathname, bearer: !!auth, at: Date.now() });
 
@@ -59,6 +64,7 @@ export async function startApi({ tenant, users, wssUrl, voicemail = {} }) {
     const path = url.pathname.slice("/api/v1".length);
     if (!auth && !["GET", "HEAD"].includes(req.method) && req.headers["x-requested-with"] !== "zenconnect") return problem(res, 403, "csrf", "Missing X-Requested-With header");
     const json = body ? JSON.parse(body) : {};
+    if (path.startsWith("/svc/") && !path.startsWith("/svc/collab/")) return problem(res, 404, "not_found", "Service not found");
 
     if (req.method === "POST" && path === "/auth/token") {
       if (!["chrome-extension", "android", "desktop"].includes(json.client)) return problem(res, 422, "validation", "Invalid request", "client");
@@ -84,6 +90,15 @@ export async function startApi({ tenant, users, wssUrl, voicemail = {} }) {
       return;
     }
     if (req.method === "GET" && path === "/auth/me") return send(res, 200, { user: userView(u), tenants: [{ id: tenant.id, slug: tenant.slug, name: tenant.name, sip_domain: tenant.domain }] });
+    const sc = /^\/svc\/collab\/tenants\/([^/]+)\/(.+)$/.exec(path);
+    if (sc) {
+      // An older console (or one without collab configured) does not know the service.
+      if (!collab) return problem(res, 404, "not_found", "Service not found");
+      if (sc[1] !== tenant.id) return problem(res, 404, "not_found", "Tenant not found");
+      if (faults[`collab:${sc[2]}`]) { const f = faults[`collab:${sc[2]}`]; return problem(res, f.status, f.code, f.title ?? "Error", f.detail ?? f.code); }
+      if (collab.handle(req, res, u, sc[2], url, raw)) return;
+      return problem(res, 404, "not_found", "Not found");
+    }
     const m = /^\/tenants\/([^/]+)\/(.+)$/.exec(path);
     if (!m || m[1] !== tenant.id) return problem(res, 404, "not_found", "Tenant not found");
     const [, , rest] = m;
@@ -96,7 +111,7 @@ export async function startApi({ tenant, users, wssUrl, voicemail = {} }) {
       if (!member) return problem(res, 403, "forbidden", "Forbidden", "You do not have access to this tenant");
       const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
       const items = users.filter((x) => x.extension && !x.disabled)
-        .map((x) => ({ extension: x.extension, name: x.display_name, label: null, is_me: x.id === u.id, user_id: x.id }))
+        .map((x) => ({ extension: x.extension, name: x.display_name, label: x.label ?? null, is_me: x.id === u.id, user_id: x.directoryOnly ? null : x.id }))
         .filter((x) => !q || x.extension.startsWith(q) || x.name.toLowerCase().includes(q))
         .sort((a, b) => a.extension.localeCompare(b.extension));
       return send(res, 200, { items, truncated: false });
@@ -154,6 +169,7 @@ export async function startApi({ tenant, users, wssUrl, voicemail = {} }) {
     faults,
     delays,
     tokens,
+    collab,
     /** Ends every session (as when an admin disables the user or the token expires). */
     revokeAll() { tokens.clear(); },
     stop() { server.close(); },

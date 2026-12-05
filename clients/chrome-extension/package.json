@@ -15,7 +15,8 @@
     "lint": "npm run typecheck",
     "test": "vitest run",
     "e2e": "node scripts/build.mjs --test && node test/e2e/run.mjs",
-    "e2e:popup": "node scripts/build.mjs --test && node test/e2e/popup-features.mjs"
+    "e2e:popup": "node scripts/build.mjs --test && node test/e2e/popup-features.mjs",
+    "e2e:collab": "node scripts/build.mjs --test && node test/e2e/collab-features.mjs"
   },
   "dependencies": {
     "jssip": "3.13.9",

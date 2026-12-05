@@ -3,6 +3,7 @@
 // Chrome keeps open while the agent is signed in. The service worker sends it the SIP login and
 // commands; it reports state changes and finished calls back.
 import { Softphone } from "../core/softphone";
+import { CollabAgent } from "./collab-agent";
 import type { Msg, PhoneCommand, PhoneState, Reply } from "../core/types";
 import { DEFAULT_SETTINGS } from "../core/types";
 
@@ -23,6 +24,9 @@ const phone = new Softphone(
   DEFAULT_SETTINGS,
 );
 (globalThis as Record<string, unknown>).__zcPhone = phone;
+// Presence and team chat (live stream, idle, unread totals, message notifications).
+const collab = new CollabAgent();
+(globalThis as Record<string, unknown>).__zcCollab = collab;
 
 async function micPermission(): Promise<PhoneState["mic"]> {
   try {
@@ -61,8 +65,25 @@ chrome.runtime.onMessage.addListener((m: Msg, _sender, reply: (r: Reply) => void
     case "stop":
       phone.stop().then(() => reply({ ok: true }));
       return true;
+    case "collab-start":
+      collab.start({ server: m.server, token: m.token, tenantId: m.tenantId, userId: m.userId, idle: m.idle });
+      reply({ ok: true, data: collab.status });
+      return false;
+    case "collab-stop":
+      collab.stop();
+      reply({ ok: true });
+      return false;
+    case "collab-idle":
+      collab.setIdle(m.idle);
+      reply({ ok: true });
+      return false;
+    case "collab-settings":
+      collab.setSound(m.sound);
+      reply({ ok: true });
+      return false;
     case "settings":
       phone.setSettings(m.settings);
+      collab.setSound(m.settings.chatSound);
       reply({ ok: true });
       return false;
     case "get-state":

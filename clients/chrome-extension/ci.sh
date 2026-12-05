@@ -30,3 +30,5 @@ fi
 npm run e2e
 # The popup agent features (People, Voicemail, Queue, sign-in by extension) against the API stand-in.
 node test/e2e/popup-features.mjs
+# Presence and team chat (People, status, chats) against the API stand-in with the collab stand-in.
+node test/e2e/collab-features.mjs
