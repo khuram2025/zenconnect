@@ -145,6 +145,60 @@ suite("web-admin API against PostgreSQL with RLS", () => {
     expect((await c.get("/auth/me")).status).toBe(401);
   });
 
+  it("signs native clients in with a bearer token that works without cookie or CSRF header", async () => {
+    const raw = (method: "GET" | "POST", url: string, headers: Record<string, string> = {}, payload?: unknown) =>
+      h.app.inject({ method, url: `/api/v1${url}`, headers, ...(payload !== undefined ? { payload: payload as any } : {}) });
+    const login = (body: Record<string, unknown>) => raw("POST", "/auth/token", { "x-requested-with": "zenconnect" }, body);
+
+    // Unknown client kinds and wrong passwords are refused; the 401 is the same as /auth/login's.
+    expect((await login({ email: "agent@acme.test", password: "x", client: "toaster" })).statusCode).toBe(422);
+    const bad = await login({ email: "temp2@acme.test", password: "wrong", client: "android" });
+    expect(bad.statusCode).toBe(401);
+    expect(JSON.parse(bad.body).code).toBe("invalid_credentials");
+
+    const ext = await root.post(`/tenants/${acme}/extensions`, { extension: "1009", display_name: "Ext Agent" });
+    expect(ext.status).toBe(201);
+    const made = await root.post(`/tenants/${acme}/users`, { email: "ext@acme.test", display_name: "Ext Agent", roles: ["agent"], password: "Ext-Passw0rd!", sip_subscriber_id: ext.body.id });
+    expect(made.status).toBe(201);
+    const ok = await login({ email: "ext@acme.test", password: "Ext-Passw0rd!", client: "chrome-extension", device_name: "Chrome on test" });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.headers["set-cookie"]).toBeUndefined();
+    expect(ok.headers["cache-control"]).toBe("no-store");
+    const t = JSON.parse(ok.body);
+    expect(t).toMatchObject({ token_type: "Bearer", expires_in: 30 * 86400, user: { email: "ext@acme.test", tenant_id: acme, extension: "1009", roles: ["agent"] } });
+    expect(t.tenants.map((x: any) => x.id)).toEqual([acme]);
+    const auth = { authorization: `Bearer ${t.access_token}` };
+
+    // Reads and writes work with the bearer alone (no cookie, no X-Requested-With).
+    expect(JSON.parse((await raw("GET", "/auth/me", auth)).body).user.extension).toBe("1009");
+    expect((await raw("GET", `/tenants/${acme}/agent/sip`, auth)).statusCode).toBe(200);
+    expect((await raw("POST", "/auth/password", auth, { current_password: "wrong", new_password: "x" })).statusCode).toBe(422);
+    // Still tenant-scoped like the cookie session.
+    expect((await raw("GET", `/tenants/${globex}/extensions`, auth)).statusCode).toBe(404);
+    // A malformed or unknown bearer is no sign-in, and cookie rules (CSRF) apply again.
+    expect((await raw("GET", "/auth/me", { authorization: "Bearer not-a-real-token-at-all-000" })).statusCode).toBe(401);
+    expect((await raw("POST", "/auth/token/revoke", { authorization: "Bearer ???" })).statusCode).toBe(403);
+    // A bearer request ignores a cookie, so a valid cookie cannot ride along on a bad bearer.
+    const cookieUser = client(h.app);
+    await cookieUser.login("root@zc.test", "Root-Passw0rd!");
+    const viaCookie = await cookieUser.get("/auth/me", { authorization: "Bearer not-a-real-token-at-all-000" });
+    expect(viaCookie.status).toBe(401);
+
+    // Revoking ends that token only.
+    expect((await raw("POST", "/auth/token/revoke", auth)).statusCode).toBe(204);
+    expect((await raw("GET", "/auth/me", auth)).statusCode).toBe(401);
+  });
+
+  it("ends a bearer session when the user is disabled", async () => {
+    await root.post(`/tenants/${acme}/users`, { email: "gone@acme.test", display_name: "Gone", roles: ["agent"], password: "Gone-Passw0rd!" });
+    const r = await h.app.inject({ method: "POST", url: "/api/v1/auth/token", headers: { "x-requested-with": "zenconnect" }, payload: { email: "gone@acme.test", password: "Gone-Passw0rd!", client: "android" } });
+    const auth = { authorization: `Bearer ${JSON.parse(r.body).access_token}` };
+    expect((await h.app.inject({ url: "/api/v1/auth/me", headers: auth })).statusCode).toBe(200);
+    const id = (await dbi.admin.query("SELECT id FROM web_users WHERE email = 'gone@acme.test'")).rows[0].id;
+    expect((await root.patch(`/tenants/${acme}/users/${id}`, { disabled: true })).status).toBe(200);
+    expect((await h.app.inject({ url: "/api/v1/auth/me", headers: auth })).statusCode).toBe(401);
+  });
+
   it("writes audit entries for admin actions", async () => {
     const r = await root.get(`/tenants/${acme}/audit`);
     const actions = r.body.items.map((i: any) => i.action);

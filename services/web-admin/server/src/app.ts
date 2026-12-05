@@ -29,6 +29,12 @@ declare module "fastify" {
   }
 }
 
+/** The token from `Authorization: Bearer <token>`, or null. */
+export function bearerToken(h: string | undefined): string | null {
+  const m = /^Bearer\s+([A-Za-z0-9_-]{20,200})\s*$/i.exec(h ?? "");
+  return m ? m[1]! : null;
+}
+
 export interface Ctx {
   cfg: Config;
   db: Db;
@@ -73,12 +79,17 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
   });
 
   // Load the signed-in user, and require the CSRF header on state-changing API calls.
+  // Native clients (Chrome extension, Android, desktop) send `Authorization: Bearer <token>`
+  // from POST /auth/token instead of the cookie. A bearer request ignores any cookie, and a
+  // browser cannot attach that header to a cross-site request without a CORS preflight (which
+  // this API never allows), so bearer calls do not need the CSRF header.
   app.addHook("onRequest", async (req) => {
     if (!req.url.startsWith("/api/")) return;
-    if (!["GET", "HEAD", "OPTIONS"].includes(req.method) && req.headers["x-requested-with"] !== "zenconnect") {
+    const bearer = bearerToken(req.headers.authorization);
+    if (!bearer && !["GET", "HEAD", "OPTIONS"].includes(req.method) && req.headers["x-requested-with"] !== "zenconnect") {
       throw new Problem(403, "csrf", "Missing X-Requested-With header");
     }
-    const token = req.cookies[SESSION_COOKIE];
+    const token = bearer ?? req.cookies[SESSION_COOKIE];
     if (!token) return;
     const s = await ctx.sessions.get(token);
     if (!s) return;

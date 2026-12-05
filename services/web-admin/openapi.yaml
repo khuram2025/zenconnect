@@ -7,11 +7,14 @@ info:
     Conventions follow docs/adr/0003-service-contracts.md: snake_case JSON, RFC 9457 errors
     (application/problem+json), cursor pagination `{items, next_cursor}`.
     Browsers authenticate with the `zc_session` cookie; every non-GET request must send
-    `X-Requested-With: zenconnect`.
+    `X-Requested-With: zenconnect`. Native clients (Chrome extension, Android, desktop) sign in
+    with POST /auth/token and send `Authorization: Bearer <access_token>` instead; bearer calls
+    ignore any cookie and need no X-Requested-With header.
 servers: [{ url: /api/v1 }]
 components:
   securitySchemes:
     session: { type: apiKey, in: cookie, name: zc_session }
+    bearer: { type: http, scheme: bearer, description: "Session token from POST /auth/token (native clients)" }
   parameters:
     tid: { name: tid, in: path, required: true, schema: { type: string, format: uuid } }
     id: { name: id, in: path, required: true, schema: { type: string } }
@@ -54,7 +57,7 @@ components:
         initial_password: { type: string, description: Only when the server generated the password. }
   responses:
     Problem: { description: Error, content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
-security: [{ session: [] }]
+security: [{ session: [] }, { bearer: [] }]
 paths:
   /auth/login:
     post:
@@ -62,6 +65,41 @@ paths:
       summary: Sign in (rate limited, 10/min per IP)
       requestBody: { content: { application/json: { schema: { type: object, required: [email, password], properties: { email: { type: string }, password: { type: string } } } } } }
       responses: { "200": { description: Session cookie set }, "401": { $ref: "#/components/responses/Problem" } }
+  /auth/token:
+    post:
+      security: []
+      summary: Sign in a native client (Chrome extension, Android, desktop) and get a bearer token (rate limited, 10/min per IP)
+      description: |
+        Same session as the cookie sign-in (same roles; ends when the user is disabled), with a sliding
+        idle lifetime of CLIENT_TOKEN_TTL_DAYS (default 30). The softphone login for the user's own
+        extension is then GET /tenants/{tid}/agent/sip; wss_url null means wss://<this host>/sip/ws.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, client]
+              properties:
+                email: { type: string }
+                password: { type: string }
+                client: { type: string, enum: [chrome-extension, android, desktop] }
+                device_name: { type: string, maxLength: 120 }
+      responses:
+        "200":
+          description: Signed in (Cache-Control no-store)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  access_token: { type: string }
+                  token_type: { type: string, enum: [Bearer] }
+                  expires_in: { type: integer, description: Idle lifetime in seconds; every authenticated call extends it }
+                  user: { type: object, description: "Same as GET /auth/me user: id, tenant_id, email, display_name, roles, sip_subscriber_id, extension" }
+                  tenants: { type: array, items: { type: object } }
+        "401": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+  /auth/token/revoke: { post: { summary: Sign out the bearer token (or cookie) this request carries, responses: { "204": { description: Signed out } } } }
   /auth/logout: { post: { summary: Sign out, responses: { "204": { description: Signed out } } } }
   /auth/me: { get: { summary: Current user and the tenants they can open, responses: { "200": { description: OK }, "401": { $ref: "#/components/responses/Problem" } } } }
   /auth/password:
