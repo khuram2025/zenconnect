@@ -1,0 +1,138 @@
+// Command collab is ZenConnect's presence and internal team chat service for
+// agents and staff. See services/collab/README.md and
+// docs/adr/0015-presence-and-team-chat.md.
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/khuram2025/zenconnect/services/collab/internal/api"
+	"github.com/khuram2025/zenconnect/services/collab/internal/auth"
+	"github.com/khuram2025/zenconnect/services/collab/internal/events"
+	"github.com/khuram2025/zenconnect/services/collab/internal/hub"
+	"github.com/khuram2025/zenconnect/services/collab/internal/presence"
+	"github.com/khuram2025/zenconnect/services/collab/internal/store"
+)
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := run(log); err != nil {
+		log.Error("collab stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(log *slog.Logger) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	dsn := env("COLLAB_DATABASE_URL", os.Getenv("DATABASE_URL"))
+	if dsn == "" {
+		return errors.New("COLLAB_DATABASE_URL is required")
+	}
+	st, err := store.Open(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	var keys auth.KeySource
+	if f := os.Getenv("AUTH_JWKS_FILE"); f != "" {
+		k, err := auth.LoadJWKSFile(f)
+		if err != nil {
+			return err
+		}
+		keys = k
+	} else {
+		keys = &auth.RemoteJWKS{URL: env("AUTH_JWKS_URL", "http://127.0.0.1:8090/api/v1/auth/jwks.json")}
+	}
+
+	var bus events.Bus = &events.MemBus{Log: log}
+	if url := os.Getenv("NATS_URL"); url != "" {
+		nb, err := events.Connect(url, os.Getenv("NATS_APP_USER"), os.Getenv("NATS_APP_PASSWORD"), log)
+		if err != nil {
+			return err
+		}
+		bus = nb
+	} else {
+		log.Warn("no NATS_URL: presence does not see calls or queue states, and no collab events are published")
+	}
+	defer bus.Close()
+
+	h := &hub.Hub{}
+	eng := &presence.Engine{Loader: st, Log: log}
+	srv := &api.Server{
+		Store: st, Presence: eng, Hub: h, Bus: bus, Log: log,
+		Verifier: &auth.Verifier{Keys: keys, Issuer: env("AUTH_ISSUER", "zenconnect"), Audience: env("AUTH_AUDIENCE", "collab")},
+		Ready: func(ctx context.Context) error {
+			if err := st.Ping(ctx); err != nil {
+				return errors.New("database unreachable")
+			}
+			return bus.Ready()
+		},
+	}
+	eng.OnChange = srv.PresenceChanged
+	eng.OnExtension = srv.ExtensionChanged
+	if err := bus.Watch(func(tid, typ string, env events.Envelope) {
+		eng.HandleEvent(ctx, tid, typ, env.Data)
+	}); err != nil {
+		return err
+	}
+
+	go func() {
+		tk := time.NewTicker(5 * time.Second)
+		defer tk.Stop()
+		clean := time.NewTicker(time.Hour)
+		defer clean.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				eng.Tick()
+			case <-clean.C:
+				if n, err := st.DeleteUnsentFiles(ctx, 24*time.Hour); err != nil {
+					log.Warn("remove unsent files", "err", err)
+				} else if n > 0 {
+					log.Info("removed unsent files", "count", n)
+				}
+			}
+		}
+	}()
+
+	hs := &http.Server{
+		Addr: env("COLLAB_ADDR", "127.0.0.1:8107"), Handler: srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 60 * time.Second,
+		// No WriteTimeout: live streams stay open; ordinary handlers finish quickly.
+		IdleTimeout: 2 * time.Minute,
+	}
+	errc := make(chan error, 1)
+	go func() {
+		log.Info("collab listening", "addr", hs.Addr)
+		errc <- hs.ListenAndServe()
+	}()
+	select {
+	case <-ctx.Done():
+	case err := <-errc:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return hs.Shutdown(sctx)
+}
