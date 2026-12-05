@@ -1,7 +1,7 @@
 import * as JsSIP from "jssip";
 import type { RTCSession } from "jssip/lib/RTCSession";
 import type { RTCSessionEvent } from "jssip/lib/UA";
-import { estimateMos, gradeOf, parseIdentity } from "./sip-utils";
+import { displayName, estimateMos, gradeOf, parseIdentity } from "./sip-utils";
 import type { CallLogEntry, CallQuality, CallResult, PhoneCall, PhoneState, Settings, SipLogin } from "./types";
 import { IDLE_PHONE } from "./types";
 
@@ -269,7 +269,7 @@ export class Softphone {
       if (this.session) {
         // One call at a time; a second caller gets busy and shows as missed.
         const s = e.session;
-        this.hooks.onCallEnded({ id: s.id, direction: "incoming", peer: s.remote_identity?.uri?.user ?? "unknown", peerName: s.remote_identity?.display_name || null, at: Date.now(), seconds: 0, result: "missed", reason: "You were on another call" });
+        this.hooks.onCallEnded({ id: s.id, direction: "incoming", peer: s.remote_identity?.uri?.user ?? "unknown", peerName: displayName(s.remote_identity?.display_name, s.remote_identity?.uri?.user ?? ""), at: Date.now(), seconds: 0, result: "missed", reason: "You were on another call" });
         s.terminate({ status_code: 486, reason_phrase: "Busy Here" });
         return;
       }
@@ -317,7 +317,7 @@ export class Softphone {
     this.session = s;
     this.hooks.onSession?.(s);
     let peer = dialled ?? s.remote_identity?.uri?.user ?? "unknown";
-    let peerName = s.remote_identity?.display_name || null;
+    let peerName = displayName(s.remote_identity?.display_name, peer);
     const startedAt = Date.now();
     let answeredAt: number | null = null;
     let declinedByMe = false;

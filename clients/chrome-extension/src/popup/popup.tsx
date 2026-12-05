@@ -1,6 +1,6 @@
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { duration, formatNumber, normalizeServer } from "../core/sip-utils";
+import { duration, formatNumber, initialsOf, normalizeServer } from "../core/sip-utils";
 import type { AgentInfo, AgentState, BackgroundState, CallLogEntry, Msg, PhoneCommand, PhoneState, Reply, Settings } from "../core/types";
 import { IDLE_PHONE } from "../core/types";
 import * as I from "./icons";
@@ -275,7 +275,7 @@ function Header({ st }: { st: BackgroundState }) {
     }
   };
 
-  const initials = auth.user.display_name.split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
+  const initials = initialsOf(auth.user.display_name);
   const dot = phone.status === "ready" ? "ok" : phone.status === "connecting" ? "wait" : phone.status === "failed" ? "bad" : "off";
   const current = agent?.state ?? "offline";
   return (
@@ -456,7 +456,7 @@ function CallView({ phone, run, onError }: { phone: PhoneState; run: (c: PhoneCo
       <div className="call-top">
         <div className={cls("big-avatar", ringing && "pulse")}><I.Phone width={26} height={26} /></div>
         <div className="call-peer" data-testid="call-peer">{call.peerName ?? formatNumber(call.peer)}</div>
-        {call.peerName && <div className="muted">{formatNumber(call.peer)}</div>}
+        {call.peerName && call.peerName !== call.peer && <div className="muted">{formatNumber(call.peer)}</div>}
         <div className="call-status">
           {ringing ? "Incoming call" : call.state === "dialing" ? "Calling…" : call.held ? `On hold · ${duration(secs)}` : duration(secs)}
         </div>

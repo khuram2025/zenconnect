@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { duration, estimateMos, findNumbers, formatNumber, gradeOf, normalizeNumber, normalizeServer, parseIdentity, sipSocketUrl } from "../../src/core/sip-utils";
+import { displayName, duration, estimateMos, initialsOf, findNumbers, formatNumber, gradeOf, normalizeNumber, normalizeServer, parseIdentity, sipSocketUrl } from "../../src/core/sip-utils";
 
 describe("normalizeNumber", () => {
   it.each([
@@ -77,5 +77,20 @@ describe("call quality and identity (same as the console)", () => {
     expect(parseIdentity('"Bob Smith" <sip:1003@acme.local>')).toEqual({ peer: "1003", peerName: "Bob Smith" });
     expect(parseIdentity("<tel:+441632960010>")).toEqual({ peer: "+441632960010", peerName: null });
     expect(parseIdentity("garbage")).toBeNull();
+  });
+});
+
+describe("names", () => {
+  it("drops a caller name that is only the number again", () => {
+    expect(displayName("+441632960100", "+441632960100")).toBeNull();
+    expect(displayName("+44 1632 960100", "+441632960100")).toBeNull();
+    expect(displayName("Bob", "1002")).toBe("Bob");
+    expect(displayName("", "1002")).toBeNull();
+  });
+  it("makes avatar initials from words only", () => {
+    expect(initialsOf("Alice (1001)")).toBe("A");
+    expect(initialsOf("Bob Smith")).toBe("BS");
+    expect(initialsOf("محمد علي")).toBe("مع");
+    expect(initialsOf("1001")).toBe("?");
   });
 });

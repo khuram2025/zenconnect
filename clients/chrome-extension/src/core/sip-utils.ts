@@ -113,3 +113,18 @@ export function sipSocketUrl(server: string, wssUrl: string | null): string {
   const u = new URL(server);
   return `${u.protocol === "http:" ? "ws" : "wss"}://${u.host}/sip/ws`;
 }
+
+/** The caller's name, or null when the network only sent the number again as the name. */
+export function displayName(name: string | undefined | null, number: string): string | null {
+  const n = (name ?? "").trim();
+  if (!n) return null;
+  const digits = (x: string) => x.replace(/[^0-9+]/g, "");
+  return digits(n) && digits(n) === digits(number) ? null : n;
+}
+
+/** "Alice (1001)" -> "A", "Bob Smith" -> "BS": only words that start with a letter. */
+export function initialsOf(name: string): string {
+  const words = name.split(/\s+/).filter((w) => /^\p{L}/u.test(w));
+  return (words.map((w) => [...w][0]).slice(0, 2).join("") || "?").toUpperCase();
+}
+
