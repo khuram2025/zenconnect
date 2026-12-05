@@ -485,7 +485,7 @@ function TrunkDialog({ tid, trunk, dialing, onClose }: { tid: string; trunk?: Tr
           </label>
           {f.caller_id_mode === "extension" && (
             <p className="rounded-lg bg-muted px-3 py-2 text-[12.5px] text-muted-fg">
-              Each person's direct number is the phone number marked <span className="font-medium text-fg">Caller ID</span> for their extension on the Numbers tab.
+              Callers show their own direct number: the one marked <span className="font-medium text-fg">Caller ID</span> for their extension on the Numbers tab, or their only number if they have just one. Anyone else shows the trunk number.
             </p>
           )}
           <div className="grid gap-4 sm:grid-cols-2">
@@ -493,7 +493,7 @@ function TrunkDialog({ tid, trunk, dialing, onClose }: { tid: string; trunk?: Tr
               <Select id="t-cid" value={f.caller_id_mode} onValueChange={(v) => set("caller_id_mode", v as Trunk["caller_id_mode"])} options={CALLER_ID} />
             </Field>
             <Field label="Trunk number" htmlFor="t-cidnum" error={fe(err, "caller_id_number")}
-              hint={f.caller_id_mode === "trunk_number" ? undefined : f.caller_id_mode === "extension" ? "Used for people who have no direct number of their own" : "Optional"}>
+              hint={f.caller_id_mode === "trunk_number" ? undefined : f.caller_id_mode === "extension" ? "Shown for people with no direct number" : "Optional"}>
               <NumberInput id="t-cidnum" value={f.caller_id_number} onChange={(v) => set("caller_id_number", v)} dialing={dialing} placeholder={dialing?.country_code ? "04 234 5678" : "+97142345678"} />
             </Field>
             <Field label="Caller ID name" htmlFor="t-cidname" error={fe(err, "caller_id_name")} hint="Optional. Shown next to the number where the carrier passes names on.">
