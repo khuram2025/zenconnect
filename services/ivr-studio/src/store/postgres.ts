@@ -15,6 +15,12 @@ import {
   type ListQuery,
   type NewVersion,
   type Page,
+  type PromptInput,
+  type PromptMeta,
+  type RuntimeFlow,
+  type ScheduleInput,
+  type ScheduleRecord,
+  type ScheduleUse,
 } from "./types.js";
 
 const FLOW_COLS = `id, tenant_id, name, description, latest_version, published_version, published_at, published_by, created_by, created_at, updated_at`;
@@ -25,6 +31,19 @@ const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : (v as string 
 const toFlow = (r: Record<string, unknown>): FlowRecord => ({
   ...(r as unknown as FlowRecord),
   published_at: iso(r.published_at),
+  created_at: iso(r.created_at)!,
+  updated_at: iso(r.updated_at)!,
+});
+const SCHED_COLS = `id, tenant_id, name, description, timezone, weekly, holidays, override, created_by, updated_by, created_at, updated_at`;
+const PROMPT_COLS = `id, tenant_id, name, language, description, sample_rate, duration_ms, octet_length(audio) AS size_bytes, sha256, created_by, updated_by, created_at, updated_at`;
+const toSchedule = (r: Record<string, unknown>): ScheduleRecord => ({
+  ...(r as unknown as ScheduleRecord),
+  created_at: iso(r.created_at)!,
+  updated_at: iso(r.updated_at)!,
+});
+const toPrompt = (r: Record<string, unknown>): PromptMeta => ({
+  ...(r as unknown as PromptMeta),
+  size_bytes: Number(r.size_bytes),
   created_at: iso(r.created_at)!,
   updated_at: iso(r.updated_at)!,
 });
@@ -59,6 +78,8 @@ export class PostgresFlowStore implements FlowStore {
       const err = e as { code?: string; constraint?: string };
       if (err.code === "23505" && err.constraint === "ivr_flows_tenant_id_name_key")
         throw new ConflictError("A flow with that name already exists.", "flow_exists");
+      if (err.code === "23505" && err.constraint === "ivr_schedules_tenant_id_name_key")
+        throw new ConflictError("A schedule with that name already exists.", "schedule_exists");
       throw e;
     } finally {
       c.release();
@@ -169,5 +190,115 @@ export class PostgresFlowStore implements FlowStore {
       );
       return r.rows[0] ? toFlow(r.rows[0]) : null;
     });
+  }
+
+  async runtimeFlow(tenant: string, id: string): Promise<RuntimeFlow | null> {
+    if (!UUID_RE.test(id)) return null;
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(`SELECT ivr_published_flow($1) AS f`, [id]);
+      const f = r.rows[0]?.f as RuntimeFlow | null;
+      return f ?? null;
+    });
+  }
+
+  // ---------- shared schedules ----------
+  async listSchedules(tenant: string) {
+    return this.tx(tenant, async (c) => (await c.query(`SELECT ${SCHED_COLS} FROM ivr_schedules ORDER BY name`)).rows.map(toSchedule));
+  }
+
+  async getSchedule(tenant: string, id: string) {
+    if (!UUID_RE.test(id)) return null;
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(`SELECT ${SCHED_COLS} FROM ivr_schedules WHERE id = $1`, [id]);
+      return r.rows[0] ? toSchedule(r.rows[0]) : null;
+    });
+  }
+
+  async createSchedule(tenant: string, input: ScheduleInput, actor: string) {
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(
+        `INSERT INTO ivr_schedules (tenant_id, name, description, timezone, weekly, holidays, created_by, updated_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $7) RETURNING ${SCHED_COLS}`,
+        [tenant, input.name, input.description, input.timezone, JSON.stringify(input.weekly), JSON.stringify(input.holidays), actor],
+      );
+      return toSchedule(r.rows[0]);
+    });
+  }
+
+  async updateSchedule(tenant: string, id: string, input: ScheduleInput, actor: string) {
+    if (!UUID_RE.test(id)) return null;
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(
+        `UPDATE ivr_schedules SET name = $2, description = $3, timezone = $4, weekly = $5, holidays = $6, updated_by = $7, updated_at = now()
+          WHERE id = $1 RETURNING ${SCHED_COLS}`,
+        [id, input.name, input.description, input.timezone, JSON.stringify(input.weekly), JSON.stringify(input.holidays), actor],
+      );
+      return r.rows[0] ? toSchedule(r.rows[0]) : null;
+    });
+  }
+
+  async setOverride(tenant: string, id: string, override: ScheduleRecord["override"], actor: string) {
+    if (!UUID_RE.test(id)) return null;
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(`UPDATE ivr_schedules SET override = $2, updated_by = $3, updated_at = now() WHERE id = $1 RETURNING ${SCHED_COLS}`, [
+        id,
+        override ? JSON.stringify(override) : null,
+        actor,
+      ]);
+      return r.rows[0] ? toSchedule(r.rows[0]) : null;
+    });
+  }
+
+  async deleteSchedule(tenant: string, id: string) {
+    if (!UUID_RE.test(id)) return false;
+    return this.tx(tenant, async (c) => ((await c.query(`DELETE FROM ivr_schedules WHERE id = $1`, [id])).rowCount ?? 0) > 0);
+  }
+
+  async scheduleUses(tenant: string, id: string): Promise<ScheduleUse[]> {
+    if (!UUID_RE.test(id)) return [];
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(
+        `SELECT DISTINCT f.id AS flow_id, f.name
+           FROM ivr_flows f
+           JOIN ivr_flow_versions v ON v.flow_id = f.id AND v.version IN (f.latest_version, f.published_version)
+          WHERE jsonb_path_exists(v.definition, 'lax $.schedules.*.ref ? (@ == $id)', jsonb_build_object('id', $1::text))
+          ORDER BY f.name`,
+        [id],
+      );
+      return r.rows as ScheduleUse[];
+    });
+  }
+
+  // ---------- prompts ----------
+  async listPrompts(tenant: string) {
+    return this.tx(tenant, async (c) => (await c.query(`SELECT ${PROMPT_COLS} FROM ivr_prompts ORDER BY name, language`)).rows.map(toPrompt));
+  }
+
+  async getPromptAudio(tenant: string, name: string, language: string) {
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(`SELECT ${PROMPT_COLS}, audio FROM ivr_prompts WHERE name = $1 AND language = $2`, [name, language]);
+      if (!r.rows[0]) return null;
+      const { audio, ...meta } = r.rows[0];
+      return { meta: toPrompt(meta), audio: audio as Buffer };
+    });
+  }
+
+  async putPrompt(tenant: string, input: PromptInput, actor: string) {
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(
+        `INSERT INTO ivr_prompts (tenant_id, name, language, description, audio, sample_rate, duration_ms, sha256, created_by, updated_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+         ON CONFLICT (tenant_id, name, language) DO UPDATE
+           SET description = EXCLUDED.description, audio = EXCLUDED.audio, sample_rate = EXCLUDED.sample_rate,
+               duration_ms = EXCLUDED.duration_ms, sha256 = EXCLUDED.sha256, updated_by = EXCLUDED.updated_by, updated_at = now()
+         RETURNING ${PROMPT_COLS}`,
+        [tenant, input.name, input.language, input.description, input.audio, input.sample_rate, input.duration_ms, input.sha256, actor],
+      );
+      return toPrompt(r.rows[0]);
+    });
+  }
+
+  async deletePrompt(tenant: string, name: string, language: string) {
+    return this.tx(tenant, async (c) => ((await c.query(`DELETE FROM ivr_prompts WHERE name = $1 AND language = $2`, [name, language])).rowCount ?? 0) > 0);
   }
 }

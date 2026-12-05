@@ -121,6 +121,92 @@
               "type": "string",
               "format": "date"
             }
+          },
+          "holidays": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "date"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120
+                },
+                "date": {
+                  "type": "string",
+                  "format": "date"
+                },
+                "end_date": {
+                  "type": "string",
+                  "format": "date"
+                },
+                "recurring": {
+                  "enum": [
+                    "yearly"
+                  ]
+                },
+                "hours": {
+                  "type": "array",
+                  "maxItems": 4,
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "open",
+                      "close"
+                    ],
+                    "properties": {
+                      "open": {
+                        "type": "string",
+                        "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+                      },
+                      "close": {
+                        "type": "string",
+                        "pattern": "^(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)$"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "override": {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "enum": [
+                  "open",
+                  "closed",
+                  "holiday"
+                ]
+              },
+              "until": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "reason": {
+                "type": "string",
+                "maxLength": 200
+              }
+            },
+            "additionalProperties": false
+          },
+          "ref": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "ref_name": {
+            "type": "string",
+            "maxLength": 120
           }
         },
         "additionalProperties": false
@@ -224,6 +310,16 @@
                 "items": {
                   "$ref": "#/$defs/sim_event"
                 }
+              },
+              "schedules": {
+                "type": "object",
+                "additionalProperties": {
+                  "enum": [
+                    "open",
+                    "closed",
+                    "holiday"
+                  ]
+                }
               }
             },
             "additionalProperties": false
@@ -262,6 +358,14 @@
     },
     "meta": {
       "type": "object"
+    },
+    "voice": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64
+      }
     }
   },
   "additionalProperties": false,
@@ -357,7 +461,8 @@
             "is": {
               "enum": [
                 "open",
-                "closed"
+                "closed",
+                "holiday"
               ]
             }
           },
@@ -572,6 +677,29 @@
         },
         "sensitive": {
           "type": "boolean"
+        },
+        "direct_dial": {
+          "type": "object",
+          "required": [
+            "timeout_s",
+            "on_failure"
+          ],
+          "properties": {
+            "timeout_s": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 3600
+            },
+            "on_failure": {
+              "$ref": "#/$defs/node_ref"
+            }
+          },
+          "additionalProperties": false
+        },
+        "inter_digit_timeout_ms": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 10000
         }
       },
       "additionalProperties": false
@@ -676,6 +804,23 @@
               "properties": {
                 "kind": {
                   "const": "extension"
+                },
+                "extension": {
+                  "type": "string",
+                  "pattern": "^[0-9]{2,8}$"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "extension"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "voicemail"
                 },
                 "extension": {
                   "type": "string",

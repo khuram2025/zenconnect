@@ -1,4 +1,4 @@
-// Runs against a real PostgreSQL with migrations 001, 002 and 004 applied.
+// Runs against a real PostgreSQL with all migrations applied (004 and 018 are ivr-studio's).
 // Set TEST_DATABASE_URL (as zen_app) and TEST_DATABASE_ADMIN_URL (owner, to
 // seed tenants); skipped otherwise.
 
@@ -10,7 +10,9 @@ import pg from "pg";
 
 import { PostgresFlowStore } from "../src/store/postgres.js";
 import { ConflictError } from "../src/store/types.js";
-import { menuFlow } from "./helpers.js";
+import { makeWav } from "../src/audio/wav.js";
+import { menuFlow, node } from "./helpers.js";
+import type { CollectDtmfNode } from "../src/flow/types.js";
 
 const url = process.env.TEST_DATABASE_URL;
 const adminUrl = process.env.TEST_DATABASE_ADMIN_URL;
@@ -105,5 +107,66 @@ describe("PostgresFlowStore", { skip: !url || !adminUrl ? "TEST_DATABASE_URL / T
     assert.deepEqual([...p1.items, ...p2.items].map((f) => f.name), ["p-a", "p-b", "p-c"]);
     assert.equal(await store.getFlow(t1, "not-a-uuid"), null);
     assert.equal((await store.listFlows(t1, { limit: 10, q: "%" })).items.length, 0);
+  });
+
+  it("keeps shared schedules per tenant and inlines them into the published flow", async () => {
+    const sch = await store.createSchedule(t1, { name: "Office", description: null, timezone: "Asia/Dubai", weekly: [{ days: ["mon"], open: "08:00", close: "17:00" }], holidays: [] }, "u1");
+    await assert.rejects(store.createSchedule(t1, { name: "Office", description: null, timezone: "UTC", weekly: [], holidays: [] }, "u1"), ConflictError);
+    assert.equal(await store.getSchedule(t2, sch.id), null);
+    assert.equal((await store.listSchedules(t2)).length, 0);
+    assert.equal(await store.updateSchedule(t2, sch.id, { name: "x", description: null, timezone: "UTC", weekly: [], holidays: [] }, "intruder"), null);
+
+    const f = menuFlow();
+    f.schedules = { office: { timezone: "UTC", weekly: [], ref: sch.id } };
+    node<CollectDtmfNode>(f, "menu").prompt = { audio: { en: "greet", ar: "greet-ar" } };
+    const fl = await store.createFlow(t1, { name: "rt" }, "u1");
+    await store.addVersion(t1, fl.id, v(f), "u1");
+    assert.equal(await store.runtimeFlow(t1, fl.id), null); // not published yet
+    await store.publish(t1, fl.id, 1, "u1");
+
+    const wav = makeWav(new Int16Array(800), 8000);
+    await store.putPrompt(t1, { name: "greet", language: "en", description: null, audio: wav, sample_rate: 8000, duration_ms: 100, sha256: "a".repeat(64) }, "u1");
+    await store.putPrompt(t1, { name: "unused", language: "en", description: null, audio: wav, sample_rate: 8000, duration_ms: 100, sha256: "b".repeat(64) }, "u1");
+    await store.putPrompt(t2, { name: "greet-ar", language: "ar", description: null, audio: wav, sample_rate: 8000, duration_ms: 100, sha256: "c".repeat(64) }, "u2");
+    await store.setOverride(t1, sch.id, { mode: "closed", reason: "drill", set_by: "u1", set_at: "2026-12-05T00:00:00Z" }, "u1");
+    await store.updateSchedule(t1, sch.id, { name: "Office", description: null, timezone: "Asia/Dubai", weekly: [{ days: ["tue"], open: "09:00", close: "10:00" }], holidays: [{ name: "Eid", date: "2027-03-10" }] }, "u1");
+
+    const rt = await store.runtimeFlow(t1, fl.id);
+    assert.ok(rt);
+    assert.equal(rt.version, 1);
+    const office = (rt.definition as { schedules: Record<string, Record<string, unknown>> }).schedules.office!;
+    assert.deepEqual(office.weekly, [{ days: ["tue"], open: "09:00", close: "10:00" }]);
+    assert.deepEqual(office.override, { mode: "closed", reason: "drill" }); // set_by/set_at stay out
+    assert.equal(office.ref, sch.id);
+    assert.equal(office.ref_name, "Office");
+    // Only this tenant's recordings that the flow uses.
+    assert.deepEqual(rt.prompts, [{ name: "greet", language: "en", sha256: "a".repeat(64) }]);
+    assert.equal(await store.runtimeFlow(t2, fl.id), null);
+
+    assert.deepEqual(await store.scheduleUses(t1, sch.id), [{ flow_id: fl.id, name: "rt" }]);
+    const audio = await store.getPromptAudio(t1, "greet", "en");
+    assert.equal(audio!.audio.length, wav.length);
+    assert.equal(audio!.meta.size_bytes, wav.length);
+    assert.equal(await store.getPromptAudio(t2, "greet", "en"), null);
+  });
+
+  it("lets the PBX provisioner read every tenant's published flow, read only", async () => {
+    const sch = await store.createSchedule(t2, { name: "T2 hours", description: null, timezone: "UTC", weekly: [], holidays: [] }, "u2");
+    const f = menuFlow();
+    f.schedules = { office: { timezone: "UTC", weekly: [], ref: sch.id } };
+    const fl = await store.createFlow(t2, { name: "prov" }, "u2");
+    await store.addVersion(t2, fl.id, v(f), "u2");
+    await store.publish(t2, fl.id, 1, "u2");
+    await admin.query("BEGIN");
+    try {
+      await admin.query("SET LOCAL ROLE zen_pbx_provisioner");
+      const r = await admin.query("SELECT ivr_published_flow($1) AS f", [fl.id]);
+      assert.equal(r.rows[0].f.tenant_id, t2);
+      assert.equal(r.rows[0].f.definition.schedules.office.ref_name, "T2 hours");
+      assert.equal((await admin.query("SELECT ivr_published_flow($1) AS f", [randomUUID()])).rows[0].f, null);
+      await assert.rejects(admin.query("UPDATE ivr_schedules SET name = 'x'"), /permission denied/);
+    } finally {
+      await admin.query("ROLLBACK");
+    }
   });
 });
