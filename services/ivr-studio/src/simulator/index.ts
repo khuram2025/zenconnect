@@ -4,6 +4,7 @@
 // Nothing here touches the network or FreeSWITCH.
 
 import { allEdges, edgeKey, nodeMap, renderTemplate } from "../flow/graph.js";
+import { isOpen, scheduleDetail, scheduleState, stateMatches } from "../flow/schedule.js";
 import type {
   Condition,
   Edge,
@@ -11,6 +12,7 @@ import type {
   FlowNode,
   FlowTest,
   Prompt,
+  RouteTarget,
   Schedule,
   SimEvent,
   SimOutcome,
@@ -47,7 +49,7 @@ export interface SimOptions {
   max_steps?: number;
 }
 
-const DAY_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+const DIRECT_DIAL_RE = /^[0-9]{3,6}$/;
 const MASK = "••••";
 
 export function simulate(flow: Flow, scenario: SimScenario, opts: SimOptions = {}): SimResult {
@@ -146,6 +148,23 @@ export function simulate(flow: Flow, scenario: SimScenario, opts: SimOptions = {
           const shown = node.sensitive ? MASK : digits;
           if (node.mode === "menu") {
             const opt = node.options?.[digits];
+            if (!opt && node.direct_dial && DIRECT_DIAL_RE.test(digits)) {
+              // Caller dialled an extension instead of a menu key.
+              steps.push({ node_id: node.id, type: node.type, say: heard, input: shown, port: "direct_dial" });
+              const rv = peek();
+              let result: "answered" | "failed" = "answered";
+              if (rv && "route_result" in rv) {
+                events.shift();
+                result = rv.route_result;
+              }
+              if (result === "answered") {
+                steps.push({ node_id: node.id, type: node.type, input: result, note: `handed to extension:${digits}` });
+                return finish("routed", node.id, { target: `extension:${digits}` });
+              }
+              steps.push({ node_id: node.id, type: node.type, input: result, port: "direct_dial_failure", note: `extension ${digits} did not answer` });
+              chosen = { port: "direct_dial_failure", to: node.direct_dial.on_failure };
+              continue;
+            }
             if (opt) {
               Object.assign(vars, opt.set ?? {});
               if (node.save_as) vars[node.save_as] = digits;
@@ -173,7 +192,11 @@ export function simulate(flow: Flow, scenario: SimScenario, opts: SimOptions = {
       case "condition": {
         const i = node.branches.findIndex((b) => evalCondition(b.when, vars, now, flow.schedules ?? {}));
         const port = i >= 0 ? `branch:${i}` : "else";
-        steps.push({ node_id: node.id, type: node.type, port });
+        const scheds = conditionScheduleNames(node.branches.map((b) => b.when));
+        const note = scheds.length
+          ? scheds.map((n) => `${n}: ${flow.schedules?.[n] ? scheduleDetail(flow.schedules[n]!, now).state : "undefined"}`).join(", ")
+          : undefined;
+        steps.push({ node_id: node.id, type: node.type, port, ...(note ? { note } : {}) });
         current = go(port, i >= 0 ? node.branches[i]!.next : node.else);
         break;
       }
@@ -186,7 +209,7 @@ export function simulate(flow: Flow, scenario: SimScenario, opts: SimOptions = {
           events.shift();
           result = ev.route_result;
         } else if (ev && !("dtmf" in ev) && !("no_input" in ev) && !("agent_outcome" in ev)) return mismatch("route_result");
-        const target = node.type === "route" ? (node.target.kind === "queue" ? `queue:${node.target.queue}` : `extension:${node.target.extension}`) : node.to;
+        const target = node.type === "route" ? routeTargetKey(node.target) : node.to;
         if (result === "answered") {
           steps.push({ node_id: node.id, type: node.type, input: result, note: `handed to ${target}` });
           return finish(node.type === "route" ? "routed" : "transferred", node.id, { target });
@@ -265,14 +288,30 @@ function lookup(vars: Record<string, unknown>, path: string): unknown {
   return cur;
 }
 
+export function routeTargetKey(t: RouteTarget): string {
+  if (t.kind === "queue") return `queue:${t.queue}`;
+  if (t.kind === "voicemail") return `voicemail:${t.extension}`;
+  return `extension:${t.extension}`;
+}
+
+function conditionScheduleNames(cs: Condition[], out: string[] = []): string[] {
+  for (const c of cs) {
+    if ("all" in c) conditionScheduleNames(c.all, out);
+    else if ("any" in c) conditionScheduleNames(c.any, out);
+    else if ("not" in c) conditionScheduleNames([c.not], out);
+    else if ("schedule" in c && !out.includes(c.schedule)) out.push(c.schedule);
+  }
+  return out;
+}
+
 export function evalCondition(c: Condition, vars: Record<string, unknown>, now: Date, schedules: Record<string, Schedule>): boolean {
   if ("all" in c) return c.all.every((x) => evalCondition(x, vars, now, schedules));
   if ("any" in c) return c.any.some((x) => evalCondition(x, vars, now, schedules));
   if ("not" in c) return !evalCondition(c.not, vars, now, schedules);
   if ("schedule" in c) {
     const s = schedules[c.schedule];
-    const open = s ? isOpen(s, now) : false;
-    return c.is === "open" ? open : !open;
+    // An undefined schedule counts as closed (the validator reports it).
+    return stateMatches(s ? scheduleState(s, now) : "closed", c.is);
   }
   const v = lookup(vars, c.var);
   switch (c.op) {
@@ -295,27 +334,7 @@ export function evalCondition(c: Condition, vars: Record<string, unknown>, now: 
   }
 }
 
-export function isOpen(s: Schedule, now: Date): boolean {
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat("en-GB", {
-      timeZone: s.timezone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      weekday: "short",
-      hour: "2-digit",
-      minute: "2-digit",
-      hourCycle: "h23",
-    })
-      .formatToParts(now)
-      .map((p) => [p.type, p.value]),
-  );
-  const date = `${parts.year}-${parts.month}-${parts.day}`;
-  if (s.closed_dates?.includes(date)) return false;
-  const day = DAY_KEYS[["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(parts.weekday!)];
-  const hm = `${parts.hour}:${parts.minute}`;
-  return s.weekly.some((w) => w.days.includes(day!) && hm >= w.open && hm < w.close);
-}
+export { isOpen };
 
 // ---------------- stored test cases and coverage ----------------
 

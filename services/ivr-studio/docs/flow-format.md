@@ -43,9 +43,9 @@ the TypeScript types are `src/flow/types.ts`.
 |------|--------|-------|
 | `answer` | | `next` |
 | `play` | `prompt` | `next` |
-| `collect_dtmf` | `mode` (`menu`/`input`), `prompt`, `retry_prompt?`, `min_digits`, `max_digits`, `timeout_ms`, `terminator?`, `max_attempts`, `save_as?`, `pattern?`, `sensitive?` | menu: `options{digits: {next, set?}}`; input: `next`; both: `on_failure` |
+| `collect_dtmf` | `mode` (`menu`/`input`), `prompt`, `retry_prompt?`, `min_digits`, `max_digits`, `timeout_ms`, `inter_digit_timeout_ms?` (default 2000), `terminator?`, `max_attempts`, `save_as?`, `pattern?`, `sensitive?`, `direct_dial?` (menu only) | menu: `options{digits: {next, set?}}`, `direct_dial.on_failure`; input: `next`; both: `on_failure` |
 | `condition` | `branches[{when}]` | `branches[].next`, `else` |
-| `route` | `target` (`{kind: queue, queue}` or `{kind: extension, extension}`), `timeout_s`, `priority?` (0-9), `required_skills?` (e.g. `["lang_ar"]`, queues only), `intent?` | success leaves the flow; `on_failure` |
+| `route` | `target` (`{kind: queue, queue}`, `{kind: extension, extension}` or `{kind: voicemail, extension}`), `timeout_s`, `priority?` (0-9), `required_skills?` (e.g. `["lang_ar"]`, queues only), `intent?` | success leaves the flow; `on_failure` |
 | `ai_agent` | `agent` (profile id), `instructions?`, `language?`, `max_turns`, `timeout_s`, `inputs?`, `outputs?` | `outcomes{name: node}`, `on_error` |
 | `http_tool` | `method`, `url`, `headers?`, `body?`, `timeout_ms`, `save_as?` | `next` (2xx), `on_error` |
 | `transfer` | `to` (E.164 or `sip:`), `timeout_s` | success leaves the flow; `on_failure` |
@@ -63,13 +63,79 @@ everything except the builder and the diff).
 - **Menu options** can set variables, e.g. `{"next": "welcome", "set": {"language": "ar"}}`
   switches the call's language.
 - **Conditions** are `{var, op, value}` (`eq`, `neq`, `in`, `exists`,
-  `not_exists`, `gt`, `lt`, `matches`), `{schedule, is: open|closed}`, or
+  `not_exists`, `gt`, `lt`, `matches`), `{schedule, is: open|closed|holiday}`, or
   `{all: [...]}`, `{any: [...]}`, `{not: ...}`. Dotted names read HTTP
   results: `{"var": "customer.tier", "op": "eq", "value": "vip"}`.
 - **Built-in variables**: `caller_number`, `called_number`, `language`,
   `call_id`, `tenant_id`.
 - **AI agents** end with one of their `outcomes`. The outcome `emergency` is
   reserved: the runtime sends it to the emergency destination.
+
+- **Dialling an extension from a menu**: with `direct_dial: {timeout_s, on_failure}`,
+  digits that are not a menu option and match `^[0-9]{3,6}$` ring that extension
+  for `timeout_s` seconds, then go to `direct_dial.on_failure`. `max_digits` must
+  be at least 3; after the first digit the runtime waits `inter_digit_timeout_ms`
+  for the next one.
+- **Voice**: optional top-level `voice: {"en": "...", "ar": "..."}` names the
+  text-to-speech voice per language; the runtime uses it when it has that voice.
+- **Recordings**: `prompt.audio.<lang>` is the name of a recording uploaded with
+  `PUT .../ivr/prompts/{name}/{lang}` (WAV, 16-bit PCM mono, 8 or 16 kHz).
+
+## Schedules
+
+`schedules.<name>` is the business hours a `{schedule, is}` condition checks:
+
+```json
+"business_hours": {
+  "timezone": "Asia/Dubai",
+  "weekly": [
+    { "days": ["mon", "tue", "wed", "thu", "fri"], "open": "08:00", "close": "13:00" },
+    { "days": ["mon", "tue", "wed", "thu", "fri"], "open": "14:00", "close": "17:00" }
+  ],
+  "holidays": [
+    { "name": "National Day", "date": "2026-12-02", "end_date": "2026-12-03" },
+    { "name": "New Year's Eve", "date": "2026-12-31", "hours": [{ "open": "08:00", "close": "12:00" }] },
+    { "name": "New Year's Day", "date": "2027-01-01", "recurring": "yearly" }
+  ],
+  "override": { "mode": "closed", "until": "2026-12-08T06:00:00Z", "reason": "Storm" },
+  "ref": "6f0c...", "ref_name": "Head office hours"
+}
+```
+
+- `weekly`: opening windows; several per day give breaks. Overnight hours are two windows.
+- `holidays`: `date`..`end_date` (inclusive) is closed, or open only in `hours`
+  (a half day). `recurring: "yearly"` repeats on the same month and day (a range may cross the new year).
+- `closed_dates`: older form of an all-day holiday.
+- `override`: a manual switch ("closed now", "open late", emergency) that beats
+  hours and holidays until `until` (RFC 3339), or until it is removed.
+- `ref`: the id of a **shared schedule** (`/ivr/schedules`). Its hours, holidays
+  and override are used at call time, so a holiday or the override switch takes
+  effect without republishing. The other fields are a snapshot taken when the
+  version was saved.
+
+Evaluation, in the schedule's time zone, first match wins:
+
+1. an active override (no `until`, or now < `until`): its `mode`
+2. a holiday covering today: `open` inside one of its `hours`, otherwise `holiday`
+3. today in `closed_dates`: `holiday`
+4. a weekly window containing now: `open`, otherwise `closed`
+
+`{schedule, is: "closed"}` is true for both `closed` and `holiday`;
+`is: "holiday"` only for `holiday`; `is: "open"` only for `open`.
+
+## Running a flow (call runtime)
+
+The runtime runs the **published** version with shared schedules inlined:
+
+- SQL `ivr_published_flow(flow_id uuid) -> jsonb` (migration 018; granted to
+  `zen_app` under RLS and to `zen_pbx_provisioner` for every tenant), or
+- HTTP `GET /api/v1/tenants/{tid}/ivr/flows/{id}/runtime`.
+
+Both return `{tenant_id, flow_id, version, published_at, definition, prompts}`
+(`prompts` = `[{name, language, sha256}]` of uploaded recordings the flow uses)
+or nothing when no version is published. Reload on
+`zc.<tid>.ivr.flow.published`, `zc.<tid>.ivr.schedule.updated` and
+`zc.<tid>.ivr.prompt.updated|deleted`.
 
 ## Binding to the ACD (ADR 0005)
 

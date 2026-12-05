@@ -6,8 +6,9 @@ runs simulated calls, and publishes a version only after the validator and the
 flow's own tests pass. Versions are immutable; rolling back is publishing an
 older one.
 
-This service does **not** run calls. The telephony build binds the flow format
-to FreeSWITCH later; here the flow is data, a validator, and a simulator.
+This service does **not** run calls. The phone system's IVR runtime
+(pbx-control) runs published flows; it reads them through
+`ivr_published_flow()` (see [`docs/flow-format.md`](docs/flow-format.md#running-a-flow-call-runtime)).
 
 | Part | Where |
 |------|-------|
@@ -19,6 +20,10 @@ to FreeSWITCH later; here the flow is data, a validator, and a simulator.
 | Storage | `src/store/` (memory, PostgreSQL), `deploy/compose/migrations/004_ivr_flows.sql` |
 | HTTP API | `src/server.ts`, [`openapi.yaml`](openapi.yaml) |
 | Visual builder | `web/` (served at `/studio/`) |
+| Shared business hours, holidays, override switch | `src/flow/schedule.ts`, `/ivr/schedules`, migration `018_ivr_schedules.sql` |
+| Public-holiday suggestions (AE, SA, QA, KW, BH, OM, PK, EG, US, GB) | `src/holidays/` |
+| Recorded prompts (WAV) | `/ivr/prompts`, `src/audio/wav.ts` |
+| What the call runtime runs | `ivr_published_flow()` (SQL) and `GET .../flows/{id}/runtime` |
 
 ## What the validator blocks
 
