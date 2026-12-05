@@ -109,7 +109,7 @@ jobs:
           script: |
             adb logcat -c
             adb logcat -v time > app/build/logcat.txt 2>&1 &
-            ./gradlew --no-daemon :app:connectedDebugAndroidTest
+            ./gradlew --no-daemon :app:connectedDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true; s=$?; mkdir -p app/build/screenshots; adb pull /sdcard/Android/data/com.zenconnect.android/files/screenshots/. app/build/screenshots/ || true; exit $s
       - name: test summary
         if: always()
         run: |
@@ -133,6 +133,7 @@ jobs:
             clients/android/app/build/reports/androidTests
             clients/android/app/build/outputs/androidTest-results
             clients/android/app/build/logcat.txt
+            clients/android/app/build/screenshots
           retention-days: 7
 
   # The app against the real stack: web-admin sign-in, Kamailio WSS via the console, RTPEngine,
