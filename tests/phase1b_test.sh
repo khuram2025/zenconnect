@@ -21,7 +21,7 @@ IP=$SIP_IP; A=acme.local; G=globex.local
 TEST_EXT=1050
 
 ALL=(services provision_create provision_delete events no_puback queue_bridge queue_reoffer queue_cancel
-     queue_no_acd queue_fallback originate check_sync acd_real services_more)
+     queue_no_acd queue_fallback originate check_sync voicemail_api acd_real services_more)
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 declare -a SUMMARY=(); FAILED=0
 pass() { SUMMARY+=("PASS ($1) $2"); echo "PASS ($1) $2"; }
@@ -382,6 +382,45 @@ check_check_sync() {
   jq -e '.ok == false and .code == "tenant_mismatch"' <<<"$rx" >/dev/null || bad+=("cross-tenant not rejected")
   if [ ${#bad[@]} -eq 0 ]; then pass check_sync "device_check_sync: NOTIFY Event check-sync;reboot=false to the registered phone via the edge; deferred while in a call, sent after; other tenant rejected"
   else fail check_sync "${bad[*]}"; fi
+}
+
+# --- voicemail for the console's Phone page: pbx-control vm_list / vm_update ------------------
+# Leaves a message for 1005 (unregistered, so voicemail answers), lists it, checks web-admin can
+# read the recording on the shared zc_voicemail volume, marks it read then unread, refuses other
+# tenants and bad ids, then deletes it.
+check_voicemail_api() {
+  local bad=() l0 l1 l2 l3 l4 id path n1 rr ru rx rb rd vm_xml="$WORK/uac_vm_api.xml"
+  sed 's|<nop>|<pause milliseconds="11500"/>\n  <nop>|' "$SC/uac_auth.xml" > "$vm_xml"
+  l0=$(cmd "zc.$TA.pbx.cmd.vm_list" '{"extension":"1005"}')
+  jq -e '.ok == true' <<<"$l0" >/dev/null || { fail voicemail_api "vm_list before: $l0"; return; }
+  sipp_ -sf "$vm_xml" -s 1005 -au 1000 -ap "$(pw $A 1000)" -key from_user 1000 -key domain "$A" \
+     -key pcap "$PCAP" -d 12000 -m 1 -p 25066 -mp 29000; local rc=$?
+  sleep 2
+  l1=$(cmd "zc.$TA.pbx.cmd.vm_list" '{"extension":"1005"}')
+  id=$(jq -r '.messages[0].id // empty' <<<"$l1"); path=$(jq -r '.messages[0].path // empty' <<<"$l1"); n1=$(jq -r .new <<<"$l1")
+  info "sipp rc=$rc; total $(jq -r .total <<<"$l0") -> $(jq -r .total <<<"$l1"), newest $id from $(jq -r '.messages[0].caller_number' <<<"$l1"), $(jq -r '.messages[0].duration_seconds' <<<"$l1")s, path $path"
+  [ "$(jq -r .total <<<"$l1")" -gt "$(jq -r .total <<<"$l0")" ] || bad+=("no new message listed")
+  jq -e '.messages[0].read_at == null and .messages[0].caller_number == "1000" and .messages[0].duration_seconds > 0' <<<"$l1" >/dev/null || bad+=("newest message fields: $(jq -c '.messages[0]' <<<"$l1")")
+  [[ "$path" =~ ^[A-Za-z0-9._-]+/$A/1005/msg_[A-Za-z0-9-]+\.(wav|mp3)$ ]] || bad+=("path '$path' is not <profile>/$A/1005/msg_*")
+  "${DC[@]}" exec -T web-admin test -s "/voicemail/$path" </dev/null || bad+=("web-admin cannot read /voicemail/$path")
+  rr=$(cmd "zc.$TA.pbx.cmd.vm_update" "{\"extension\":\"1005\",\"id\":\"$id\",\"action\":\"read\"}")
+  l2=$(cmd "zc.$TA.pbx.cmd.vm_list" '{"extension":"1005"}')
+  jq -e --arg id "$id" '.ok == true and .action == "read"' <<<"$rr" >/dev/null || bad+=("read: $rr")
+  jq -e --arg id "$id" --argjson n "$n1" '(.messages[] | select(.id == $id) | .read_at) != null and .new == ($n - 1)' <<<"$l2" >/dev/null || bad+=("not read after read: $(jq -c '{new}' <<<"$l2")")
+  ru=$(cmd "zc.$TA.pbx.cmd.vm_update" "{\"extension\":\"1005\",\"id\":\"$id\",\"action\":\"unread\"}")
+  l3=$(cmd "zc.$TA.pbx.cmd.vm_list" '{"extension":"1005"}')
+  jq -e --arg id "$id" --argjson n "$n1" '(.messages[] | select(.id == $id) | .read_at) == null and .new == $n' <<<"$l3" >/dev/null || bad+=("not unread after unread: $ru")
+  rx=$(cmd "zc.$TG.pbx.cmd.vm_update" "{\"extension\":\"1005\",\"id\":\"$id\",\"action\":\"delete\"}")
+  jq -e '.ok == false' <<<"$rx" >/dev/null || bad+=("globex could act on acme's message: $rx")
+  rb=$(cmd "zc.$TA.pbx.cmd.vm_update" '{"extension":"1005","id":"../../etc/passwd","action":"delete"}')
+  jq -e '.ok == false and .code == "invalid"' <<<"$rb" >/dev/null || bad+=("bad id not refused: $rb")
+  rd=$(cmd "zc.$TA.pbx.cmd.vm_update" "{\"extension\":\"1005\",\"id\":\"$id\",\"action\":\"delete\"}")
+  l4=$(cmd "zc.$TA.pbx.cmd.vm_list" '{"extension":"1005"}')
+  jq -e '.ok == true' <<<"$rd" >/dev/null || bad+=("delete: $rd")
+  jq -e --arg id "$id" '[.messages[] | select(.id == $id)] | length == 0' <<<"$l4" >/dev/null || bad+=("still listed after delete")
+  info "read: $rr | unread: $ru | other tenant: $rx | bad id: $rb | delete: $rd"
+  if [ ${#bad[@]} -eq 0 ]; then pass voicemail_api "vm_list shows the new message for 1005 (caller 1000, path in the box, readable by web-admin); vm_update read/unread change the new count; other tenant and bad id refused; delete removes it"
+  else fail voicemail_api "${bad[*]}"; fi
 }
 
 # --- the real ACD (services/acd, ADR 0005) instead of the stub ---------------------------------

@@ -1,7 +1,7 @@
 import * as JsSIP from "jssip";
 import type { RTCSession } from "jssip/lib/RTCSession";
 import type { RTCSessionEvent } from "jssip/lib/UA";
-import { displayName, estimateMos, gradeOf, parseIdentity } from "./sip-utils";
+import { displayName, estimateMos, gradeOf, isTestDevice, micIssue, micProblem, parseIdentity, type MicIssue } from "./sip-utils";
 import type { CallLogEntry, CallQuality, CallResult, PhoneCall, PhoneState, Settings, SipLogin } from "./types";
 import { IDLE_PHONE } from "./types";
 
@@ -129,7 +129,7 @@ export function failText(cause: string | undefined): { result: CallResult; reaso
     case JsSIP.C.causes.REJECTED: return { result: "declined", reason: "Declined" };
     case JsSIP.C.causes.NOT_FOUND: return { result: "failed", reason: "Number not found" };
     case JsSIP.C.causes.ADDRESS_INCOMPLETE: return { result: "failed", reason: "Incomplete number" };
-    case JsSIP.C.causes.USER_DENIED_MEDIA_ACCESS: return { result: "failed", reason: "Microphone blocked. Allow it from the ZenConnect menu" };
+    case JsSIP.C.causes.USER_DENIED_MEDIA_ACCESS: return { result: "failed", reason: micProblem(null) };
     case JsSIP.C.causes.CANCELED: return { result: "no_answer", reason: "Cancelled" };
     default: return { result: "failed", reason: cause ?? "Call failed" };
   }
@@ -203,7 +203,7 @@ export class Softphone {
   }
 
   setMic(mic: PhoneState["mic"]) {
-    if (mic !== this.state.mic) this.set({ mic });
+    if (mic !== this.state.mic) this.set({ mic, ...(mic === "granted" && this.state.micIssue === "blocked" ? { micIssue: null } : {}) });
   }
 
   private applySpeaker() {
@@ -213,7 +213,8 @@ export class Softphone {
 
   private mediaOptions() {
     const audio: MediaTrackConstraints = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-    if (this.settings.micId) audio.deviceId = { exact: this.settings.micId };
+    // ideal, not exact: a headset that was unplugged falls back to the default microphone.
+    if (this.settings.micId) audio.deviceId = { ideal: this.settings.micId };
     return {
       mediaConstraints: { audio, video: false },
       pcConfig: { iceServers: [] as RTCIceServer[] },
@@ -322,7 +323,12 @@ export class Softphone {
     let answeredAt: number | null = null;
     let declinedByMe = false;
     let statsTimer: ReturnType<typeof setInterval> | null = null;
-    this.set({ quality: null, call: { id: s.id, direction, peer, peerName, state: direction === "incoming" ? "ringing" : "dialing", startedAt, answeredAt: null, muted: false, held: false } });
+    this.set({ quality: null, call: { id: s.id, direction, peer, peerName, state: direction === "incoming" ? "ringing" : "dialing", startedAt, answeredAt: null, muted: false, held: false, mic: null } });
+    // getUserMedia's own error says whether the microphone is missing, blocked or busy.
+    let micError: string | null = null;
+    s.on("getusermediafailed", (e: unknown) => {
+      micError = (e as { name?: string } | null)?.name ?? "Error";
+    });
     this.media = { bytesReceived: 0, bytesSent: 0 };
     this.dtmfSent = [];
 
@@ -370,6 +376,9 @@ export class Softphone {
       playRemote();
       answeredAt = Date.now();
       this.patchCall({ state: "talking", answeredAt });
+      const track = s.connection?.getSenders().find((x) => x.track?.kind === "audio")?.track;
+      if (track) this.patchCall({ mic: { label: track.label || "Microphone", test: isTestDevice(track.label) } });
+      if (this.state.micIssue) this.set({ micIssue: null });
       // Record each RFC 4733 tone as the browser actually puts it on the wire.
       const dtmf = s.connection?.getSenders().find((x) => x.track?.kind === "audio")?.dtmf;
       if (dtmf) dtmf.ontonechange = (e) => e.tone && this.dtmfSent.push(e.tone);
@@ -404,10 +413,22 @@ export class Softphone {
       if (answeredAt) result = "answered";
       else if (direction === "incoming") result = declinedByMe ? "declined" : "missed";
       else ({ result, reason } = failText(cause));
-      this.hooks.onCallEnded({ id: s.id, direction, peer, peerName, at: startedAt, seconds, result, reason });
+      let mic: MicIssue | undefined;
+      if (micError && !answeredAt) {
+        result = "failed";
+        mic = micIssue(micError);
+        reason = micProblem(mic);
+        this.set({ micIssue: mic });
+      }
+      this.hooks.onCallEnded({ id: s.id, direction, peer, peerName, at: startedAt, seconds, result, reason, ...(mic ? { micIssue: mic } : {}) });
     };
     s.on("ended", () => end());
-    s.on("failed", (e: { cause?: string; originator?: string }) => end(e.originator === "local" && e.cause === JsSIP.C.causes.CANCELED ? JsSIP.C.causes.CANCELED : e.cause));
+    s.on("failed", (e: { cause?: string; originator?: string }) => {
+      const cause = e.originator === "local" && e.cause === JsSIP.C.causes.CANCELED ? JsSIP.C.causes.CANCELED : e.cause;
+      // JsSIP emits "failed" just before "getusermediafailed", which carries the error name: wait for it.
+      if (cause === JsSIP.C.causes.USER_DENIED_MEDIA_ACCESS) setTimeout(() => end(cause), 0);
+      else end(cause);
+    });
     (s as unknown as { __decline: () => void }).__decline = () => {
       declinedByMe = true;
     };
@@ -441,6 +462,10 @@ export class Softphone {
     this.ring.stop();
     this.ringback.stop();
     this.session?.terminate();
+  }
+
+  dismissMic() {
+    this.set({ micIssue: null });
   }
 
   toggleMute() {

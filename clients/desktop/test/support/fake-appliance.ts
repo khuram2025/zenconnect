@@ -2,8 +2,10 @@
  * A faithful stand-in for a ZenConnect appliance, for the desktop app's end-to-end tests:
  *  - HTTPS on 127.0.0.1 with a certificate from the install's own CA (like deploy/compose/certs.sh),
  *    publishing that CA at /ca.crt
- *  - the real console (services/web-admin's built web app) with the API calls the sign-in and
- *    browser phone make: /auth/login, /auth/me, /auth/logout, /tenants/{tid}/agent/sip
+ *  - the real console (services/web-admin's built web app) with the API calls the sign-in,
+ *    browser phone and Phone page make: /auth/login (e-mail, or company + extension), /auth/me,
+ *    /auth/logout, /tenants/{tid}/agent/sip, the directory, own voicemail (list, audio, read,
+ *    delete) and the call-center profile (agent/profile, agent/state)
  *  - a SIP registrar and proxy on wss://…/sip/ws (RFC 7118) that challenges REGISTER (401) and
  *    INVITE (407) with MD5 digest against each extension's HA1, then relays requests and
  *    responses between the registered browsers, so the two WebRTC phones set up real media.
@@ -26,7 +28,23 @@ export interface FakeAppliance {
   /** SIP messages seen, for assertions ("REGISTER 1001", "INVITE 1002->1001", …). */
   sipLog: string[];
   registered(ext: string): boolean;
+  /** The Phone page's server-side state, for assertions. */
+  phone: {
+    agent: { state: string; reason: string | null; since: string };
+    voicemail: Array<{ id: string; created_at: string; read_at: string | null; caller_name: string; caller_number: string; duration_seconds: number }>;
+    audioFetches: number;
+  };
   close(): Promise<void>;
+}
+
+/** A short, valid WAV (8 kHz 16-bit mono, a quiet 440 Hz tone) for voicemail playback. */
+function wav(ms = 800): Buffer {
+  const n = Math.round(8 * ms);
+  const b = Buffer.alloc(44 + n * 2);
+  b.write("RIFF", 0); b.writeUInt32LE(36 + n * 2, 4); b.write("WAVEfmt ", 8); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(8000, 24); b.writeUInt32LE(16000, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write("data", 36); b.writeUInt32LE(n * 2, 40);
+  for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(2000 * Math.sin((2 * Math.PI * 440 * i) / 8000)), 44 + i * 2);
+  return b;
 }
 
 export interface FakeOptions {
@@ -96,6 +114,11 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
   const regs = new Map<string, WebSocket>();
   const calls = new Map<string, [WebSocket, WebSocket]>();
   const nonces = new Set<string>();
+  const phone: FakeAppliance["phone"] = {
+    agent: { state: "logged_out", reason: null, since: new Date().toISOString() },
+    voicemail: [{ id: "5b7c2f1e-0a1b-4c2d-8e3f-405162738495", created_at: new Date(Date.now() - 600_000).toISOString(), read_at: null, caller_name: "Omar Caller", caller_number: "1002", duration_seconds: 8 }],
+    audioFetches: 0,
+  };
   const me = {
     user: { id: "u-1001", tenant_id: "t1", email: users["1001"]!.email, display_name: users["1001"]!.name, roles: ["agent"], sip_subscriber_id: "s-1001", extension: "1001" },
     tenants: [{ id: "t1", slug: "acme", name: "Acme", sip_domain: SIP_DOMAIN }],
@@ -125,7 +148,10 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
           // The console sends this header on every call (CSRF guard in web-admin).
           if (req.headers["x-requested-with"] !== "zenconnect") return json(res, 403, { code: "csrf" });
           const b = JSON.parse(body || "{}");
-          if (b.email !== users["1001"]!.email || b.password !== users["1001"]!.password) return json(res, 401, { code: "invalid_credentials", title: "Wrong email or password" });
+          const who = b.extension !== undefined
+            ? ["acme", SIP_DOMAIN].includes(String(b.tenant ?? "").toLowerCase()) && b.extension === "1001"
+            : b.email === users["1001"]!.email;
+          if (!who || b.password !== users["1001"]!.password) return json(res, 401, { code: "invalid_credentials", title: "Sign-in failed", detail: b.extension !== undefined ? "The company, extension or password is not correct" : "The e-mail or password is not correct" });
           const sid = randomBytes(16).toString("hex");
           sessions.add(sid);
           return json(res, 200, me, { "set-cookie": `zc_session=${sid}; Path=/; Max-Age=28800; HttpOnly; Secure; SameSite=Strict` });
@@ -140,6 +166,47 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
         if (p === "/api/v1/auth/me") return json(res, 200, me);
         if (p === "/api/v1/tenants/t1/agent/sip") {
           return json(res, 200, { extension: "1001", sip_domain: SIP_DOMAIN, ha1: ha1("1001", users["1001"]!.password), display_name: users["1001"]!.name, wss_url: null });
+        }
+        if (p === "/api/v1/tenants/t1/directory" && req.method === "GET") {
+          const q = (url.searchParams.get("q") ?? "").toLowerCase();
+          const all = [
+            { extension: "1001", name: users["1001"]!.name, label: null, is_me: true, user_id: "u-1001" },
+            { extension: "1002", name: users["1002"]!.name, label: "Front desk", is_me: false, user_id: "u-1002" },
+            { extension: "1003", name: "Lobby phone", label: null, is_me: false, user_id: null },
+          ];
+          return json(res, 200, { items: all.filter((x) => !q || x.extension.startsWith(q) || x.name.toLowerCase().includes(q)), truncated: false });
+        }
+        if (p === "/api/v1/tenants/t1/me/voicemail" && req.method === "GET") {
+          const items = phone.voicemail.map((m) => ({ ...m, folder: "inbox", audio: true }));
+          return json(res, 200, { extension: "1001", new: items.filter((m) => !m.read_at).length, total: items.length, items }, { "cache-control": "no-store" });
+        }
+        const vm = /^\/api\/v1\/tenants\/t1\/me\/voicemail\/([0-9a-f-]{36})(\/audio)?$/.exec(p);
+        if (vm) {
+          const m = phone.voicemail.find((x) => x.id === vm[1]);
+          if (!m) return json(res, 404, { code: "not_found", title: "No such message" });
+          if (vm[2] && req.method === "GET") {
+            phone.audioFetches++;
+            res.writeHead(200, { "content-type": "audio/wav", "cache-control": "private, no-store" });
+            return void res.end(wav());
+          }
+          if (!vm[2] && req.method === "POST") {
+            m.read_at = JSON.parse(body || "{}").action === "read" ? new Date().toISOString() : null;
+            return json(res, 200, { ok: true });
+          }
+          if (!vm[2] && req.method === "DELETE") {
+            phone.voicemail = phone.voicemail.filter((x) => x !== m);
+            res.writeHead(204);
+            return void res.end();
+          }
+        }
+        if (p === "/api/v1/tenants/t1/agent/profile" && req.method === "GET") {
+          return json(res, 200, { eligible: true, agent: { ...phone.agent, pending_state: null, enabled: true, extension: "1001", answered_today: 3 }, queues: [{ id: "q1", name: "support", display_name: "Support", number: "8000" }], queues_unavailable: false });
+        }
+        if (p === "/api/v1/tenants/t1/agent/state" && req.method === "PUT") {
+          const b = JSON.parse(body || "{}");
+          if (!["available", "away", "logged_out"].includes(b.state)) return json(res, 422, { code: "validation", title: "Invalid state" });
+          phone.agent = { state: b.state, reason: b.state === "away" ? (b.reason ?? "other") : null, since: new Date().toISOString() };
+          return json(res, 200, { ok: true, pending: false, state: b.state });
         }
         return json(res, 404, { code: "not_found", title: "Not found in the fake appliance" });
       }
@@ -238,6 +305,9 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
     pki,
     sipLog,
     registered: (ext) => regs.has(ext),
+    get phone() {
+      return phone;
+    },
     close: () =>
       new Promise((r) => {
         for (const c of wss.clients) c.terminate();

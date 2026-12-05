@@ -19,6 +19,7 @@ export interface Config {
   sipWssUrl: string | null;
   /** Read-only mount of the zc_recordings volume; null = playback off (dev without the volume). */
   recordingsDir: string | null;
+  voicemailDir: string | null;
   /** Where FreeSWITCH writes recordings; cdrs.recording_path starts with it. */
   fsRecordingsDir: string;
   webRoot: string | null;
@@ -72,6 +73,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sipWssUrl: env.SIP_WSS_URL || null,
     recordingsDir: env.RECORDINGS_DIR ? env.RECORDINGS_DIR.replace(/\/$/, "") : env.RECORDINGS_DIR === "" ? null : production ? "/recordings" : null,
     fsRecordingsDir: (env.FS_RECORDINGS_DIR ?? "/var/lib/freeswitch/recordings").replace(/\/$/, ""),
+    // FreeSWITCH voicemail boxes (zc_voicemail volume, read-only) for personal voicemail playback.
+    voicemailDir: env.VOICEMAIL_DIR ? env.VOICEMAIL_DIR.replace(/\/$/, "") : env.VOICEMAIL_DIR === "" ? null : production ? "/voicemail" : null,
     webRoot: env.WEB_ROOT ?? null,
   };
   if (production) {

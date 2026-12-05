@@ -28,3 +28,5 @@ if [ "${CI:-}" = "true" ] && [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
   npx playwright install --with-deps chromium
 fi
 npm run e2e
+# The popup agent features (People, Voicemail, Queue, sign-in by extension) against the API stand-in.
+node test/e2e/popup-features.mjs

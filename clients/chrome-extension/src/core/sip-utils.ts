@@ -128,3 +128,50 @@ export function initialsOf(name: string): string {
   return (words.map((w) => [...w][0]).slice(0, 2).join("") || "?").toUpperCase();
 }
 
+
+/** Chromium's fake capture devices ("Fake Default Audio Input"): test media, not a real microphone. */
+export function isTestDevice(label: string | null | undefined): boolean {
+  return !!label && /^fake\b/i.test(label.trim());
+}
+
+/** Why getUserMedia failed: no input device, permission denied, device busy or off, or other. */
+export type MicIssue = "missing" | "blocked" | "busy" | "other";
+
+export function micIssue(name: string | null | undefined): MicIssue {
+  switch (name) {
+    case "NotFoundError":
+    case "DevicesNotFoundError":
+    case "OverconstrainedError":
+      return "missing";
+    case "NotAllowedError":
+    case "PermissionDeniedError":
+    case "SecurityError":
+      return "blocked";
+    case "NotReadableError":
+    case "TrackStartError":
+    case "AbortError":
+      return "busy";
+    default:
+      return "other";
+  }
+}
+
+/** What went wrong with the microphone and what to do, from a getUserMedia error name or a MicIssue. */
+export function micProblem(name: string | null | undefined): string {
+  const issue = name === "missing" || name === "blocked" || name === "busy" || name === "other" ? name : micIssue(name);
+  switch (issue) {
+    case "missing":
+      return "No microphone found. Connect a headset, or in Remote Desktop turn on microphone redirection (Local resources, Remote audio, Record from this computer), then try again.";
+    case "blocked":
+      return "Microphone blocked for ZenConnect. Select Allow and give it microphone access, then try again.";
+    case "busy":
+      return "The microphone could not start. Another app may be using it, or Windows privacy settings (Microphone access) block it.";
+    default:
+      return "The microphone could not be used.";
+  }
+}
+
+/** Company code as typed: lower case, no scheme or spaces ("Acme.Local " -> "acme.local"). */
+export function normalizeTenant(input: string): string {
+  return input.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+}

@@ -227,3 +227,24 @@ describe("live projection", () => {
     expect(copy.agents.get("1002")!.state).toBe("away");
   });
 });
+
+describe("voicemail file paths from pbx-control (routes/phone.ts)", () => {
+  it("accepts only a message file in this extension's own box", async () => {
+    const { ownVoicemailPath } = await import("../src/routes/phone.js");
+    const ok = "default/acme.local/1001/msg_0b0e7d4c-1111-4222-8333-944444444401.wav";
+    expect(ownVoicemailPath(ok, "acme.local", "1001")).toBe(ok);
+    expect(ownVoicemailPath("default/acme.local/1001/msg_abc.mp3", "acme.local", "1001")).toBe("default/acme.local/1001/msg_abc.mp3");
+    for (const bad of [
+      "default/acme.local/1002/msg_abc.wav", // someone else's box
+      "default/globex.local/1001/msg_abc.wav", // other tenant
+      "default/acme.local/1001/../1002/msg_abc.wav",
+      "../acme.local/1001/msg_abc.wav",
+      "default/acme.local/1001/greeting_1.wav", // not a message
+      "default/acme.local/1001/msg_abc.txt",
+      "/etc/passwd",
+      "acme.local/1001/msg_abc.wav",
+      "",
+    ]) expect(ownVoicemailPath(bad, "acme.local", "1001"), bad).toBeNull();
+    expect(ownVoicemailPath(null, "acme.local", "1001")).toBeNull();
+  });
+});

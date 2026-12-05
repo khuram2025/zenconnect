@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
-import { Grid3x3, History, Phone, PhoneIncoming, PhoneMissed, PhoneOff } from "lucide-react";
+import { Grid3x3, History, MicOff, Phone, PhoneIncoming, PhoneMissed, PhoneOff } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Avatar } from "@/components/ui/misc";
@@ -106,6 +106,22 @@ export function PhoneDock({ tid, isAdmin }: { tid: string | undefined; isAdmin: 
       action: { label: "Call back", onClick: () => { try { sp.dial(e.peer); } catch (err) { toast.error(errorText(err)); } } },
     });
   }, [sp, sp?.lastEnded, open]);
+
+  // A call that failed because the microphone could not open says why, and where to fix it.
+  const navigate = useNavigate();
+  const lastMic = useRef<string | null>(null);
+  useEffect(() => {
+    const e = sp?.lastEnded;
+    if (!e?.micIssue || lastMic.current === e.id) return;
+    lastMic.current = e.id;
+    toast.error(e.micIssue === "missing" ? "No microphone" : e.micIssue === "blocked" ? "Microphone blocked" : "Microphone unavailable", {
+      id: `mic-${e.id}`,
+      description: `${e.direction === "outgoing" ? `The call to ${e.peerName ?? phone(e.peer)} was not placed.` : `The call from ${e.peerName ?? phone(e.peer)} could not be answered.`} ${e.reason ?? ""}`,
+      icon: <MicOff className="h-4 w-4 text-danger" />,
+      duration: 15_000,
+      action: tid ? { label: "Audio settings", onClick: () => navigate(`/t/${tid}/phone?tab=settings`) } : undefined,
+    });
+  }, [sp?.lastEnded, tid, navigate]);
 
   if (!tid || reason === "no_tenant") return null;
 
