@@ -2,9 +2,10 @@
 
 A Manifest V3 extension that puts the agent's ZenConnect phone in the Chrome toolbar:
 
-- **Sign in** with the same e-mail and password as the console, against your own server
+- **Sign in** with the same e-mail and password as the console, or with your company (tenant
+  code or phone domain) and extension plus that password, against your own server
   (`pbx.example.com:9443`). The extension gets a bearer token from `POST /api/v1/auth/token`
-  (services/web-admin), not the console's cookie.
+  (services/web-admin), not the console's cookie. Failures and the rate limit are the console's.
 - **Softphone** on the user's own extension: keypad, outgoing and incoming calls, answer and
   decline, mute, hold, in-call keypad (DTMF, RFC 4733), blind transfer, call quality (codec, MOS).
   It is the console's browser phone (`services/web-admin/web/src/lib/softphone.ts`) without React.
@@ -13,12 +14,20 @@ A Manifest V3 extension that puts the agent's ZenConnect phone in the Chrome too
   them at `chrome://extensions/shortcuts`).
 - **Recent and missed calls** with call back; missed calls show as a red badge count and a
   notification with "Call back".
-- **Agent status** (Available, Away, Offline) for agents the contact center knows, the same as
-  the agent desktop (`POST /tenants/{tid}/agent/control`).
+- **People**: the company directory (name or extension search, Enter calls the first match,
+  arrow keys move through the list), from `GET /tenants/{tid}/directory`.
+- **Voicemail**: your own mailbox only. Play (the worker fetches the audio with the token), mark
+  read or unread, call back, delete after confirming; a new-message count on the tab.
+- **Queue** (only for people the contact center knows as agents): availability (Available, Away
+  with a reason, Log out), Finish wrap-up, and the queues you are in, from
+  `GET /tenants/{tid}/agent/profile` and `PUT /tenants/{tid}/agent/state`. The same availability
+  is in the header.
 - **Click-to-call** on any web page (optional): phone numbers are underlined and show a "Call"
   chip on hover; `tel:`, `callto:` and `sip:` links and the right-click menu ("Call "…" with
   ZenConnect") call through ZenConnect.
 - **Settings**: microphone, speaker and ringer device, notifications on/off, click-to-call on/off.
+  With no microphone (common over Remote Desktop) it says so; Chromium's fake capture device is
+  labelled test audio, and so is the in-call microphone line.
 
 ![Keypad](docs/keypad.png) ![In a call](docs/in-call.png) ![Click-to-call](docs/click-to-call.png)
 
@@ -77,6 +86,12 @@ npm run package      # zenconnect-chrome-<version>.zip from dist/
 ```
 
 `ci/check-service.sh clients/chrome-extension` runs what CI runs (`ci.sh`).
+
+`npm run e2e:popup` (any OS, no SIP server) checks the popup's agent features in Chromium
+against the console API stand-in: sign-in by extension, the tab bar and its keys, People,
+Voicemail and Queue with their loading, empty, failure and access-denied states, who does not get
+queue controls or voicemail, and that nothing overflows the 360 px popup. `E2E_SHOTS=<dir>` saves
+a screenshot of each state.
 
 ## End-to-end test
 

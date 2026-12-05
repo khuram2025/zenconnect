@@ -128,3 +128,33 @@ export function initialsOf(name: string): string {
   return (words.map((w) => [...w][0]).slice(0, 2).join("") || "?").toUpperCase();
 }
 
+
+/** Chromium's fake capture devices ("Fake Default Audio Input"): test media, not a real microphone. */
+export function isTestDevice(label: string | null | undefined): boolean {
+  return !!label && /^fake\b/i.test(label.trim());
+}
+
+/** What went wrong with the microphone, from a getUserMedia error name. */
+export function micProblem(name: string | null | undefined): string {
+  switch (name) {
+    case "NotFoundError":
+    case "DevicesNotFoundError":
+    case "OverconstrainedError":
+      return "No microphone found. Connect one, or in Remote Desktop turn on microphone redirection, then try again.";
+    case "NotAllowedError":
+    case "PermissionDeniedError":
+    case "SecurityError":
+      return "Microphone blocked. Allow it from the ZenConnect banner, then try again.";
+    case "NotReadableError":
+    case "TrackStartError":
+    case "AbortError":
+      return "The microphone could not start. Another app may be using it, or Windows privacy settings block it.";
+    default:
+      return "The microphone could not be used.";
+  }
+}
+
+/** Company code as typed: lower case, no scheme or spaces ("Acme.Local " -> "acme.local"). */
+export function normalizeTenant(input: string): string {
+  return input.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+}

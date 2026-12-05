@@ -3,7 +3,9 @@
  * WebSocket transport, real WebRTC media to a second phone). Covers first-run setup with the
  * appliance's own CA, sign-in, registration, ringing while minimised (ring window, notification,
  * taskbar flash), answering from the ring window, media both ways, hotkeys, tel: links handed
- * over by a second launch, missed-call badge and click-to-dial from the clipboard.
+ * over by a second launch, missed-call badge and click-to-dial from the clipboard, and the Phone
+ * page (directory click-to-call, voicemail, microphone test, call-center availability) and
+ * signing in with company + extension.
  *
  * Needs services/web-admin built (npm run build there) or WEB_DIST pointing at a built console.
  * ZC_E2E_EXECUTABLE runs the packaged app instead of the source build.
@@ -111,8 +113,9 @@ test.describe.serial("ZenConnect desktop", () => {
       expect(entry).toMatch(/^Exec=".+" --hidden$/m);
     }
     // Every hotkey is registered with the system.
+    // (ZC_E2E_HOTKEYS_IN_USE=1 when an installed copy of the app on the same desktop holds them.)
     const keys = await zc((z) => z.hotkeysRegistered());
-    expect(keys.filter((k: [string, string, boolean]) => !k[2])).toEqual([]);
+    if (!process.env.ZC_E2E_HOTKEYS_IN_USE) expect(keys.filter((k: [string, string, boolean]) => !k[2])).toEqual([]);
   });
 
   test("rings while minimised and answers from the ring window, with audio both ways", async () => {
@@ -200,7 +203,8 @@ test.describe.serial("ZenConnect desktop", () => {
     const bad = await zc((z) => z.applySettings({ hotkeys: { answer: "A" } }));
     expect(bad.ok).toBe(false);
     const ok = await zc((z) => z.applySettings({ hotkeys: { answer: "CommandOrControl+Alt+F9" } }));
-    expect(ok).toEqual({ ok: true, errors: [] });
+    if (process.env.ZC_E2E_HOTKEYS_IN_USE) expect(ok.errors.filter((e: string) => !/taken by another app/.test(e))).toEqual([]);
+    else expect(ok).toEqual({ ok: true, errors: [] });
     expect(await app.evaluate(({ globalShortcut }) => globalShortcut.isRegistered("CommandOrControl+Alt+F9"))).toBe(true);
     expect(await app.evaluate(({ globalShortcut }) => globalShortcut.isRegistered("CommandOrControl+Alt+A"))).toBe(false);
     if (SHOTS) {
@@ -211,6 +215,104 @@ test.describe.serial("ZenConnect desktop", () => {
       await shot(sw, "settings");
       await sw.close();
     }
+  });
+
+  test("Phone page: search the directory and call a colleague; the call says it is test audio", async () => {
+    await zc((z) => z.showMain());
+    const page = await consolePage();
+    await page.getByRole("link", { name: "Phone", exact: true }).first().click();
+    await expect(page).toHaveURL(/\/t\/t1\/phone/);
+    const list = page.getByTestId("dir-list");
+    await expect(list).toContainText("Omar Caller");
+    await expect(list).not.toContainText("Dana Agent"); // not your own extension
+    await expect(list).not.toContainText("@"); // no e-mail addresses
+    await page.getByTestId("dir-search").fill("omar");
+    await expect(list.locator("li")).toHaveCount(1);
+    await shot(page, "phone-directory");
+    // Keyboard: Down from the search box to the row's Call button, Enter calls.
+    await page.getByTestId("dir-search").press("ArrowDown");
+    await expect(page.getByRole("button", { name: "Call Omar Caller, extension 1002" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect.poll(async () => (await peerState()).call).toBe("incoming");
+    expect(fake.sipLog).toContain("INVITE 1001->1002");
+    await peer.evaluate(() => (window as any).peer.answer());
+    await expect.poll(() => zc((z) => z.phone.call?.state)).toBe("talking");
+    // This run uses Chromium's fake capture device, and the call says so instead of naming a mic.
+    await expect(page.getByTestId("current-call").getByTestId("call-mic")).toHaveText("Test audio (not a real microphone)");
+    await expect.poll(async () => (await peer.evaluate(() => (window as any).peer.stats()))?.packets ?? 0, { timeout: 15_000 }).toBeGreaterThan(50);
+    await shot(page, "phone-in-call");
+    const ended = (await peerState()).ended;
+    await zc((z) => z.hotkey("hangup"));
+    await expect.poll(() => zc((z) => z.phone.call)).toBeNull();
+    await expect.poll(async () => (await peerState()).ended).toBe(ended + 1);
+  });
+
+  test("Phone page: voicemail plays and is marked read, then unread, then deleted after confirming", async () => {
+    const page = await consolePage();
+    await page.getByTestId("phone-tab-voicemail").click();
+    const list = page.getByTestId("vm-list");
+    await expect(list).toContainText("Omar Caller");
+    await list.getByRole("button", { name: /^New message from Omar Caller/ }).click();
+    const audio = page.getByTestId("vm-audio");
+    await expect(audio).toBeVisible();
+    await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.readyState >= 1 && a.duration > 0.5)).toBe(true);
+    expect(fake.phone.audioFetches).toBeGreaterThan(0);
+    await expect.poll(() => fake.phone.voicemail[0]?.read_at ?? null).not.toBeNull();
+    await shot(page, "phone-voicemail");
+    await page.getByRole("button", { name: "Mark message from Omar Caller as unread" }).click();
+    await expect.poll(() => fake.phone.voicemail[0]!.read_at).toBeNull();
+    // Dismissing the confirmation keeps the message.
+    page.once("dialog", (d) => d.dismiss());
+    await page.getByRole("button", { name: "Delete message from Omar Caller" }).click();
+    await page.waitForTimeout(300);
+    expect(fake.phone.voicemail.length).toBe(1);
+    page.once("dialog", (d) => d.accept());
+    await page.getByRole("button", { name: "Delete message from Omar Caller" }).click();
+    await expect.poll(() => fake.phone.voicemail.length).toBe(0);
+    await expect(page.getByText("No messages")).toBeVisible();
+  });
+
+  test("Phone page: microphone test labels Chromium's fake device as test audio", async () => {
+    const page = await consolePage();
+    await page.getByTestId("phone-tab-settings").click();
+    await page.getByTestId("mic-test").click();
+    await expect(page.getByTestId("mic-level")).toContainText("Test audio from the browser's fake device, not a real microphone.");
+    await shot(page, "phone-settings");
+    await page.getByTestId("mic-test").click();
+    await expect(page.getByTestId("mic-level")).toHaveCount(0);
+  });
+
+  test("Phone page: call-center availability, away reason and queues", async () => {
+    const page = await consolePage();
+    const cc = page.getByTestId("call-center");
+    await expect(cc.getByTestId("agent-queues")).toContainText("Support");
+    await expect(cc.getByTestId("agent-state")).toHaveText("Logged out");
+    await cc.getByTestId("agent-available").click();
+    await expect.poll(() => fake.phone.agent.state).toBe("available");
+    await expect(cc.getByTestId("agent-state")).toHaveText("Available");
+    await cc.locator("#away-reason").selectOption("lunch");
+    await cc.getByRole("button", { name: "Away", exact: true }).click();
+    await expect.poll(() => fake.phone.agent.reason).toBe("lunch");
+    await expect(cc.getByTestId("agent-state")).toHaveText("Away (lunch)");
+    await shot(page, "phone-call-center");
+  });
+
+  test("signs in with company + extension instead of e-mail", async () => {
+    const page = await consolePage();
+    await page.evaluate(() => fetch("/api/v1/auth/logout", { method: "POST", headers: { "x-requested-with": "zenconnect" } }));
+    await page.goto(`${fake.origin}/login`);
+    await page.getByTestId("login-extension").click();
+    await page.locator("#tenant").fill("ACME");
+    await page.locator("#extension").fill("1001");
+    await page.locator("#password").fill("wrong");
+    await page.locator("button[type=submit]").first().click();
+    await expect(page.getByText(/company, extension or password is not correct/i)).toBeVisible();
+    await shot(page, "login-extension");
+    await page.locator("#password").fill("desk-secret");
+    await page.locator("button[type=submit]").first().click();
+    await expect(page).toHaveURL(/\/t\/t1\//);
+    await expect.poll(() => zc((z) => z.phone.status), { timeout: 30_000 }).toBe("ready");
+    expect(fake.registered("1001")).toBe(true);
   });
 
   test("restarting the app goes straight to the console with the saved trust and session", async () => {

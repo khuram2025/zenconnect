@@ -13,6 +13,8 @@ export interface PhoneCall {
   answeredAt: number | null;
   muted: boolean;
   held: boolean;
+  /** The microphone this call sends (its label), and whether it is test media rather than a real device. */
+  mic?: { label: string; test: boolean } | null;
 }
 
 export interface CallQuality {
@@ -81,8 +83,38 @@ export interface Auth {
   signedInAt: number;
 }
 
-/** Agent states the ACD knows (services/web-admin live projection). */
-export type AgentState = "available" | "away" | "wrap_up" | "offline" | "busy" | "ringing";
+/** ACD agent states (GET /tenants/{tid}/agent/profile). */
+export type AcdState = "available" | "reserved" | "on_call" | "wrap_up" | "away" | "logged_out";
+export type SettableState = "available" | "away" | "logged_out";
+export const AWAY_REASONS = ["break", "lunch", "meeting", "training", "outbound", "other"] as const;
+export type AwayReason = (typeof AWAY_REASONS)[number];
+
+/** The signed-in user's call-center profile. Call-center controls show only when `eligible`. */
+export interface AgentProfile {
+  eligible: boolean;
+  reason?: string;
+  agent?: { state: AcdState | null; reason: string | null; pending_state: string | null; since: string | null; enabled: boolean; extension: string | null; answered_today: number };
+  queues?: Array<{ id: string; name: string; display_name: string | null; number: string | null }>;
+  queues_unavailable?: boolean;
+}
+
+export interface DirectoryEntry { extension: string; name: string; label: string | null; is_me: boolean; user_id: string | null }
+export interface DirectoryResult { items: DirectoryEntry[]; truncated: boolean }
+
+export interface VoicemailMessage {
+  id: string;
+  folder: string;
+  created_at: string | null;
+  read_at: string | null;
+  caller_name: string | null;
+  caller_number: string | null;
+  duration_seconds: number;
+  audio: boolean;
+}
+export interface VoicemailBox { extension: string; new: number; total: number; items: VoicemailMessage[] }
+
+/** How to sign in: e-mail, or company (tenant slug or SIP domain) plus extension. Always the web password. */
+export type Credentials = { email: string; password: string } | { tenant: string; extension: string; password: string };
 
 export interface Settings {
   clickToCall: boolean;
@@ -120,13 +152,17 @@ export type Msg =
   | { to: "background"; type: "phone-state"; state: PhoneState }
   | { to: "background"; type: "call-ended"; entry: CallLogEntry }
   | { to: "background"; type: "offscreen-ready" }
-  | { to: "background"; type: "sign-in"; server: string; email: string; password: string }
+  | { to: "background"; type: "sign-in"; server: string; credentials: Credentials }
   | { to: "background"; type: "sign-out" }
   | { to: "background"; type: "get-state" }
   | { to: "background"; type: "command"; command: PhoneCommand }
   | { to: "background"; type: "dial"; number: string; source: "popup" | "page" | "menu" }
-  | { to: "background"; type: "set-agent-state"; state: AgentState }
+  | { to: "background"; type: "set-agent-state"; state: SettableState; reason?: AwayReason }
   | { to: "background"; type: "get-agent" }
+  | { to: "background"; type: "directory"; q: string }
+  | { to: "background"; type: "voicemail" }
+  | { to: "background"; type: "voicemail-action"; id: string; action: "read" | "unread" | "delete" }
+  | { to: "background"; type: "voicemail-audio"; id: string }
   | { to: "background"; type: "settings"; settings: Partial<Settings> }
   | { to: "background"; type: "missed-seen" }
   | { to: "background"; type: "clear-log" }
@@ -142,10 +178,3 @@ export interface BackgroundState {
   settings: Settings;
 }
 
-export interface AgentInfo {
-  state: AgentState;
-  since: number;
-  handled: number;
-  talk_seconds: number;
-  reason?: string | null;
-}

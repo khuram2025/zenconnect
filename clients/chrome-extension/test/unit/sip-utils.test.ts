@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { displayName, duration, estimateMos, initialsOf, findNumbers, formatNumber, gradeOf, normalizeNumber, normalizeServer, parseIdentity, sipSocketUrl } from "../../src/core/sip-utils";
+import { displayName, duration, estimateMos, initialsOf, findNumbers, formatNumber, gradeOf, isTestDevice, micProblem, normalizeNumber, normalizeServer, normalizeTenant, parseIdentity, sipSocketUrl } from "../../src/core/sip-utils";
 
 describe("normalizeNumber", () => {
   it.each([
@@ -92,5 +92,22 @@ describe("names", () => {
     expect(initialsOf("Bob Smith")).toBe("BS");
     expect(initialsOf("محمد علي")).toBe("مع");
     expect(initialsOf("1001")).toBe("?");
+  });
+});
+
+describe("sign-in by extension and microphone diagnostics", () => {
+  it("normalizes the company a person types", () => {
+    expect(normalizeTenant("  ACME ")).toBe("acme");
+    expect(normalizeTenant("https://Acme.Example.com/")).toBe("acme.example.com");
+  });
+  it("labels Chromium's fake capture device as test audio, not a microphone", () => {
+    expect(isTestDevice("Fake Default Audio Input")).toBe(true);
+    expect(isTestDevice("Headset Microphone (Jabra)")).toBe(false);
+    expect(isTestDevice(undefined)).toBe(false);
+  });
+  it("names the microphone problem from the getUserMedia error", () => {
+    expect(micProblem("NotFoundError")).toMatch(/No microphone found.*Remote Desktop/);
+    expect(micProblem("NotAllowedError")).toMatch(/blocked/);
+    expect(micProblem("NotReadableError")).toMatch(/Another app/);
   });
 });

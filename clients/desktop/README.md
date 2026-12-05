@@ -6,7 +6,8 @@ can't do:
 
 | Feature | How it works |
 | --- | --- |
-| Sign in | The console's normal sign-in page. The session cookie is kept, so the next start goes straight to the agent desktop. |
+| Sign in | The console's normal sign-in page: e-mail, or company and extension, with the web password. The session cookie is kept, so the next start goes straight to the agent desktop. |
+| Phone page | The console's Phone page (`/t/<tenant>/phone`): searchable company directory with click-to-call, your own voicemail (play, read or unread, call back, delete), audio settings with a microphone test that tells real devices from test audio, the call in progress, and for contact-center agents their availability, wrap-up and queues. |
 | Softphone | The console's browser phone (JsSIP over `wss://<server>/sip/ws`, WebRTC audio). The app keeps it running with the window hidden or minimised. |
 | Tray icon | Shows the phone's state (ready, connecting, not connected, ringing, on a call) and missed calls. Menu: answer, decline, mute, hold, hang up, call the number on the clipboard, settings, start at sign-in, update, quit. Closing the window keeps the app in the tray. |
 | Incoming calls | When the console is not in front: an always-on-top ring window (Answer / Decline) that does not steal the keyboard, a native notification and a flashing taskbar button. The ring tone plays while minimised. |
@@ -111,8 +112,12 @@ edge. A second Electron process runs a plain JsSIP phone as extension 1002. The 
 first-run setup and CA approval, sign-in and registration, ringing with the window hidden (ring
 window, notification, taskbar flash), answering from the ring window with Opus audio checked at
 the far end, hotkeys for mute and hang up, a `tel:` link passed by a second launch, the
-missed-call badge, calling the number on the clipboard, hotkey changes, and a restart that goes
-straight back to the signed-in console.
+missed-call badge, calling the number on the clipboard, hotkey changes, the Phone page (directory
+search and keyboard click-to-call with the call marked as test audio, voicemail play, read, unread
+and delete, the microphone test, call-center availability and queues), signing in with company
+and extension, and a restart that goes straight back to the signed-in console. When an installed
+copy of the app on the same desktop already holds the global hotkeys, run it with
+.
 
 Logs: `logs/main.log` in the app's data folder (`%APPDATA%\ZenConnect` on Windows), also linked
 from Settings.
