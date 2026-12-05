@@ -252,6 +252,159 @@ paths:
         "422": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
 
+  /api/v1/tenants/{tenant_id}/ivr/assistant:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: One turn of the digital-receptionist chat (roles tenant_admin, platform_admin, developer). Saves nothing.
+      description: |
+        Send the conversation and either the current `spec` or a saved receptionist's `flow_id`.
+        The reply has the updated spec, the compiled flow with validation and test run, a summary,
+        suggested replies and actions for the admin to confirm. 409 `not_receptionist` for canvas-built flows.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                messages: { type: array, maxItems: 40, items: { type: object, properties: { role: { enum: [user, assistant] }, text: { type: string } } } }
+                spec: { type: object, description: Receptionist spec (src/receptionist/spec.ts) }
+                flow_id: { type: string, format: uuid }
+                context:
+                  type: object
+                  properties:
+                    queues: { type: array, items: { type: object, properties: { name: { type: string }, number: { type: string } } } }
+                    extensions: { type: array, items: { type: object, properties: { number: { type: string }, name: { type: string } } } }
+                    numbers: { type: array, items: { type: object, properties: { id: { type: string }, e164: { type: string }, target_type: { type: string }, target_value: { type: string } } } }
+                    agents: { type: array, items: { type: string } }
+                    timezone: { type: string }
+                    country: { type: string, example: ae }
+                    emergency: { $ref: "#/components/schemas/Emergency" }
+      responses:
+        "200":
+          description: Assistant turn
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reply: { type: string }
+                  spec: { type: object }
+                  flow: { $ref: "#/components/schemas/Flow" }
+                  flow_id: { type: string, nullable: true }
+                  validation: { $ref: "#/components/schemas/ValidationResult" }
+                  test_run: { type: object, nullable: true }
+                  summary: { type: array, items: { type: string } }
+                  suggestions: { type: array, items: { type: string } }
+                  actions: { type: array, items: { type: object, properties: { type: { enum: [publish, assign_number, add_holidays, set_override, clear_override] } } } }
+                  understood_by: { type: string }
+                  notes: { type: array, items: { type: string } }
+        "409": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/flows/{flow_id}/runtime:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/FlowId" }]
+    get:
+      summary: The published version as the call runtime runs it (shared schedules inlined, recordings listed)
+      description: Same body as SQL ivr_published_flow(flow_id). 404 `not_published` when nothing is published.
+      responses:
+        "200": { description: Runtime flow, content: { application/json: { schema: { $ref: "#/components/schemas/RuntimeFlow" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/schedules:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Shared business-hours schedules, each with its current state (?at= to evaluate another time)
+      responses:
+        "200": { description: Schedules, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/SharedSchedule" } } } } } } }
+    post:
+      summary: Create a shared schedule (roles tenant_admin, platform_admin). Emits zc.<tid>.ivr.schedule.created.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ScheduleInput" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/SharedSchedule" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/ivr/schedules/preview:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: State and next change of an unsaved schedule object (for editors)
+      requestBody: { content: { application/json: { schema: { type: object, required: [schedule], properties: { schedule: { type: object }, at: { type: string, format: date-time } } } } } }
+      responses:
+        "200": { description: State, content: { application/json: { schema: { $ref: "#/components/schemas/ScheduleState" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/ivr/schedules/{schedule_id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: schedule_id, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      summary: One schedule, with its state and the flows that use it (used_by)
+      responses:
+        "200": { description: Schedule, content: { application/json: { schema: { $ref: "#/components/schemas/SharedSchedule" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+    put:
+      summary: Replace name, description, timezone, weekly and holidays (roles tenant_admin, platform_admin). Emits ivr.schedule.updated.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ScheduleInput" } } } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/SharedSchedule" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete a schedule no flow uses (409 schedule_in_use with used_by otherwise)
+      responses:
+        "204": { description: Deleted }
+        default: { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/ivr/schedules/{schedule_id}/override:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: schedule_id, in: path, required: true, schema: { type: string, format: uuid } }]
+    put:
+      summary: Turn on the override switch (roles tenant_admin, platform_admin, supervisor). Emits ivr.schedule.updated.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/Override" } } } }
+      responses:
+        "200": { description: Schedule, content: { application/json: { schema: { $ref: "#/components/schemas/SharedSchedule" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Turn the override off
+      responses:
+        "200": { description: Schedule, content: { application/json: { schema: { $ref: "#/components/schemas/SharedSchedule" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/ivr/schedules/{schedule_id}/state:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: schedule_id, in: path, required: true, schema: { type: string, format: uuid } }, { name: at, in: query, schema: { type: string, format: date-time } }]
+    get:
+      summary: open | closed | holiday now (or at ?at=), why, and when it next changes
+      responses:
+        "200": { description: State, content: { application/json: { schema: { $ref: "#/components/schemas/ScheduleState" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/ivr/holiday-packs:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Countries with public-holiday suggestions
+      responses: { "200": { description: Countries } }
+  /api/v1/tenants/{tenant_id}/ivr/holiday-packs/{country}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: country, in: path, required: true, schema: { type: string, example: ae } }, { name: year, in: query, schema: { type: integer } }]
+    get:
+      summary: Suggested holidays for a year. Lunar (Islamic) dates are estimated (`estimated true`) and must be confirmed.
+      responses: { "200": { description: Holidays }, default: { $ref: "#/components/responses/Problem" } }
+
+  /api/v1/tenants/{tenant_id}/ivr/prompts:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Uploaded recordings (metadata)
+      responses: { "200": { description: Recordings } }
+  /api/v1/tenants/{tenant_id}/ivr/prompts/{name}/{lang}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: name, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$" } }, { name: lang, in: path, required: true, schema: { type: string } }]
+    put:
+      summary: Upload or replace a recording (roles tenant_admin, platform_admin, developer). WAV 16-bit PCM mono 8/16 kHz, at most 5 MB.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [audio_base64], properties: { audio_base64: { type: string }, description: { type: string } } } } } }
+      responses:
+        "200": { description: Stored }
+        "422": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete a recording
+      responses: { "204": { description: Deleted }, default: { $ref: "#/components/responses/Problem" } }
+  /api/v1/tenants/{tenant_id}/ivr/prompts/{name}/{lang}/audio:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: name, in: path, required: true, schema: { type: string } }, { name: lang, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: The recording itself
+      responses: { "200": { description: WAV, content: { audio/wav: {} } }, default: { $ref: "#/components/responses/Problem" } }
+
 components:
   securitySchemes:
     serviceJWT:
@@ -279,6 +432,52 @@ components:
               validation: { $ref: "#/components/schemas/ValidationResult" }
               test_run: { $ref: "#/components/schemas/TestRun" }
   schemas:
+    Override:
+      type: object
+      required: [mode]
+      properties:
+        mode: { enum: [open, closed, holiday] }
+        until: { type: string, format: date-time }
+        reason: { type: string, maxLength: 200 }
+    ScheduleInput:
+      type: object
+      required: [name, timezone, weekly]
+      properties:
+        name: { type: string }
+        description: { type: string }
+        timezone: { type: string, example: Asia/Dubai }
+        weekly: { type: array, items: { type: object, properties: { days: { type: array, items: { type: string } }, open: { type: string }, close: { type: string } } } }
+        holidays: { type: array, items: { type: object, required: [name, date], properties: { name: { type: string }, date: { type: string, format: date }, end_date: { type: string, format: date }, recurring: { enum: [yearly] }, hours: { type: array, items: { type: object } } } } }
+    ScheduleState:
+      type: object
+      properties:
+        at: { type: string, format: date-time }
+        state: { enum: [open, closed, holiday] }
+        source: { enum: [override, holiday, closed_date, weekly] }
+        holiday: { type: string }
+        override_reason: { type: string }
+        local_date: { type: string }
+        local_time: { type: string }
+        next_change: { type: object, nullable: true, properties: { at: { type: string, format: date-time }, state: { type: string } } }
+    SharedSchedule:
+      allOf:
+        - $ref: "#/components/schemas/ScheduleInput"
+        - type: object
+          properties:
+            id: { type: string, format: uuid }
+            override: { $ref: "#/components/schemas/Override" }
+            current: { $ref: "#/components/schemas/ScheduleState" }
+            used_by: { type: array, items: { type: object, properties: { flow_id: { type: string }, name: { type: string } } } }
+            updated_at: { type: string, format: date-time }
+    RuntimeFlow:
+      type: object
+      properties:
+        tenant_id: { type: string, format: uuid }
+        flow_id: { type: string, format: uuid }
+        version: { type: integer }
+        published_at: { type: string, format: date-time }
+        definition: { $ref: "#/components/schemas/Flow" }
+        prompts: { type: array, items: { type: object, properties: { name: { type: string }, language: { type: string }, sha256: { type: string } } } }
     Status: { type: object, properties: { status: { type: string } } }
     Flow:
       description: zenconnect.ivr/v1 flow; full schema at /api/v1/ivr/schema

@@ -127,6 +127,8 @@ export const ROLE = {
   read: ["platform_admin", "tenant_admin", "developer", "supervisor"],
   author: ["platform_admin", "tenant_admin", "developer"],
   publish: ["platform_admin", "tenant_admin"],
+  /** The business-hours override ("closed now" / emergency switch). */
+  override: ["platform_admin", "tenant_admin", "supervisor"],
 } as const;
 
 /** Role first, then tenant (ADR 0003). */

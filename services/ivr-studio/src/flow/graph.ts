@@ -15,6 +15,7 @@ export function edgesOf(node: FlowNode): Edge[] {
       for (const [digits, opt] of Object.entries(node.options ?? {})) add(`option:${digits}`, opt?.next);
       add("next", node.next);
       add("on_failure", node.on_failure);
+      add("direct_dial_failure", node.direct_dial?.on_failure);
       break;
     case "condition":
       (node.branches ?? []).forEach((b, i) => add(`branch:${i}`, b?.next));
