@@ -1,6 +1,7 @@
 package com.zenconnect.android.phone
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -65,6 +66,7 @@ object Notifications {
     private fun canPost(ctx: Context) = Build.VERSION.SDK_INT < 33 ||
         ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
+    @SuppressLint("MissingPermission") // canPost() checks POST_NOTIFICATIONS
     fun showIncoming(ctx: Context, c: CallInfo) {
         if (!canPost(ctx)) {
             // No notification permission: open the call screen directly (works while the app is in front).
@@ -130,6 +132,7 @@ object Notifications {
         NotificationManagerCompat.from(ctx).cancel(ID_INCOMING)
     }
 
+    @SuppressLint("MissingPermission") // canPost() checks POST_NOTIFICATIONS
     fun showMissed(ctx: Context, e: CallLogEntry, count: Int) {
         if (!canPost(ctx)) return
         val n = NotificationCompat.Builder(ctx, CH_MISSED)
