@@ -9,15 +9,16 @@
   --input: hsl(220 13% 86%);
   --primary: hsl(243 75% 59%);
   --primary-soft: hsl(243 75% 59% / 0.1);
-  --danger: hsl(0 72% 51%);
-  --success: hsl(152 60% 38%);
-  --warning: hsl(35 92% 45%);
-  --st-available: hsl(152 62% 40%);
-  --st-ringing: hsl(199 89% 48%);
-  --st-busy: hsl(350 75% 54%);
-  --st-wrap: hsl(38 92% 50%);
-  --st-away: hsl(262 52% 60%);
-  --st-offline: hsl(220 9% 60%);
+  /* Status and agent-state colours are text on white and on their own tint: 4.5:1 (WCAG AA). */
+  --danger: hsl(0 72% 44%);
+  --success: hsl(152 70% 28%);
+  --warning: hsl(30 95% 31%);
+  --st-available: hsl(152 62% 27%);
+  --st-ringing: hsl(199 89% 31%);
+  --st-busy: hsl(350 75% 43%);
+  --st-wrap: hsl(38 92% 28%);
+  --st-away: hsl(262 52% 53%);
+  --st-offline: hsl(220 9% 41%);
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -31,6 +32,16 @@
     --input: hsl(224 16% 24%);
     --primary: hsl(243 85% 66%);
     --primary-soft: hsl(243 85% 66% / 0.16);
+    /* The dark surfaces keep the brighter originals. */
+    --danger: hsl(0 72% 51%);
+    --success: hsl(152 60% 38%);
+    --warning: hsl(35 92% 45%);
+    --st-available: hsl(152 62% 40%);
+    --st-ringing: hsl(199 89% 48%);
+    --st-busy: hsl(350 75% 54%);
+    --st-wrap: hsl(38 92% 50%);
+    --st-away: hsl(262 52% 60%);
+    --st-offline: hsl(220 9% 60%);
   }
 }
 

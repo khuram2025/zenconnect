@@ -171,7 +171,7 @@ function QueueColumn({ live, now }: { live: NonNullable<ReturnType<typeof useLiv
         ))}
       </CardBody>
       <div className="px-5 pb-1 pt-2 text-[11.5px] font-medium uppercase tracking-wide text-muted-fg">Waiting callers</div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 scroll-thin">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 scroll-thin focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" tabIndex={0} role="region" aria-label="Waiting callers">
         {waiting.length === 0 && <p className="px-2 py-6 text-center text-[12.5px] text-muted-fg">Nobody is waiting.</p>}
         {waiting.map((c) => {
           const w = (now - (c.queued_at ?? c.started_at)) / 1000;

@@ -44,13 +44,14 @@ const zc = <T,>(fn: (z: any) => T | Promise<T>): Promise<T> => app.evaluate(asyn
 
 const peerState = () => peer.evaluate(() => (window as any).peer.state());
 
-/** Opens the Phone page from the sidebar; below 1024 px the sidebar is behind "Open navigation". */
-async function openPhonePage(page: Page): Promise<void> {
-  const link = page.getByRole("link", { name: "Phone", exact: true });
+/** Opens a page from the sidebar; below 1024 px the sidebar is behind "Open navigation". */
+async function openPage(page: Page, name: string, url: RegExp): Promise<void> {
+  const link = page.getByRole("link", { name, exact: true });
   if (!(await link.first().isVisible())) await page.getByRole("button", { name: "Open navigation" }).click();
   await link.filter({ visible: true }).first().click();
-  await expect(page).toHaveURL(/\/t\/t1\/phone/);
+  await expect(page).toHaveURL(url);
 }
+const openPhonePage = (page: Page) => openPage(page, "Phone", /\/t\/t1\/phone/);
 
 async function consolePage(): Promise<Page> {
   await expect.poll(() => app.windows().find((w) => w.url().startsWith(fake.origin)) !== undefined, { timeout: 30_000 }).toBe(true);
@@ -340,6 +341,46 @@ test.describe.serial("ZenConnect desktop", () => {
     await expect.poll(() => fake.phone.agent.reason).toBe("lunch");
     await expect(cc.getByTestId("agent-state")).toHaveText("Away (lunch)");
     await shot(page, "phone-call-center");
+  });
+
+  test("axe: no WCAG 2.1 A/AA violations on the Phone page, the dock keypad and the agent desktop", async () => {
+    const page = await consolePage();
+    const scan = async (where: string) => {
+      if (!(await page.evaluate(() => "axe" in window))) await page.addScriptTag({ path: require.resolve("axe-core/axe.min.js") });
+      const found = await page.evaluate(async () => {
+        const r = await (window as any).axe.run(document, {
+          runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },
+          // Off by default in axe (experimental); QA runs it: names must contain the visible label.
+          rules: { "label-content-name-mismatch": { enabled: true } },
+        });
+        return r.violations.map((v: any) => `${v.id}: ${v.nodes.map((n: any) => `${n.target.join(" ")}${n.any?.[0]?.data?.contrastRatio ? ` (${n.any[0].data.fgColor} on ${n.any[0].data.bgColor} = ${n.any[0].data.contrastRatio})` : ""}`).join(", ")}`);
+      });
+      expect(found, `axe violations on ${where}`).toEqual([]);
+    };
+    for (const t of ["directory", "voicemail", "settings"]) {
+      await page.getByTestId(`phone-tab-${t}`).click();
+      await scan(`Phone > ${t}`);
+    }
+    // The dock's keypad: each key's name contains what the key shows ("2 ABC" when the letters show).
+    await page.getByTestId("phone-dock").click();
+    const keys = page.getByRole("dialog").locator("button").filter({ hasText: /^\d/ });
+    await expect(keys).toHaveCount(10);
+    for (let i = 0; i < 10; i++) {
+      const key = keys.nth(i);
+      await expect(key).toHaveAccessibleName((await key.innerText()).replace(/\s+/g, " ").trim());
+    }
+    await scan("phone dock");
+    await page.keyboard.press("Escape");
+    await openPage(page, "Agent desktop", /\/t\/t1\/agent/);
+    await expect(page.getByText("Sam Waiting").first()).toBeVisible();
+    // The waiting-callers list scrolls, so it takes keyboard focus (the column is hidden below 1024 px).
+    const waitingList = page.getByRole("region", { name: "Waiting callers" });
+    if (await waitingList.isVisible()) {
+      await waitingList.focus();
+      await expect(waitingList).toBeFocused();
+    }
+    await scan("agent desktop");
+    await openPhonePage(page);
   });
 
   test("signs in with company + extension instead of e-mail", async () => {

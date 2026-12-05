@@ -208,6 +208,23 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
           phone.agent = { state: b.state, reason: b.state === "away" ? (b.reason ?? "other") : null, since: new Date().toISOString() };
           return json(res, 200, { ok: true, pending: false, state: b.state });
         }
+        if (p === "/api/v1/tenants/t1/live/stream") {
+          // The agent desktop's live view: one snapshot (an agent, a queue, callers waiting), then the stream stays open.
+          const t = Date.now();
+          const waiting = ["Sam Waiting", "Lee Caller", "Kim Customer"].map((name, i) => ({
+            call_uuid: `w${i}`, caller_id_number: `+9715000000${i}`, caller_name: name, queue: "Support", queue_id: "q1", language: "en",
+            direction: "inbound", state: "queued", agent_extension: null, started_at: t - 60_000, queued_at: t - 30_000 * (i + 1),
+            answered_at: null, ended_at: null, sentiment: null, topic: null,
+          }));
+          const snap = {
+            server_time: t, simulated: false, alerts: [], calls: waiting,
+            agents: [{ extension: "1001", name: users["1001"]!.name, state: "available", since: t, call_uuid: null, handled: 3, talk_seconds: 300, simulated_human: false, reason: null }],
+            queues: [{ id: "q1", name: "Support", waiting: waiting.length, longest_wait_since: t - 90_000, offered: 10, answered: 8, abandoned: 1, answered_in_sla: 7, sla_seconds: 20, handle_seconds: 1200 }],
+          };
+          res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+          res.write(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+          return;
+        }
         return json(res, 404, { code: "not_found", title: "Not found in the fake appliance" });
       }
       if (p.startsWith("/__peer/") && opts.peerDir) return serveFile(res, opts.peerDir, p.slice("/__peer/".length), false);
