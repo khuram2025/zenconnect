@@ -88,7 +88,9 @@ class WebRtcSession(private val factory: PeerConnectionFactory) : MediaSession {
     init {
         val cfg = PeerConnection.RTCConfiguration(emptyList()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            // BALANCED as in browsers (JsSIP): RTPEngine's answers carry no a=group:BUNDLE, and with
+            // MAXBUNDLE WebRTC treats the offer's bundle as established and refuses such an answer.
+            bundlePolicy = PeerConnection.BundlePolicy.BALANCED
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.DISABLED
