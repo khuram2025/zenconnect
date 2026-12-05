@@ -18,6 +18,7 @@ export const SERVICE_LABEL: Record<string, string> = {
   "conv-intel": "Copilot and quality",
   reporting: "Reporting",
   dialer: "Outbound dialer",
+  collab: "Team chat and presence",
 };
 
 export function useServices() {
