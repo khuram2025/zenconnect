@@ -81,11 +81,14 @@ export function myCallsSql(where: string[], tail: string): string {
       SELECT c.id, c.call_uuid, c.caller_id_number, c.destination_number, c.start_stamp, c.answer_stamp, c.end_stamp,
              c.duration, c.billsec, c.hangup_cause, c.route_tag, c.recording_path IS NOT NULL AS recorded,
              r.call_id IS NOT NULL AS has_rpt, r.caller_id_name, r.answered_by_extension, r.direction AS rdir,
+             -- The number the caller dialled: rpt_calls keeps the DID; the CDR has the extension after the DID transfer.
+             coalesce(r.destination_number, c.destination_number) AS dialled,
              (c.caller_id_number = $1) AS outgoing
         FROM cdrs c
         LEFT JOIN rpt_calls r ON r.call_id = c.call_uuid::text
        WHERE (c.caller_id_number = $1 OR c.destination_number = $1 OR $1 = ANY (r.extensions)
-              OR r.answered_by_extension = $1 OR c.destination_number IN (SELECT e164 FROM dids))
+              OR r.answered_by_extension = $1 OR c.destination_number IN (SELECT e164 FROM dids)
+              OR r.destination_number IN (SELECT e164 FROM dids))
          AND NOT EXISTS (SELECT 1 FROM call_history_hidden h WHERE h.user_id = $2 AND h.cdr_id = c.id)
          AND c.start_stamp >= coalesce((SELECT cleared_before FROM p), '-infinity')
     ), x AS (
@@ -103,7 +106,7 @@ export function myCallsSql(where: string[], tail: string): string {
                WHEN NOT m.has_rpt AND m.answer_stamp IS NOT NULL AND m.destination_number = $1 THEN 'answered'
                ELSE 'missed'
              END AS status,
-             CASE WHEN NOT m.outgoing AND m.destination_number IS DISTINCT FROM $1 THEN m.destination_number END AS via
+             CASE WHEN NOT m.outgoing AND m.dialled IS DISTINCT FROM $1 THEN m.dialled END AS via
         FROM mine m
     ), y AS (
       SELECT x.*, s.username AS other_ext, coalesce(u.display_name, s.display_name) AS dir_name, u.id::text AS other_user,
@@ -158,7 +161,7 @@ export async function isMyCall(c: Tx, cdrId: string, ext: string): Promise<boole
     `SELECT 1 FROM cdrs c LEFT JOIN rpt_calls r ON r.call_id = c.call_uuid::text
       WHERE c.id = $1 AND (c.caller_id_number = $2 OR c.destination_number = $2 OR $2 = ANY (r.extensions)
             OR r.answered_by_extension = $2
-            OR c.destination_number IN (SELECT e164 FROM did_numbers WHERE target_type IN ('extension', 'voicemail') AND target_value = $2))`,
+            OR coalesce(r.destination_number, c.destination_number) IN (SELECT e164 FROM did_numbers WHERE target_type IN ('extension', 'voicemail') AND target_value = $2))`,
     [cdrId, ext],
   );
   return (r.rowCount ?? 0) > 0;
