@@ -1,4 +1,6 @@
 // Configuration from environment variables only (ADR 0001 / 0003).
+import type { LiveKitConfig } from "./meetings/livekit.js";
+
 export interface Config {
   port: number;
   host: string;
@@ -32,6 +34,8 @@ export interface Config {
   deployment: "appliance" | "multi";
   /** Appliance mode: short name of the company to use when the database holds more than one. */
   siteCompany: string | null;
+  /** The meetings SFU (LiveKit); null = Meet is not installed (the page says so). */
+  livekit: LiveKitConfig | null;
 }
 
 function int(v: string | undefined, d: number): number {
@@ -87,6 +91,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     webRoot: env.WEB_ROOT ?? null,
     deployment: env.ZC_DEPLOYMENT === "multi" ? "multi" : "appliance",
     siteCompany: env.ZC_SITE_COMPANY ? env.ZC_SITE_COMPANY.trim().toLowerCase() : null,
+    livekit: env.LIVEKIT_API_KEY && env.LIVEKIT_API_SECRET
+      ? {
+          url: env.LIVEKIT_URL || (production ? "http://livekit:7880" : "http://127.0.0.1:7880"),
+          apiKey: env.LIVEKIT_API_KEY,
+          apiSecret: env.LIVEKIT_API_SECRET,
+          publicUrl: env.LIVEKIT_PUBLIC_URL || null,
+        }
+      : null,
   };
   if (env.ZC_DEPLOYMENT && env.ZC_DEPLOYMENT !== "multi" && env.ZC_DEPLOYMENT !== "appliance") {
     throw new Error('ZC_DEPLOYMENT must be "appliance" or "multi"');

@@ -2,7 +2,7 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 import {
   Activity, ArrowLeft, Building2, Cable, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
-  Scale, Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings,
+  Scale, Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings, Video,
   Network,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -12,6 +12,7 @@ import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } fr
 import { Tip } from "@/components/ui/tooltip";
 import { CommandPalette } from "./CommandPalette";
 import { IncomingCallPopup, PhoneDock } from "@/components/phone/PhoneDock";
+import { MeetingRinger } from "@/components/meet/MeetingRinger";
 import { PhoneProvider } from "@/lib/phone";
 import { CollabProvider, useCollab, usePresence } from "@/lib/collab";
 import { PresenceDot, StatusButton } from "@/components/collab/presence";
@@ -31,6 +32,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: tenantPath(tid, `agent`), label: "Agent desktop", icon: Headset, roles: ["agent"], group: "Workspace", shortcut: "G A", user: true },
       { to: tenantPath(tid, `phone`), label: "Phone", icon: BookUser, roles: ["agent", "supervisor", "tenant_admin", "developer"], group: "Workspace", shortcut: "G P", user: true },
       { to: tenantPath(tid, `wallboard`), label: "Live wallboard", icon: Activity, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G W" },
+      { to: tenantPath(tid, `meet`), label: "Meet", icon: Video, roles: ["agent", "supervisor", "tenant_admin", "developer"], group: "Workspace", shortcut: "G V", user: true },
       { to: tenantPath(tid, `team`), label: "Team chat", icon: MessageCircle, roles: ["agent", "supervisor", "tenant_admin", "developer"], group: "Workspace", shortcut: "G H", badge: "team", user: true },
       { to: tenantPath(tid, `inbox`), label: "Inbox", icon: Inbox, roles: ["agent", "supervisor", "tenant_admin"], group: "Workspace", shortcut: "G N", user: true },
       { to: tenantPath(tid, `campaigns`), label: "Campaigns", icon: Megaphone, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G M" },
@@ -267,6 +269,7 @@ export function AppShell({ me }: { me: Me }) {
       </div>
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} me={me} nav={nav} />
       <IncomingCallPopup />
+      {tid && <MeetingRinger tid={tid} />}
     </div>
     </CollabProvider>
     </PhoneProvider>

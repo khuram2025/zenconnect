@@ -59,7 +59,7 @@ export async function freshDatabase(): Promise<{ name: string; admin: pg.Client;
   };
 }
 
-export async function makeApp(dbInfo: { name: string; host: string; port: number }, opts: { simulate?: boolean; deployment?: "appliance" | "multi"; siteCompany?: string } = {}) {
+export async function makeApp(dbInfo: { name: string; host: string; port: number }, opts: { simulate?: boolean; deployment?: "appliance" | "multi"; siteCompany?: string; livekit?: boolean } = {}) {
   const cfg = loadConfig({
     NODE_ENV: "test",
     PGHOST: process.env.TEST_PGHOST ?? dbInfo.host,
@@ -73,6 +73,8 @@ export async function makeApp(dbInfo: { name: string; host: string; port: number
     // appliance.test.ts covers the default one-company appliance.
     ZC_DEPLOYMENT: opts.deployment ?? "multi",
     ...(opts.siteCompany ? { ZC_SITE_COMPANY: opts.siteCompany } : {}),
+    // Meetings: point at a LiveKit (or a test stand-in) given by the test's environment.
+    ...(opts.livekit ? { LIVEKIT_URL: process.env.LIVEKIT_URL, LIVEKIT_API_KEY: process.env.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: process.env.LIVEKIT_API_SECRET } : {}),
   });
   const db = new Db(cfg.db);
   const sessions = new MemorySessions(3600);
