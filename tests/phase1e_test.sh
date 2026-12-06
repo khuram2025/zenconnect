@@ -565,8 +565,7 @@ rec_register() {  # ext port: register with a few tries (earlier checks reload t
 rec_available() {  # agent id -> waits until the ACD shows the agent available (after wrap-up of an earlier call)
   local i st=
   for i in $(seq 1 15); do
-    acd_api PUT "/agents/$1/state" '{"state":"available"}' >/dev/null
-    st=$(acd_api GET /agents | jq -r --arg a "$1" '.items[] | select(.id == $a) | .state')
+    st=$(acd_api PUT "/agents/$1/state" '{"state":"available"}' | jq -r '.agent.state // empty')
     [ "$st" = available ] && return 0
     sleep 1
   done
