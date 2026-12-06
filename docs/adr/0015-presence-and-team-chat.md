@@ -28,16 +28,28 @@ Each person's presence is computed from four sources:
 | Apps they have open | each app holds `GET stream` (server-sent events); `POST me/activity {idle}` after about 5 minutes without input | no app and no call: offline (20 s grace for reloads); every app idle: away (idle) |
 | Calls on their extension | `zc.<tid>.call.started/answered/bridged/bridge_failed/held/resumed/ended` (ADR 0004) | ringing, on a call, on hold; caller is busy from the moment they dial |
 | Contact-centre state | `zc.<tid>.agent.state_changed` (ADR 0005), seeded at start from `acd_agents` + `acd_agent_status` (read-only) | wrap-up, away with a reason (break, lunch), reserved = ringing |
+| A phone signed in on their extension (desk phone, softphone, app) | `zc.<tid>.pbx.registration.changed {extension, registered}` from pbx-control (FreeSWITCH `sofia::register/unregister/expire`), seeded when a tenant is first loaded and every 3 minutes by the request `zc.<tid>.pbx.cmd.registrations` -> `{ok, extensions: [...]}` | no app open but the phone registered: available ("Available on phone"); `phone_online` on the presence |
 
 Result per person (`Presence`): `availability` (the dot: available, busy, dnd,
 away, offline), `activity` (on_call, on_hold, ringing, wrap_up, idle, break),
 an English `label`, the status and message, the apps open now, `on_call_since`
 and `since`. Precedence: appear offline > a call (DND stays red) > DND >
 ringing > ACD on_call > busy > wrap-up > away (picked) > ACD away > available
-(picked) > no app = offline > all apps idle = away > available.
+(picked) > no app and no phone registered = offline > no app but phone
+registered = available on phone > all apps idle = away > available.
 
-Extensions also get a call state (`idle`, `ringing`, `on_call`, `on_hold`) for
-BLF, including extensions without a person (lobby phones).
+Extensions also get a line state (`idle`, `ringing`, `on_call`, `on_hold`, and
+`registered`) for BLF, including extensions without a person (lobby phones).
+
+### Team directory
+
+`GET directory` is what the Team page lists: every extension of the tenant
+(from `sip_subscribers`, with the person whose web account is linked to it) and
+every person without an extension. Each entry has presence (people) and line
+state (extensions). An extension nobody signs in with can be called and shows
+ringing, on a call and phone online or offline, but cannot be chatted with:
+chat needs a person who can read it, so an admin links the extension to a user
+(Users page) to make it chat-capable.
 
 Live state is in memory: one collab instance per appliance. Running more than
 one needs the hub and presence fed through NATS; not done yet.

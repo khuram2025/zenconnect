@@ -5,7 +5,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -107,6 +109,24 @@ func run(log *slog.Logger) error {
 			return bus.Ready()
 		},
 	}
+	eng.Registrations = func(ctx context.Context, tid string) ([]string, error) {
+		raw, err := bus.Request(ctx, tid, "pbx.cmd.registrations", map[string]any{})
+		if err != nil {
+			return nil, err
+		}
+		var rep struct {
+			OK         bool     `json:"ok"`
+			Code       string   `json:"code"`
+			Extensions []string `json:"extensions"`
+		}
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			return nil, err
+		}
+		if !rep.OK {
+			return nil, fmt.Errorf("pbx-control: %s", rep.Code)
+		}
+		return rep.Extensions, nil
+	}
 	eng.OnChange = srv.PresenceChanged
 	eng.OnExtension = srv.ExtensionChanged
 	if err := bus.Watch(func(tid, typ string, env events.Envelope) {
@@ -120,12 +140,17 @@ func run(log *slog.Logger) error {
 		defer tk.Stop()
 		clean := time.NewTicker(time.Hour)
 		defer clean.Stop()
+		// Registrations are pushed as they change; a full list now and then repairs missed events.
+		resync := time.NewTicker(3 * time.Minute)
+		defer resync.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-tk.C:
 				eng.Tick()
+			case <-resync.C:
+				go eng.Resync(ctx)
 			case <-clean.C:
 				if n, err := st.DeleteUnsentFiles(ctx, 24*time.Hour); err != nil {
 					log.Warn("remove unsent files", "err", err)

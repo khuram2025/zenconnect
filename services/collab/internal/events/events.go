@@ -6,9 +6,11 @@
 package events
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -54,7 +56,7 @@ func New(tenantID, typ, subject string, data any) (Envelope, error) {
 }
 
 // Watched are the subjects collab listens to.
-var Watched = []string{"zc.*.call.*", "zc.*.agent.state_changed", "zc.*.pbx.extension.*"}
+var Watched = []string{"zc.*.call.*", "zc.*.agent.state_changed", "zc.*.pbx.extension.*", "zc.*.pbx.registration.changed"}
 
 // Bus is what the service needs from the message bus.
 type Bus interface {
@@ -62,6 +64,8 @@ type Bus interface {
 	Publish(tenantID, typ, subject string, data any)
 	// Watch calls fn for every watched event whose tenantid matches its subject.
 	Watch(fn func(tenantID, typ string, env Envelope)) error
+	// Request sends a command (typ like "pbx.cmd.registrations") and returns the reply body.
+	Request(ctx context.Context, tenantID, typ string, data any) (json.RawMessage, error)
 	Ready() error
 	Close()
 }
@@ -81,10 +85,11 @@ func parse(subject string, body []byte) (string, string, Envelope, bool) {
 
 // MemBus keeps events in memory (dev without NATS, and tests).
 type MemBus struct {
-	Log      *slog.Logger
-	mu       sync.Mutex
-	sent     []Envelope
-	watchers []func(string, string, Envelope)
+	Log       *slog.Logger
+	mu        sync.Mutex
+	sent      []Envelope
+	watchers  []func(string, string, Envelope)
+	responder func(string, string) (any, error)
 }
 
 func (b *MemBus) Publish(tenantID, typ, subject string, data any) {
@@ -124,6 +129,27 @@ func (b *MemBus) Sent() []Envelope {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]Envelope(nil), b.sent...)
+}
+
+// Responder answers Request in tests and dev; without one, Request fails like a missing responder.
+func (b *MemBus) SetResponder(fn func(tenantID, typ string) (any, error)) {
+	b.mu.Lock()
+	b.responder = fn
+	b.mu.Unlock()
+}
+
+func (b *MemBus) Request(_ context.Context, tenantID, typ string, _ any) (json.RawMessage, error) {
+	b.mu.Lock()
+	fn := b.responder
+	b.mu.Unlock()
+	if fn == nil {
+		return nil, errors.New("no responders")
+	}
+	v, err := fn(tenantID, typ)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(v)
 }
 
 func (b *MemBus) Ready() error { return nil }
@@ -178,6 +204,19 @@ func (b *NATSBus) Watch(fn func(string, string, Envelope)) error {
 		b.subs = append(b.subs, sub)
 	}
 	return nil
+}
+
+func (b *NATSBus) Request(ctx context.Context, tenantID, typ string, data any) (json.RawMessage, error) {
+	env, err := New(tenantID, typ, "", data)
+	if err != nil {
+		return nil, err
+	}
+	body, _ := json.Marshal(env)
+	m, err := b.nc.RequestWithContext(ctx, "zc."+tenantID+"."+typ, body)
+	if err != nil {
+		return nil, err
+	}
+	return m.Data, nil
 }
 
 func (b *NATSBus) Ready() error {
