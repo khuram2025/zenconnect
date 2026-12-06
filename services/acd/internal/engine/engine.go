@@ -1545,6 +1545,17 @@ func (e *Engine) AgentIDForUser(userID string) (string, bool) {
 	return a.cfg.ID, true
 }
 
+// AgentIDForExtension finds the agent on an extension.
+func (e *Engine) AgentIDForExtension(ext string) (string, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	a := e.byExt[ext]
+	if a == nil {
+		return "", false
+	}
+	return a.cfg.ID, true
+}
+
 // ActiveContacts counts live contacts in a queue (to refuse deleting a busy queue).
 func (e *Engine) ActiveContacts(queueID string) int {
 	e.mu.Lock()
