@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { AlertCircle, Bot, Eye, EyeOff, Headphones, ShieldCheck, Workflow } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -26,7 +26,12 @@ function remembered(): { method: Method; tenant: string } {
   }
 }
 
+/** GET /site: on an appliance, the one company (so no company code is needed to sign in). */
+export interface SiteInfo { deployment: "appliance" | "multi"; company: { name: string; slug: string } | null; setup_needed: boolean }
+
 export function LoginPage() {
+  const site = useQuery({ queryKey: ["site"], queryFn: () => api<SiteInfo>("/site"), staleTime: 60_000, retry: 1 });
+  const company = site.data?.deployment === "appliance" ? site.data.company : null;
   const [method, setMethod] = useState<Method>(() => remembered().method);
   const [tenant, setTenant] = useState(() => remembered().tenant);
   const [extension, setExtension] = useState("");
@@ -44,7 +49,7 @@ export function LoginPage() {
     setBusy(true);
     setError(null);
     try {
-      const body = method === "extension" ? { tenant: tenant.trim(), extension: extension.trim(), password } : { email, password };
+      const body = method === "extension" ? { ...(company ? {} : { tenant: tenant.trim() }), extension: extension.trim(), password } : { email, password };
       await api("/auth/login", { method: "POST", body });
       try {
         localStorage.setItem(REMEMBER, JSON.stringify({ method, tenant: method === "extension" ? tenant.trim() : remembered().tenant }));
@@ -98,8 +103,12 @@ export function LoginPage() {
       <main className="flex items-center justify-center px-6 py-12">
         <div className="w-full max-w-[380px]">
           <Logo className="mb-10 lg:hidden" />
-          <h2 className="text-[24px] font-semibold tracking-tight">Sign in</h2>
-          <p className="mt-1.5 text-[13.5px] text-muted-fg">Use your work e-mail, or your company and phone extension, with the password your administrator gave you.</p>
+          <h2 className="text-[24px] font-semibold tracking-tight">{company ? `Sign in to ${company.name}` : "Sign in"}</h2>
+          <p className="mt-1.5 text-[13.5px] text-muted-fg">
+            {company
+              ? "Use your work e-mail or your phone extension, with the password your administrator gave you."
+              : "Use your work e-mail, or your company and phone extension, with the password your administrator gave you."}
+          </p>
 
           <div role="radiogroup" aria-label="Sign in with" className="mt-6 grid grid-cols-2 gap-1 rounded-lg bg-muted p-1">
             {(["email", "extension"] as const).map((m) => (
@@ -139,14 +148,20 @@ export function LoginPage() {
                 <Input id="email" type="email" autoComplete="username" autoFocus required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" className="h-10" />
               </Field>
             ) : (
-              <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] gap-3">
-                <Field label="Company" htmlFor="tenant" hint="Code or phone domain, e.g. acme">
-                  <Input id="tenant" autoComplete="organization" autoCapitalize="none" spellCheck={false} autoFocus={!tenant} required value={tenant} onChange={(e) => setTenant(e.target.value)} placeholder="acme" className="h-10" />
+              company ? (
+                <Field label="Extension" htmlFor="extension" hint="Your phone extension, e.g. 1001">
+                  <Input id="extension" inputMode="numeric" autoComplete="username" autoFocus required pattern="[0-9]{3,6}" maxLength={6} value={extension} onChange={(e) => setExtension(e.target.value.replace(/\D/g, ""))} placeholder="1001" className="h-10 font-mono" />
                 </Field>
-                <Field label="Extension" htmlFor="extension">
-                  <Input id="extension" inputMode="numeric" autoComplete="username" autoFocus={!!tenant} required pattern="[0-9]{3,6}" maxLength={6} value={extension} onChange={(e) => setExtension(e.target.value.replace(/\D/g, ""))} placeholder="1001" className="h-10 font-mono" />
-                </Field>
-              </div>
+              ) : (
+                <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] gap-3">
+                  <Field label="Company" htmlFor="tenant" hint="Code or phone domain, e.g. acme">
+                    <Input id="tenant" autoComplete="organization" autoCapitalize="none" spellCheck={false} autoFocus={!tenant} required value={tenant} onChange={(e) => setTenant(e.target.value)} placeholder="acme" className="h-10" />
+                  </Field>
+                  <Field label="Extension" htmlFor="extension">
+                    <Input id="extension" inputMode="numeric" autoComplete="username" autoFocus={!!tenant} required pattern="[0-9]{3,6}" maxLength={6} value={extension} onChange={(e) => setExtension(e.target.value.replace(/\D/g, ""))} placeholder="1001" className="h-10 font-mono" />
+                  </Field>
+                </div>
+              )
             )}
             <Field label="Password" htmlFor="password">
               <div className="relative">
@@ -156,7 +171,7 @@ export function LoginPage() {
                 </button>
               </div>
             </Field>
-            <Button type="submit" size="lg" className="w-full" loading={busy} disabled={!password || (method === "email" ? !email : !tenant.trim() || extension.length < 3)}>
+            <Button type="submit" size="lg" className="w-full" loading={busy} disabled={!password || (method === "email" ? !email : (!company && !tenant.trim()) || extension.length < 3)}>
               Sign in
             </Button>
           </form>

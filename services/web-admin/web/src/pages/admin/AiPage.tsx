@@ -6,7 +6,7 @@ import {
   Activity, AlertTriangle, ArrowRight, Building2, ExternalLink, KeyRound, Lock, MoreHorizontal, Pencil, Plus, RotateCcw, Sparkles, Trash2, Wand2, X,
 } from "lucide-react";
 import { api, ApiError, errorText } from "@/lib/api";
-import { isPlatform, rolesIn, useMe, useTenantId, useTenantIdOptional, tenantPath } from "@/lib/session";
+import { isAppliance, isPlatform, rolesIn, useMe, useTenantId, useTenantIdOptional, tenantPath } from "@/lib/session";
 import type { Page, PlatformTenant } from "@/lib/types";
 import { svc, ServiceGate } from "@/lib/svc";
 import { relative } from "@/lib/format";
@@ -101,6 +101,8 @@ export function AiPage() {
   const tid = useTenantId();
   const { data: me } = useMe();
   const site = isPlatform(me);
+  // An appliance has one company, so its AI settings are the only ones: no site level to fall back to.
+  const appliance = isAppliance(me);
   const isAdmin = rolesIn(me).has("tenant_admin");
   const [tab, setTab] = useState<"tasks" | "keys">("tasks");
   return (
@@ -115,7 +117,7 @@ export function AiPage() {
         ) : (
           <>
             <Tabs value={tab} onChange={setTab} tabs={[{ id: "tasks", label: "Models per task" }, { id: "keys", label: "Provider keys" }]} />
-            {tab === "tasks" ? <TenantTasks tid={tid} site={site} onKeys={() => setTab("keys")} /> : <KeysTab scope={{ tid }} />}
+            {tab === "tasks" ? <TenantTasks tid={tid} site={site} appliance={appliance} onKeys={() => setTab("keys")} /> : <KeysTab scope={{ tid }} />}
           </>
         )}
       </ServiceGate>
@@ -152,7 +154,7 @@ function useCredentials(scope: Scope, enabled = true) {
   return useQuery({ queryKey: ["ai", scope.tid ?? "platform", "credentials"], queryFn: () => svc<Page<Credential>>(GW, credPath(scope)), enabled });
 }
 
-function TenantTasks({ tid, site, onKeys }: { tid: string; site: boolean; onKeys: () => void }) {
+function TenantTasks({ tid, site, appliance, onKeys }: { tid: string; site: boolean; appliance: boolean; onKeys: () => void }) {
   const qc = useQueryClient();
   const cat = useCatalog();
   const settings = useQuery({ queryKey: ["ai", tid, "settings"], queryFn: () => svc<TenantSettings>(GW, `tenants/${tid}/ai/settings`), retry: (n, e) => !noSettings(e) && n < 2 });
@@ -171,20 +173,20 @@ function TenantTasks({ tid, site, onKeys }: { tid: string; site: boolean; onKeys
     <div className="space-y-6">
       {!s.secrets_ready && <Notice tone="warning">The AI gateway has no encryption key yet (AI_GATEWAY_SECRETS_KEYS), so provider keys cannot be saved or used. Ask whoever runs this installation to set it.</Notice>}
       {s.managed_by === "platform" && <Notice tone="info">{site ? "This company's AI is managed by the site. You can change it here as site admin; company admins can only look." : "The site admin manages AI for your company. You can see what is used, but not change it."}</Notice>}
-      <Card className="flex flex-wrap items-center justify-between gap-4 p-5">
+      {!appliance && <Card className="flex flex-wrap items-center justify-between gap-4 p-5">
         <div className="max-w-2xl">
           <div className="text-[14px] font-semibold">If our picks fail, use the site's models</div>
           <p className="mt-1 text-[13px] text-muted-fg">On: when your own provider is down, calls go on to the site's default models, so the AI agent keeps answering. Off: only your own keys are ever used (data never goes to another provider), and the caller gets the fallback menu or a person instead.</p>
         </div>
         <Switch checked={s.fallback_to_platform} onCheckedChange={(v) => !locked && save.mutate({ fallback_to_platform: v })} />
-      </Card>
+      </Card>}
       <TaskList
         catalog={cat.data}
         tasks={s.tasks}
         effective={s.effective}
         creds={creds.data?.items ?? []}
         locked={locked}
-        emptyHint={<>Nothing picked: the site default or the built-in model is used. <button className="text-primary hover:underline" onClick={onKeys}>Add your own key</button> to choose.</>}
+        emptyHint={<>Nothing picked: {appliance ? "the built-in model" : "the site default or the built-in model"} is used. <button className="text-primary hover:underline" onClick={onKeys}>Add your own key</button> to choose.</>}
         saving={save.isPending}
         onSave={(tasks) => save.mutateAsync({ tasks })}
       />

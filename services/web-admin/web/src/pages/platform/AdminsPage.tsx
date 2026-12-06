@@ -10,10 +10,12 @@ import { Dialog } from "@/components/ui/dialog";
 import { Field, Input } from "@/components/ui/input";
 import { Avatar, CopyField, EmptyState, PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 import { relative } from "@/lib/format";
+import { isAppliance, useMe } from "@/lib/session";
 
 interface Admin { id: string; email: string; display_name: string; disabled: boolean; last_login_at: string | null; created_at: string }
 
 export function AdminsPage() {
+  const appliance = isAppliance(useMe().data);
   const qc = useQueryClient();
   const { data, isLoading } = useQuery({ queryKey: ["platform-admins"], queryFn: () => api<Page<Admin>>("/platform/admins") });
   const [open, setOpen] = useState(false);
@@ -43,7 +45,12 @@ export function AdminsPage() {
 
   return (
     <div className="mx-auto max-w-5xl px-6 py-8">
-      <PageHeader eyebrow="Platform" title="Platform admins" description="People who can create tenants and manage any of them. Keep this list short." actions={<Button onClick={() => setOpen(true)}><Plus className="h-4 w-4" />Add admin</Button>} />
+      <PageHeader
+        eyebrow={appliance ? "System" : "Platform"}
+        title={appliance ? "System admins" : "Platform admins"}
+        description={appliance
+          ? "Recovery accounts for this appliance, like the one from the installer. They can manage everything but have no extension; day-to-day admins are company users with the Admin role. Keep this list short."
+          : "People who can create tenants and manage any of them. Keep this list short."} actions={<Button onClick={() => setOpen(true)}><Plus className="h-4 w-4" />Add admin</Button>} />
       <Card>
         {isLoading ? (
           <div className="space-y-2 p-5"><Skeleton className="h-10" /><Skeleton className="h-10" /></div>

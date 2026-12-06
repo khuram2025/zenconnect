@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { canAdmin, getViewMode, isAdminPath, setViewMode } from "../../web/src/lib/view";
-import { homePath } from "../../web/src/lib/session";
+import { homePath, rememberTenants } from "../../web/src/lib/session";
 import type { Me, Role } from "../../web/src/lib/types";
 
 const T = "069999e6-9cc3-43fd-8597-1f49ed3d4713";
@@ -57,5 +57,33 @@ describe("user view and admin settings (web/src/lib/view.ts)", () => {
     // Old /t/<company id>/... links, before they redirect.
     expect(isAdminPath(`/t/${T}/overview`)).toBe(true);
     expect(isAdminPath(`/t/${T}/phone`)).toBe(false);
+  });
+
+  it("knows admin pages on an appliance, where pages have no company in the URL", () => {
+    expect(isAdminPath("/overview")).toBe(true);
+    expect(isAdminPath("/ai")).toBe(true);
+    expect(isAdminPath("/users?new=1")).toBe(true);
+    expect(isAdminPath("/phone")).toBe(false);
+    expect(isAdminPath("/team/sara-khan")).toBe(false);
+    expect(isAdminPath("/agent")).toBe(false);
+    expect(isAdminPath("/setup")).toBe(false);
+    expect(isAdminPath("/")).toBe(false);
+  });
+
+  it("on an appliance, people land on /phone and the system admin goes to setup first", () => {
+    const site = { deployment: "appliance" as const, company_id: T, setup_needed: false };
+    const admin = { ...me(["tenant_admin"]), site };
+    rememberTenants(admin);
+    try {
+      expect(homePath(admin)).toBe("/phone");
+      setViewMode(admin, "admin");
+      expect(homePath(admin)).toBe("/overview");
+      const sys = { ...me(["platform_admin"], null), site };
+      expect(homePath(sys)).toBe("/overview");
+      const fresh = { ...me(["platform_admin"], null), tenants: [], site: { ...site, company_id: null, setup_needed: true } };
+      expect(homePath(fresh)).toBe("/setup");
+    } finally {
+      rememberTenants(null);
+    }
   });
 });

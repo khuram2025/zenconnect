@@ -57,7 +57,7 @@ export class Api {
   }
 
   signIn(c: Credentials, deviceName: string) {
-    const who = "email" in c ? { email: c.email.trim() } : { tenant: c.tenant, extension: c.extension.trim() };
+    const who = "email" in c ? { email: c.email.trim() } : { ...(c.tenant ? { tenant: c.tenant } : {}), extension: c.extension.trim() };
     return this.call<TokenResponse>("POST", "/auth/token", { ...who, password: c.password, client: "chrome-extension", device_name: deviceName });
   }
   signOut() {

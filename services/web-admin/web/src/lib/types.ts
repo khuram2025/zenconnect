@@ -3,6 +3,12 @@ export type Role = "platform_admin" | "tenant_admin" | "supervisor" | "agent" | 
 export interface Me {
   user: { id: string; tenant_id: string | null; email: string; display_name: string; roles: Role[]; sip_subscriber_id: string | null; extension: string | null };
   tenants: Array<{ id: string; slug: string; name: string; sip_domain: string | null }>;
+  /**
+   * appliance (default): one company per install; its pages have no company in the URL (/phone).
+   * company_id is that company (the person's own for company accounts), null before setup.
+   * multi: several companies, URLs are /<short name>/<page>. Missing from older servers = multi.
+   */
+  site?: { deployment: "appliance" | "multi"; company_id: string | null; setup_needed: boolean };
 }
 
 /** Shortest password the server accepts (web sign-in and custom SIP passwords). */
@@ -30,7 +36,7 @@ export interface Page<T> { items: T[]; next_cursor: string | null }
 export interface PlatformTenant { id: string; slug: string; name: string; sip_domain: string | null; created_at: string; extension_count: number; user_count: number }
 
 export const ROLE_LABEL: Record<Role, string> = {
-  platform_admin: "Platform admin",
+  platform_admin: "System admin",
   tenant_admin: "Admin",
   supervisor: "Supervisor",
   agent: "Agent",

@@ -102,10 +102,32 @@ npm run build && npm start  # one process on :8090
 Set `ZC_BOOTSTRAP_ADMIN_EMAIL` and `ZC_BOOTSTRAP_ADMIN_PASSWORD` for the first start; the first
 platform admin is created only if none exists.
 
+### One company per appliance (default)
+
+ZenConnect ships as an on-site appliance for one company, so `ZC_DEPLOYMENT` defaults to
+`appliance`:
+
+- First start: the installer's system admin (`ZC_BOOTSTRAP_ADMIN_*`) signs in and gets the setup
+  screen (`POST /api/v1/site/setup`), which names the company and creates its first admin. The
+  console then continues as that admin, a normal company account that can have an extension. The
+  system account stays for recovery ("System admins").
+- Console URLs have no company: `/phone`, `/ai`, `/users`. Old `/<short name>/...` and
+  `/t/<id>/...` links redirect. No company switcher, no Tenants page, no separate site AI page:
+  the company's AI settings are the only ones.
+- `GET /api/v1/site` (no sign-in) gives `{deployment, company: {name, slug} | null, setup_needed}`,
+  so the sign-in page greets people with the company name and extension sign-in needs no company
+  code (also `POST /auth/token`, so the apps can leave it empty).
+- A second company is refused (409 `one_company`). If the database already holds several (a lab
+  install), `ZC_SITE_COMPANY=<short name>` picks one; otherwise the oldest is used. People of
+  another company still sign in and see only their own.
+
+`ZC_DEPLOYMENT=multi` keeps the multi-company console (company in every URL, Tenants page, site
+AI keys) for a later hosted edition. Every table keeps `tenant_id` and row-level security either way.
+
 ## Native clients
 
 The Chrome extension, Android app and desktop app sign in with `POST /api/v1/auth/token`
-(`{email, password, client, device_name?}`) and get `{access_token, token_type: "Bearer",
+(`{email, password, client, device_name?}`, or `{extension, tenant?, password, client}`; `tenant` can be left out on an appliance) and get `{access_token, token_type: "Bearer",
 expires_in, user, tenants}`. They then send `Authorization: Bearer <access_token>` on every call
 (no cookie, no `X-Requested-With`). It is the same session as the console's cookie, with a sliding
 idle lifetime of `CLIENT_TOKEN_TTL_DAYS` (default 30) so a phone stays registered for calls;

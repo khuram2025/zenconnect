@@ -196,13 +196,13 @@ function deviceName(): string {
 async function signIn(serverInput: string, c: Credentials): Promise<BackgroundState> {
   const server = normalizeServer(serverInput);
   if (!server) throw new Error("Enter the server address, for example pbx.example.com:9443");
-  const creds: Credentials = "email" in c ? { email: c.email.trim(), password: c.password } : { tenant: normalizeTenant(c.tenant), extension: c.extension.trim(), password: c.password };
+  const creds: Credentials = "email" in c ? { email: c.email.trim(), password: c.password } : { ...(c.tenant && normalizeTenant(c.tenant) ? { tenant: normalizeTenant(c.tenant) } : {}), extension: c.extension.trim(), password: c.password };
   const t = await new Api(server, null).signIn(creds, deviceName());
   const auth: Auth = { server, token: t.access_token, user: t.user, tenants: t.tenants, signedInAt: Date.now() };
   // Remembered for the next sign-in form (never the password).
   const remember: Record<string, string> = "email" in creds
     ? { lastMethod: "email", lastEmail: creds.email }
-    : { lastMethod: "extension", lastTenant: creds.tenant, lastExtension: creds.extension };
+    : { lastMethod: "extension", lastTenant: creds.tenant ?? "", lastExtension: creds.extension };
   await chrome.storage.local.set({ auth, lastServer: server, ...remember });
   await setPhone({ ...IDLE_PHONE });
   await chrome.storage.session.remove(["chatSummary", "collabLink", "chatNotes", "openChat"]);

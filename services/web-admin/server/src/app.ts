@@ -28,6 +28,8 @@ import { callHistoryRoutes } from "./routes/call-history.js";
 import { departmentRoutes } from "./routes/departments.js";
 import { callRuleRoutes } from "./routes/call-rules.js";
 import type { LiveHub } from "./live/hub.js";
+import { Site } from "./lib/site.js";
+import { siteRoutes } from "./routes/site.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -49,9 +51,12 @@ export interface Ctx {
   issuer: TokenIssuer;
   bus: Bus;
   live: LiveHub;
+  /** One company per appliance (ZC_DEPLOYMENT=appliance) or several (multi). */
+  site: Site;
 }
 
-export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
+export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site }): Promise<FastifyInstance> {
+  const ctx: Ctx = { ...input, site: input.site ?? new Site(input.cfg, input.db) };
   const app = Fastify({
     logger: ctx.cfg.production ? { level: "info" } : { level: process.env.LOG_LEVEL ?? "info" },
     // Only trust X-Forwarded-For behind a known reverse proxy, or login rate limits can be bypassed.
@@ -143,6 +148,7 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
 
   await app.register(async (api) => {
     await authRoutes(api, ctx);
+    await siteRoutes(api, ctx);
     await platformRoutes(api, ctx);
     await tenantRoutes(api, ctx);
     await extensionRoutes(api, ctx);

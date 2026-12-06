@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findTenant, rememberTenants, tenantPath, RESERVED_SLUGS as WEB_RESERVED } from "../../web/src/lib/session";
+import { COMPANY_SECTIONS, findTenant, rememberTenants, tenantPath, RESERVED_SLUGS as WEB_RESERVED } from "../../web/src/lib/session";
 import { chatUrlNames, urlName, type Conversation, type Person } from "../../web/src/lib/collab";
 import { RESERVED_SLUGS as SERVER_RESERVED } from "../src/routes/platform";
 import type { Me } from "../../web/src/lib/types";
@@ -32,6 +32,25 @@ describe("readable console URLs (web/src/lib/session.ts)", () => {
     expect(findTenant(me, "ACME")?.id).toBe(ACME);
     expect(findTenant(me, ACME)?.slug).toBe("acme");
     expect(findTenant(me, "initech")).toBeUndefined();
+  });
+
+  it("drops the company from URLs on an appliance, and only for its one company", () => {
+    rememberTenants({ ...me, site: { deployment: "appliance", company_id: ACME, setup_needed: false } });
+    try {
+      expect(tenantPath(ACME, "ai")).toBe("/ai");
+      expect(tenantPath(ACME, "/users?new=1")).toBe("/users?new=1");
+      expect(tenantPath(ACME)).toBe("/");
+      expect(tenantPath(GLOBEX, "ai")).toBe("/globex/ai");
+    } finally {
+      rememberTenants(me);
+    }
+  });
+
+  it("keeps company short names clear of the console's own pages", () => {
+    for (const s of COMPANY_SECTIONS) {
+      expect(SERVER_RESERVED.has(s)).toBe(true);
+      expect(WEB_RESERVED.has(s)).toBe(true);
+    }
   });
 
   it("refuses the same reserved short names in the server and the web app", () => {
