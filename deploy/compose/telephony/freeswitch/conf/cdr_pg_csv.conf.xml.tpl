@@ -28,5 +28,12 @@
     <field var="zc_caller_ext" column="caller_extension"/>
     <field var="zc_call_class" column="call_class"/>
     <field var="zc_trunk_id" column="trunk_id"/>
+    <!-- 028: trunk and call quality, set by zc_cdr.lua at hangup (it also corrects zc_trunk_id to the trunk the call went out on); unset = NULL -->
+    <field var="zc_dir" column="direction"/>
+    <field var="zc_cdr_sip" column="sip_code" quote="false"/>
+    <field var="zc_cdr_pdd" column="pdd_ms" quote="false"/>
+    <field var="zc_cdr_mos" column="mos" quote="false"/>
+    <field var="zc_cdr_jitter" column="jitter_ms" quote="false"/>
+    <field var="zc_cdr_loss" column="loss_pct" quote="false"/>
   </schema>
 </configuration>

@@ -225,6 +225,11 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-}
       SMTP_TLS: ${SMTP_TLS:-starttls}
+      # trunk_events (028): same database login as pbx-provisioner (RLS policies for that role)
+      PGHOST: 127.0.0.1
+      PGDATABASE: ${POSTGRES_DB:-zenconnect}
+      PGUSER: zen_pbx_provisioner
+      PGPASSWORD: ${PBX_PROVISIONER_DB_PASSWORD:?PBX_PROVISIONER_DB_PASSWORD must be set in .env}
     volumes:
       # tenant id -> SIP domain map (generated directory, read-only)
       - ./telephony/freeswitch/zen-generated:/zen:ro

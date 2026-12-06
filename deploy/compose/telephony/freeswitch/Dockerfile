@@ -19,6 +19,8 @@ RUN cd /etc/freeswitch \
  && rm -rf dialplan/public \
  && cp /tmp/zen-conf/dialplan_zen_tenants.xml dialplan/zen_tenants.xml \
  && cp /tmp/zen-conf/cdr_pg_csv.conf.xml.tpl autoload_configs/cdr_pg_csv.conf.xml.tpl \
+ # trunk and call quality columns of the CDR (hangup hook of carrier calls, render.py)
+ && mkdir -p scripts && cp /tmp/zen-conf/zc_cdr.lua scripts/zc_cdr.lua \
  # Internal profile listens on 5070 (not opened in ufw); Kamailio owns 5060/5061/8443.
  && sed -i -E 's|data="internal_sip_port=[0-9]+"|data="internal_sip_port=5070"|' vars.xml \
  && sed -i -E 's|stun:stun.freeswitch.org|$${local_ip_v4}|g' vars.xml \
