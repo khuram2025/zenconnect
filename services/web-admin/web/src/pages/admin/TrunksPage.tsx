@@ -7,7 +7,8 @@ import {
 } from "lucide-react";
 import { COUNTRIES, defaultEmergencyNumbers, toE164, type Dialing } from "@server/lib/dialing";
 import { api, ApiError, del, errorText, patch, post } from "@/lib/api";
-import { rolesIn, useMe, useTenantId } from "@/lib/session";
+import { rolesIn, tenantPath, useMe, useTenantId } from "@/lib/session";
+import { Link } from "react-router-dom";
 import type { Extension, Page } from "@/lib/types";
 import { svc, useServiceAvailable } from "@/lib/svc";
 import { STATE, stateOf, type Trunk } from "@/lib/lines";
@@ -134,6 +135,17 @@ export function TrunksPage() {
         { id: "numbers", label: <><PhoneIncoming className="h-3.5 w-3.5" />Numbers</> },
         { id: "dialing", label: <><Globe2 className="h-3.5 w-3.5" />Dialling and emergency</> },
       ]} />
+
+      {!healthOf && (tab === "trunks" || tab === "numbers") && (
+        <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px] text-muted-fg">
+          <SlidersHorizontal className="h-3.5 w-3.5" />
+          <span>Which trunk each call uses, caller ID rewriting and call costs are set in Call rules:</span>
+          {tab === "trunks" ? <>
+            <Link className="font-medium text-primary hover:underline" to={tenantPath(tid, "call-rules?tab=outbound")}>Outbound rules</Link>
+            <Link className="font-medium text-primary hover:underline" to={tenantPath(tid, "call-rules?tab=rates")}>Rates per trunk</Link>
+          </> : <Link className="font-medium text-primary hover:underline" to={tenantPath(tid, "call-rules?tab=inbound")}>Inbound rules</Link>}
+        </div>
+      )}
 
       {healthOf ? (
         <TrunkHealthView tid={tid} trunk={healthOf} isAdmin={isAdmin} onBack={() => setHealthId(null)} onEdit={() => setEditTrunk({ trunk: healthOf })} />
