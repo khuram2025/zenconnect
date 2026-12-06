@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import { ArrowLeft, Info, PhoneForwarded, Save } from "lucide-react";
+import { ArrowLeft, Copy, Info, PhoneForwarded, Save } from "lucide-react";
 import { api, ApiError, errorText, patch } from "@/lib/api";
 import { rolesIn, tenantPath, useMe, useTenantId } from "@/lib/session";
 import { ROLE_LABEL, type Extension, type Page, type Role, type WebUser } from "@/lib/types";
@@ -19,6 +19,7 @@ import { Switch } from "@/components/ui/switch";
 import { Avatar, CopyField, EmptyState, Skeleton } from "@/components/ui/misc";
 import { VoicemailGreetings } from "@/components/VoicemailGreetings";
 import { CallCenterTab } from "@/components/CallCenterTab";
+import { CopySettingsDialog } from "@/components/CopySettingsDialog";
 import { OfficeHoursCard, TestRulesCard, type HoursSettings } from "@/components/CallRulesExtras";
 
 // ------------------------------------------------------------------ types (server: routes/extension-settings.ts)
@@ -75,6 +76,7 @@ export function UserEditorPage() {
   const user = useQuery({ queryKey: ["user", tid, userId], queryFn: () => api<WebUser>(`/tenants/${tid}/users/${userId}`) });
   const exts = useQuery({ queryKey: ["extensions", tid], queryFn: () => api<Page<Extension>>(`/tenants/${tid}/extensions`) });
   const extId = user.data?.sip_subscriber_id ?? null;
+  const [copying, setCopying] = useState(false);
   const settings = useQuery({
     queryKey: ["ext-settings", tid, extId],
     queryFn: () => api<ExtSettings>(`/tenants/${tid}/extensions/${extId}/settings`),
@@ -156,8 +158,17 @@ export function UserEditorPage() {
             <span>Last sign-in {relative(u.last_login_at)}</span>
           </div>
         </div>
+        {canEdit && extId && (
+          <Button variant="secondary" onClick={() => setCopying(true)} disabled={dirty} title={dirty ? "Save changes first" : undefined}>
+            <Copy className="h-4 w-4" />Copy to others
+          </Button>
+        )}
         {canEdit && <Button onClick={save} disabled={!dirty || busy}><Save className="h-4 w-4" />{busy ? "Saving…" : dirty ? "Save changes" : "Saved"}</Button>}
       </div>
+      {canEdit && extId && (
+        <CopySettingsDialog tid={tid} fromId={extId} fromLabel={`${u.display_name} (${user.data?.extension ?? ""})`}
+          extensions={exts.data?.items ?? []} open={copying} onClose={() => setCopying(false)} />
+      )}
 
       <Tabs value={tab} onChange={setTab} tabs={tabs} />
 

@@ -272,6 +272,31 @@ suite("user profile and extension call settings (migration 023)", () => {
     expect(back.body.results.every((r: any) => r.action === "update" || r.action === "unchanged")).toBe(true);
   });
 
+  it("copies chosen sections to other extensions, never status or PIN", async () => {
+    await root.patch(`/tenants/${acme}/users/${user}`, { mobile: "+966501234567" });
+    expect((await root.put(`/tenants/${acme}/extensions/${ext}/settings`, {
+      ring_seconds: 45, voicemail_email: "notify", manual_status: "dnd", vm_pin: "4321",
+      forwarding: { available: { ring: true, no_answer: { type: "mobile" } } },
+    })).status).toBe(200);
+    // 1002 has no user, so it has no mobile to forward to: nothing is saved.
+    const bad = await root.post(`/tenants/${acme}/extensions/${ext}/settings/copy`, { to: [other], sections: ["call_handling"] });
+    expect(bad.status).toBe(422);
+    expect(JSON.stringify(bad.body)).toContain("1002");
+    expect((await root.get(`/tenants/${acme}/extensions/${other}/settings`)).body.ring_seconds).not.toBe(45);
+
+    await root.put(`/tenants/${acme}/extensions/${ext}/settings`, { forwarding: { available: { ring: true, no_answer: { type: "voicemail" } } } });
+    h.events.length = 0;
+    const ok = await root.post(`/tenants/${acme}/extensions/${ext}/settings/copy`, { to: [other, ext], sections: ["call_handling", "voicemail"] });
+    expect(ok.status).toBe(200);
+    expect(ok.body.copied).toEqual([{ extension_id: other, extension: "1002" }]);
+    const got = (await root.get(`/tenants/${acme}/extensions/${other}/settings`)).body;
+    expect(got).toMatchObject({ ring_seconds: 45, voicemail_email: "notify", manual_status: "auto", has_vm_pin: false });
+    expect(h.events.some((e: any) => e.type.endsWith("pbx.extension.updated") && e.data?.extension === "1002")).toBe(true);
+
+    expect((await root.post(`/tenants/${acme}/extensions/${ext}/settings/copy`, { to: [ext], sections: ["voicemail"] })).status).toBe(422);
+    expect((await root.post(`/tenants/${acme}/extensions/${ext}/settings/copy`, { to: [other], sections: ["status"] })).status).toBe(422);
+  });
+
   it("deleting the extension deletes its settings", async () => {
     await root.patch(`/tenants/${acme}/users/${user}`, { sip_subscriber_id: null });
     expect((await root.del(`/tenants/${acme}/extensions/${ext}`)).status).toBe(204);
