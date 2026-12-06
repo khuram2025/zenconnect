@@ -492,19 +492,44 @@ class Control:
             if a_id in self.calls:
                 self.bridged_to[a_id] = b_id
             self.ivr.bridged(a_id)
-            for leg in (e.get("Bridge-A-Unique-ID"), e.get("Bridge-B-Unique-ID")):
-                call = self.calls.get(leg)
-                if call:
-                    other = e.get("Other-Leg-Destination-Number")
-                    call.add_ext(other)
-                    if (call.answered_by is None and not call.app_answered and call.direction in ("internal", "inbound")
-                            and other and EXT_RE.match(other)):
-                        call.answered_by = other
+            legs = [leg for leg in (a_id, b_id) if leg in self.calls]
+            if legs:
+                other = e.get("Other-Leg-Destination-Number")
+                if other and EXT_RE.match(other):
+                    self.bridged_extension(legs, other)
+                elif b_id:
+                    asyncio.create_task(self.bridged_contact(legs, b_id))
             return
         call = self.a_leg(e)
         if call is None:
             return
         asyncio.create_task(self.on_a_leg(e, name, u, call))
+
+    def bridged_extension(self, legs, ext):
+        """A tenant A-leg was bridged to extension `ext`: it rang there, and that extension answered it
+        (unless the call was answered before the bridge, e.g. an ACD agent after the queue)."""
+        for leg in legs:
+            call = self.calls.get(leg)
+            if call:
+                call.add_ext(ext)
+                if call.answered_by is None and not call.app_answered and call.direction in ("internal", "inbound"):
+                    call.answered_by = ext
+
+    async def bridged_contact(self, legs, b_id):
+        """The far leg's number is not an extension. Phones whose registered contact user is not their
+        extension (browser phones over WSS register a random user) show up like that: the leg's
+        destination_number is the contact user. A leg dialled as user/<ext>@<domain> carries the
+        extension as dialed_user, so ask FreeSWITCH for it (trunk legs have none)."""
+        try:
+            ext = await self.esl.api(f"uuid_getvar {b_id} dialed_user")
+            dom = await self.esl.api(f"uuid_getvar {b_id} dialed_domain") if EXT_RE.match(ext or "") else ""
+        except Exception as ex:  # noqa: BLE001
+            log.debug("bridge %s: no dialed_user: %s", b_id, ex)
+            return
+        call = next((self.calls[leg] for leg in legs if leg in self.calls), None)
+        if not call or not EXT_RE.match(ext or "") or (dom or "").lower() != (self.domain(call.tid) or "").lower():
+            return
+        self.bridged_extension(legs, ext)
 
     async def on_a_leg(self, e, name, u, call):
         async with call.lock:
