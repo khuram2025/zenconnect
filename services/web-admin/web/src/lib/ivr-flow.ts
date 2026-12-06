@@ -62,10 +62,10 @@ export const STEP: Record<NodeType, { label: string; hint: string; tone: string 
   hangup: { label: "Hang up", hint: "Ends the call", tone: "rose" },
 };
 
-/** Steps the phone system cannot run on live calls yet (from the phone system thread, 2026-12-06). */
+/** Limits of steps on live calls (phone system IVR runtime, PR 90, 2026-12-06). */
 export const RUNTIME_NOTE: Partial<Record<NodeType, string>> = {
   ai_agent: "Not available on live calls yet: callers take the \"If it fails\" path until the AI voice agent is deployed.",
-  http_tool: "Addresses inside your network (localhost, link-local, the appliance itself) are refused on live calls.",
+  http_tool: "On live calls only public internet addresses work (not localhost, private or appliance addresses), redirects are not followed and replies over 64 KB are cut off.",
 };
 
 /** flite voices the runtime honours for English; anything else uses the default voice. */
