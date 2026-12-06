@@ -302,7 +302,8 @@ function CallRow({ tid, i, active, ready, onSelect, onCall, onHide, onWith }: {
   const name = who(i);
   return (
     <li className={cn("group flex items-center gap-3 px-3 py-2 transition", active ? "bg-primary/5" : "hover:bg-muted/40")} data-testid="call-row">
-      <button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-center gap-3 text-left" aria-label={`${STATUS_LABEL[i.status]} ${i.direction} call ${i.direction === "incoming" ? "from" : "to"} ${name}, ${clock(i.started_at)}`}>
+      <button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-center gap-3 text-left">
+        <span className="sr-only">{STATUS_LABEL[i.status]} {i.direction} call: </span>
         <CallIcon item={i} size="lg" />
         <span className="min-w-0 flex-1">
           <span className={cn("flex items-center gap-1.5 truncate text-[13.5px] font-medium", missed && "text-danger")}>
@@ -436,7 +437,7 @@ function SummaryPanel({ tid }: { tid: string }) {
   return (
     <div className="flex h-full flex-col p-5" data-testid="calls-summary">
       <div className="text-[11.5px] font-semibold uppercase tracking-wide text-muted-fg">Today</div>
-      {!t ? <Skeleton className="mt-3 h-32" /> : (
+      {!t ? (s.isError ? <p className="mt-3 text-[13px] text-muted-fg">Today's numbers are not available.</p> : <Skeleton className="mt-3 h-32" />) : (
         <>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-[34px] font-semibold leading-none tabular">{t.total}</span>

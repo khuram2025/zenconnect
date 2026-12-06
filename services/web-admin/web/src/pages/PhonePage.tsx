@@ -147,9 +147,9 @@ export function PhonePage() {
           </div>
           {hasExt && (
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" data-testid="phone-today">
-              <HeroStat icon={<History className="h-4 w-4" />} label="Calls today" value={t?.total} tone="primary" />
-              <HeroStat icon={<PhoneMissed className="h-4 w-4" />} label="Missed" value={t?.missed} tone="danger" onClick={() => setTab("calls")} hot={!!summary.data?.missed_new} />
-              <HeroStat icon={<Clock className="h-4 w-4" />} label="Talk time" value={t ? shortDuration(t.talk_seconds) : undefined} tone="success" />
+              <HeroStat icon={<History className="h-4 w-4" />} label="Calls today" value={t?.total ?? (summary.isError ? "—" : undefined)} tone="primary" />
+              <HeroStat icon={<PhoneMissed className="h-4 w-4" />} label="Missed" value={t?.missed ?? (summary.isError ? "—" : undefined)} tone="danger" onClick={() => setTab("calls")} hot={!!summary.data?.missed_new} />
+              <HeroStat icon={<Clock className="h-4 w-4" />} label="Talk time" value={t ? shortDuration(t.talk_seconds) : summary.isError ? "—" : undefined} tone="success" />
               <HeroStat icon={<Voicemail className="h-4 w-4" />} label="New voicemail" value={vm.data?.new ?? (vm.isError ? "—" : undefined)} tone="info" onClick={() => setTab("voicemail")} hot={!!vm.data?.new} />
             </div>
           )}

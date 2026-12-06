@@ -187,9 +187,9 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
   ];
 
   const card = (p: PersonRow) => (
-    <PersonCard key={p.key} p={p} presence={presenceOf(p)} view={view} ready={ready} chat={!!(c?.enabled && p.user_id)}
+    <li key={p.key} className="list-none"><PersonCard p={p} presence={presenceOf(p)} view={view} ready={ready} chat={!!(c?.enabled && p.user_id)}
       onOpen={() => setOpen(p)} onCall={() => p.extension && onCall(p.extension, p.name)} onChat={() => p.user_id && void openChat(p.user_id)}
-      onFav={() => toggleFav(p)} onHistory={() => p.extension && onHistory(p.extension)} />
+      onFav={() => toggleFav(p)} onHistory={() => p.extension && onHistory(p.extension)} /></li>
   );
 
   return (
@@ -201,13 +201,18 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
           <label htmlFor="people-search" className="sr-only">Search people</label>
           <Input id="people-search" type="search" autoComplete="off" value={q} onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                (document.querySelector("[data-testid=dir-list] [data-dir-call]:not(:disabled)") as HTMLElement | null)?.focus();
+                return;
+              }
               if (e.key !== "Enter") return;
               e.preventDefault();
               const first = shown[0];
               if (first?.extension) onCall(first.extension, first.name);
               else if (/^\+?[0-9*#]{2,20}$/.test(q.trim())) onCall(q.trim());
             }}
-            placeholder="Search name, extension, department, or type a number (Enter calls)" className="h-10 pl-9" data-testid="people-search" />
+            placeholder="Search name, extension, department, or type a number (Enter calls)" className="h-10 pl-9" data-testid="dir-search" />
         </div>
         {(departments.length > 0 || rows.some((r) => !r.user_id)) && (
           <select aria-label="Group" value={group} onChange={(e) => setPeople({ group: e.target.value })} data-testid="people-group"
@@ -280,7 +285,7 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
           )}
           {favs.length > 0 && (
             <Section title="Favourites" count={favs.length}>
-              <div className={cn(view === "grid" ? "grid gap-3 sm:grid-cols-2 xl:grid-cols-3" : "divide-y divide-border rounded-xl border border-border")}>{favs.map(card)}</div>
+              <ul aria-label="Favourites" onKeyDown={(e) => rowKeys(e)} className={cn(view === "grid" ? "grid gap-3 sm:grid-cols-2 xl:grid-cols-3" : "divide-y divide-border rounded-xl border border-border")}>{favs.map(card)}</ul>
             </Section>
           )}
           <Section title={filter === "all" ? (favs.length ? "Everyone else" : null) : chips.find((x) => x.id === filter)?.label ?? null} count={shown.length - favs.length}
@@ -292,9 +297,9 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
                 title={term ? "No one matches" : filter === "favorites" ? "No favourites yet" : people.length ? "Nobody here right now" : "No colleagues yet"}
                 description={term ? `Nothing for "${q.trim()}". Press Enter to dial it as a number.` : filter === "favorites" ? "Star people to keep them at the top. Add outside numbers as speed dials." : people.length ? "Try another filter." : "Extensions your admin adds show up here."} />
             ) : (
-              <div className={cn(view === "grid" ? "grid gap-3 sm:grid-cols-2 xl:grid-cols-3" : "divide-y divide-border rounded-xl border border-border")} data-testid="people-list">
+              <ul aria-label="People" onKeyDown={(e) => rowKeys(e)} className={cn(view === "grid" ? "grid gap-3 sm:grid-cols-2 xl:grid-cols-3" : "divide-y divide-border rounded-xl border border-border")} data-testid="dir-list">
                 {(favs.length ? shown.filter((p) => !p.favorite) : shown).map(card)}
-              </div>
+              </ul>
             )}
           </Section>
         </>
@@ -306,6 +311,17 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
       <SpeedDialDialog open={addSpeed} onOpenChange={setAddSpeed} onSave={(n, l) => { void fav.set("number", n, true, l); setAddSpeed(false); toast.success("Speed dial added"); }} />
     </div>
   );
+}
+
+/** Up / Down (and Home / End) move between the Call buttons of a list. */
+function rowKeys(e: React.KeyboardEvent<HTMLElement>) {
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+  const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>("[data-dir-call]:not(:disabled)"));
+  const i = items.indexOf(document.activeElement as HTMLElement);
+  if (!items.length || i < 0) return;
+  const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : e.key === "ArrowDown" ? Math.min(items.length - 1, i + 1) : Math.max(0, i - 1);
+  e.preventDefault();
+  items[next]?.focus();
 }
 
 function Section({ title, count, action, children }: { title: string | null; count?: number; action?: ReactNode; children: ReactNode }) {
@@ -388,7 +404,7 @@ function PersonCard({ p, presence, view, ready, chat, onOpen, onCall, onChat, on
   if (view === "list") {
     return (
       <div className="flex items-center gap-3 px-3 py-2.5 hover:bg-muted/40" data-testid="person-row">
-        <button type="button" onClick={onOpen} className="flex min-w-0 flex-1 items-center gap-3 text-left" aria-label={`Open ${p.name}`}>
+        <button type="button" onClick={onOpen} className="flex min-w-0 flex-1 items-center gap-3 text-left">
           <span className={cn("relative rounded-full ring-2 ring-offset-2 ring-offset-card", RING[a])}><Avatar name={p.name} size={34} /></span>
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-2 truncate text-[13.5px] font-medium">{p.name}{p.favorite && <Star className="h-3 w-3 fill-amber-400 text-amber-400" />}</span>
@@ -411,7 +427,7 @@ function PersonCard({ p, presence, view, ready, chat, onOpen, onCall, onChat, on
       busy ? "border-rose-300/60 dark:border-rose-500/30" : "border-border")} data-testid="person-card">
       <div className="absolute right-2 top-2">{more}</div>
       {p.favorite && <Star className="absolute left-3 top-3 h-3.5 w-3.5 fill-amber-400 text-amber-400" aria-label="Favourite" />}
-      <button type="button" onClick={onOpen} className="flex flex-col items-center gap-1.5" aria-label={`Open ${p.name}`}>
+      <button type="button" onClick={onOpen} className="flex flex-col items-center gap-1.5">
         <span className={cn("relative rounded-full ring-[3px] ring-offset-2 ring-offset-card", RING[a])}>
           <Avatar name={p.name} size={52} />
           <span className="absolute -bottom-0.5 -right-0.5 flex rounded-full bg-card p-[2px]"><PresenceDot availability={a} size={13} pulse={presence?.activity === "ringing"} /></span>
