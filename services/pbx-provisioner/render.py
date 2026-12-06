@@ -190,6 +190,36 @@ def dialplan_xml(t):
       </condition>
     </extension>
 
+    <!-- IVR runtime: pbx-control runs the flow zc_ivr_flow (from zc_ivr_node, if set) on the parked call -->
+    <extension name="zc_ivr">
+      <condition field="destination_number" expression="^zc_ivr$">
+        <action application="set" data="zen_route=ivr"/>
+        <action application="set" data="hangup_after_bridge=true"/>
+        <action application="event" data="Event-Subclass=zc::ivr,Event-Name=CUSTOM,zc_action=run"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
+    <!-- an IVR route node queued the call (pbx-control already has the ACD's answer): hold music -->
+    <extension name="zc_ivr_queued">
+      <condition field="destination_number" expression="^zc_ivr_queued$">
+        <action application="answer"/>
+        <action application="set" data="zen_route=queue_ivr"/>
+        <action application="set" data="hangup_after_bridge=true"/>
+        <action application="playback" data="local_stream://moh"/>
+      </condition>
+    </extension>
+
+    <!-- the flow is not published (any more): short message, then 480 / hang up -->
+    <extension name="zc_ivr_unavailable">
+      <condition field="destination_number" expression="^zc_ivr_unavailable$">
+        <action application="set" data="zen_route=ivr_unavailable"/>
+        <action application="pre_answer"/>
+        <action application="playback" data="voicemail/vm-not_available.wav"/>
+        <action application="hangup" data="SUBSCRIBER_ABSENT"/>
+      </condition>
+    </extension>
+
     <!-- 9300: answered and held in silence until pbx-control does something with it (tests, AI routing) -->
     <extension name="zc_hold">
       <condition field="destination_number" expression="^9300$">
@@ -307,6 +337,7 @@ EMERGENCY_FALLBACK = ["112", "911"]
 # (486 busy, 404, 403/603, 484, 410); 5xx, 408, 480, a down gateway or a timeout are
 NO_FAILOVER = "USER_BUSY,UNALLOCATED_NUMBER,CALL_REJECTED,INVALID_NUMBER_FORMAT,NUMBER_CHANGED"
 NO_ROUTE_SOUND = "ivr/ivr-call_cannot_be_completed_as_dialed.wav"
+IVR_UNAVAILABLE_SOUND = "voicemail/vm-not_available.wav"
 
 
 def gateway_name(tr):
@@ -674,9 +705,11 @@ def caller_norm_xml(tenants):
     return "".join(out)
 
 
-def trunk_in_xml(dids, tenants, trunks):
+def trunk_in_xml(dids, tenants, trunks, ivr_ready=frozenset()):
     """Context zen_trunk_in: a DID goes to its tenant context at its target, from that tenant's trunks
-    only. The DID is looked for in the request URI, then the To user, then the first Diversion."""
+    only. The DID is looked for in the request URI, then the To user, then the first Diversion.
+    ivr_ready: {(tenant_id, flow_id)} with a published flow written for the IVR runtime; a DID whose flow
+    is not published answers with early media "not available" and 480."""
     by_tenant = {}
     for tr in trunks:
         by_tenant.setdefault(tr["tenant_id"], []).append(tr)
@@ -698,8 +731,17 @@ def trunk_in_xml(dids, tenants, trunks):
         else:
             v = d["target_value"]
             target = {"extension": v, "queue": v, "voicemail": f"*99{v}"}.get(d["target_type"])
-            route = (f"""<action application="transfer" data={a(f"{target} XML {dom}")}/>""" if target else
-                     """<action application="respond" data="503"/>""")  # ivr: until the IVR runtime handles DIDs
+            if target:
+                route = f"""<action application="transfer" data={a(f"{target} XML {dom}")}/>"""
+            elif d["target_type"] == "ivr" and (t["id"], v) in ivr_ready:
+                # the IVR runtime (pbx-control) runs the published flow on the parked call
+                route = f"""<action application="set" data={a(f"zc_ivr_flow={v}")}/>
+        <action application="transfer" data={a(f"zc_ivr XML {dom}")}/>"""
+            else:  # ivr without a published flow: a short message, then 480 (the edge turns any 503 into a 500)
+                route = f"""<action application="set" data="zen_route=ivr_unavailable"/>
+        <action application="pre_answer"/>
+        <action application="playback" data={a(IVR_UNAVAILABLE_SOUND)}/>
+        <action application="hangup" data="SUBSCRIBER_ABSENT"/>"""
             # the answering phone sees which number was called: P-Called-Party-ID / X-Zen-DID, and
             # "<caller> (<DID label>)" as the name when the caller sends none
             actions = f"""<action application="set" data="zc_did={d['e164']}"/>

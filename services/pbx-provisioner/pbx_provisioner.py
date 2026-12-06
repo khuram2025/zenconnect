@@ -12,6 +12,7 @@
 * Full resync every RESYNC_S seconds as a safety net. GET /healthz, /readyz on 127.0.0.1:HEALTH_PORT.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -29,7 +30,7 @@ from pathlib import Path
 
 import nats
 import psycopg
-from nats.js.api import AckPolicy, ConsumerConfig, StorageType, StreamConfig
+from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType, StreamConfig
 from nats.js.errors import NotFoundError
 
 import render
@@ -55,6 +56,12 @@ EDGE = f"{SIP_IP}:5060"
 KAM_RPC = ENV("KAMAILIO_RPC_URL", "http://127.0.0.1:8088/RPC")
 TRIGGER_DURABLE = "pbx-provisioner-trunk-did"
 TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*")
+# IVR flows a DID points at (ivr-studio owns ZC_IVR): published flow, shared schedules, recordings
+IVR_STREAM = "ZC_IVR"
+IVR_DURABLE = "pbx-provisioner-ivr"
+IVR_FILTERS = ("zc.*.ivr.flow.*", "zc.*.ivr.schedule.*", "zc.*.ivr.prompt.*")
+PROMPT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+PROMPT_LANG_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(rf"^{render.EXT_RE}$")
 
@@ -106,6 +113,74 @@ def read_db():
     return tenants, trunks, secrets_, dids
 
 
+def read_ivr(dids):
+    """Published flows of DIDs with target ivr -> files for the IVR runtime (pbx-control):
+    ivr/<flow_id>.json = ivr_published_flow() (shared schedules inlined), and the recordings it uses at
+    ivr/prompts/<tid>/<lang>/<name>.wav, rewritten only when their sha256 changes. Returns the set of
+    (tenant_id, flow_id) that are ready; a DID of another tenant than its flow is never ready."""
+    want = {(d["tenant_id"], d["target_value"]) for d in dids
+            if d["target_type"] == "ivr" and d["enabled"] and UUID_RE.match(str(d["target_value"] or ""))}
+    ready, files, prompts = set(), {}, set()
+    if not want:
+        return ready, files, prompts
+    with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+        for tid, fid in sorted(want):
+            cur.execute("SELECT ivr_published_flow(%s::uuid)", (fid,))
+            row = cur.fetchone()
+            doc = row[0] if row else None
+            if not isinstance(doc, dict) or doc.get("tenant_id") != tid or not isinstance(doc.get("definition"), dict):
+                continue
+            ready.add((tid, fid))
+            files[OUT / "ivr" / f"{fid}.json"] = json.dumps(doc, indent=1, sort_keys=True) + "\n"
+            for p in doc.get("prompts") or []:
+                name, lang, sha = str(p.get("name", "")), str(p.get("language", "")), str(p.get("sha256", ""))
+                if not PROMPT_NAME_RE.match(name) or not PROMPT_LANG_RE.match(lang):
+                    continue
+                path = OUT / "ivr" / "prompts" / tid / lang / f"{name}.wav"
+                prompts.add(path)
+                try:
+                    if hashlib.sha256(path.read_bytes()).hexdigest() == sha:
+                        continue
+                except OSError:
+                    pass
+                cur.execute("SELECT audio FROM ivr_prompts WHERE tenant_id = %s AND name = %s AND language = %s",
+                            (tid, name, lang))
+                r = cur.fetchone()
+                if r:
+                    write_atomic_bytes(path, bytes(r[0]))
+                    log.info("IVR recording %s/%s/%s written", tid, lang, name)
+    return ready, files, prompts
+
+
+def write_atomic_bytes(path, data, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def sync_ivr(dids):
+    """Write the IVR runtime files, drop the ones no DID needs. Not part of the FreeSWITCH config:
+    pbx-control reads them per call, so they never need a reloadxml."""
+    ready, files, prompts = read_ivr(dids)
+    for path, text in files.items():
+        if not path.exists() or path.read_text() != text:
+            write_atomic(path, text)
+            log.info("IVR flow %s written", path.stem)
+    root = OUT / "ivr"
+    root.mkdir(parents=True, exist_ok=True)
+    for old in root.glob("*.json"):
+        if old not in files:
+            old.unlink()
+            log.info("IVR flow %s removed (unpublished or no DID)", old.stem)
+    for old in (root / "prompts").glob("*/*/*.wav"):
+        if old not in prompts:
+            old.unlink()
+    return ready
+
+
 def load_features():
     """Ring groups / time conditions per domain. tenants.json is the seed file and, until a PBX
     feature API exists, still the source of these dial-plan features."""
@@ -144,6 +219,12 @@ def ensure_pins(tenants):
 def render_all():
     """Read DB, render every tenant. Returns True if any file changed."""
     tenants, trunks, trunk_secrets, dids = read_db()
+    try:
+        ivr_ready = sync_ivr(dids)
+        STATE["ivr_ready"] = ivr_ready
+    except Exception as e:  # noqa: BLE001  (keep the last known state; the DIDs still route)
+        log.error("IVR flow sync failed: %s", e)
+        ivr_ready = STATE.get("ivr_ready", set())
     features = load_features()
     pins = ensure_pins(tenants)
     wanted = {}
@@ -155,7 +236,7 @@ def render_all():
         wanted[OUT / "public" / f"{dom}.xml"] = render.public_xml(t)
     # ADR 0014: carrier calls first in public, then by DID in zen_trunk_in; one gateway per enabled trunk
     wanted[OUT / "public" / "000_zen_carrier.xml"] = render.carrier_public_xml()
-    wanted[OUT / "dialplan" / "000_zen_trunk_in.xml"] = render.trunk_in_xml(dids, tenants, trunks)
+    wanted[OUT / "dialplan" / "000_zen_trunk_in.xml"] = render.trunk_in_xml(dids, tenants, trunks, ivr_ready)
     gateways = {}
     for tr in trunks:
         if tr["enabled"]:
@@ -358,6 +439,21 @@ def validate(msg):
     return ev, None
 
 
+async def on_ivr(m):
+    """ivr-studio events (flow published/deleted, shared schedule or recording changed) -> resync."""
+    parts = m.subject.split(".")
+    try:
+        ev = json.loads(m.data)
+    except ValueError:
+        ev = None
+    await m.ack()
+    if (ev and len(parts) == 5 and parts[2] == "ivr" and ev.get("tenantid") == parts[1] and UUID_RE.match(parts[1])
+            and parts[3] in ("flow", "schedule", "prompt")):
+        log.info("event zc.%s.ivr.%s.%s", parts[1], parts[3], parts[4])
+        return "resync"
+    return None
+
+
 async def on_trunk_did(m):
     """trunk/DID/dialling configuration events -> resync (ack now: the periodic resync covers a failed apply);
     trunk.status (pbx-control) -> sip_trunk_status row. Returns "resync", "status" or None."""
@@ -462,6 +558,15 @@ async def main():
         trig.append(await js.pull_subscribe(f, durable=f"{TRIGGER_DURABLE}-{i}", stream=STREAM,
                                             config=ConsumerConfig(ack_policy=AckPolicy.EXPLICIT, ack_wait=30, max_deliver=10)))
     log.info("consuming %s (trunks, DIDs, trunk status)", ", ".join(TRIGGER_FILTERS))
+    ivr_subs = []
+
+    async def subscribe_ivr():
+        # ZC_IVR belongs to ivr-studio: wait for it (the periodic resync covers the gap)
+        for i, f in enumerate(IVR_FILTERS):
+            ivr_subs.append(await js.pull_subscribe(f, durable=f"{IVR_DURABLE}-{i}", stream=IVR_STREAM,
+                                                    config=ConsumerConfig(ack_policy=AckPolicy.EXPLICIT, ack_wait=30, max_deliver=5,
+                                                                          deliver_policy=DeliverPolicy.NEW)))
+        log.info("consuming %s", ", ".join(IVR_FILTERS))
 
     while True:  # initial full render (FreeSWITCH may still be starting)
         try:
@@ -474,6 +579,14 @@ async def main():
     # SIGHUP (sent by deploy/compose/provision.py after seeding) forces an immediate resync.
     force = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, force.set)
+
+    ivr_try = {"at": 0.0}
+
+    def now_ivr_retry():
+        if time.monotonic() - ivr_try["at"] < 60:
+            return False
+        ivr_try["at"] = time.monotonic()
+        return True
 
     pending, deleted = [], []
     first = last = 0.0
@@ -491,6 +604,23 @@ async def main():
             log.warning("fetch failed (%s); retrying", type(e).__name__)
             await asyncio.sleep(1)
             msgs = []
+        if not ivr_subs and now_ivr_retry():
+            try:
+                await subscribe_ivr()
+            except Exception as e:  # noqa: BLE001
+                ivr_subs.clear()
+                log.info("IVR events not available yet (%s)", type(e).__name__)
+        for isub in ivr_subs:
+            try:
+                imsgs = await asyncio.wait_for(isub.fetch(20, timeout=0.05), 5)
+            except (asyncio.TimeoutError, nats.errors.TimeoutError):
+                imsgs = []
+            except Exception as e:  # noqa: BLE001
+                log.warning("IVR fetch failed (%s)", type(e).__name__)
+                imsgs = []
+            for m in imsgs:
+                if await on_ivr(m) == "resync":
+                    force.set()
         for tsub in trig:
             try:
                 tmsgs = await asyncio.wait_for(tsub.fetch(20, timeout=0.05), 5)
