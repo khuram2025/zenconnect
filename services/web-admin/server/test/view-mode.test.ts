@@ -28,9 +28,9 @@ describe("user view and admin settings (web/src/lib/view.ts)", () => {
     const admin = me(["tenant_admin"]);
     expect(canAdmin(admin)).toBe(true);
     expect(getViewMode(admin)).toBe("user");
-    expect(homePath(admin)).toBe(`/t/${T}/phone`);
+    expect(homePath(admin)).toBe("/acme/phone");
     setViewMode(admin, "admin");
-    expect(homePath(admin)).toBe(`/t/${T}/overview`);
+    expect(homePath(admin)).toBe("/acme/overview");
   });
 
   it("agents only ever have the user view and land on the agent desktop", () => {
@@ -38,20 +38,24 @@ describe("user view and admin settings (web/src/lib/view.ts)", () => {
     expect(canAdmin(agent)).toBe(false);
     setViewMode(agent, "admin");
     expect(getViewMode(agent)).toBe("user");
-    expect(homePath(agent)).toBe(`/t/${T}/agent`);
+    expect(homePath(agent)).toBe("/acme/agent");
   });
 
   it("platform admins (no company, so no extension) start in the admin view", () => {
     expect(getViewMode(me(["platform_admin"], null))).toBe("admin");
-    expect(homePath(me(["platform_admin"], null))).toBe(`/t/${T}/overview`);
+    expect(homePath(me(["platform_admin"], null))).toBe("/acme/overview");
   });
 
   it("knows which pages belong to the admin view", () => {
-    expect(isAdminPath(`/t/${T}/overview`)).toBe(true);
-    expect(isAdminPath(`/t/${T}/extensions`)).toBe(true);
+    expect(isAdminPath("/acme/overview")).toBe(true);
+    expect(isAdminPath("/acme/extensions")).toBe(true);
     expect(isAdminPath("/platform/tenants")).toBe(true);
-    expect(isAdminPath(`/t/${T}/phone`)).toBe(false);
-    expect(isAdminPath(`/t/${T}/team/abc`)).toBe(false);
+    expect(isAdminPath("/acme/phone")).toBe(false);
+    expect(isAdminPath("/acme/team/sara-khan")).toBe(false);
     expect(isAdminPath("/account")).toBe(false);
+    expect(isAdminPath("/login")).toBe(false);
+    // Old /t/<company id>/... links, before they redirect.
+    expect(isAdminPath(`/t/${T}/overview`)).toBe(true);
+    expect(isAdminPath(`/t/${T}/phone`)).toBe(false);
   });
 });

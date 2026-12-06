@@ -11,6 +11,7 @@ import { ROLE_LABEL, type Role } from "@/lib/types";
 import { collab, collabKey, useCollab, usePresence, type Conversation, type DirectoryEntry, type Person } from "@/lib/collab";
 import { PresenceAvatar, PresenceLabel } from "./presence";
 import { relative } from "@/lib/format";
+import { tenantPath } from "@/lib/session";
 
 /** Opens the direct chat with a colleague, creating it the first time. */
 export function useOpenChat() {
@@ -24,14 +25,14 @@ export function useOpenChat() {
       const list = qc.getQueryData<Conversation[]>(collabKey(c.tid, "conversations")) ?? [];
       const existing = list.find((x) => x.kind === "direct" && x.members.some((m) => m.user_id === userId) && (userId !== c.myId || x.members.length === 1));
       if (existing) {
-        navigate(`/t/${c.tid}/team/${existing.id}`);
+        navigate(tenantPath(c.tid, `team/${existing.id}`));
         return;
       }
       setBusy(true);
       try {
         const conv = await collab<Conversation>(c.tid, "conversations", { method: "POST", body: { kind: "direct", user_ids: [userId] } });
         qc.setQueryData<Conversation[]>(collabKey(c.tid, "conversations"), (old) => (old ? [conv, ...old.filter((x) => x.id !== conv.id)] : old));
-        navigate(`/t/${c.tid}/team/${conv.id}`);
+        navigate(tenantPath(c.tid, `team/${conv.id}`));
       } catch (e) {
         toast.error(errorText(e));
       } finally {

@@ -15,6 +15,7 @@ import { usePhone } from "@/lib/phone";
 import { errorText } from "@/lib/api";
 import type { Softphone } from "@/lib/softphone";
 import { ConnectionProblem, Dialer, InCall, RecentCalls, StatusDot } from "./parts";
+import { tenantPath } from "@/lib/session";
 
 type Tab = "keypad" | "recent" | "missed";
 
@@ -120,7 +121,7 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
       description: `${e.direction === "outgoing" ? `The call to ${e.peerName ?? phone(e.peer)} was not placed.` : `The call from ${e.peerName ?? phone(e.peer)} could not be answered.`} ${e.reason ?? ""}`,
       icon: <MicOff className="h-4 w-4 text-danger" />,
       duration: 15_000,
-      action: tid ? { label: "Audio settings", onClick: () => navigate(`/t/${tid}/phone?tab=settings`) } : undefined,
+      action: tid ? { label: "Audio settings", onClick: () => navigate(tenantPath(tid, `phone?tab=settings`)) } : undefined,
     });
   }, [sp?.lastEnded, tid, navigate]);
 

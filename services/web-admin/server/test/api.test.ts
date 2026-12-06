@@ -60,6 +60,10 @@ suite("web-admin API against PostgreSQL with RLS", () => {
     expect(r.body.errors.map((e: any) => e.field).sort()).toEqual(["name", "sip_domain", "slug"]);
     const dup = await root.post("/platform/tenants", { name: "Acme again", slug: "acme", sip_domain: "other.test" });
     expect(dup.status).toBe(409);
+    // Console links are /<short name>/<page>, so names the console uses itself are refused.
+    const reserved = await root.post("/platform/tenants", { name: "Platform Co", slug: "platform", sip_domain: "platform.test" });
+    expect(reserved.status).toBe(422);
+    expect(reserved.body.errors.map((e: any) => e.field)).toEqual(["slug"]);
   });
 
   it("creates an extension with HA1 only, returns the password once and publishes an event", async () => {

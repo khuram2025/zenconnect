@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { Activity, ArrowRight, Clock, Phone, PhoneCall, PhoneIncoming, PhoneMissed, Plus, Users } from "lucide-react";
 import { api } from "@/lib/api";
-import { useTenantId, useMe, rolesIn } from "@/lib/session";
+import { useTenantId, useMe, rolesIn, tenantPath } from "@/lib/session";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { EmptyState, PageHeader, Skeleton, Stat } from "@/components/ui/misc";
 import { Button } from "@/components/ui/button";
@@ -35,9 +35,9 @@ export function OverviewPage() {
         actions={
           roles.has("tenant_admin") && (
             <>
-              <Link to={`/t/${tid}/extensions?new=1`}><Button variant="secondary"><Plus className="h-4 w-4" />Extension</Button></Link>
-              <Link to={`/t/${tid}/users?new=1`}><Button variant="secondary"><Plus className="h-4 w-4" />User</Button></Link>
-              <Link to={`/t/${tid}/wallboard`}><Button><Activity className="h-4 w-4" />Live wallboard</Button></Link>
+              <Link to={tenantPath(tid, `extensions?new=1`)}><Button variant="secondary"><Plus className="h-4 w-4" />Extension</Button></Link>
+              <Link to={tenantPath(tid, `users?new=1`)}><Button variant="secondary"><Plus className="h-4 w-4" />User</Button></Link>
+              <Link to={tenantPath(tid, `wallboard`)}><Button><Activity className="h-4 w-4" />Live wallboard</Button></Link>
             </>
           )
         }
@@ -70,7 +70,7 @@ export function OverviewPage() {
         <Card>
           <CardHeader
             title="Recent calls"
-            action={<Link to={`/t/${tid}/calls`} className="inline-flex items-center gap-1 text-[12.5px] font-medium text-primary hover:underline">All calls <ArrowRight className="h-3.5 w-3.5" /></Link>}
+            action={<Link to={tenantPath(tid, `calls`)} className="inline-flex items-center gap-1 text-[12.5px] font-medium text-primary hover:underline">All calls <ArrowRight className="h-3.5 w-3.5" /></Link>}
           />
           <CardBody className="pt-2">
             {data && data.recent_calls.length === 0 && (
