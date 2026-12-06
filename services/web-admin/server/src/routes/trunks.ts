@@ -391,6 +391,7 @@ export async function trunkRoutes(api: FastifyInstance, ctx: Ctx) {
       );
       const id = r.rows[0].id as string;
       await audit(c, tid, principal.id, "pbx.trunk_created", `sip_trunk/${id}`, { name: b.name, host: b.host });
+      await c.query("INSERT INTO trunk_events (tenant_id, trunk_id, kind, detail) VALUES ($1, $2, 'config_changed', 'Created')", [tid, id]);
       if (b.password) await setPassword(c, id, b.password, principal.id);
       return oneTrunk(c, id);
     }));
@@ -417,6 +418,10 @@ export async function trunkRoutes(api: FastifyInstance, ctx: Ctx) {
       }
       const changed = TRUNK_COLS.filter((k) => b[k] !== undefined);
       if (changed.length) await audit(c, tid, principal.id, "pbx.trunk_updated", `sip_trunk/${id}`, { fields: changed });
+      if (changed.length || b.password !== undefined) {
+        await c.query("INSERT INTO trunk_events (tenant_id, trunk_id, kind, detail, data) VALUES ($1, $2, 'config_changed', $3, $4)",
+          [tid, id, `Settings changed: ${[...changed, ...(b.password !== undefined ? ["password"] : [])].join(", ")}`, { fields: changed }]);
+      }
       if (b.password !== undefined) await setPassword(c, id, b.password, principal.id);
       return oneTrunk(c, id);
     }));
