@@ -11,6 +11,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { Field, Input } from "@/components/ui/input";
 import { EmptyState, PageHeader, Skeleton } from "@/components/ui/misc";
 import { relative } from "@/lib/format";
+import { tenantPath } from "@/lib/session";
 
 export function TenantsPage() {
   const qc = useQueryClient();
@@ -32,7 +33,7 @@ export function TenantsPage() {
       ) : (
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           {data.items.map((t) => (
-            <Link key={t.id} to={`/t/${t.id}/overview`} className="group">
+            <Link key={t.id} to={tenantPath(t, `overview`)} className="group">
               <Card className="h-full p-5 transition-all group-hover:-translate-y-0.5 group-hover:border-primary/40 group-hover:shadow-pop">
                 <div className="flex items-start gap-3">
                   <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-sky-500 text-[15px] font-semibold text-white">{t.name.slice(0, 1)}</span>
@@ -113,7 +114,7 @@ function NewTenantDialog({ open, onClose, onCreated }: { open: boolean; onClose:
           <Input id="t-name" value={name} onChange={(e) => onName(e.target.value)} placeholder="e.g. Gulf Logistics" autoFocus />
         </Field>
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Short name" htmlFor="t-slug" error={err?.fieldError("slug")} hint="Lower case, used in URLs">
+          <Field label="Short name" htmlFor="t-slug" error={err?.fieldError("slug")} hint={`Lower case. Console address: /${slug || "acme"}/overview`}>
             <Input id="t-slug" value={slug} onChange={(e) => { setSlug(e.target.value); setTouched((t) => ({ ...t, slug: true })); }} className="font-mono" aria-invalid={!!err?.fieldError("slug")} />
           </Field>
           <Field label="SIP domain" htmlFor="t-domain" error={err?.fieldError("sip_domain")} hint="e.g. pbx.company.com">

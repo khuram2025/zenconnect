@@ -1,12 +1,12 @@
 import { useMemo, useState, type FormEvent, type ReactNode } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
   Activity, AlertTriangle, ArrowRight, Building2, ExternalLink, KeyRound, Lock, MoreHorizontal, Pencil, Plus, RotateCcw, Sparkles, Trash2, Wand2, X,
 } from "lucide-react";
 import { api, ApiError, errorText } from "@/lib/api";
-import { isPlatform, rolesIn, useMe, useTenantId } from "@/lib/session";
+import { isPlatform, rolesIn, useMe, useTenantId, useTenantIdOptional, tenantPath } from "@/lib/session";
 import type { Page, PlatformTenant } from "@/lib/types";
 import { svc, ServiceGate } from "@/lib/svc";
 import { relative } from "@/lib/format";
@@ -96,7 +96,7 @@ function NoSettings() {
 
 // ================================================================ pages
 
-/** Company (tenant) AI settings: /t/:tid/ai */
+/** Company (tenant) AI settings: /<company short name>/ai */
 export function AiPage() {
   const tid = useTenantId();
   const { data: me } = useMe();
@@ -482,8 +482,6 @@ function ModelField({ credId, value, onChange, suggestions, error }: {
   );
 }
 
-/** The tenant id when on a /t/:tid page, else undefined (site pages). */
-const useTenantIdOptional = (): string | undefined => useParams().tid;
 
 function Sources({ catalog }: { catalog: Catalog }) {
   return (
@@ -738,7 +736,7 @@ function CompaniesTab() {
                     <button className="text-[13px] text-primary hover:underline" onClick={() => setGranting(t)}>{granted.length ? `${granted.length} key${granted.length > 1 ? "s" : ""}` : "None"}</button>
                   </Td>
                   <Td className="text-[13px] text-muted-fg">{Object.keys(s?.tasks ?? {}).length || "Site defaults"}</Td>
-                  <Td><Link to={`/t/${t.id}/ai`} className="inline-flex items-center gap-1 text-[13px] text-primary hover:underline">Open<ArrowRight className="h-3.5 w-3.5" /></Link></Td>
+                  <Td><Link to={tenantPath(t, `ai`)} className="inline-flex items-center gap-1 text-[13px] text-primary hover:underline">Open<ArrowRight className="h-3.5 w-3.5" /></Link></Td>
                 </tr>
               );
             })}

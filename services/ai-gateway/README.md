@@ -57,7 +57,7 @@ That separation is what makes the guarantee hold.
 
 ## Keys and models from the admin console (ADR 0016)
 
-Company admins (`/t/<tid>/ai` in the web console) and site admins (`/platform/ai`) add provider
+Company admins (`/<company short name>/ai`, e.g. `/acme/ai` in the web console) and site admins (`/platform/ai`) add provider
 keys (OpenRouter, OpenAI, Anthropic, Gemini, Azure OpenAI, Mistral, Groq, DeepSeek, xAI, any
 OpenAI-compatible server, Deepgram, ElevenLabs), test them, and pick a model per task. Tasks are
 the route names callers already send (`voice-fast`, `copilot`, `call-summary`, ...), so no caller

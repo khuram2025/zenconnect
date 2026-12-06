@@ -6,7 +6,7 @@ import {
   ArrowLeft, Bot, CalendarPlus, Check, CircleAlert, Clock, Loader2, MoreHorizontal, Phone, PhoneCall, Play, Plus, Rocket, Save, Send, Sparkles, Trash2, Workflow, X,
 } from "lucide-react";
 import { errorText, ApiError, patch } from "@/lib/api";
-import { rolesIn, useMe, useTenantId } from "@/lib/session";
+import { rolesIn, useMe, useTenantId, tenantPath } from "@/lib/session";
 import { ServiceGate } from "@/lib/svc";
 import { cn } from "@/lib/cn";
 import {
@@ -525,7 +525,7 @@ function NumbersCard({ tid, spec, flowId, live, canAssign, dids }: { tid: string
               <div className="min-w-0">
                 <div className="font-mono text-[13px]">{n}</div>
                 <div className="text-[12px] text-muted-fg">
-                  {!d ? <>Not on <Link className="underline" to={`/t/${tid}/lines`}>Phone lines</Link> yet; add it there first.</> : here ? (live ? "Rings this receptionist" : "Will ring it once published") : `Rings ${d.target_type === "ivr" ? "another IVR" : `${d.target_type} ${d.target_value}`} now`}
+                  {!d ? <>Not on <Link className="underline" to={tenantPath(tid, "lines")}>Phone lines</Link> yet; add it there first.</> : here ? (live ? "Rings this receptionist" : "Will ring it once published") : `Rings ${d.target_type === "ivr" ? "another IVR" : `${d.target_type} ${d.target_value}`} now`}
                 </div>
               </div>
               {here ? (
@@ -587,7 +587,7 @@ function HoursCard({ tid, spec }: { tid: string; spec: ReceptionistSpec }) {
       <CardHeader
         title="Opening hours"
         description={spec.hours.mode === "shared" ? `Uses the shared hours "${spec.hours.schedule_name ?? s.data?.name ?? ""}"; changes there apply here too.` : "Kept in this receptionist only."}
-        action={<Link to={`/t/${tid}/hours`} className="text-[12.5px] font-medium text-primary hover:underline">Business hours</Link>}
+        action={<Link to={tenantPath(tid, "hours")} className="text-[12.5px] font-medium text-primary hover:underline">Business hours</Link>}
       />
       {cur && (
         <CardBody className="flex items-center gap-2 text-[13px]">

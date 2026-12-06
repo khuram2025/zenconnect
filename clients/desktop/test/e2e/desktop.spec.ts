@@ -51,7 +51,7 @@ async function openPage(page: Page, name: string, url: RegExp): Promise<void> {
   await link.filter({ visible: true }).first().click();
   await expect(page).toHaveURL(url);
 }
-const openPhonePage = (page: Page) => openPage(page, "Phone", /\/t\/t1\/phone/);
+const openPhonePage = (page: Page) => openPage(page, "Phone", /\/acme\/phone/);
 
 async function consolePage(): Promise<Page> {
   await expect.poll(() => app.windows().find((w) => w.url().startsWith(fake.origin)) !== undefined, { timeout: 30_000 }).toBe(true);
@@ -109,7 +109,7 @@ test.describe.serial("ZenConnect desktop", () => {
     await page.locator("input[type=email], input[name=email]").first().fill("dana@acme.local");
     await page.locator("input[type=password]").first().fill("desk-secret");
     await page.locator("button[type=submit]").first().click();
-    await expect(page).toHaveURL(/\/t\/t1\/agent/);
+    await expect(page).toHaveURL(/\/acme\/agent/);
     await expect.poll(() => zc((z) => z.phone.status), { timeout: 30_000 }).toBe("ready");
     expect(fake.registered("1001")).toBe(true);
     expect(fake.sipLog).toContain("REGISTER 1001");
@@ -411,7 +411,7 @@ test.describe.serial("ZenConnect desktop", () => {
     }
     await scan("phone dock");
     await page.keyboard.press("Escape");
-    await openPage(page, "Agent desktop", /\/t\/t1\/agent/);
+    await openPage(page, "Agent desktop", /\/acme\/agent/);
     await expect(page.getByText("Sam Waiting").first()).toBeAttached(); // live data arrived (the column is hidden below 1024 px)
     // The waiting-callers list scrolls, so it takes keyboard focus (the column is hidden below 1024 px).
     const waitingList = page.getByRole("region", { name: "Waiting callers" });
@@ -436,7 +436,7 @@ test.describe.serial("ZenConnect desktop", () => {
     await shot(page, "login-extension");
     await page.locator("#password").fill("desk-secret");
     await page.locator("button[type=submit]").first().click();
-    await expect(page).toHaveURL(/\/t\/t1\//);
+    await expect(page).toHaveURL(/\/acme\//);
     await expect.poll(() => zc((z) => z.phone.status), { timeout: 30_000 }).toBe("ready");
     expect(fake.registered("1001")).toBe(true);
   });
@@ -445,7 +445,7 @@ test.describe.serial("ZenConnect desktop", () => {
     await app.close();
     app = await electron.launch(EXE ? { executablePath: EXE, args: [], env: baseEnv } : { executablePath: ELECTRON, args: [APP_DIR], env: baseEnv });
     const page = await consolePage();
-    await expect(page).toHaveURL(/\/t\/t1\/agent/);
+    await expect(page).toHaveURL(/\/acme\/agent/);
     await expect.poll(() => zc((z) => z.phone.status), { timeout: 30_000 }).toBe("ready");
   });
 });

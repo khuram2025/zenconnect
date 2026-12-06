@@ -6,7 +6,7 @@ import {
   ArrowLeft, Check, CircleAlert, ExternalLink, History, Loader2, MoreHorizontal, Phone, PhoneCall, Play, Plus, Rocket, Save, Settings2, SlidersHorizontal, Undo2, X,
 } from "lucide-react";
 import { ApiError, errorText } from "@/lib/api";
-import { rolesIn, useMe, useTenantId } from "@/lib/session";
+import { rolesIn, tenantPath, useMe, useTenantId } from "@/lib/session";
 import { ServiceGate } from "@/lib/svc";
 import { cn } from "@/lib/cn";
 import { relative } from "@/lib/format";
@@ -48,7 +48,7 @@ export function IvrEditorPage() {
       {isNew ? (
         <Editor key="new" tid={tid} initial={state?.flow ?? blankFlow("New IVR")} record={null} notes={state?.notes} />
       ) : record.isError ? (
-        <div className="p-6"><Card><EmptyState icon={<CircleAlert />} title="This IVR can't be opened" description={errorText(record.error)} action={<Link to={`/t/${tid}/ivr`}><Button variant="secondary">All IVRs</Button></Link>} /></Card></div>
+        <div className="p-6"><Card><EmptyState icon={<CircleAlert />} title="This IVR can't be opened" description={errorText(record.error)} action={<Link to={tenantPath(tid, `ivr`)}><Button variant="secondary">All IVRs</Button></Link>} /></Card></div>
       ) : !record.data || (record.data.latest_version && !version.data) ? (
         <div className="p-6"><Skeleton className="h-[70vh]" /></div>
       ) : (
@@ -166,7 +166,7 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
       setSavedJson(JSON.stringify(flow));
       qc.invalidateQueries({ queryKey: ["ivr", tid, "flows"] });
       qc.invalidateQueries({ queryKey: ["ivr", tid, "versions", r.id] });
-      if (!record) navigate(`/t/${tid}/ivr/${r.id}`, { replace: true, state: null });
+      if (!record) navigate(tenantPath(tid, `ivr/${r.id}`), { replace: true, state: null });
     },
   });
   const [testRun, setTestRun] = useState<TestRunResult | null>(null);
@@ -212,7 +212,7 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
     return () => window.removeEventListener("beforeunload", h);
   }, [dirty]);
 
-  const back = () => (dirty && flow.nodes.length ? setLeaving(true) : navigate(`/t/${tid}/ivr`));
+  const back = () => (dirty && flow.nodes.length ? setLeaving(true) : navigate(tenantPath(tid, `ivr`)));
   const numbers = record ? ctx.dids.filter((d) => d.target_type === "ivr" && d.target_value === record.id) : [];
   const isLive = !!record?.published_version && !dirty && record.published_version === record.latest_version;
 
@@ -256,7 +256,7 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
       {flow.meta?.receptionist !== undefined && (
         <div className="flex items-center gap-2 border-b border-border bg-info/5 px-4 py-2 text-[12.5px] text-info">
           This is a digital receptionist. Changes made here are replaced if you change it by chat later.
-          {record && <Link to={`/t/${tid}/receptionist?flow=${record.id}`} className="font-medium underline">Change it by chat</Link>}
+          {record && <Link to={tenantPath(tid, `receptionist?flow=${record.id}`)} className="font-medium underline">Change it by chat</Link>}
         </div>
       )}
       {showNotes && notes?.length ? (
@@ -313,7 +313,7 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
         onOpenChange={setLeaving}
         title="Leave without saving?"
         description="Your changes since the last save will be lost."
-        footer={<><Button variant="secondary" onClick={() => setLeaving(false)}>Stay</Button><Button variant="danger" onClick={() => navigate(`/t/${tid}/ivr`)}>Discard changes</Button></>}
+        footer={<><Button variant="secondary" onClick={() => setLeaving(false)}>Stay</Button><Button variant="danger" onClick={() => navigate(tenantPath(tid, `ivr`))}>Discard changes</Button></>}
       />
     </div>
   );
@@ -412,7 +412,7 @@ function FlowSettings({ tid, flow, setFlow, schedules, issues }: { tid: string; 
             setNewName("");
           }}>Add</Button>
         </div>
-        {!schedules.length && <p className="text-[12px] text-muted-fg">Create shared hours on the <Link className="underline" to={`/t/${tid}/hours`}>Business hours</Link> page first.</p>}
+        {!schedules.length && <p className="text-[12px] text-muted-fg">Create shared hours on the <Link className="underline" to={tenantPath(tid, `hours`)}>Business hours</Link> page first.</p>}
       </div>
 
       <div className="space-y-2">

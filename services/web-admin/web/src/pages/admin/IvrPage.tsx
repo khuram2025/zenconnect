@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Bot, Copy, ExternalLink, FileText, LayoutTemplate, MoreHorizontal, Pencil, Phone, Plus, Search, Sparkles, Trash2, Workflow } from "lucide-react";
 import { errorText, patch } from "@/lib/api";
-import { rolesIn, useMe, useTenantId } from "@/lib/session";
+import { rolesIn, tenantPath, useMe, useTenantId } from "@/lib/session";
 import { ServiceGate } from "@/lib/svc";
 import { cn } from "@/lib/cn";
 import { relative } from "@/lib/format";
@@ -49,7 +49,7 @@ export function IvrPage() {
     return t ? all.filter((f) => f.name.toLowerCase().includes(t) || numbersOf(f.id).some((d) => d.e164.includes(t))) : all;
   }, [flows.data, q, ctx.dids]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const open = (f: IvrFlowRecord) => (isReceptionist(f) ? navigate(`/t/${tid}/receptionist?flow=${f.id}`) : navigate(`/t/${tid}/ivr/${f.id}`));
+  const open = (f: IvrFlowRecord) => (isReceptionist(f) ? navigate(tenantPath(tid, `receptionist?flow=${f.id}`)) : navigate(tenantPath(tid, `ivr/${f.id}`)));
   const refresh = () => qc.invalidateQueries({ queryKey: ["ivr", tid, "flows"] });
 
   const duplicate = useMutation({
@@ -139,7 +139,7 @@ export function IvrPage() {
                           <MenuTrigger className="rounded-md p-1.5 text-muted-fg hover:bg-muted" aria-label={`More for ${f.name}`}><MoreHorizontal className="h-4 w-4" /></MenuTrigger>
                           <MenuContent>
                             <MenuItem icon={rec ? <Sparkles /> : <Pencil />} onSelect={() => open(f)}>{rec ? "Change by chat" : "Edit steps"}</MenuItem>
-                            {rec && <MenuItem icon={<Pencil />} onSelect={() => navigate(`/t/${tid}/ivr/${f.id}`)}>Edit steps directly</MenuItem>}
+                            {rec && <MenuItem icon={<Pencil />} onSelect={() => navigate(tenantPath(tid, `ivr/${f.id}`))}>Edit steps directly</MenuItem>}
                             {canPublish && <MenuItem icon={<Phone />} onSelect={() => setAssigning(f)}>Numbers…</MenuItem>}
                             {canEdit && <MenuItem icon={<FileText />} onSelect={() => setRenaming(f)}>Rename</MenuItem>}
                             {canEdit && <MenuItem icon={<Copy />} onSelect={() => duplicate.mutate(f)}>Duplicate</MenuItem>}
@@ -200,7 +200,7 @@ function NewIvrDialog({ tid, onClose }: { tid: string; onClose: () => void }) {
       let unique = base;
       for (let i = 2; taken.has(unique); i++) unique = `${base} ${i}`;
       const flow = { ...r.flow, name: unique };
-      navigate(`/t/${tid}/ivr/new`, { state: { flow, notes: r.notes } });
+      navigate(tenantPath(tid, `ivr/new`), { state: { flow, notes: r.notes } });
     },
     onError: (e) => toast.error(errorText(e)),
   });
@@ -210,7 +210,7 @@ function NewIvrDialog({ tid, onClose }: { tid: string; onClose: () => void }) {
       {mode === "pick" ? (
         <div className="space-y-4">
           <div className="grid gap-2 sm:grid-cols-3">
-            <button className={card} onClick={() => navigate(`/t/${tid}/receptionist?new=1`)}>
+            <button className={card} onClick={() => navigate(tenantPath(tid, `receptionist?new=1`))}>
               <Bot className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
               <span><span className="block text-[13.5px] font-medium">Receptionist by chat</span><span className="text-[12.5px] text-muted-fg">Answer a few questions; easiest for a main number.</span></span>
             </button>
@@ -218,7 +218,7 @@ function NewIvrDialog({ tid, onClose }: { tid: string; onClose: () => void }) {
               <Sparkles className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
               <span><span className="block text-[13.5px] font-medium">Describe it</span><span className="text-[12.5px] text-muted-fg">Write what callers should get; we draft the steps.</span></span>
             </button>
-            <button className={card} onClick={() => navigate(`/t/${tid}/ivr/new`, { state: { flow: blankFlow(name.trim() || "New IVR") } })}>
+            <button className={card} onClick={() => navigate(tenantPath(tid, `ivr/new`), { state: { flow: blankFlow(name.trim() || "New IVR") } })}>
               <Workflow className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
               <span><span className="block text-[13.5px] font-medium">Blank</span><span className="text-[12.5px] text-muted-fg">Start from a greeting and build step by step.</span></span>
             </button>

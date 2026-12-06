@@ -9,6 +9,7 @@ import { api, errorText, patch } from "@/lib/api";
 import { rolesIn, useMe } from "@/lib/session";
 import type { Extension, Page } from "@/lib/types";
 import { cn } from "@/lib/cn";
+import { tenantPath } from "@/lib/session";
 
 /**
  * Shown where the phone would be when the signed-in account has no extension. A company admin
@@ -30,7 +31,7 @@ export function LinkExtension({ tid, compact, onDone }: { tid: string; compact?:
       <>
         You are signed in with a platform account, which is not part of this company, so it can't make or take calls here.
         {roles.has("tenant_admin") && (
-          <> To use the phone, add yourself as a user of this company in <Link className={link} to={`/t/${tid}/users`} onClick={onDone}>Users</Link> with an extension, and sign in with that account.</>
+          <> To use the phone, add yourself as a user of this company in <Link className={link} to={tenantPath(tid, "users")} onClick={onDone}>Users</Link> with an extension, and sign in with that account.</>
         )}
       </>
     );
@@ -81,7 +82,7 @@ function PickExtension({ tid, userId, onDone }: { tid: string; userId: string; o
     return (
       <p className="text-[12.5px] text-muted-fg">
         Every extension is already in use.{" "}
-        <Link to={`/t/${tid}/extensions`} onClick={onDone} className="font-medium text-primary underline-offset-2 hover:underline">Add an extension</Link>, then come back here.
+        <Link to={tenantPath(tid, "extensions")} onClick={onDone} className="font-medium text-primary underline-offset-2 hover:underline">Add an extension</Link>, then come back here.
       </p>
     );
   }
@@ -101,8 +102,8 @@ function PickExtension({ tid, userId, onDone }: { tid: string; userId: string; o
         </Button>
       </div>
       <p className="text-[12px] text-muted-fg">
-        You can change it later in <Link to={`/t/${tid}/users`} onClick={onDone} className="font-medium text-primary underline-offset-2 hover:underline">Users</Link>, or{" "}
-        <Link to={`/t/${tid}/extensions`} onClick={onDone} className="font-medium text-primary underline-offset-2 hover:underline">add a new extension</Link>.
+        You can change it later in <Link to={tenantPath(tid, "users")} onClick={onDone} className="font-medium text-primary underline-offset-2 hover:underline">Users</Link>, or{" "}
+        <Link to={tenantPath(tid, "extensions")} onClick={onDone} className="font-medium text-primary underline-offset-2 hover:underline">add a new extension</Link>.
       </p>
     </div>
   );
