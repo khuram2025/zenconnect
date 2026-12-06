@@ -25,6 +25,7 @@ import { recordingRoutes } from "./routes/recordings.js";
 import { liveRoutes } from "./routes/live.js";
 import { phoneRoutes } from "./routes/phone.js";
 import { callHistoryRoutes } from "./routes/call-history.js";
+import { callRuleRoutes } from "./routes/call-rules.js";
 import type { LiveHub } from "./live/hub.js";
 
 declare module "fastify" {
@@ -154,6 +155,7 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
     await recordingRoutes(api, ctx);
     await phoneRoutes(api, ctx);
     await callHistoryRoutes(api, ctx);
+    await callRuleRoutes(api, ctx);
   }, { prefix: "/api/v1" });
 
   // Built single-page app, with history-API fallback.
