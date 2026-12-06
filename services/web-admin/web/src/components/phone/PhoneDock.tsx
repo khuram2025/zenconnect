@@ -3,7 +3,7 @@ import { LinkExtension } from "./LinkExtension";
 import { Link, useNavigate } from "react-router-dom";
 import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
-import { Grid3x3, History, MicOff, Phone, PhoneIncoming, PhoneMissed, PhoneOff } from "lucide-react";
+import { Grid3x3, History, MicOff, Phone, PhoneIncoming, PhoneMissed, PhoneOff, Video } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Avatar } from "@/components/ui/misc";
@@ -216,14 +216,15 @@ export function IncomingCallPopup() {
       <div className="flex items-center gap-3">
         <Avatar name={c.peerName ?? c.peer} size={44} className="animate-ring rounded-full" />
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium uppercase tracking-[0.06em] text-st-ringing"><PhoneIncoming className="h-3.5 w-3.5" />Incoming call</div>
+          <div className="flex items-center gap-1.5 text-[11.5px] font-medium uppercase tracking-[0.06em] text-st-ringing">{c.videoOffered ? <Video className="h-3.5 w-3.5" /> : <PhoneIncoming className="h-3.5 w-3.5" />}{c.videoOffered ? "Incoming video call" : "Incoming call"}</div>
           <div className="truncate text-[15px] font-semibold">{c.peerName ?? phone(c.peer)}</div>
           {c.peerName && <div className="truncate font-mono text-[12px] text-muted-fg">{phone(c.peer)}</div>}
         </div>
       </div>
-      <div className="mt-3 grid grid-cols-2 gap-2">
+      <div className={cn("mt-3 grid gap-2", c.videoOffered ? "grid-cols-3" : "grid-cols-2")}>
         <Button variant="outlineDanger" onClick={sp.decline}><PhoneOff className="h-4 w-4" />Decline</Button>
-        <Button variant="success" onClick={sp.answer} data-testid="popup-answer"><Phone className="h-4 w-4" />Answer</Button>
+        <Button variant={c.videoOffered ? "secondary" : "success"} onClick={() => sp.answer()} data-testid="popup-answer"><Phone className="h-4 w-4" />{c.videoOffered ? "Audio" : "Answer"}</Button>
+        {c.videoOffered && <Button variant="success" onClick={() => sp.answer({ video: true })} data-testid="popup-answer-video"><Video className="h-4 w-4" />Video</Button>}
       </div>
     </div>
   );
