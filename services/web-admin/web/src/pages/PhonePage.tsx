@@ -355,7 +355,7 @@ function VoicemailPanel({ tid, sp, hasExtension, q }: {
     return <EmptyState icon={<Voicemail className="h-5 w-5" />} title="No mailbox" description="Your account has no extension, so it has no voicemail. Link one above to get a mailbox." />;
   }
   if (q.isPending) {
-    return <div className="space-y-2" aria-busy="true" aria-label="Loading voicemail">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-14" />)}</div>;
+    return <div className="space-y-2" role="status" aria-busy="true" aria-label="Loading voicemail">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-14" />)}</div>;
   }
   if (q.isError) return <ErrorBox e={q.error} onRetry={() => q.refetch()} />;
   const items = q.data?.items ?? [];
