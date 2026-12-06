@@ -9,6 +9,7 @@ import { AccountPage } from "@/pages/AccountPage";
 import { OverviewPage } from "@/pages/admin/OverviewPage";
 import { ExtensionsPage } from "@/pages/admin/ExtensionsPage";
 import { UsersPage } from "@/pages/admin/UsersPage";
+import { UserEditorPage } from "@/pages/admin/UserEditorPage";
 import { NotFoundPage } from "@/pages/NotFoundPage";
 
 // Pages load on first visit, so the sign-in and first screen stay small.
@@ -78,6 +79,7 @@ export function App() {
           <Route path="extensions" element={<ExtensionsPage />} />
           <Route path="lines" element={<TrunksPage />} />
           <Route path="users" element={<UsersPage />} />
+          <Route path="users/:userId" element={<UserEditorPage />} />
           <Route path="queues" element={<QueuesPage />} />
           <Route path="ivr" element={<IvrPage />} />
           <Route path="ivr/:flowId" element={<IvrEditorPage />} />
