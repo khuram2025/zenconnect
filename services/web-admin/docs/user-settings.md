@@ -123,3 +123,13 @@ the extension). `ring_seconds` and `voicemail_email` go to `extension_settings`.
 before cells starting with `= + - @` so spreadsheets do not run them as formulas; import removes it.
 Applying is all-or-nothing; new users' first passwords are returned once. Every applied import
 publishes `pbx.extension.created` / `pbx.extension.updated` for the extensions it touched.
+
+## Copy settings to other extensions
+
+`POST /tenants/{tid}/extensions/{id}/settings/copy {to: [extension ids], sections: [...]}` copies
+`call_handling` (ring_seconds, call_waiting, forwarding), `voicemail` (voicemail_enabled,
+voicemail_email, voicemail_play_caller_id), `office_hours` (hours_* and schedule fields) and
+`options` (apps_allowed, external_calls, missed_call_email, hidden). Status, PIN and greetings are
+never copied. Each target is validated like a normal save (e.g. forwarding to a mobile needs that
+user's mobile); one failure saves nothing. Each changed extension gets `pbx.extension.updated`;
+audit action `pbx.extension_settings_copied` with `from_extension` and `sections`.

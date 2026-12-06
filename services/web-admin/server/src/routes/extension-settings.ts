@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
 import { audit } from "../lib/audit.js";
-import { badRequest, notFound } from "../lib/problem.js";
+import { badRequest, notFound, Problem } from "../lib/problem.js";
 import type { Tx } from "../lib/db.js";
 import { parse, z } from "../lib/validate.js";
 import { makeEvent } from "../events/envelope.js";
@@ -235,6 +235,63 @@ function view(row: Record<string, any>) {
   return out;
 }
 
+/** What each copy section carries. Status, PIN and greetings are personal and never copied. */
+export const COPY_SECTIONS = {
+  call_handling: ["ring_seconds", "call_waiting", "forwarding"],
+  voicemail: ["voicemail_enabled", "voicemail_email", "voicemail_play_caller_id"],
+  office_hours: ["hours_mode", "schedule_id", "own_hours", "own_timezone", "after_hours_status", "block_outbound_after_hours"],
+  options: ["apps_allowed", "external_calls", "missed_call_email", "hidden"],
+} as const;
+const COPY_SECTION_NAMES = Object.keys(COPY_SECTIONS) as [keyof typeof COPY_SECTIONS, ...(keyof typeof COPY_SECTIONS)[]];
+
+/** Validates and stores settings for one extension inside a tenant transaction; returns the stored row. */
+async function saveSettings(c: Tx, tid: string, actorId: string, id: string, b: Edit,
+  action = "pbx.extension_settings_updated", extra: Record<string, unknown> = {}) {
+  const cur = await load(c, id);
+  if (!cur) throw notFound("Extension");
+  if (b.forwarding) await checkForwarding(c, b.forwarding, cur.mobile ?? null);
+  const next: Record<string, any> = {};
+  for (const k of Object.keys(DEFAULTS)) if (k !== "version") next[k] = (b as any)[k] !== undefined ? (b as any)[k] : cur[k] ?? (DEFAULTS as any)[k];
+  // Rules sent replace the stored ones status by status; statuses not sent stay.
+  const forwarding = { ...(cur.forwarding ?? {}), ...(b.forwarding ?? {}) };
+  if (next.manual_status === "auto") next.status_until = null;
+  await c.query(
+    `INSERT INTO extension_settings (subscriber_id, tenant_id, ring_seconds, call_waiting, manual_status, status_until, forwarding,
+                                     voicemail_enabled, voicemail_email, voicemail_play_caller_id, apps_allowed,
+                                     external_calls, missed_call_email, hidden)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+     ON CONFLICT (subscriber_id) DO UPDATE SET
+       ring_seconds = EXCLUDED.ring_seconds, call_waiting = EXCLUDED.call_waiting,
+       manual_status = EXCLUDED.manual_status, status_until = EXCLUDED.status_until, forwarding = EXCLUDED.forwarding,
+       voicemail_enabled = EXCLUDED.voicemail_enabled, voicemail_email = EXCLUDED.voicemail_email,
+       voicemail_play_caller_id = EXCLUDED.voicemail_play_caller_id, apps_allowed = EXCLUDED.apps_allowed,
+       external_calls = EXCLUDED.external_calls, missed_call_email = EXCLUDED.missed_call_email, hidden = EXCLUDED.hidden,
+       version = extension_settings.version + 1, updated_at = now()`,
+    [id, tid, next.ring_seconds, next.call_waiting, next.manual_status, next.status_until, JSON.stringify(forwarding),
+     next.voicemail_enabled, next.voicemail_email, next.voicemail_play_caller_id, next.apps_allowed,
+     next.external_calls, next.missed_call_email, next.hidden],
+  );
+  await checkHours(c, next);
+  if (next.hours_mode === "own" && !next.own_timezone) next.own_timezone = cur.user_time_zone ?? "UTC";
+  await c.query(
+    `UPDATE extension_settings SET ${HOURS_KEYS.map((k, i) => `${k} = $${i + 2}`).join(", ")} WHERE subscriber_id = $1`,
+    [id, ...HOURS_KEYS.map((k) => (k === "own_hours" ? JSON.stringify(next[k]) : next[k]))],
+  );
+  if (b.vm_pin !== undefined) await c.query("UPDATE extension_settings SET vm_pin = $2 WHERE subscriber_id = $1", [id, b.vm_pin]);
+  const { vm_pin, ...logged } = b;
+  await audit(c, tid, actorId, action, `extension/${cur.extension}`,
+    { ...(vm_pin === undefined ? logged : { ...logged, vm_pin: vm_pin === null ? "removed" : "changed" }), ...extra });
+  return (await load(c, id))!;
+}
+
+async function publishUpdated(ctx: Ctx, tid: string, row: Record<string, any>, actorId: string) {
+  const ev = makeEvent({
+    tenantId: tid, domain: "pbx", event: "extension.updated", subject: `extension/${row.extension}`,
+    data: { extension: row.extension, domain: row.domain, settings_version: row.version, greetings_version: row.greetings_version ?? 0, actor_user_id: actorId },
+  });
+  await ctx.bus.publish(ev.subject, ev.envelope);
+}
+
 export async function extensionSettingsRoutes(api: FastifyInstance, ctx: Ctx) {
   api.get<P>("/tenants/:tid/extensions/:id/settings", async (req) => {
     const { tid, id } = req.params;
@@ -250,49 +307,48 @@ export async function extensionSettingsRoutes(api: FastifyInstance, ctx: Ctx) {
     const { principal } = await requireTenant(req, ctx.db, tid, ["tenant_admin"]);
     if (!/^\d+$/.test(id)) throw notFound("Extension");
     const b = parse(EditSettings, req.body);
-    const row = await ctx.db.tenant(tid, async (c) => {
-      const cur = await load(c, id);
-      if (!cur) throw notFound("Extension");
-      if (b.forwarding) await checkForwarding(c, b.forwarding, cur.mobile ?? null);
-      const next: Record<string, any> = {};
-      for (const k of Object.keys(DEFAULTS)) if (k !== "version") next[k] = (b as any)[k] !== undefined ? (b as any)[k] : cur[k] ?? (DEFAULTS as any)[k];
-      // Rules sent replace the stored ones status by status; statuses not sent stay.
-      const forwarding = { ...(cur.forwarding ?? {}), ...(b.forwarding ?? {}) };
-      if (next.manual_status === "auto") next.status_until = null;
-      await c.query(
-        `INSERT INTO extension_settings (subscriber_id, tenant_id, ring_seconds, call_waiting, manual_status, status_until, forwarding,
-                                         voicemail_enabled, voicemail_email, voicemail_play_caller_id, apps_allowed,
-                                         external_calls, missed_call_email, hidden)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-         ON CONFLICT (subscriber_id) DO UPDATE SET
-           ring_seconds = EXCLUDED.ring_seconds, call_waiting = EXCLUDED.call_waiting,
-           manual_status = EXCLUDED.manual_status, status_until = EXCLUDED.status_until, forwarding = EXCLUDED.forwarding,
-           voicemail_enabled = EXCLUDED.voicemail_enabled, voicemail_email = EXCLUDED.voicemail_email,
-           voicemail_play_caller_id = EXCLUDED.voicemail_play_caller_id, apps_allowed = EXCLUDED.apps_allowed,
-           external_calls = EXCLUDED.external_calls, missed_call_email = EXCLUDED.missed_call_email, hidden = EXCLUDED.hidden,
-           version = extension_settings.version + 1, updated_at = now()`,
-        [id, tid, next.ring_seconds, next.call_waiting, next.manual_status, next.status_until, JSON.stringify(forwarding),
-         next.voicemail_enabled, next.voicemail_email, next.voicemail_play_caller_id, next.apps_allowed,
-         next.external_calls, next.missed_call_email, next.hidden],
-      );
-      await checkHours(c, next);
-      if (next.hours_mode === "own" && !next.own_timezone) next.own_timezone = cur.user_time_zone ?? "UTC";
-      await c.query(
-        `UPDATE extension_settings SET ${HOURS_KEYS.map((k, i) => `${k} = $${i + 2}`).join(", ")} WHERE subscriber_id = $1`,
-        [id, ...HOURS_KEYS.map((k) => (k === "own_hours" ? JSON.stringify(next[k]) : next[k]))],
-      );
-      if (b.vm_pin !== undefined) await c.query("UPDATE extension_settings SET vm_pin = $2 WHERE subscriber_id = $1", [id, b.vm_pin]);
-      const { vm_pin, ...logged } = b;
-      await audit(c, tid, principal.id, "pbx.extension_settings_updated", `extension/${cur.extension}`,
-        vm_pin === undefined ? logged : { ...logged, vm_pin: vm_pin === null ? "removed" : "changed" });
-      return (await load(c, id))!;
-    });
-    const ev = makeEvent({
-      tenantId: tid, domain: "pbx", event: "extension.updated", subject: `extension/${row.extension}`,
-      data: { extension: row.extension, domain: row.domain, settings_version: row.version, greetings_version: row.greetings_version ?? 0, actor_user_id: principal.id },
-    });
-    await ctx.bus.publish(ev.subject, ev.envelope);
+    const row = await ctx.db.tenant(tid, (c) => saveSettings(c, tid, principal.id, id, b));
+    await publishUpdated(ctx, tid, row, principal.id);
     return view(row);
+  });
+
+  // Copy parts of one extension's settings to others (the quick form of a role template).
+  // Never copies status, voicemail PIN or greetings. All targets are saved or none.
+  api.post<P>("/tenants/:tid/extensions/:id/settings/copy", async (req) => {
+    const { tid, id } = req.params;
+    const { principal } = await requireTenant(req, ctx.db, tid, ["tenant_admin"]);
+    if (!/^\d+$/.test(id)) throw notFound("Extension");
+    const b = parse(z.object({
+      to: z.array(z.string().regex(/^\d+$/)).min(1).max(500),
+      sections: z.array(z.enum(COPY_SECTION_NAMES)).min(1),
+    }), req.body);
+    const targets = [...new Set(b.to)].filter((t) => t !== id);
+    if (!targets.length) throw badRequest("Pick at least one other extension", [{ field: "to", message: "Required" }]);
+    const rows = await ctx.db.tenant(tid, async (c) => {
+      const src = await load(c, id);
+      if (!src) throw notFound("Extension");
+      const from = view(src) as Record<string, any>;
+      const edit: Record<string, unknown> = {};
+      for (const sec of b.sections) for (const k of COPY_SECTIONS[sec]) edit[k] = from[k];
+      const out: Array<Record<string, any>> = [];
+      for (const t of targets) {
+        const cur = await load(c, t);
+        if (!cur) throw badRequest("Extension not found", [{ field: "to", message: `Extension id ${t} not found` }]);
+        try {
+          out.push(await saveSettings(c, tid, principal.id, t, parse(EditSettings, edit), "pbx.extension_settings_copied",
+            { from_extension: src.extension, sections: b.sections }));
+        } catch (e) {
+          if (e instanceof Problem) {
+            throw badRequest(`Extension ${cur.extension}: ${e.errors?.[0]?.message ?? e.message}`,
+              [{ field: "to", message: `${cur.extension}: ${(e.errors ?? []).map((x) => x.message).join("; ") || e.message}` }]);
+          }
+          throw e;
+        }
+      }
+      return out;
+    });
+    for (const r of rows) await publishUpdated(ctx, tid, r, principal.id);
+    return { copied: rows.map((r) => ({ extension_id: r.id, extension: r.extension })), sections: b.sections };
   });
 
   api.post<P>("/tenants/:tid/extensions/:id/settings/preview", async (req) => {

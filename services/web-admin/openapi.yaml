@@ -168,6 +168,12 @@ paths:
       summary: "Save a greeting: {audio_base64} of a 16-bit PCM mono 8/16 kHz WAV up to 5 MB. Admins."
       responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
     delete: { summary: Remove a greeting, responses: { "204": { description: Removed } } }
+  /tenants/{tid}/extensions/{id}/settings/copy:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    post:
+      summary: "Copy sections of this extension's settings to other extensions (call_handling, voicemail, office_hours, options). Never copies status, voicemail PIN or greetings. All targets or none. Tenant admins only"
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [to, sections], properties: { to: { type: array, items: { type: string }, maxItems: 500 }, sections: { type: array, items: { type: string, enum: [call_handling, voicemail, office_hours, options] } } } } } } }
+      responses: { "200": { description: "{copied: [{extension_id, extension}], sections}" }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/extensions/{id}/reset_password:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
     post:
