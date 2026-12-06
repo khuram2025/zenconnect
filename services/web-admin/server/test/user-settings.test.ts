@@ -124,6 +124,45 @@ suite("user profile and extension call settings (migration 023)", () => {
     expect((await agent.put(`/tenants/${acme}/extensions/${ext}/settings`, { ring_seconds: 10 })).status).toBe(403);
   });
 
+  it("stores a voicemail PIN without ever returning it", async () => {
+    expect((await root.put(`/tenants/${acme}/extensions/${other}/settings`, { vm_pin: "12" })).status).toBe(422);
+    const r = await root.put(`/tenants/${acme}/extensions/${other}/settings`, { vm_pin: "4821" });
+    expect(r.status).toBe(200);
+    expect(r.body.has_vm_pin).toBe(true);
+    expect(JSON.stringify(r.body)).not.toContain("4821");
+    expect(JSON.stringify((await root.get(`/tenants/${acme}/extensions/${other}/settings`)).body)).not.toContain("4821");
+    const audit = await dbi.admin.query("SELECT detail::text FROM audit_log WHERE action = 'pbx.extension_settings_updated'");
+    expect(audit.rows.map((x) => x.detail).join()).not.toContain("4821");
+    expect((await dbi.admin.query("SELECT vm_pin FROM extension_settings WHERE subscriber_id = $1", [other])).rows[0].vm_pin).toBe("4821");
+    // Other settings saves leave the PIN alone; null removes it.
+    await root.put(`/tenants/${acme}/extensions/${other}/settings`, { ring_seconds: 40 });
+    expect((await root.get(`/tenants/${acme}/extensions/${other}/settings`)).body.has_vm_pin).toBe(true);
+    expect((await root.put(`/tenants/${acme}/extensions/${other}/settings`, { vm_pin: null })).body.has_vm_pin).toBe(false);
+  });
+
+  it("uploads, plays and deletes voicemail greetings", async () => {
+    const wav = makeWav(16000, 8000); // half a second
+    h.events.length = 0;
+    const bad = await root.put(`/tenants/${acme}/extensions/${other}/greetings/away`, { audio_base64: Buffer.from("not a wav file at all, definitely not one, nope nope nope nope").toString("base64") });
+    expect(bad.status).toBe(422);
+    expect((await root.put(`/tenants/${acme}/extensions/${other}/greetings/lunch`, { audio_base64: wav.toString("base64") })).status).toBe(404);
+    const ok = await root.put(`/tenants/${acme}/extensions/${other}/greetings/away`, { audio_base64: wav.toString("base64") });
+    expect(ok.status).toBe(200);
+    expect(ok.body).toMatchObject({ kind: "away", duration_ms: 500, sample_rate: 16000 });
+    const ev = h.events.find((e) => e.type.endsWith("pbx.extension.updated"));
+    expect(ev?.data).toMatchObject({ extension: "1002", greetings_version: 1 });
+    expect((await root.get(`/tenants/${acme}/extensions/${other}/greetings`)).body.items.map((g: any) => g.kind)).toEqual(["away"]);
+    const audio = await root.get(`/tenants/${acme}/extensions/${other}/greetings/away`);
+    expect(audio.status).toBe(200);
+    expect(String(audio.headers["content-type"])).toContain("audio/wav");
+    expect(Buffer.from(audio.body).equals(wav)).toBe(true);
+    expect((await root.get(`/tenants/${acme}/extensions/${other}/settings`)).body.greetings_version).toBe(1);
+    expect((await root.del(`/tenants/${acme}/extensions/${other}/greetings/away`)).status).toBe(204);
+    expect((await root.get(`/tenants/${acme}/extensions/${other}/greetings`)).body.items).toEqual([]);
+    expect((await root.get(`/tenants/${acme}/extensions/${other}/settings`)).body.greetings_version).toBe(2);
+    expect((await root.del(`/tenants/${acme}/extensions/${other}/greetings/away`)).status).toBe(404);
+  });
+
   it("deleting the extension deletes its settings", async () => {
     await root.patch(`/tenants/${acme}/users/${user}`, { sip_subscriber_id: null });
     expect((await root.del(`/tenants/${acme}/extensions/${ext}`)).status).toBe(204);
@@ -131,3 +170,22 @@ suite("user profile and extension call settings (migration 023)", () => {
     expect(rows.rowCount).toBe(0);
   });
 });
+
+/** A silent 16-bit PCM mono WAV. */
+function makeWav(rate: number, samples: number): Buffer {
+  const b = Buffer.alloc(44 + samples * 2);
+  b.write("RIFF", 0, "ascii");
+  b.writeUInt32LE(36 + samples * 2, 4);
+  b.write("WAVE", 8, "ascii");
+  b.write("fmt ", 12, "ascii");
+  b.writeUInt32LE(16, 16);
+  b.writeUInt16LE(1, 20);
+  b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(rate, 24);
+  b.writeUInt32LE(rate * 2, 28);
+  b.writeUInt16LE(2, 32);
+  b.writeUInt16LE(16, 34);
+  b.write("data", 36, "ascii");
+  b.writeUInt32LE(samples * 2, 40);
+  return b;
+}

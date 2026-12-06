@@ -153,6 +153,16 @@ paths:
     put:
       summary: "Change call handling (any subset of fields; forwarding statuses sent replace stored ones). Publishes pbx.extension.updated with settings_version. Admins."
       responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/extensions/{id}/greetings:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    get: { summary: "Voicemail greetings of the extension ({items: [{kind, duration_ms, sample_rate, sha256, updated_at}]})", responses: { "200": { description: OK } } }
+  /tenants/{tid}/extensions/{id}/greetings/{kind}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }, { name: kind, in: path, required: true, schema: { type: string, enum: [default, available, away, dnd, out_of_office, busy] } }]
+    get: { summary: The greeting audio, responses: { "200": { description: OK, content: { audio/wav: {} } } } }
+    put:
+      summary: "Save a greeting: {audio_base64} of a 16-bit PCM mono 8/16 kHz WAV up to 5 MB. Admins."
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
+    delete: { summary: Remove a greeting, responses: { "204": { description: Removed } } }
   /tenants/{tid}/extensions/{id}/reset_password:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
     post:

@@ -65,3 +65,19 @@ A missing status or case means voicemail.
 
 Which status applies: `manual_status` if not `auto`, else the user's collab status (`dnd` -> dnd,
 `away` -> away, anything else -> available). Office-hours schedules come later (P1).
+
+## Voicemail PIN and greetings (migration 024)
+
+- `PUT .../settings` takes `vm_pin` (4-10 digits, `null` removes it). Reads only return `has_vm_pin`;
+  the audit log says "changed"/"removed", never the digits. Stored in `extension_settings.vm_pin`
+  for the phone system (FreeSWITCH needs the PIN itself).
+- `GET .../extensions/{id}/greetings` lists `{kind, duration_ms, sample_rate, sha256, updated_at}`.
+- `PUT .../greetings/{kind}` with `{audio_base64}`: WAV, 16-bit PCM, mono, 8 or 16 kHz, up to 5 MB
+  (the console converts any recording or upload to 16 kHz). `GET` returns `audio/wav`; `DELETE` removes it.
+- `kind`: `default` (any status without its own), `available`, `away`, `dnd`, `out_of_office`, `busy`
+  (caller reached voicemail because the extension was busy).
+- Every greeting change bumps `extension_settings.greetings_version`, and `pbx.extension.updated`
+  carries `greetings_version` next to `settings_version`.
+- Voicemail and missed-call e-mail go to the linked user's `web_users.email` (column grant for
+  `zen_pbx_provisioner`), sent with the appliance's `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`,
+  `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_TLS` (`starttls|tls|none`); empty `SMTP_HOST` = no e-mail.

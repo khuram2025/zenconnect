@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import { createHash } from "node:crypto";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
 import { audit } from "../lib/audit.js";
@@ -56,6 +57,8 @@ const EditSettings = z.object({
   external_calls: z.boolean().optional(),
   missed_call_email: z.boolean().optional(),
   hidden: z.boolean().optional(),
+  // Voicemail PIN: digits, never returned; null removes it.
+  vm_pin: z.string().regex(/^[0-9]{4,10}$/, "4 to 10 digits").nullable().optional(),
 });
 type Edit = z.infer<typeof EditSettings>;
 type DestT = z.infer<typeof Dest>;
@@ -119,7 +122,8 @@ async function load(c: Tx, id: string) {
     `SELECT s.id::text, s.username AS extension, s.domain, u.id AS user_id, u.mobile,
             e.ring_seconds, e.call_waiting, e.manual_status, e.status_until, e.forwarding,
             e.voicemail_enabled, e.voicemail_email, e.voicemail_play_caller_id, e.apps_allowed,
-            e.external_calls, e.missed_call_email, e.hidden, e.version, e.updated_at
+            e.external_calls, e.missed_call_email, e.hidden, e.version, e.updated_at,
+            e.vm_pin IS NOT NULL AS has_vm_pin, coalesce(e.greetings_version, 0) AS greetings_version
        FROM sip_subscribers s
        LEFT JOIN extension_settings e ON e.subscriber_id = s.id
        LEFT JOIN web_users u ON u.sip_subscriber_id = s.id
@@ -134,6 +138,8 @@ function view(row: Record<string, any>) {
   for (const [k, v] of Object.entries(DEFAULTS)) out[k] = row[k] ?? v;
   out.forwarding = mergeForwarding(row.forwarding);
   out.updated_at = row.updated_at ?? null;
+  out.has_vm_pin = !!row.has_vm_pin;
+  out.greetings_version = row.greetings_version ?? 0;
   return out;
 }
 
@@ -177,14 +183,142 @@ export async function extensionSettingsRoutes(api: FastifyInstance, ctx: Ctx) {
          next.voicemail_enabled, next.voicemail_email, next.voicemail_play_caller_id, next.apps_allowed,
          next.external_calls, next.missed_call_email, next.hidden],
       );
-      await audit(c, tid, principal.id, "pbx.extension_settings_updated", `extension/${cur.extension}`, b);
+      if (b.vm_pin !== undefined) await c.query("UPDATE extension_settings SET vm_pin = $2 WHERE subscriber_id = $1", [id, b.vm_pin]);
+      const { vm_pin, ...logged } = b;
+      await audit(c, tid, principal.id, "pbx.extension_settings_updated", `extension/${cur.extension}`,
+        vm_pin === undefined ? logged : { ...logged, vm_pin: vm_pin === null ? "removed" : "changed" });
       return (await load(c, id))!;
     });
     const ev = makeEvent({
       tenantId: tid, domain: "pbx", event: "extension.updated", subject: `extension/${row.extension}`,
-      data: { extension: row.extension, domain: row.domain, settings_version: row.version, actor_user_id: principal.id },
+      data: { extension: row.extension, domain: row.domain, settings_version: row.version, greetings_version: row.greetings_version ?? 0, actor_user_id: principal.id },
     });
     await ctx.bus.publish(ev.subject, ev.envelope);
     return view(row);
   });
+
+  // ---------------------------------------------------------------- voicemail greetings
+
+  type G = { Params: { tid: string; id: string; kind: string } };
+  const kindOf = (k: string) => {
+    if (!(GREETING_KINDS as readonly string[]).includes(k)) throw notFound("Greeting");
+    return k;
+  };
+  /** Bumps greetings_version (creating the settings row if needed) and tells the phone system. */
+  const greetingsChanged = async (c: Tx, tid: string, id: string) => {
+    const r = await c.query(
+      `INSERT INTO extension_settings (subscriber_id, tenant_id, greetings_version) VALUES ($1, $2, 1)
+       ON CONFLICT (subscriber_id) DO UPDATE SET greetings_version = extension_settings.greetings_version + 1, updated_at = now()
+       RETURNING version, greetings_version`,
+      [id, tid],
+    );
+    return r.rows[0] as { version: number; greetings_version: number };
+  };
+  const announce = async (tid: string, ext: { extension: string; domain: string }, v: { version: number; greetings_version: number }, actor: string) => {
+    const ev = makeEvent({
+      tenantId: tid, domain: "pbx", event: "extension.updated", subject: `extension/${ext.extension}`,
+      data: { extension: ext.extension, domain: ext.domain, settings_version: v.version, greetings_version: v.greetings_version, actor_user_id: actor },
+    });
+    await ctx.bus.publish(ev.subject, ev.envelope);
+  };
+  const extRow = async (c: Tx, id: string) => {
+    if (!/^\d+$/.test(id)) throw notFound("Extension");
+    const r = await c.query("SELECT id::text, username AS extension, domain FROM sip_subscribers WHERE id = $1", [id]);
+    if (!r.rows[0]) throw notFound("Extension");
+    return r.rows[0] as { id: string; extension: string; domain: string };
+  };
+
+  api.get<P>("/tenants/:tid/extensions/:id/greetings", async (req) => {
+    const { tid, id } = req.params;
+    await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor"]);
+    const rows = await ctx.db.tenant(tid, async (c) => {
+      await extRow(c, id);
+      const r = await c.query(
+        "SELECT kind, duration_ms, sample_rate, sha256, updated_at FROM voicemail_greetings WHERE subscriber_id = $1 ORDER BY kind",
+        [id],
+      );
+      return r.rows;
+    });
+    return { items: rows };
+  });
+
+  api.get<G>("/tenants/:tid/extensions/:id/greetings/:kind", async (req, reply) => {
+    const { tid, id } = req.params;
+    const kind = kindOf(req.params.kind);
+    await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor"]);
+    const row = await ctx.db.tenant(tid, async (c) => {
+      await extRow(c, id);
+      const r = await c.query("SELECT audio, sha256 FROM voicemail_greetings WHERE subscriber_id = $1 AND kind = $2", [id, kind]);
+      return r.rows[0] as { audio: Buffer; sha256: string } | undefined;
+    });
+    if (!row) throw notFound("Greeting");
+    return reply.type("audio/wav").header("cache-control", "private, no-cache").header("etag", `"${row.sha256}"`).send(row.audio);
+  });
+
+  api.put<G>("/tenants/:tid/extensions/:id/greetings/:kind", { bodyLimit: 8 * 1024 * 1024 }, async (req) => {
+    const { tid, id } = req.params;
+    const kind = kindOf(req.params.kind);
+    const { principal } = await requireTenant(req, ctx.db, tid, ["tenant_admin"]);
+    const b = parse(z.object({ audio_base64: z.string().min(60).max(7_200_000) }), req.body);
+    const audio = Buffer.from(b.audio_base64, "base64");
+    const info = wavInfo(audio);
+    if (!info) throw badRequest("The recording must be WAV, 16-bit PCM, mono, 8 or 16 kHz, up to 5 MB", [{ field: "audio_base64", message: "Not a supported WAV file" }]);
+    const sha256 = createHash("sha256").update(audio).digest("hex");
+    const { ext, v, out } = await ctx.db.tenant(tid, async (c) => {
+      const ext = await extRow(c, id);
+      const r = await c.query(
+        `INSERT INTO voicemail_greetings (subscriber_id, tenant_id, kind, audio, sample_rate, duration_ms, sha256, updated_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (subscriber_id, kind) DO UPDATE SET audio = EXCLUDED.audio, sample_rate = EXCLUDED.sample_rate,
+           duration_ms = EXCLUDED.duration_ms, sha256 = EXCLUDED.sha256, updated_by = EXCLUDED.updated_by, updated_at = now()
+         RETURNING kind, duration_ms, sample_rate, sha256, updated_at`,
+        [id, tid, kind, audio, info.sampleRate, info.durationMs, sha256, principal.id],
+      );
+      const v = await greetingsChanged(c, tid, id);
+      await audit(c, tid, principal.id, "pbx.voicemail_greeting_saved", `extension/${ext.extension}`, { kind, duration_ms: info.durationMs, sha256 });
+      return { ext, v, out: r.rows[0] };
+    });
+    await announce(tid, ext, v, principal.id);
+    return out;
+  });
+
+  api.delete<G>("/tenants/:tid/extensions/:id/greetings/:kind", async (req, reply) => {
+    const { tid, id } = req.params;
+    const kind = kindOf(req.params.kind);
+    const { principal } = await requireTenant(req, ctx.db, tid, ["tenant_admin"]);
+    const { ext, v } = await ctx.db.tenant(tid, async (c) => {
+      const ext = await extRow(c, id);
+      const r = await c.query("DELETE FROM voicemail_greetings WHERE subscriber_id = $1 AND kind = $2 RETURNING kind", [id, kind]);
+      if (!r.rowCount) throw notFound("Greeting");
+      const v = await greetingsChanged(c, tid, id);
+      await audit(c, tid, principal.id, "pbx.voicemail_greeting_deleted", `extension/${ext.extension}`, { kind });
+      return { ext, v };
+    });
+    await announce(tid, ext, v, principal.id);
+    return reply.status(204).send();
+  });
+}
+
+export const GREETING_KINDS = ["default", "available", "away", "dnd", "out_of_office", "busy"] as const;
+
+/** Format of a WAV the phone system can play directly (16-bit PCM mono, 8 or 16 kHz), or null. */
+export function wavInfo(b: Buffer): { sampleRate: number; durationMs: number } | null {
+  if (b.length < 44 || b.length > 5 * 1024 * 1024) return null;
+  if (b.toString("ascii", 0, 4) !== "RIFF" || b.toString("ascii", 8, 12) !== "WAVE") return null;
+  let off = 12;
+  let fmt: { channels: number; rate: number; bits: number; format: number } | null = null;
+  while (off + 8 <= b.length) {
+    const id = b.toString("ascii", off, off + 4);
+    const size = b.readUInt32LE(off + 4);
+    const body = off + 8;
+    if (id === "fmt " && size >= 16 && body + 16 <= b.length) {
+      fmt = { format: b.readUInt16LE(body), channels: b.readUInt16LE(body + 2), rate: b.readUInt32LE(body + 4), bits: b.readUInt16LE(body + 14) };
+    } else if (id === "data") {
+      if (!fmt || fmt.format !== 1 || fmt.channels !== 1 || fmt.bits !== 16 || (fmt.rate !== 8000 && fmt.rate !== 16000)) return null;
+      const bytes = Math.min(size, b.length - body);
+      return { sampleRate: fmt.rate, durationMs: Math.round((bytes / 2 / fmt.rate) * 1000) };
+    }
+    off = body + size + (size % 2);
+  }
+  return null;
 }
