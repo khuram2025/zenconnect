@@ -464,6 +464,8 @@ route[RTP_TO_PBX] {
 	if (!has_body("application/sdp")) return;
 	$avp(rtpcommon) = "trust-address replace-origin replace-session-connection";
 	$avp(rtpanswer) = "direction=priv direction=pub " + $avp(rtpcommon);
+	# browsers: one telephone-event (8000) per call; see RTP_FROM_PBX
+	if (proto == WS || proto == WSS) $avp(rtpcommon) = $avp(rtpcommon) + " codec-strip=telephone-event/48000";
 	rtpengine_offer("direction=pub direction=priv $avp(rtpcommon) ICE=remove rtcp-mux-demux transport-protocol=RTP/AVP");
 	t_on_reply("RTP_REPLY");
 }
@@ -484,7 +486,10 @@ route[RTP_FROM_PBX] {
 			rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/AVP");
 		}
 	} else if ($ru =~ "transport=wss?" || $du =~ "transport=wss?") {
-		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=UDP/TLS/RTP/SAVPF ICE=force rtcp-mux-offer generate-mid SDES-off");
+		# Browsers get one telephone-event (8000). With telephone-event/48000 too, FreeSWITCH's re-offer for
+		# a stream change (audio call -> video) renumbers the two, and the browser refuses the changed
+		# payload type (JsSIP 500).
+		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=UDP/TLS/RTP/SAVPF ICE=force rtcp-mux-offer generate-mid SDES-off codec-strip=telephone-event/48000");
 	} else if ($ru =~ "transport=tls") {
 		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/SAVP");
 	} else {
