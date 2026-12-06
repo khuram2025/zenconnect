@@ -14,6 +14,8 @@ import { NotFoundPage } from "@/pages/NotFoundPage";
 
 // Pages load on first visit, so the sign-in and first screen stay small.
 const named = <K extends string>(load: () => Promise<Record<K, ComponentType>>, name: K) => lazy(() => load().then((m) => ({ default: m[name] })));
+const DepartmentsPage = named(() => import("@/pages/admin/DepartmentsPage"), "DepartmentsPage");
+const DepartmentPage = named(() => import("@/pages/admin/DepartmentsPage"), "DepartmentPage");
 const QueuesPage = named(() => import("@/pages/admin/QueuesPage"), "QueuesPage");
 const IvrPage = named(() => import("@/pages/admin/IvrPage"), "IvrPage");
 const IvrEditorPage = named(() => import("@/pages/admin/IvrEditorPage"), "IvrEditorPage");
@@ -80,6 +82,8 @@ export function App() {
           <Route path="lines" element={<TrunksPage />} />
           <Route path="users" element={<UsersPage />} />
           <Route path="users/:userId" element={<UserEditorPage />} />
+          <Route path="departments" element={<DepartmentsPage />} />
+          <Route path="departments/:deptId" element={<DepartmentPage />} />
           <Route path="queues" element={<QueuesPage />} />
           <Route path="ivr" element={<IvrPage />} />
           <Route path="ivr/:flowId" element={<IvrEditorPage />} />

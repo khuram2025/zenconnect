@@ -27,7 +27,7 @@ DBG="$ROOT/tests/output/phase1g-sipp"
 set -a; . "$COMPOSE_DIR/.env"; set +a
 IP=$SIP_IP; A=acme.local
 
-ALL=(ringall roundrobin pickup operator hours paging paging_refused)
+ALL=(ringall skip roundrobin pickup operator hours paging paging_refused)
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 declare -a SUMMARY=(); FAILED=0
 pass() { SUMMARY+=("PASS ($1) $2"); echo "PASS ($1) $2"; }
@@ -139,6 +139,24 @@ check_ringall() {
   if [ $ra -eq 0 ] && [ $rb -eq 0 ] && [ $rc -eq 0 ] && awk -v g="$gap" 'BEGIN{exit !(g < 1)}'; then
     pass ringall "department ring group 6290 (ring all) rings 1001+1002 together; 1002 answers, 1001 is cancelled"
   else fail ringall "rc caller=$ra 1001=$rb 1002=$rc gap=${gap}s"; fi
+}
+
+check_skip() {
+  # pbx-control sets hash zc_rg/<ext>@<domain> = 0 while a member must not get ring-group calls
+  reg_ready 1001 25071 && reg_ready 1002 25072 || { fail skip "registration failed"; return; }
+  fs "hash insert/zc_rg/1001@$A/0" >/dev/null
+  uas uas_ring.xml 25071 27010 sk_1001; local b=$!
+  uas uas_answer.xml 25072 27020 sk_1002; local c=$!
+  sleep 0.5
+  uac 1000 6290 25062 26000 2000; local ra=$?
+  wait $c; local rc=$?
+  fs "hash delete/zc_rg/1001@$A" >/dev/null
+  sudo kill $b 2>/dev/null; wait $b 2>/dev/null
+  local got=no; sudo grep -q '^INVITE' "$WORK/sk_1001.msg" 2>/dev/null && got=yes
+  info "zc_rg says skip 1001: 1001 offered=$got, 1002 answered rc=$rc, caller rc=$ra"
+  if [ $ra -eq 0 ] && [ $rc -eq 0 ] && [ $got = no ]; then pass skip "a member marked 'no ring-group calls' (hash zc_rg) is skipped; the others still ring"
+  else fail skip "caller=$ra 1002=$rc 1001 offered=$got"; fi
+  absorb_mwi 25071
 }
 
 check_roundrobin() {

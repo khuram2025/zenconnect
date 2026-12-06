@@ -3,6 +3,7 @@ import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-route
 import {
   Activity, ArrowLeft, Building2, Cable, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
   Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings,
+  Network,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Logo } from "@/components/Logo";
@@ -38,6 +39,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: tenantPath(tid, `lines`), label: "Voice & chat", icon: Cable, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G L" },
       { to: tenantPath(tid, `extensions`), label: "Extensions", icon: Phone, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G E" },
       { to: tenantPath(tid, `users`), label: "Users", icon: Users, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G U" },
+      { to: tenantPath(tid, `departments`), label: "Departments and groups", icon: Network, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G G" },
       { to: tenantPath(tid, `queues`), label: "Queues", icon: ListOrdered, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G Q" },
       { to: tenantPath(tid, `receptionist`), label: "Digital receptionist", icon: Bot, roles: ["tenant_admin", "developer"], group: "Administration", shortcut: "G D" },
       { to: tenantPath(tid, `hours`), label: "Business hours", icon: CalendarClock, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G B" },

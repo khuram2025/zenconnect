@@ -270,7 +270,11 @@ def has_pickup(t):
 # ----------------------------------------------------------------------------- ring groups
 def _leg(m, dom, secs):
     if "ext" in m:
-        return f"[leg_timeout={secs}]user/{m['ext']}@{dom}"
+        # pbx-control keeps hash zc_rg/<ext>@<domain> = "0" while the member should not get ring-group
+        # calls (status, office hours, the per-status ring_groups flag); empty or "1" = ring
+        e = m["ext"]
+        return (f"[leg_timeout={secs}]${{cond(${{hash(select/zc_rg/{e}@{dom})}}x == 0x ? "
+                f"error/USER_BUSY : user/{e}@{dom})}}")
     return f"[leg_timeout={secs}]loopback/{m['external']}/{dom}"
 
 

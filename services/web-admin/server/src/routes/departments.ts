@@ -572,7 +572,7 @@ export async function departmentRoutes(api: FastifyInstance, ctx: Ctx) {
       else if (route.action === "ring") {
         steps.push(route.schedule ? `Open (“${route.schedule}”)` : "Always open");
         steps.push(g.strategy === "ring_all" ? `Rings ${ring.join(", ") || "nobody"} together for ${g.ring_seconds} s`
-          : `Rings ${ring.join(", ") || "nobody"} one by one${g.strategy === "round_robin" ? ", starting after whoever took the last call" : ""}, ${g.ring_seconds} s each${g.rounds > 1 ? `, ${g.rounds} rounds` : ""}`);
+          : `Rings ${ring.join(", ") || "nobody"} one by one${g.strategy === "round_robin" ? ", starting one member further each call" : ""}, ${g.ring_seconds} s each${g.rounds > 1 ? `, ${g.rounds} rounds` : ""}`);
         steps.push("If nobody answers:");
       } else steps.push(`${route.action === "holiday" ? "Holiday" : "Closed"} (“${route.schedule}”)`);
       return { at: at.toISOString(), ...route, steps };

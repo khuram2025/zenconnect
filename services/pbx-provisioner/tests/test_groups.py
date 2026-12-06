@@ -100,7 +100,7 @@ class Dialplan(unittest.TestCase):
         e = self.ext("zc_ring_group_6200")
         bridges = [x.get("data") for x in e.iter("action") if x.get("application") == "bridge"]
         self.assertEqual(len(bridges), 3)
-        firsts = [re.search(r"user/(\d+)|loopback/(\+?\d+)", b).group(0) for b in bridges]
+        firsts = [re.search(r"\? error/USER_BUSY : user/(\d+)|loopback/(\+?\d+)", b).group(0).replace("? error/USER_BUSY : ", "") for b in bridges]
         self.assertEqual(sorted(firsts), sorted(["user/1002", "loopback/+966501234567", "user/1001"]))
         self.assertTrue(all(f"pickup/zcd{SALES.replace('-', '')[:12]}@{DOM}" in b for b in bridges))
         self.assertIn("effective_caller_id_name=Sales: ${caller_id_name}", self.xml)
@@ -114,7 +114,8 @@ class Dialplan(unittest.TestCase):
 
     def test_ring_all(self):
         b = [x.get("data") for x in self.ext("zc_ring_group_6201").iter("action") if x.get("application") == "bridge"][0]
-        self.assertEqual(b, f"[leg_timeout=20]user/1001@{DOM},[leg_timeout=20]user/1003@{DOM}")
+        leg = lambda e: f"[leg_timeout=20]${{cond(${{hash(select/zc_rg/{e}@{DOM})}}x == 0x ? error/USER_BUSY : user/{e}@{DOM})}}"
+        self.assertEqual(b, f"{leg('1001')},{leg('1003')}")
 
     def test_paging(self):
         e = self.ext("zc_paging_6300")
