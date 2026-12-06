@@ -161,6 +161,9 @@ func fakeGateway(realTenant string, bodies chan string) *httptest.Server {
 		case "call-summary":
 			out = map[string]any{"summary": "Customer reported repeated internet drops and threatened to cancel. Agent booked an engineer for tomorrow 9-11.",
 				"disposition": "follow_up", "fields": map[string]string{"reason": "Internet drops", "resolution": "Engineer booked", "follow_up": "Engineer visit tomorrow 9-11", "customer_sentiment": "negative"}}
+		case "call-insights":
+			out = map[string]any{"reason": "Repeated internet drops", "topics": []string{"Internet Outage", "Engineer Visit", "Internet Outage"},
+				"action_items": []map[string]any{{"owner": "company", "text": "Engineer visit tomorrow 9-11", "due": "tomorrow"}, {"owner": "boss", "text": "x"}}}
 		case "qa-score":
 			out = map[string]any{"answers": []map[string]any{
 				{"criterion_id": "understood_need", "value": "yes", "quote": "Let me check the router reset steps for you", "reason": "checked"},
@@ -347,7 +350,7 @@ func sendAudio(ctx context.Context, c *websocket.Conn, pcm []int16) error {
 // then streams the call's audio to conv-intel.
 func (e *env) fakeMediaGateway(audio func(ctx context.Context, c *websocket.Conn) error) chan error {
 	done := make(chan error, 4)
-	_, err := e.nc.Subscribe("zc.*.call.cmd.media_stream_start", func(m *nats.Msg) {
+	sub, err := e.nc.Subscribe("zc.*.call.cmd.media_stream_start", func(m *nats.Msg) {
 		var env struct {
 			TenantID string `json:"tenantid"`
 			Data     struct {
@@ -381,6 +384,7 @@ func (e *env) fakeMediaGateway(audio func(ctx context.Context, c *websocket.Conn
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	_ = sub.AutoUnsubscribe(1) // one call only: later calls get no live audio
 	return done
 }
 
@@ -593,9 +597,15 @@ func TestConversationIntelligence(t *testing.T) {
 		firstScore := ev["score_pct"].(float64)
 
 		// No card digits ever reached the AI gateway or NATS.
-		close(e.gwBodies)
 		sawRoutes := map[string]bool{}
-		for body := range e.gwBodies {
+		for drained := false; !drained; {
+			var body string
+			select {
+			case body = <-e.gwBodies:
+			default:
+				drained = true
+				continue
+			}
 			if hasCardDigits(body) {
 				t.Fatalf("card digits sent to the AI gateway: %s", body)
 			}
@@ -877,6 +887,144 @@ func TestConversationIntelligence(t *testing.T) {
 			if m["criterion_id"] == "offered_more_help" && m["value"] != "yes" {
 				t.Fatalf("Arabic close not recognised: %+v", m)
 			}
+		}
+	})
+
+	t.Run("model insights on the live call", func(t *testing.T) {
+		_, conv := e.do("GET", "/api/v1/tenants/"+a.id+"/conversations/c0ffee00-0000-4000-8000-000000000001", supA, nil)
+		in, _ := conv["insights"].(map[string]any)
+		if in == nil || in["method"] != "model" || in["reason"] != "Repeated internet drops" {
+			t.Fatalf("insights %+v", in)
+		}
+		if topics := in["topics"].([]any); len(topics) != 2 {
+			t.Fatalf("topics not de-duplicated: %v", topics)
+		}
+		items := in["action_items"].([]any)
+		if len(items) != 2 || items[1].(map[string]any)["owner"] != "company" {
+			t.Fatalf("action items %+v", items)
+		}
+		if in["agent_talk_ratio"] == nil || in["customer_talk_ms"].(float64) <= 0 {
+			t.Fatalf("talk stats %+v", in)
+		}
+		hits := map[string]bool{}
+		for _, h := range in["tracker_hits"].([]any) {
+			hits[h.(map[string]any)["tracker_id"].(string)] = true
+		}
+		if !hits["cancellation"] || !hits["empathy"] {
+			t.Fatalf("tracker hits %+v", in["tracker_hits"])
+		}
+	})
+
+	t.Run("stereo recording replaces a mono live transcript", func(t *testing.T) {
+		d := seedTenant(t, ctx, admin, "delta")
+		supD := e.token(d.id, "sup-d", "supervisor")
+		ag1001 := e.token(d.id, d.users["1001"], "agent")
+		ag1002 := e.token(d.id, d.users["1002"], "agent")
+		callID := "out-0001"
+		// an extension called out: answered by 1001 (no ACD), so conv-intel follows it from call.answered
+		e.publishCall(d.id, "answered", map[string]any{"call_id": callID, "direction": "outbound", "answered_by_extension": "1001", "extensions": []string{"1001"}})
+		e.waitFor("conversation from call.answered", 10*time.Second, func() bool {
+			code, _ := e.do("GET", "/api/v1/tenants/"+d.id+"/conversations/"+callID, supD, nil)
+			return code == 200
+		})
+		// mono live listen audio: lines without a speaker
+		for i, line := range []string{"hello who is this", "about the bill"} {
+			if _, err := admin.Exec(ctx, `INSERT INTO insight_segments (tenant_id, conversation_id, seq, speaker, text, start_ms, end_ms)
+				SELECT c.tenant_id, c.id, (SELECT COALESCE(max(seq), 0) + 1 FROM insight_segments s WHERE s.conversation_id = c.id), 'unknown', $4, $3::int * 1000, $3::int * 1000 + 900
+				FROM insight_conversations c WHERE c.tenant_id = $1 AND c.call_id = $2`,
+				d.id, callID, i+1, line); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// the stereo recording: the agent's phone is the A-leg, so the agent is on the left
+		e.mock.SetScript(callID+"/agent", []string{"Hello, this is Sara from Zen Telecom calling about your account.",
+			"I'm sorry about that. I will email you the corrected invoice today."})
+		e.mock.SetScript(callID+"/customer", []string{"Yes, I was overcharged on my last invoice and I want a refund.",
+			"Thank you, that is fine."})
+		pcm := stereo([]turn{{"customer", 1200}, {"agent", 1200}, {"customer", 1200}, {"agent", 800}}) // "customer" = left = agent here
+		if err := os.MkdirAll(filepath.Join(recDir, d.id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(recDir, d.id, callID+".wav"), speech.WAV(pcm, rate, 2), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// recording_ready usually arrives just before call.ended: conv-intel waits for the end
+		e.publishCall(d.id, "recording_ready", map[string]any{"call_id": callID, "path": d.id + "/" + callID + ".wav", "channels": 2,
+			"direction": "outbound", "channel_roles": []string{"agent", "customer"}})
+		time.Sleep(200 * time.Millisecond)
+		e.publishCall(d.id, "ended", map[string]any{"call_id": callID, "recording": true})
+		var conv map[string]any
+		e.waitFor("labelled transcript, insights and QA from the recording", 40*time.Second, func() bool {
+			_, conv = e.do("GET", "/api/v1/tenants/"+d.id+"/conversations/"+callID, supD, nil)
+			evs, _ := conv["evaluations"].([]any)
+			return conv["insights"] != nil && len(evs) == 1 && conv["conversation"].(map[string]any)["source"] == "recording"
+		})
+		segs := conv["segments"].([]any)
+		if len(segs) != 4 {
+			t.Fatalf("segments %+v", segs)
+		}
+		for i, want := range []string{"agent", "customer", "agent", "customer"} {
+			if got := segs[i].(map[string]any)["speaker"]; got != want {
+				t.Fatalf("segment %d speaker %v want %s: %+v", i, got, want, segs)
+			}
+		}
+		in := conv["insights"].(map[string]any)
+		if in["method"] != "rules" || in["agent_talk_ratio"] == nil || !strings.Contains(in["reason"].(string), "overcharged") {
+			t.Fatalf("rule insights %+v\nsegments %+v", in, conv["segments"])
+		}
+		if items := in["action_items"].([]any); len(items) != 1 || !strings.Contains(items[0].(map[string]any)["text"].(string), "email you") {
+			t.Fatalf("action items %+v", in["action_items"])
+		}
+		if ev := conv["evaluations"].([]any)[0].(map[string]any); ev["needs_review"] == true {
+			// labelled lines: QA is not flagged for mixed audio (AI questions may still be)
+			_, full := e.do("GET", "/api/v1/tenants/"+d.id+"/evaluations/"+ev["id"].(string), supD, nil)
+			for _, x := range full["answers"].([]any) {
+				m := x.(map[string]any)
+				if m["source"] == "rule" && m["needs_review"] == true {
+					t.Fatalf("rule answer flagged for review after stereo transcript: %+v", m)
+				}
+			}
+		}
+
+		// transcript search: by word, scoped to the agent's own calls
+		code, res := e.do("GET", "/api/v1/tenants/"+d.id+"/transcripts/search?q=invoice+refund", supD, nil)
+		items, _ := res["items"].([]any)
+		if code != 200 || len(items) != 1 || items[0].(map[string]any)["call_id"] != callID {
+			t.Fatalf("search %d %+v", code, res)
+		}
+		sn := items[0].(map[string]any)["snippets"].([]any)[0].(map[string]any)
+		if sn["speaker"] != "customer" || !strings.Contains(sn["text"].(string), "«") {
+			t.Fatalf("snippet %+v", sn)
+		}
+		if _, res := e.do("GET", "/api/v1/tenants/"+d.id+"/transcripts/search?q=invoice", ag1002, nil); len(res["items"].([]any)) != 0 {
+			t.Fatalf("agent 1002 found 1001's call: %+v", res)
+		}
+		if _, res := e.do("GET", "/api/v1/tenants/"+d.id+"/transcripts/search?q=invoice&speaker=agent", ag1001, nil); len(res["items"].([]any)) != 1 {
+			t.Fatalf("agent 1001 search: %+v", res)
+		}
+		if code, _ := e.do("GET", "/api/v1/tenants/"+d.id+"/transcripts/search?q=", supD, nil); code != 400 {
+			t.Fatalf("empty search %d", code)
+		}
+		if _, res := e.do("GET", "/api/v1/tenants/"+a.id+"/transcripts/search?q=invoice", adminA, nil); len(res["items"].([]any)) != 0 {
+			t.Fatalf("tenant isolation: %+v", res)
+		}
+
+		// agent scorecard and the overview
+		code, sc := e.do("GET", "/api/v1/tenants/"+d.id+"/quality/agents", supD, nil)
+		rows, _ := sc["items"].([]any)
+		if code != 200 || len(rows) != 1 || rows[0].(map[string]any)["agent_extension"] != "1001" || rows[0].(map[string]any)["evaluations"].(float64) != 1 {
+			t.Fatalf("agent scores %d %+v", code, sc)
+		}
+		if _, sc := e.do("GET", "/api/v1/tenants/"+d.id+"/quality/agents", ag1002, nil); len(sc["items"].([]any)) != 0 {
+			t.Fatalf("agent 1002 sees others' scores: %+v", sc)
+		}
+		code, ov := e.do("GET", "/api/v1/tenants/"+d.id+"/insights/overview", supD, nil)
+		o, _ := ov["overview"].(map[string]any)
+		if code != 200 || o["calls"].(float64) != 1 || o["evaluations"].(float64) != 1 || len(o["trackers"].([]any)) == 0 {
+			t.Fatalf("overview %d %+v", code, ov)
+		}
+		if code, _ := e.do("GET", "/api/v1/tenants/"+d.id+"/insights/overview", ag1001, nil); code != 403 {
+			t.Fatalf("agent overview %d", code)
 		}
 	})
 

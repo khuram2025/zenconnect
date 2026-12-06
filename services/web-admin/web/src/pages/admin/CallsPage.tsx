@@ -1,15 +1,16 @@
 import { Fragment, useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { PhoneCall, PhoneIncoming, PhoneMissed, Play, Search, X } from "lucide-react";
+import { FileText, PhoneCall, PhoneIncoming, PhoneMissed, Play, Search, X } from "lucide-react";
 import { api } from "@/lib/api";
-import { useTenantId } from "@/lib/session";
+import { rolesIn, useMe, useTenantId } from "@/lib/session";
 import type { Cdr, Page } from "@/lib/types";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Tip } from "@/components/ui/tooltip";
-import { RecordingPlayer } from "@/components/RecordingPlayer";
+import { CallDetail } from "@/components/CallDetail";
+import { useServiceAvailable } from "@/lib/svc";
 import { EmptyState, PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 import { dateTime, duration } from "@/lib/format";
 
@@ -28,6 +29,11 @@ export function CallsPage() {
   const [q, setQ] = useState("");
   const [search, setSearch] = useState("");
   const [playing, setPlaying] = useState<string | null>(null);
+  const { data: me } = useMe();
+  const roles = rolesIn(me);
+  const admin = roles.has("tenant_admin");
+  const privileged = admin || roles.has("supervisor");
+  const insights = useServiceAvailable("conv-intel");
   const query = useInfiniteQuery({
     queryKey: ["cdrs", tid, search],
     initialPageParam: "",
@@ -38,7 +44,7 @@ export function CallsPage() {
 
   return (
     <div className="mx-auto max-w-7xl px-6 py-8">
-      <PageHeader title="Call history" description="Every call the PBX has handled, newest first. Records are written by the phone system and cannot be edited. Playing a recording is written to the audit log." />
+      <PageHeader title="Call history" description="Every call the PBX has handled, newest first. Open a call for its recording, transcript, AI summary and quality score. Records are written by the phone system and cannot be edited. Playing a recording is written to the audit log." />
       <Card>
         <form
           className="flex flex-wrap items-center gap-3 border-b border-border px-5 py-3"
@@ -80,16 +86,16 @@ export function CallsPage() {
                     <Td className="text-right tabular text-muted-fg">{duration(c.duration)}</Td>
                     <Td>{c.route_tag ? <Badge>{c.route_tag}</Badge> : <span className="text-muted-fg">Direct</span>}</Td>
                     <Td className="text-right">
-                      {c.recorded ? (
-                        <Tip label={playing === c.id ? "Close player" : "Play recording"}>
+                      {c.recorded || (answered && insights) ? (
+                        <Tip label={playing === c.id ? "Close" : c.recorded ? "Play the recording and see the transcript" : "See the transcript"}>
                           <Button
                             variant={playing === c.id ? "secondary" : "ghost"}
                             size="sm"
-                            aria-label={playing === c.id ? "Close player" : `Play recording of call from ${c.caller_id_number ?? "unknown"}`}
+                            aria-label={playing === c.id ? "Close call details" : `Open call from ${c.caller_id_number ?? "unknown"}`}
                             onClick={() => setPlaying((p) => (p === c.id ? null : c.id))}
                           >
-                            {playing === c.id ? <X className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                            {playing === c.id ? "Close" : "Play"}
+                            {playing === c.id ? <X className="h-4 w-4" /> : c.recorded ? <Play className="h-4 w-4" /> : <FileText className="h-4 w-4" />}
+                            {playing === c.id ? "Close" : c.recorded ? "Play" : "Details"}
                           </Button>
                         </Tip>
                       ) : (
@@ -100,7 +106,15 @@ export function CallsPage() {
                   {playing === c.id && (
                     <tr className="bg-subtle/60">
                       <td colSpan={8} className="px-5 pb-3 pt-0">
-                        <RecordingPlayer src={`/api/v1/tenants/${tid}/cdrs/${c.id}/recording`} fallbackSeconds={c.billsec} autoPlay />
+                        <CallDetail
+                          tid={tid}
+                          callId={c.call_uuid}
+                          audioSrc={c.recorded ? `/api/v1/tenants/${tid}/cdrs/${c.id}/recording` : undefined}
+                          fallbackSeconds={c.billsec}
+                          privileged={privileged}
+                          admin={admin}
+                          autoPlay={c.recorded}
+                        />
                       </td>
                     </tr>
                   )}

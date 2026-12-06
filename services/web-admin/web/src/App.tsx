@@ -30,6 +30,8 @@ const TrunksPage = named(() => import("@/pages/admin/TrunksPage"), "TrunksPage")
 const CallRulesPage = named(() => import("@/pages/admin/CallRulesPage"), "CallRulesPage");
 const ChannelsPage = named(() => import("@/pages/admin/ChannelsPage"), "ChannelsPage");
 const DevicesPage = named(() => import("@/pages/admin/DevicesPage"), "DevicesPage");
+const QualityPage = named(() => import("@/pages/live/QualityPage"), "QualityPage");
+const RecordingSettingsPage = named(() => import("@/pages/admin/RecordingSettingsPage"), "RecordingSettingsPage");
 const CallsPage = named(() => import("@/pages/admin/CallsPage"), "CallsPage");
 const AuditPage = named(() => import("@/pages/admin/AuditPage"), "AuditPage");
 const TenantsPage = named(() => import("@/pages/platform/TenantsPage"), "TenantsPage");
@@ -80,6 +82,8 @@ function companyPages() {
     <Route key="ai" path="ai" element={<AiPage />} />,
     <Route key="phones" path="phones" element={<DevicesPage />} />,
     <Route key="calls" path="calls" element={<CallsPage />} />,
+    <Route key="quality" path="quality" element={<QualityPage />} />,
+    <Route key="recording" path="recording" element={<RecordingSettingsPage />} />,
     <Route key="audit" path="audit" element={<AuditPage />} />,
     <Route key="wallboard" path="wallboard" element={<WallboardPage />} />,
     <Route key="reports" path="reports" element={<ReportsPage />} />,

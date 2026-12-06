@@ -635,6 +635,18 @@ suite("live wallboard and agent desktop (simulated)", () => {
       expect(log.rows).toEqual(expect.arrayContaining([{ action: "recording.played", target: `cdr:${own}` }, { action: "recording.played", target: `cdr:${others}` }]));
       // Ranged follow-up requests are not logged again.
       expect(log.rows.filter((r: any) => r.target === `cdr:${own}`)).toHaveLength(1);
+
+      // The same file by call id (screens that start from a transcript or a QA evaluation).
+      const uuidOf = async (id: string) => (await dbi.admin.query("SELECT call_uuid::text FROM cdrs WHERE id = $1", [id])).rows[0].call_uuid as string;
+      const byCall = (u: string) => `/tenants/${tid}/calls/${u}/recording`;
+      const ownCall = await alice.get(byCall(await uuidOf(own)));
+      expect(ownCall.status).toBe(200);
+      expect(Buffer.compare(ownCall.body, wav)).toBe(0);
+      expect((await alice.get(byCall(await uuidOf(others)))).status).toBe(403);
+      expect((await alice.get(byCall(await uuidOf(none)))).body.code).toBe("not_recorded");
+      expect((await alice.get(byCall(await uuidOf(foreign)))).body.code).toBe("recording_missing");
+      expect((await alice.get(byCall("00000000-0000-4000-8000-000000000000"))).status).toBe(404);
+      expect((await alice.get(byCall("not-a-uuid"))).status).toBe(404);
     } finally {
       h.cfg.recordingsDir = null;
       rmSync(dir, { recursive: true, force: true });

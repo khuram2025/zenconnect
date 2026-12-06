@@ -1,7 +1,7 @@
 import { createReadStream } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { sep } from "node:path";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
 import { audit } from "../lib/audit.js";
@@ -58,15 +58,30 @@ export async function recordingRoutes(api: FastifyInstance, ctx: Ctx) {
   const recent = new Map<string, number>();
 
   api.get<P>("/tenants/:tid/cdrs/:id/recording", async (req, reply) => {
-    const { tid, id } = req.params;
+    if (!/^\d{1,18}$/.test(req.params.id)) throw notFound("Call");
+    return serve(req, reply, { id: req.params.id });
+  });
+
+  // The same, by call id (pbx-control's call_id = the CDR's call_uuid), for screens that
+  // start from a transcript or an evaluation rather than a CDR row.
+  api.get<P>("/tenants/:tid/calls/:id/recording", async (req, reply) => {
+    if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) throw notFound("Call");
+    return serve(req, reply, { uuid: req.params.id.toLowerCase() });
+  });
+
+  async function serve(req: FastifyRequest<P>, reply: FastifyReply, by: { id: string } | { uuid: string }) {
+    const { tid } = req.params;
     const { principal, roles } = await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor", "agent"]);
-    if (!/^\d{1,18}$/.test(id)) throw notFound("Call");
 
     const row = await ctx.db.tenant(tid, async (c) => {
-      const r = await c.query<{ recording_path: string | null; caller_id_number: string | null; destination_number: string | null; sip_domain: string }>(
-        `SELECT c.recording_path, c.caller_id_number, c.destination_number, t.sip_domain
-           FROM cdrs c JOIN tenants t ON t.id = c.tenant_id WHERE c.id = $1`,
-        [id],
+      const r = await c.query<{ id: string; recording_path: string | null; caller_id_number: string | null; destination_number: string | null; sip_domain: string }>(
+        "id" in by
+          ? `SELECT c.id::text, c.recording_path, c.caller_id_number, c.destination_number, t.sip_domain
+               FROM cdrs c JOIN tenants t ON t.id = c.tenant_id WHERE c.id = $1`
+          : `SELECT c.id::text, c.recording_path, c.caller_id_number, c.destination_number, t.sip_domain
+               FROM cdrs c JOIN tenants t ON t.id = c.tenant_id WHERE c.call_uuid = $1
+              ORDER BY (c.recording_path IS NOT NULL) DESC, c.id DESC LIMIT 1`,
+        ["id" in by ? by.id : by.uuid],
       );
       const cdr = r.rows[0];
       if (!cdr) return null;
@@ -76,7 +91,7 @@ export async function recordingRoutes(api: FastifyInstance, ctx: Ctx) {
         ext = s.rows[0]?.username ?? null;
       }
       // Same rule as the person's own call history (placed, dialled, rang, answered, or their DID).
-      const mine = !!ext && (await isMyCall(c, id, ext));
+      const mine = !!ext && (await isMyCall(c, cdr.id, ext));
       return { ...cdr, ext, mine };
     });
     if (!row) throw notFound("Call");
@@ -110,6 +125,7 @@ export async function recordingRoutes(api: FastifyInstance, ctx: Ctx) {
       throw new Problem(416, "range_not_satisfiable", "Range not satisfiable");
     }
 
+    const id = row.id;
     if (!range || range.start === 0) {
       const key = `${principal.id}:${tid}:${id}`;
       const now = Date.now();
@@ -132,5 +148,5 @@ export async function recordingRoutes(api: FastifyInstance, ctx: Ctx) {
     }
     reply.header("Content-Length", String(size));
     return reply.send(createReadStream(file));
-  });
+  }
 }

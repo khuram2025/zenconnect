@@ -19,6 +19,12 @@ the call/extension (else tenant_mismatch):
   zc.<tid>.call.cmd.originate      {from_extension, to_number, origin:{connector, record_id}, ring_timeout_seconds?, caller_id_number?}
   zc.<tid>.call.cmd.dial           {call_id, to_number, caller_id_number, caller_id_name?, ring_timeout_seconds, amd?, on_answer, origin}
                                     customer first (ADR 0004 section 4); events call.* (direction outbound, origin) + call.amd
+  zc.<tid>.call.cmd.recording      {call_id, action: start|pause|resume|stop, reason?: policy|on_demand}   (ADR 0021)
+                                    start records the A-leg in stereo (left = the A-leg's party) to
+                                    <recordings>/<sip_domain>/<YYYYMMDD>/<call_id>.wav and sets zen_recording (CDR
+                                    recording_path); idempotent (already:true). Reply {ok, path (relative), state,
+                                    already, channel_roles}. pause/resume = uuid_record mask/unmask; resume is refused
+                                    while a PCI pause holds the call. stop on a call not recording -> not_recording.
   zc.<tid>.pbx.cmd.device_check_sync {extension, sip_domain, event}
   zc.<tid>.pbx.cmd.vm_list         {extension} -> {ok, extension, new, total, messages:[{id, folder, created_at, read_at,
                                     caller_name, caller_number, duration_seconds, path}]}, newest first; path is relative
@@ -1487,9 +1493,12 @@ class Control:
             return err
         rec = await self.esl.api(f"uuid_getvar {call_id} zen_recording")
         masked = False
-        if rec and rec.startswith("/"):
+        # Unmask only a recording that is meant to be running: an agent's own pause
+        # (zc_rec_state "paused") or stop outlasts the payment pause.
+        rec_state = await self.getvar(call_id, "zc_rec_state")
+        if rec and rec.startswith("/") and (pause or rec_state in (None, "", "recording")):
             out = await self.esl.api(f"uuid_record {call_id} {'mask' if pause else 'unmask'} {rec}")
-            masked = out.startswith("+OK")
+            masked = pause and out.startswith("+OK")
         n = 0
         for sid in self.call_streams(call_id):
             if pause:
@@ -1782,6 +1791,92 @@ class Control:
                                              "outcome": outcome, "next": action,
                                              "hangup_cause": e.get("Hangup-Cause")}, call_id)
 
+    # --- call recording by policy or on demand (ADR 0021): services/recordings decides, this carries it out
+    @staticmethod
+    def rec_roles(call):
+        """What each channel of a stereo A-leg recording holds: left = the A-leg's party, right = the other side."""
+        if call is None:
+            return None
+        if call.direction == "internal":
+            return ["internal", "internal"]
+        if call.direction == "outbound" and not call.dial:
+            return ["agent", "customer"]  # an extension called out: the A-leg is the agent's phone
+        return ["customer", "agent"]
+
+    async def getvar(self, uid, name):
+        v = await self.esl.api(f"uuid_getvar {uid} {name}")
+        return None if not v or v == "_undef_" or v.startswith("-ERR") else v
+
+    async def recording(self, tid, req):
+        call_id, action = req.get("call_id"), req.get("action")
+        if action not in ("start", "pause", "resume", "stop"):
+            return {"ok": False, "code": "invalid", "message": "action must be start, pause, resume or stop"}
+        err = await self.check_call(tid, call_id)
+        if err:
+            return err
+        dom = self.domain(tid)
+        if not dom:
+            return {"ok": False, "code": "invalid", "message": "tenant has no SIP domain"}
+        cur = await self.getvar(call_id, "zen_recording")
+        cur = cur if cur and cur.startswith(FS_RECORDINGS_DIR + "/") else None
+        state = await self.getvar(call_id, "zc_rec_state")
+        if cur and not state:
+            state = "recording"  # started by the dialplan (an extension with record_calls)
+        call = self.calls.get(call_id)
+        roles = await self.getvar(call_id, "zc_rec_roles")
+        roles = roles.split(",") if roles else self.rec_roles(call)
+
+        def rel(p):
+            return p[len(FS_RECORDINGS_DIR) + 1:]
+
+        if action == "start":
+            if state == "stopped":
+                return {"ok": False, "code": "stopped", "message": "recording of this call was stopped"}
+            if state in ("recording", "paused"):
+                return {"ok": True, "path": rel(cur), "state": state, "already": True, "channel_roles": roles}
+            path = f"{FS_RECORDINGS_DIR}/{dom}/{time.strftime('%Y%m%d', time.gmtime())}/{call_id}.wav"
+            roles = self.rec_roles(call) or ["customer", "agent"]
+            reason = req.get("reason") if req.get("reason") in ("policy", "on_demand") else "policy"
+            setvars = [("RECORD_STEREO", "true"), ("zen_recording", path), ("zc_rec_roles", ",".join(roles)),
+                       ("zc_rec_reason", reason)]
+            if call:
+                setvars.append(("zc_rec_direction", call.direction))
+            for var, val in setvars:
+                await self.esl.api(f"uuid_setvar {call_id} {var} {val}")
+            out = await self.esl.api(f"uuid_record {call_id} start {path}")
+            if not out.startswith("+OK"):
+                for var, _ in setvars[1:]:
+                    await self.esl.api(f"uuid_setvar {call_id} {var}")
+                log.warning("uuid_record start on %s failed: %s", call_id, out.strip())
+                return {"ok": False, "code": "failed", "message": "the recording did not start"}
+            await self.esl.api(f"uuid_setvar {call_id} zc_rec_state recording")
+            return {"ok": True, "path": rel(path), "state": "recording", "already": False, "channel_roles": roles}
+
+        if not cur or state not in ("recording", "paused"):
+            return {"ok": False, "code": "not_recording", "message": "this call is not being recorded"}
+        if action == "stop":
+            out = await self.esl.api(f"uuid_record {call_id} stop {cur}")
+            if not out.startswith("+OK"):
+                return {"ok": False, "code": "failed", "message": "the recording did not stop"}
+            await self.esl.api(f"uuid_setvar {call_id} zc_rec_state stopped")
+            return {"ok": True, "path": rel(cur), "state": "stopped"}
+        want = "paused" if action == "pause" else "recording"
+        if await self.getvar(call_id, "zc_pci_paused") == "true":
+            # The audio is masked by a payment pause. A pause is noted, so pci_resume
+            # leaves it masked; a resume has to wait for pci_resume.
+            if action == "resume":
+                return {"ok": False, "code": "pci_paused", "state": "paused", "pci": True,
+                        "message": "a payment pause holds the recording; it resumes with pci_resume"}
+            await self.esl.api(f"uuid_setvar {call_id} zc_rec_state paused")
+            return {"ok": True, "path": rel(cur), "state": "paused", "pci": True, "already": state == "paused"}
+        if state == want:
+            return {"ok": True, "path": rel(cur), "state": state, "already": True}
+        out = await self.esl.api(f"uuid_record {call_id} {'mask' if action == 'pause' else 'unmask'} {cur}")
+        if not out.startswith("+OK"):
+            return {"ok": False, "code": "failed", "message": f"the recording did not {action}"}
+        await self.esl.api(f"uuid_setvar {call_id} zc_rec_state {want}")
+        return {"ok": True, "path": rel(cur), "state": want}
+
     async def on_record_stop(self, e):
         path = e.get("Record-File-Path") or ""
         tid = tenant_of(e)
@@ -1801,8 +1896,14 @@ class Control:
             except OSError:
                 pass
             await asyncio.sleep(0.25)
-        await self.publish(tid, "recording_ready", {"call_id": e.get("Unique-ID"), "path": rel,
-                                                    "duration_sec": dur, "channels": ch}, e.get("Unique-ID"))
+        u = e.get("Unique-ID")
+        call = self.calls.get(u)
+        roles = e.get("variable_zc_rec_roles")
+        roles = roles.split(",") if roles else self.rec_roles(call)
+        direction = e.get("variable_zc_rec_direction") or (call.direction if call else None)
+        await self.publish(tid, "recording_ready", {"call_id": u, "path": rel, "duration_sec": dur, "channels": ch,
+                                                    "direction": direction, "channel_roles": roles,
+                                                    "reason": e.get("variable_zc_rec_reason") or "extension_setting"}, u)
 
     def clean_enqueue_opts(self, opts):
         if not opts:
@@ -1953,6 +2054,8 @@ class Control:
                 reply = await self.pci(tid, req, True)
             elif (area, action) == ("call", "pci_resume"):
                 reply = await self.pci(tid, req, False)
+            elif (area, action) == ("call", "recording"):
+                reply = await self.recording(tid, req)
             elif (area, action) == ("call", "dial"):
                 reply = await self.dial(tid, req, body.get("id") if "specversion" in body else None)
             elif (area, action) == ("pbx", "device_check_sync"):
