@@ -17,6 +17,7 @@ import { Field, Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Avatar, CopyField, EmptyState, Skeleton } from "@/components/ui/misc";
+import { VoicemailGreetings } from "@/components/VoicemailGreetings";
 
 // ------------------------------------------------------------------ types (server: routes/extension-settings.ts)
 
@@ -33,7 +34,9 @@ export interface ExtSettings {
   forwarding: Record<Status, StatusRule>;
   voicemail_enabled: boolean; voicemail_email: "off" | "notify" | "attach" | "attach_delete"; voicemail_play_caller_id: boolean;
   apps_allowed: boolean; external_calls: boolean; missed_call_email: boolean; hidden: boolean;
-  version: number; updated_at: string | null;
+  version: number; updated_at: string | null; has_vm_pin: boolean; greetings_version: number;
+  /** Write-only: sent when the admin types a new PIN; null removes it. */
+  vm_pin?: string | null;
 }
 
 export const STATUS_LABEL: Record<"auto" | Status, string> = {
@@ -165,7 +168,7 @@ export function UserEditorPage() {
         {tab !== "general" && extId && (!s ? <Skeleton className="h-96" /> : (
           <>
             {tab === "calls" && <CallsTab s={s} setS={setS} fieldErr={fieldErr} />}
-            {tab === "voicemail" && <VoicemailTab s={s} setS={setS} />}
+            {tab === "voicemail" && <VoicemailTab s={s} setS={setS} tid={tid} canEdit={canEdit} fieldErr={fieldErr} />}
             {tab === "phones" && <PhonesTab tid={tid} ext={s.extension} domain={extension?.domain ?? ""} />}
             {tab === "options" && <OptionsTab s={s} setS={setS} record={record ?? false} setRecord={setRecord} />}
           </>
@@ -188,8 +191,8 @@ function userPatch(was: WebUser, now: WebUser): Record<string, unknown> {
 }
 
 function settingsBody(s: ExtSettings) {
-  const { extension_id, extension, user_id, has_mobile, version, updated_at, ...rest } = s;
-  void extension_id; void extension; void user_id; void has_mobile; void version; void updated_at;
+  const { extension_id, extension, user_id, has_mobile, version, updated_at, has_vm_pin, greetings_version, ...rest } = s;
+  void extension_id; void extension; void user_id; void has_mobile; void version; void updated_at; void has_vm_pin; void greetings_version;
   return rest;
 }
 
@@ -390,7 +393,7 @@ function DestRow({ title, hint, dest, onChange, hasMobile, error }: { title: str
 
 // ------------------------------------------------------------------ Voicemail
 
-function VoicemailTab({ s, setS }: { s: ExtSettings; setS: (s: ExtSettings) => void }) {
+function VoicemailTab({ s, setS, tid, canEdit, fieldErr }: { s: ExtSettings; setS: (s: ExtSettings) => void; tid: string; canEdit: boolean; fieldErr: (f: string) => string | undefined }) {
   return (
     <>
       <NotLiveYet />
@@ -407,9 +410,21 @@ function VoicemailTab({ s, setS }: { s: ExtSettings; setS: (s: ExtSettings) => v
             ]} />
           </Field>
           <Toggle label="Play caller number and time" hint="Read before each message when listening from a phone." checked={s.voicemail_play_caller_id} onChange={(v) => setS({ ...s, voicemail_play_caller_id: v })} />
-          <p className="text-[12.5px] text-muted-fg">Coming next: voicemail PIN, recorded greetings per status, and transcripts in Arabic and English.</p>
+          <Field label="Mailbox PIN" htmlFor="vm-pin" error={fieldErr("vm_pin")}
+            hint={s.vm_pin === null ? "PIN will be removed when you save" : s.has_vm_pin ? "A PIN is set. Type a new one to change it" : "4 to 10 digits, for listening to messages from a desk phone"}>
+            <div className="flex gap-2">
+              <Input id="vm-pin" className="w-48 font-mono" inputMode="numeric" autoComplete="off" placeholder={s.has_vm_pin && s.vm_pin !== null ? "••••" : "Not set"}
+                value={s.vm_pin ?? ""} onChange={(e) => { const v = e.target.value.replace(/\D/g, "").slice(0, 10); const { vm_pin: _drop, ...rest } = s; void _drop; setS(v ? { ...rest, vm_pin: v } : rest as ExtSettings); }} />
+              {s.has_vm_pin && s.vm_pin !== null && <Button variant="ghost" onClick={() => setS({ ...s, vm_pin: null })}>Remove PIN</Button>}
+            </div>
+          </Field>
         </CardBody>
       </Card>
+      <Card>
+        <CardHeader title="Greetings" description="What callers hear before the beep. Record one in the browser or upload any audio file; without one, callers hear the standard message." />
+        <CardBody><VoicemailGreetings tid={tid} extId={s.extension_id} canEdit={canEdit} /></CardBody>
+      </Card>
+      <p className="text-[12.5px] text-muted-fg">Greetings are saved straight away; the other voicemail settings save with the Save button. Coming next: transcripts in Arabic and English.</p>
     </>
   );
 }
