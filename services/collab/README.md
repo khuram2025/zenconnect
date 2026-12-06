@@ -33,6 +33,8 @@ an embedded server.
 - Presence: picked status with expiry, status message with emoji and expiry,
   apps open (live stream per app), idle, calls per extension (ringing, on a call,
   on hold), ACD wrap-up and break reasons; BLF state for every extension.
+- Directory (`GET directory`): every extension, with its person or on its own (a lobby phone),
+  and people without one; line state and phone registration per extension.
 - People: search by name, email, extension, title or department; favourites;
   profile cards.
 - Chat: direct, group and announcement conversations; mentions, replies, edits,

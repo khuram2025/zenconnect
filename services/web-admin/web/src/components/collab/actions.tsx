@@ -8,7 +8,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { errorText } from "@/lib/api";
 import { usePhone } from "@/lib/phone";
 import { ROLE_LABEL, type Role } from "@/lib/types";
-import { collab, collabKey, useCollab, usePresence, type Conversation, type Person } from "@/lib/collab";
+import { collab, collabKey, useCollab, usePresence, type Conversation, type DirectoryEntry, type Person } from "@/lib/collab";
 import { PresenceAvatar, PresenceLabel } from "./presence";
 import { relative } from "@/lib/format";
 import { tenantPath } from "@/lib/session";
@@ -69,11 +69,15 @@ export function useToggleFavorite() {
       if (!c?.enabled) return;
       const next = !p.favorite;
       qc.setQueryData<Person[]>(collabKey(c.tid, "people"), (old) => old?.map((x) => (x.user_id === p.user_id ? { ...x, favorite: next } : x)));
+      qc.setQueryData<{ items: DirectoryEntry[] }>(collabKey(c.tid, "directory"), (old) =>
+        old ? { ...old, items: old.items.map((x) => (x.user_id === p.user_id ? { ...x, favorite: next } : x)) } : old,
+      );
       try {
         await collab(c.tid, `favorites/${p.user_id}`, { method: next ? "PUT" : "DELETE" });
       } catch (e) {
         toast.error(errorText(e));
         void qc.invalidateQueries({ queryKey: collabKey(c.tid, "people") });
+        void qc.invalidateQueries({ queryKey: collabKey(c.tid, "directory") });
       }
     },
     [c, qc],
@@ -107,6 +111,9 @@ export function ProfileDialog({ person, onOpenChange }: { person: Person | null;
             )}
             {p?.availability === "offline" && p.last_seen_at && <div className="text-[12.5px] text-muted-fg">Last seen {relative(p.last_seen_at)}</div>}
             {p && p.clients.length > 0 && <div className="text-[12px] text-muted-fg">Signed in on {p.clients.map(clientName).join(", ")}</div>}
+            {p && current.extension && p.phone_online != null && (
+              <div className="text-[12px] text-muted-fg">{p.phone_online ? `Phone on ${current.extension} is online` : `No phone signed in on ${current.extension}`}</div>
+            )}
           </div>
         </div>
         <dl className="grid grid-cols-[110px_1fr] gap-y-2 text-[13px]">

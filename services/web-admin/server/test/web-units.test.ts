@@ -104,3 +104,17 @@ describe("typed numbers to E.164 (server/src/lib/dialing.ts)", async () => {
     expect(ok("")).toMatchObject({ ok: false, message: "Enter a number" });
   });
 });
+
+describe("Team directory line presence (web/src/lib/line-presence.ts)", () => {
+  const line = (state: "idle" | "ringing" | "on_call" | "on_hold", registered: boolean | null) => ({ extension: "1100", state, user_id: null, since: "2026-12-06T01:00:00Z", registered });
+  it("shows a phone-only extension's call and registration", async () => {
+    const { linePresence } = await import("../../web/src/lib/line-presence");
+    expect(linePresence("1100", line("idle", true), true)).toMatchObject({ availability: "available", label: "Phone online", phone_online: true });
+    expect(linePresence("1100", line("idle", false), true)).toMatchObject({ availability: "offline", label: "Phone offline" });
+    expect(linePresence("1100", null, true)).toMatchObject({ availability: "offline", label: "Phone offline", phone_online: false });
+    expect(linePresence("1100", null, false)).toMatchObject({ availability: "offline", label: "Phone status unknown", phone_online: null });
+    expect(linePresence("1100", line("ringing", true), true)).toMatchObject({ availability: "available", activity: "ringing" });
+    expect(linePresence("1100", line("on_call", true), true)).toMatchObject({ availability: "busy", activity: "on_call", on_call_since: "2026-12-06T01:00:00Z" });
+    expect(linePresence("1100", line("on_hold", null), false)).toMatchObject({ availability: "busy", label: "On hold" });
+  });
+});

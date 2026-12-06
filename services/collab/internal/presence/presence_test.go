@@ -279,3 +279,53 @@ func TestValidators(t *testing.T) {
 		t.Fatal("NormalizeClient")
 	}
 }
+
+func TestPhoneRegistration(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	if v := r.get(t, "bob"); v.PhoneOnline != nil || v.Availability != Offline {
+		t.Fatalf("unknown phone: %+v", v)
+	}
+	r.e.SetRegistrations(tid, []string{"1002", "1100"})
+	if v := r.get(t, "bob"); v.PhoneOnline == nil || !*v.PhoneOnline || v.Availability != Available || v.Label != "Available on phone" {
+		t.Fatalf("desk phone only: %+v", v)
+	}
+	if v := r.get(t, "alice"); v.PhoneOnline == nil || *v.PhoneOnline || v.Availability != Offline {
+		t.Fatalf("no phone, no app: %+v", v)
+	}
+	if v := r.get(t, "carol"); v.PhoneOnline != nil {
+		t.Fatalf("no extension: %+v", v)
+	}
+	// An app idle with the phone signed in is still away.
+	_, _ = r.e.Connect(ctx, tid, "bob", "c1", "web")
+	_ = r.e.SetIdle(ctx, tid, "bob", "", true)
+	if v := r.get(t, "bob"); v.Availability != Away || act(v) != ActIdle {
+		t.Fatalf("idle app: %+v", v)
+	}
+	// Appear offline hides the phone too.
+	_ = r.e.SetManual(ctx, tid, "bob", Manual{Status: Offline})
+	if v := r.get(t, "bob"); v.Availability != Offline || v.PhoneOnline != nil {
+		t.Fatalf("appear offline: %+v", v)
+	}
+	// Events after the list: sign out and in again; lines without a person get a line view.
+	n := len(r.exts)
+	r.event("pbx.registration.changed", map[string]any{"extension": "1100", "registered": false})
+	r.event("pbx.registration.changed", map[string]any{"extension": "1100", "registered": false})
+	if len(r.exts) != n+1 || r.exts[n].Extension != "1100" || r.exts[n].Registered == nil || *r.exts[n].Registered {
+		t.Fatalf("line views: %+v", r.exts[n:])
+	}
+	_, exts, _ := r.e.List(ctx, tid)
+	for _, x := range exts {
+		if x.Extension == "1100" {
+			t.Fatalf("an idle unregistered line is not listed once the list is known: %+v", x)
+		}
+	}
+	r.event("pbx.registration.changed", map[string]any{"extension": "1001", "registered": true})
+	if v := r.get(t, "alice"); v.Availability != Available || v.PhoneOnline == nil || !*v.PhoneOnline {
+		t.Fatalf("alice phone: %+v", v)
+	}
+	r.event("pbx.registration.changed", map[string]any{"extension": "1001"}) // no state: ignored
+	if !r.e.RegistrationsKnown(tid) {
+		t.Fatal("known")
+	}
+}
