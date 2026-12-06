@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ArrowDownRight, ArrowUpRight, Minus } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { formatValue, seriesColor } from "@/components/charts/SeriesChart";
@@ -13,11 +13,35 @@ import { formatValue, seriesColor } from "@/components/charts/SeriesChart";
 
 export const color = seriesColor;
 
-function niceMax(v: number) {
-  if (v <= 0) return 1;
-  const p = 10 ** Math.floor(Math.log10(v));
-  for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p;
-  return v;
+/** Label every k-th bucket so that labels sit about `gap` pixels apart at the chart's actual width. */
+function useLabelStep(n: number, gap = 58) {
+  const ref = useRef<HTMLElement>(null);
+  const [width, setWidth] = useState(640);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([e]) => e && setWidth(e.contentRect.width));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const fit = Math.max(2, Math.floor(width / gap));
+  return { ref, every: Math.max(1, Math.ceil(n / fit)) };
+}
+
+const SECOND_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 18000, 36000, 86400];
+
+/** A top for a 4-gridline axis whose steps read well: 150, 600, 2.5K; for durations 0:30, 1:00, 5:00. */
+function niceMax(v: number, unit?: string) {
+  if (v <= 0) return unit === "percent" ? 100 : 4;
+  const raw = v / 4;
+  if (unit === "seconds") return 4 * (SECOND_STEPS.find((st) => st >= raw) ?? Math.ceil(raw / 86400) * 86400);
+  const p = 10 ** Math.floor(Math.log10(raw));
+  const whole = unit === undefined || unit === "count"; // counts step in whole numbers
+  for (const m of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) {
+    const st = m * p;
+    if (st >= raw && (!whole || Number.isInteger(st))) return 4 * st;
+  }
+  return 4 * raw;
 }
 
 /** Compact axis numbers: 950, 1.2K, 12K, 1.4M (seconds and percentages keep their own format). */
@@ -73,11 +97,13 @@ function Grid({ max, unit, ticks = 4 }: { max: number; unit?: string; ticks?: nu
   );
 }
 
+/** Labels under columns, centred on their column and never cut short (every `every`-th one). */
 function XLabels({ labels, every }: { labels: string[]; every: number }) {
+  const n = Math.max(1, labels.length);
   return (
-    <div className="ml-11 mt-1.5 flex text-[10.5px] text-muted-fg">
-      {labels.map((l, j) => (
-        <div key={j} className="min-w-0 flex-1 truncate text-center">{j % every === 0 ? l : ""}</div>
+    <div className="relative ml-11 mt-1.5 h-4 text-[10.5px] text-muted-fg">
+      {labels.map((l, j) => j % every === 0 && (
+        <span key={j} className="absolute -translate-x-1/2 whitespace-nowrap" style={{ left: `${((j + 0.5) / n) * 100}%` }}>{l}</span>
       ))}
     </div>
   );
@@ -95,10 +121,10 @@ export function Columns({ labels, longLabels, series, height = 220, unit, stacke
   const [hover, setHover] = useState<number | null>(null);
   const n = Math.max(1, labels.length);
   const totals = labels.map((_, j) => series.reduce((a, s) => a + (s.values[j] ?? 0), 0));
-  const max = niceMax(stacked ? Math.max(0, ...totals) : Math.max(0, ...series.flatMap((s) => s.values.map((v) => v ?? 0))));
-  const every = Math.ceil(n / 12);
+  const max = niceMax(stacked ? Math.max(0, ...totals) : Math.max(0, ...series.flatMap((s) => s.values.map((v) => v ?? 0))), unit);
+  const { ref, every } = useLabelStep(n);
   return (
-    <figure className="w-full">
+    <figure ref={ref} className="w-full">
       <Legend items={series} className="mb-3" />
       <div className="relative ml-11" style={{ height }}>
         <Grid max={max} unit={unit} />
@@ -154,12 +180,12 @@ export function Lines({ labels, longLabels, series, height = 200, unit, target, 
   const gid = useId().replace(/:/g, "");
   const n = Math.max(1, labels.length);
   const all = series.flatMap((s) => s.values.filter((v): v is number => v !== null));
-  const max = fixedMax ?? niceMax(Math.max(0, target?.value ?? 0, ...all));
+  const max = fixedMax ?? niceMax(Math.max(0, target?.value ?? 0, ...all), unit);
   const x = (j: number) => (n === 1 ? 50 : (j / (n - 1)) * 100);
   const y = (v: number) => 100 - (v / max) * 100;
-  const every = Math.ceil(n / 12);
+  const { ref, every } = useLabelStep(n);
   return (
-    <figure className="w-full">
+    <figure ref={ref} className="w-full">
       <Legend items={[...series.map((s) => ({ ...s, dash: true })), ...(target && series.length > 1 ? [{ key: "_target", label: target.label, color: "hsl(var(--muted-fg))", dash: true }] : [])]} className="mb-3" />
       <div className="relative ml-11" style={{ height }}>
         <Grid max={max} unit={unit} />
@@ -212,7 +238,7 @@ export function Lines({ labels, longLabels, series, height = 200, unit, target, 
       </div>
       <div className="relative ml-11 mt-1.5 h-4 text-[10.5px] text-muted-fg">
         {labels.map((l, j) => j % every === 0 && (
-          <span key={j} className={cn("absolute whitespace-nowrap", j === 0 ? "" : j === n - 1 ? "-translate-x-full" : "-translate-x-1/2")} style={{ left: `${x(j)}%` }}>{l}</span>
+          <span key={j} className="absolute -translate-x-1/2 whitespace-nowrap" style={{ left: `${x(j)}%` }}>{l}</span>
         ))}
       </div>
     </figure>
@@ -237,13 +263,20 @@ export function Sparkline({ values, className }: { values: Array<number | null>;
 }
 
 /** A change against the previous period, coloured by whether the direction is good for this metric. */
+/** "12%" for ordinary changes; "3.4×" once a count has more than tripled (a 5850% reads as noise). */
+function relative(change: number, prev: number): string {
+  const ratio = (prev + change) / prev;
+  if (change > 0 && ratio >= 3) return `${ratio >= 10 ? Math.round(ratio) : ratio.toFixed(1)}×`;
+  return `${Math.round((Math.abs(change) / prev) * 100)}%`;
+}
+
 export function Delta({ change, prev, unit, upIsGood, className }: { change: number | null; prev: number | null; unit?: string; upIsGood?: boolean; className?: string }) {
   if (change === null || prev === null) return <span className={cn("text-[11.5px] text-muted-fg", className)}>No earlier data</span>;
   if (change === 0) return <span className={cn("inline-flex items-center gap-1 text-[11.5px] text-muted-fg", className)}><Minus className="h-3 w-3" />Same as before</span>;
   const good = upIsGood === undefined ? null : (change > 0) === upIsGood;
   const text = unit === "percent" ? `${Math.abs(change).toFixed(Math.abs(change) >= 10 ? 0 : 1)} pts`
     : unit === "seconds" ? formatValue(Math.abs(change), unit)
-    : prev > 0 ? `${Math.round((Math.abs(change) / prev) * 100)}%` : compact(Math.abs(change), unit);
+    : prev > 0 ? relative(change, prev) : compact(Math.abs(change), unit);
   return (
     <span className={cn("inline-flex items-center gap-0.5 text-[11.5px] font-medium", good === null ? "text-muted-fg" : good ? "text-success" : "text-danger", className)} title={`Previous period: ${formatValue(prev, unit)}`}>
       {change > 0 ? <ArrowUpRight className="h-3.5 w-3.5" /> : <ArrowDownRight className="h-3.5 w-3.5" />}
@@ -271,9 +304,9 @@ export function KpiTile({ label, value, unit, prev, change, upIsGood, spark, hin
       {loading ? <div className="mt-2 h-7 w-20 animate-pulse rounded bg-muted" /> : (
         <div className="mt-1.5 text-[26px] font-semibold leading-none tracking-tight">{formatValue(value, unit)}</div>
       )}
-      <div className="mt-2 flex min-h-[18px] items-center gap-1.5">
+      <div className="mt-2 flex min-h-[18px] flex-wrap items-center gap-x-1.5 gap-y-0.5">
         {change !== undefined && <Delta change={change ?? null} prev={prev ?? null} unit={unit} upIsGood={upIsGood} />}
-        {hint && <span className="truncate text-[11.5px] text-muted-fg">{hint}</span>}
+        {hint && <span className="min-w-0 text-[11.5px] leading-snug text-muted-fg">{hint}</span>}
       </div>
       {spark && <Sparkline values={spark} className="mt-1" />}
     </Comp>
@@ -387,7 +420,7 @@ export function SegmentedBar({ parts, unit }: { parts: Part[]; unit?: string }) 
           );
         })}
       </div>
-      <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 sm:grid-cols-4">
+      <div className="mt-3 grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-x-5 gap-y-1.5">
         {parts.map((p) => (
           <div key={p.key} className="flex min-w-0 items-center gap-1.5 text-[12px]">
             <span className="h-2.5 w-2.5 shrink-0 rounded-[3px]" style={{ background: p.color }} />

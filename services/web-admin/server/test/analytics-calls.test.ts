@@ -180,4 +180,39 @@ suite("analytics: all calls", () => {
     const a = await dbi.admin.query("SELECT detail FROM audit_log WHERE tenant_id = $1 AND action = 'calls.export'", [acme]);
     expect(a.rows[0].detail).toMatchObject({ rows: 2 });
   });
+  it("counts queue calls by the agent's answer, not the phone system's", async () => {
+    // The phone system answers queue calls itself to play hold music; one caller reaches 1001 after
+    // 30 s and talks 40 s, the other hangs up in the queue. Both are older than the calls above.
+    const legs = async (agentExt: string | null, ago: number) => {
+      const uuid = randomUUID();
+      const start = new Date(Date.now() - ago * 60_000);
+      const at = (s: number) => new Date(start.getTime() + s * 1000);
+      const end = agentExt ? at(70) : at(25);
+      const r = await dbi.admin.query<{ id: string }>(
+        `INSERT INTO cdrs (tenant_id, call_uuid, caller_id_number, destination_number, context, start_stamp, answer_stamp, end_stamp,
+                           duration, billsec, hangup_cause)
+         VALUES ($1, $2, '+971507777777', '8000', 'public', $3, $4, $5, $6, $7, 'NORMAL_CLEARING') RETURNING id::text`,
+        [acme, uuid, start, at(2), end, agentExt ? 70 : 25, agentExt ? 68 : 23]);
+      await dbi.admin.query(
+        `INSERT INTO rpt_calls (tenant_id, call_id, direction, caller_id_number, destination_number, started_at, answered_at, ended_at)
+         VALUES ($1, $2, 'inbound', '+971507777777', '8000', $3, $4, $5)`, [acme, uuid, start, at(2), end]);
+      await dbi.admin.query(
+        `INSERT INTO rpt_queue_legs (tenant_id, contact_id, call_id, queue_id, leg_started_at, contact_enqueued_at, answered_at, extension, ended_at, outcome)
+         VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8, $9)`,
+        [acme, randomUUID(), uuid, queue, at(2), agentExt ? at(30) : null, agentExt, end, agentExt ? "completed" : "abandoned"]);
+      return r.rows[0]!.id;
+    };
+    const took = await legs("1001", 2000);
+    const gaveUp = await legs(null, 2001);
+    const to = new Date(Date.now() - 1000 * 60_000).toISOString();
+    const r = await sup.get(`/tenants/${acme}/analytics/calls?to=${encodeURIComponent(to)}`);
+    expect(r.status).toBe(200);
+    const by = new Map<string, any>(r.body.items.map((i: any) => [i.id, i]));
+    expect(by.get(took)).toMatchObject({
+      status: "answered", ring_seconds: 30, talk_seconds: 40, queue: { id: queue, name: "Sales" }, answered_by: { extension: "1001", name: "Alice Agent" },
+    });
+    expect(by.get(gaveUp)).toMatchObject({ status: "missed", ring_seconds: null, talk_seconds: 0, queue: { id: queue }, answered_by: null });
+    expect((await sup.get(`/tenants/${acme}/analytics/calls/summary?to=${encodeURIComponent(to)}`)).body)
+      .toMatchObject({ total: 2, answered: 1, missed: 1, talk_seconds: 40 });
+  });
 });

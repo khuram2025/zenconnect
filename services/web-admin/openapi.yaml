@@ -308,6 +308,16 @@ paths:
     get:
       summary: "The recording (audio/wav or audio/mpeg, Range supported, private no-store). Only from your own box; playback is audited."
       responses: { "200": { description: Audio }, "206": { description: Partial audio }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/analytics/calls:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Every call in the company for the Analytics page (supervisors and tenant admins). Query from, to (ISO), direction=inbound,outbound,internal, status=answered,missed,no_answer,busy,failed, extension, queue (uuid), q (number, name or call id), min_talk (s), recorded=1, call_class (032 classes or none), order=newest|oldest, cursor, limit (max 200), format=csv (up to 50,000 rows, audited as calls.export). Queue calls are answered by the phone system for hold music, so their answered_at, ring_seconds and talk_seconds come from the agent's answer (rpt_queue_legs) and a caller who hung up in the queue is missed. -> {items:[{id, call_id, started_at, answered_at, ended_at, direction, status, hangup_cause, call_class, from, to, via, queue, trunk, answered_by, ring_seconds, talk_seconds, recorded, cost}], next_cursor}"
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/analytics/calls/summary:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Totals for the same filters: total, answered, missed, no_answer, busy, failed, inbound, outbound, internal, recorded, talk_seconds, avg_talk_seconds, avg_ring_seconds, longest_seconds, unique_callers, cost, currency, by_class (counted without the call_class filter, for the type tabs)."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/me/calls:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:

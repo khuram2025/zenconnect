@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -426,6 +427,9 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request) {
 // MaxBatch is the most queries one batch may hold.
 const MaxBatch = 24
 
+// BatchParallel is how many of a batch's queries run at once.
+const BatchParallel = 4
+
 type batchItem struct {
 	Key   string          `json:"key"`
 	Query json.RawMessage `json:"query"`
@@ -494,29 +498,49 @@ func (s *Server) queryBatch(w http.ResponseWriter, r *http.Request) {
 		specs[i] = spec
 	}
 	out := make([]batchResult, len(specs))
-	for i, spec := range specs {
-		out[i].Key = in.Queries[i].Key
-		res, err := s.Engine.Run(r.Context(), tid, spec, report.RunOptions{Wait: 30 * time.Second})
-		if err == nil {
-			out[i].Result = res
-			continue
-		}
-		var ve *semantic.ValidationError
-		switch {
-		case errors.As(err, &ve):
-			out[i].Error = &batchError{Status: 422, Detail: ve.Error(), Errors: ve.Problems}
-		case errors.Is(err, report.ErrBusy):
-			out[i].Error = &batchError{Status: 429, Detail: err.Error()}
-		case errors.Is(err, report.ErrTimeout):
-			out[i].Error = &batchError{Status: 504, Detail: err.Error()}
-		case errors.Is(err, context.Canceled):
-			return
-		default:
-			s.Log.Error("batch query failed", "key", out[i].Key, "err", err)
-			out[i].Error = &batchError{Status: 500, Detail: "internal error"}
-		}
+	// A screen's queries run side by side (the engine's query slots still cap the database load).
+	var wg sync.WaitGroup
+	next := make(chan int)
+	for range min(BatchParallel, len(specs)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range next {
+				s.runBatchQuery(r.Context(), tid, specs[i], in.Queries[i].Key, &out[i])
+			}
+		}()
+	}
+	for i := range specs {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+	if r.Context().Err() != nil {
+		return // the client went away
 	}
 	writeJSON(w, 200, map[string]any{"results": out})
+}
+
+func (s *Server) runBatchQuery(ctx context.Context, tid string, spec semantic.Spec, key string, out *batchResult) {
+	out.Key = key
+	res, err := s.Engine.Run(ctx, tid, spec, report.RunOptions{Wait: 30 * time.Second})
+	if err == nil {
+		out.Result = res
+		return
+	}
+	var ve *semantic.ValidationError
+	switch {
+	case errors.As(err, &ve):
+		out.Error = &batchError{Status: 422, Detail: ve.Error(), Errors: ve.Problems}
+	case errors.Is(err, report.ErrBusy):
+		out.Error = &batchError{Status: 429, Detail: err.Error()}
+	case errors.Is(err, report.ErrTimeout):
+		out.Error = &batchError{Status: 504, Detail: err.Error()}
+	case errors.Is(err, context.Canceled):
+	default:
+		s.Log.Error("batch query failed", "key", key, "err", err)
+		out.Error = &batchError{Status: 500, Detail: "internal error"}
+	}
 }
 
 func (s *Server) fileFromResult(_ context.Context, title string, res *semantic.Result, fmtName string) (*schedule.File, error) {

@@ -230,8 +230,9 @@ func (c *Catalog) sourceQuery(b *builder, p *Plan, src string, rng Range, tz, fr
 			js = append(js, n)
 		}
 		sort.Strings(js)
+		period := strings.NewReplacer("{from}", from(), "{to}", to()) // joins may bound themselves to the period
 		for _, n := range js {
-			q.WriteString(" " + s.Joins[n])
+			q.WriteString(" " + period.Replace(s.Joins[n]))
 		}
 		conds := []string{fmt.Sprintf("%s >= %s", s.TimeCol, from()), fmt.Sprintf("%s < %s", s.TimeCol, to())}
 		conds = append(conds, where...)

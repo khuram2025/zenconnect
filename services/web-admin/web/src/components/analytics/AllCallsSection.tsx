@@ -123,12 +123,12 @@ export function AllCallsSection({ tid, sel, params, nav }: { tid: string; sel: P
         <KpiTile label="Answered" icon={<PhoneIncoming />} value={s?.answered ?? null} loading={summary.isLoading} hint={s && s.total ? `${Math.round((s.answered / s.total) * 100)}% of calls` : undefined} />
         <KpiTile label="Missed inbound" icon={<PhoneMissed />} value={s?.missed ?? null} loading={summary.isLoading} hint={s && s.inbound ? `${Math.round((s.missed / s.inbound) * 100)}% of inbound` : undefined} />
         <KpiTile label="Average talk time" icon={<Clock />} unit="seconds" value={s?.avg_talk_seconds ?? null} loading={summary.isLoading} hint={s ? `${formatValue(s.talk_seconds, "seconds")} in total` : undefined} />
-        <KpiTile label="Average time to answer" icon={<Timer />} unit="seconds" value={s?.avg_ring_seconds ?? null} loading={summary.isLoading} hint={s?.longest_seconds ? `longest call ${formatValue(s.longest_seconds, "seconds")}` : undefined} />
+        <KpiTile label="Time to answer" icon={<Timer />} unit="seconds" value={s?.avg_ring_seconds ?? null} loading={summary.isLoading} hint={s?.longest_seconds ? `longest call ${formatValue(s.longest_seconds, "seconds")}` : undefined} />
         {s && s.cost > 0 ? (
           <div className="flex min-w-0 flex-col rounded-xl border border-border bg-card p-4 shadow-card">
             <div className="text-[12px] font-medium text-muted-fg">Cost of outside calls</div>
             <div className="mt-1.5 text-[26px] font-semibold leading-none tracking-tight">{money(s.cost, s.currency)}</div>
-            <div className="mt-2 text-[11.5px] text-muted-fg">{formatValue(s.unique_callers, "count")} unique callers · {formatValue(s.recorded, "count")} recorded</div>
+            <div className="mt-2 text-[11.5px] leading-snug text-muted-fg">{formatValue(s.unique_callers, "count")} unique callers{s.recorded ? ` · ${formatValue(s.recorded, "count")} recorded` : ""}</div>
           </div>
         ) : (
           <KpiTile label="Unique callers" icon={<Users />} value={s?.unique_callers ?? null} loading={summary.isLoading} hint={s ? `${formatValue(s.recorded, "count")} calls recorded` : undefined} />

@@ -12,7 +12,7 @@ import { Guard, HOURS, KpiRow, Panel, timeAxis, type Go, type KpiDef } from "./c
 
 const KPIS: KpiDef[] = [
   { key: "handled", label: "Contacts handled" },
-  { key: "aht_seconds", label: "Average handle time", unit: "seconds", hint: (t) => `${formatValue(num(t, "avg_talk_seconds"), "seconds")} talk + ${formatValue(num(t, "avg_acw_seconds"), "seconds")} wrap-up` },
+  { key: "aht_seconds", label: "Average handle time", unit: "seconds", hint: (t) => num(t, "avg_talk_seconds") === null ? undefined : `${formatValue(num(t, "avg_talk_seconds"), "seconds")} talk + ${formatValue(num(t, "avg_acw_seconds") ?? 0, "seconds")} wrap-up` },
   { key: "occupancy_pct", label: "Occupancy", unit: "percent" },
   { key: "utilization_pct", label: "Utilization", unit: "percent" },
   { key: "offer_answer_rate_pct", label: "Offers answered", unit: "percent" },

@@ -38,6 +38,7 @@ const CC_KPIS: KpiDef[] = [
 
 export const STATUS_PARTS = [
   { key: "answered", label: "Answered", color: color(0) },
+  { key: "abandoned", label: "Hung up in queue", color: color(5) },
   { key: "no_answer", label: "Not answered", color: color(1) },
   { key: "busy", label: "Busy", color: color(4) },
   { key: "failed", label: "Failed", color: "hsl(var(--muted-fg))" },
@@ -249,7 +250,7 @@ export function OverviewSection({ tid, sel, go }: { tid: string; sel: PeriodSel;
   );
 }
 
-const STATUS_WORD: Record<string, string> = { answered: "Answered", missed: "Missed", no_answer: "No answer", busy: "Busy", failed: "Failed" };
+const STATUS_WORD: Record<string, string> = { answered: "Answered", abandoned: "Hung up in queue", missed: "Missed", no_answer: "No answer", busy: "Busy", failed: "Failed" };
 
 export function Freshness({ at }: { at: number }) {
   if (!at) return null;

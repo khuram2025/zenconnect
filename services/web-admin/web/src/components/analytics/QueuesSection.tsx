@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowDown, ArrowUp, ListOrdered, X } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUp, ListOrdered, X } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { grainFor, labelsOf, num, seriesOf, useBatch, type PeriodSel, type Row, type Spec } from "@/lib/analytics";
 import { formatValue } from "@/components/charts/SeriesChart";
@@ -165,7 +165,7 @@ export function QueuesSection({ tid, sel, queue, setQueue, go }: { tid: string; 
         </Panel>
         <div className="flex flex-col gap-4 lg:col-span-4">
           <Panel title={queueName ? `Agents on ${queueName}` : "Agents"} description="Contacts handled, average handle time"
-            action={<Button variant="ghost" size="sm" onClick={() => go("agents")}>Agents</Button>}>
+            action={<Button variant="ghost" size="sm" onClick={() => go("agents")}>All agents <ArrowRight className="h-3.5 w-3.5" /></Button>}>
             <Guard loading={loading} error={err("agents")}>
               <BarList colorVar={color(2)} items={(r("agents")?.rows ?? []).filter((row) => row.agent_id).map((row) => ({
                 key: String(row.agent_id), label: String(row.agent), value: num(row, "handled"),

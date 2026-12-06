@@ -68,7 +68,7 @@ type Source struct {
 	Label       string
 	Description string
 	From        string            // FROM clause with alias
-	Joins       map[string]string // optional joins by name
+	Joins       map[string]string // optional joins by name; {from} and {to} stand for the period bounds
 	TimeCol     string            // event time column (empty for interval sources)
 	Interval    bool              // facts are intervals that must be split across time buckets
 	Dims        map[string]sourceDim
@@ -105,14 +105,33 @@ const waitBand = `CASE WHEN %[1]s.wait_seconds IS NULL THEN NULL
 const callDirection = `coalesce(r.direction, CASE WHEN c.call_class = 'internal' THEN 'internal'
   WHEN c.call_class IS NOT NULL AND c.call_class <> '' THEN 'outbound' ELSE 'unknown' END)`
 
-const callStatus = `CASE WHEN c.answer_stamp IS NOT NULL THEN 'answered' WHEN c.hangup_cause = 'USER_BUSY' THEN 'busy'
+// callQueue sums up a call's queue visits (those in the period, give or take a day): whether an agent answered it, when, and who. Calls
+// that reach a queue or an IVR are answered by the phone system itself (to play prompts and hold
+// music), so cdrs.answer_stamp alone would count a caller who hung up in the queue as answered.
+const callQueue = `LEFT JOIN (SELECT ql.call_id, min(ql.answered_at) AS answered_at,
+    (array_agg(ql.extension ORDER BY ql.answered_at) FILTER (WHERE ql.answered_at IS NOT NULL))[1] AS extension, true AS queued
+  FROM rpt_queue_legs ql WHERE ql.call_id IS NOT NULL
+   AND ql.leg_started_at >= {from} - interval '1 day' AND ql.leg_started_at < {to} + interval '1 day'
+ GROUP BY ql.call_id) q ON q.call_id = c.call_uuid::text`
+
+// callAnswered: answered by a person (or an AI agent), not just picked up to queue the caller.
+const callAnswered = `(c.answer_stamp IS NOT NULL AND (q.queued IS NULL OR q.answered_at IS NOT NULL))`
+
+// callAnsweredAt is when a person answered: the agent's answer for queue calls.
+const callAnsweredAt = `coalesce(q.answered_at, c.answer_stamp)`
+
+// callTalk is the answered time in seconds: from the agent's answer for queue calls.
+const callTalk = `(CASE WHEN q.answered_at IS NOT NULL THEN greatest(0, extract(epoch FROM (c.end_stamp - q.answered_at)))::int WHEN q.queued THEN 0 ELSE c.billsec END)`
+
+const callStatus = `CASE WHEN ` + callAnswered + ` THEN 'answered' WHEN c.answer_stamp IS NOT NULL THEN 'abandoned'
+  WHEN c.hangup_cause = 'USER_BUSY' THEN 'busy'
   WHEN c.hangup_cause IS NULL OR c.hangup_cause IN ('NO_ANSWER', 'ORIGINATOR_CANCEL', 'NO_USER_RESPONSE', 'ALLOTTED_TIMEOUT',
   'NORMAL_CLEARING', 'LOSE_RACE', 'PICKED_OFF', 'CALL_REJECTED', 'USER_NOT_REGISTERED', 'SUBSCRIBER_ABSENT') THEN 'no_answer'
   ELSE 'failed' END`
 
-const durationBand = `CASE WHEN c.answer_stamp IS NULL THEN NULL
-  WHEN c.billsec < 30 THEN '0-30s' WHEN c.billsec < 60 THEN '30-60s' WHEN c.billsec < 180 THEN '1-3m'
-  WHEN c.billsec < 300 THEN '3-5m' WHEN c.billsec < 600 THEN '5-10m' WHEN c.billsec < 1800 THEN '10-30m' ELSE '30m+' END`
+const durationBand = `CASE WHEN NOT ` + callAnswered + ` THEN NULL
+  WHEN ` + callTalk + ` < 30 THEN '0-30s' WHEN ` + callTalk + ` < 60 THEN '30-60s' WHEN ` + callTalk + ` < 180 THEN '1-3m'
+  WHEN ` + callTalk + ` < 300 THEN '3-5m' WHEN ` + callTalk + ` < 600 THEN '5-10m' WHEN ` + callTalk + ` < 1800 THEN '10-30m' ELSE '30m+' END`
 
 // DurationBands is the order of the duration_band values.
 var DurationBands = []string{"0-30s", "30-60s", "1-3m", "3-5m", "5-10m", "10-30m", "30m+"}
@@ -324,14 +343,15 @@ func build() *Catalog {
 		Description: "Every call the phone system handled (one CDR per call), with direction from call events.",
 		Joins: map[string]string{
 			"ev": "LEFT JOIN rpt_calls r ON r.tenant_id = c.tenant_id AND r.call_id = c.call_uuid::text",
+			"q":  callQueue,
 		},
 		Dims: map[string]sourceDim{
 			"direction":          {Expr: callDirection, Needs: []string{"ev"}},
 			"hangup_cause":       {Expr: "c.hangup_cause"},
-			"answered_extension": {Expr: "r.answered_by_extension", Needs: []string{"ev"}},
-			"call_status":        {Expr: callStatus},
-			"duration_band":      {Expr: "(" + durationBand + ")"},
-			"extension":          {Expr: "coalesce(r.answered_by_extension, c.caller_extension)", Needs: []string{"ev"}},
+			"answered_extension": {Expr: "coalesce(r.answered_by_extension, q.extension)", Needs: []string{"ev", "q"}},
+			"call_status":        {Expr: callStatus, Needs: []string{"q"}},
+			"duration_band":      {Expr: "(" + durationBand + ")", Needs: []string{"q"}},
+			"extension":          {Expr: "coalesce(r.answered_by_extension, q.extension, c.caller_extension)", Needs: []string{"ev", "q"}},
 			"call_class":         {Expr: "c.call_class"},
 			"trunk":              {Expr: "c.trunk_id", Filter: `%[1]s.trunk_id IN (SELECT id FROM sip_trunks WHERE id::text = ANY(%[2]s) OR lower(name) = ANY(%[3]s))`},
 		},
@@ -339,39 +359,39 @@ func build() *Catalog {
 	inbound := callDirection + " = 'inbound'"
 	addSource(c, k, []*Metric{
 		{Name: "calls", Label: "Calls", Unit: UnitCount, Additive: true, Expr: "count(*)", Description: "Calls (CDRs)"},
-		{Name: "calls_answered", Label: "Answered calls", Unit: UnitCount, Additive: true,
-			Expr: "count(*) FILTER (WHERE c.answer_stamp IS NOT NULL)", Description: "Calls that were answered (by a person or an application)"},
-		{Name: "calls_unanswered", Label: "Unanswered calls", Unit: UnitCount, Additive: true,
-			Expr: "count(*) FILTER (WHERE c.answer_stamp IS NULL)", Description: "Calls never answered"},
+		{Name: "calls_answered", Label: "Answered calls", Unit: UnitCount, Additive: true, Needs: []string{"q"},
+			Expr: "count(*) FILTER (WHERE " + callAnswered + ")", Description: "Calls a person (or an AI agent) answered; a caller who hung up in a queue is not answered"},
+		{Name: "calls_unanswered", Label: "Unanswered calls", Unit: UnitCount, Additive: true, Needs: []string{"q"},
+			Expr: "count(*) FILTER (WHERE NOT " + callAnswered + ")", Description: "Calls nobody answered, including callers who hung up in a queue"},
 		{Name: "calls_inbound", Label: "Inbound calls", Unit: UnitCount, Additive: true, Needs: []string{"ev"},
 			Expr: "count(*) FILTER (WHERE " + inbound + ")", Description: "Calls from outside the company"},
 		{Name: "calls_outbound", Label: "Outbound calls", Unit: UnitCount, Additive: true, Needs: []string{"ev"},
 			Expr: "count(*) FILTER (WHERE " + callDirection + " = 'outbound')", Description: "Calls to outside numbers"},
 		{Name: "calls_internal", Label: "Internal calls", Unit: UnitCount, Additive: true, Needs: []string{"ev"},
 			Expr: "count(*) FILTER (WHERE " + callDirection + " = 'internal')", Description: "Calls between extensions"},
-		{Name: "calls_missed", Label: "Missed inbound calls", Unit: UnitCount, Additive: true, Needs: []string{"ev"},
-			Expr:        "count(*) FILTER (WHERE " + inbound + " AND c.answer_stamp IS NULL)",
+		{Name: "calls_missed", Label: "Missed inbound calls", Unit: UnitCount, Additive: true, Needs: []string{"ev", "q"},
+			Expr:        "count(*) FILTER (WHERE " + inbound + " AND NOT " + callAnswered + ")",
 			Description: "Inbound calls nobody answered"},
-		{Name: "call_answer_rate_pct", Label: "Answer rate %", Unit: UnitPercent,
-			Expr:        "round((100.0 * count(*) FILTER (WHERE c.answer_stamp IS NOT NULL) / NULLIF(count(*), 0))::numeric, 1)",
+		{Name: "call_answer_rate_pct", Label: "Answer rate %", Unit: UnitPercent, Needs: []string{"q"},
+			Expr:        "round((100.0 * count(*) FILTER (WHERE " + callAnswered + ") / NULLIF(count(*), 0))::numeric, 1)",
 			Description: "Answered calls / calls x 100"},
-		{Name: "inbound_answer_rate_pct", Label: "Inbound answer rate %", Unit: UnitPercent, Needs: []string{"ev"},
-			Expr: "round((100.0 * count(*) FILTER (WHERE " + inbound + " AND c.answer_stamp IS NOT NULL) / NULLIF(count(*) FILTER (WHERE " +
+		{Name: "inbound_answer_rate_pct", Label: "Inbound answer rate %", Unit: UnitPercent, Needs: []string{"ev", "q"},
+			Expr: "round((100.0 * count(*) FILTER (WHERE " + inbound + " AND " + callAnswered + ") / NULLIF(count(*) FILTER (WHERE " +
 				inbound + "), 0))::numeric, 1)",
 			Description: "Answered inbound calls / inbound calls x 100"},
-		{Name: "avg_ring_seconds", Label: "Average time to answer", Unit: UnitSeconds,
-			Expr:        "round(avg(extract(epoch FROM (c.answer_stamp - c.start_stamp))) FILTER (WHERE c.answer_stamp IS NOT NULL)::numeric, 1)",
+		{Name: "avg_ring_seconds", Label: "Average time to answer", Unit: UnitSeconds, Needs: []string{"q"},
+			Expr:        "round(avg(extract(epoch FROM (" + callAnsweredAt + " - c.start_stamp))) FILTER (WHERE " + callAnswered + ")::numeric, 1)",
 			Description: "Average time from the start of a call to its answer (ringing, IVR and queue time)"},
 		{Name: "avg_call_duration_seconds", Label: "Average call duration", Unit: UnitSeconds,
 			Expr: "round(avg(c.duration)::numeric, 1)", Description: "Average duration from start to hangup"},
-		{Name: "avg_call_talk_seconds", Label: "Average talk time", Unit: UnitSeconds,
-			Expr: "round(avg(c.billsec) FILTER (WHERE c.answer_stamp IS NOT NULL)::numeric, 1)", Description: "Average answered duration of answered calls"},
-		{Name: "max_call_talk_seconds", Label: "Longest call", Unit: UnitSeconds,
-			Expr: "max(c.billsec)::numeric", Description: "Longest answered duration of any call"},
-		{Name: "total_call_talk_seconds", Label: "Total talk time", Unit: UnitSeconds, Additive: true,
-			Expr: "coalesce(sum(c.billsec), 0)::numeric", Description: "Sum of answered time of all calls"},
-		{Name: "total_call_minutes", Label: "Total call minutes", Unit: UnitCount, Additive: true,
-			Expr: "round(coalesce(sum(c.billsec), 0) / 60.0, 1)", Description: "Sum of answered minutes"},
+		{Name: "avg_call_talk_seconds", Label: "Average talk time", Unit: UnitSeconds, Needs: []string{"q"},
+			Expr: "round(avg(" + callTalk + ") FILTER (WHERE " + callAnswered + ")::numeric, 1)", Description: "Average answered duration of answered calls"},
+		{Name: "max_call_talk_seconds", Label: "Longest call", Unit: UnitSeconds, Needs: []string{"q"},
+			Expr: "max(" + callTalk + ")::numeric", Description: "Longest answered duration of any call"},
+		{Name: "total_call_talk_seconds", Label: "Total talk time", Unit: UnitSeconds, Additive: true, Needs: []string{"q"},
+			Expr: "coalesce(sum(" + callTalk + "), 0)::numeric", Description: "Sum of answered time of all calls"},
+		{Name: "total_call_minutes", Label: "Total call minutes", Unit: UnitCount, Additive: true, Needs: []string{"q"},
+			Expr: "round(coalesce(sum(" + callTalk + "), 0) / 60.0, 1)", Description: "Sum of answered minutes"},
 		{Name: "calls_recorded", Label: "Recorded calls", Unit: UnitCount, Additive: true, Needs: []string{"ev"},
 			Expr: "count(*) FILTER (WHERE r.recording)", Description: "Calls with a recording"},
 	})
