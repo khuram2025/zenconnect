@@ -7,7 +7,14 @@ change is kept here and handed to FreeSWITCH as global variables the dial plan r
   zc_xh_<id>   open | closed (office hours)
   zc_xrg_<id>  ring-group leg: user/<ext>@<domain>, or error/NO_ANSWER when the status takes no ring-group calls
 
-(<id> = sip_subscribers.id). Status, first match wins: manual_status (not auto, status_until empty or
+(<id> = sip_subscribers.id), and as two FreeSWITCH hashes for other dial-plan rules (ring groups), keyed
+<ext>@<domain> (mod_hash splits its argument on "/", so the key cannot contain one):
+
+  hash zc_status  available | away | dnd | out_of_office
+  hash zc_rg      "1" when the status takes ring-group calls (its forwarding.ring_groups), else "0"
+
+Extensions without a settings row have no entries (an empty lookup: ring as before).
+Status, first match wins: manual_status (not auto, status_until empty or
 ahead) -> team-chat status dnd/away (collab_profiles via the provisioner's seed, then
 zc.<tid>.collab.presence.changed) -> after_hours_status outside office hours -> available.
 Recomputed every few seconds (minute-accurate office hours and status_until), on every presence
@@ -21,6 +28,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import smtplib
 import ssl
 import time
@@ -38,6 +46,8 @@ TICK_S = float(ENV("EXT_STATUS_TICK_S", "5"))
 FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemail")
 VOICEMAIL_DIR = ENV("VOICEMAIL_DIR", "/voicemail")
 MAX_ATTACH = 20 * 1024 * 1024
+OUR_GLOBAL = re.compile(r"^zc_x(s|h|rg)_[0-9]+$")
+HASHES = ("zc_status", "zc_rg")
 
 
 def _ts(v):
@@ -111,9 +121,25 @@ class ExtStatus:
         self.wake.set()
 
     def reset(self):
-        """FreeSWITCH lost or overwrote its globals (reconnect, reloadxml): push everything again."""
-        self.pushed = {}
+        """FreeSWITCH may have overwritten our values (reloadxml re-applies the dial plan's defaults):
+        push everything again, still remembering the keys so entries of removed extensions get deleted."""
+        self.pushed = dict.fromkeys(self.pushed)
         self.wake.set()
+
+    async def adopt(self):
+        """On (re)connecting to FreeSWITCH: take over the entries it already has (from an earlier
+        pbx-control run), so those of extensions removed meanwhile are deleted and the rest re-pushed."""
+        pushed = {}
+        for line in (await self.ctl.esl.api("global_getvar")).splitlines():
+            k, sep, _ = line.partition("=")
+            if sep and OUR_GLOBAL.match(k):
+                pushed[k] = None
+        for realm in HASHES:
+            for line in (await self.ctl.esl.api(f"hash_dump db {realm}")).splitlines():
+                parts = line.strip().split("/", 2)
+                if len(parts) == 3 and parts[0] == "D" and parts[1].startswith(realm + "_"):
+                    pushed[f"hash:{realm}:{parts[1][len(realm) + 1:]}"] = None
+        self.pushed = pushed
 
     # --- output
     def wanted(self, now):
@@ -125,18 +151,29 @@ class ExtStatus:
             out[f"zc_xh_{sid}"] = hours
             rg = (x.get("ring_groups") or {}).get(st, st == "available")
             out[f"zc_xrg_{sid}"] = f"user/{x['extension']}@{x['domain']}" if rg else "error/NO_ANSWER"
+            key = f"{x['extension']}@{x['domain']}"
+            out[f"hash:zc_status:{key}"] = st
+            out[f"hash:zc_rg:{key}"] = "1" if rg else "0"
         return out
+
+    async def set(self, k, v):
+        if k.startswith("hash:"):
+            _, realm, key = k.split(":", 2)
+            cmd = f"hash insert/{realm}/{key}/{v}" if v is not None else f"hash delete/{realm}/{key}"
+        else:
+            cmd = f"global_setvar {k}={v if v is not None else ''}"
+        await self.ctl.esl.api(cmd)
 
     async def push(self):
         want = self.wanted(datetime.now(timezone.utc))
         for k, v in want.items():
             if self.pushed.get(k) != v:
-                await self.ctl.esl.api(f"global_setvar {k}={v}")
-                if k.startswith("zc_xs_") and k in self.pushed:
+                await self.set(k, v)
+                if k.startswith("zc_xs_") and self.pushed.get(k) is not None:
                     log.info("extension %s status -> %s", k[6:], v)
                 self.pushed[k] = v
         for k in [k for k in self.pushed if k not in want]:
-            await self.ctl.esl.api(f"global_setvar {k}=")
+            await self.set(k, None)
             del self.pushed[k]
 
     async def run(self, state):
@@ -149,10 +186,10 @@ class ExtStatus:
             if not state.get("esl"):
                 self.esl_seen = False
                 continue
-            if not self.esl_seen:
-                self.esl_seen = True
-                self.pushed = {}
             try:
+                if not self.esl_seen:
+                    await self.adopt()
+                    self.esl_seen = True
                 self.load()
                 await self.push()
             except Exception as ex:  # noqa: BLE001

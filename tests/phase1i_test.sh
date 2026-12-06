@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# ZenConnect Phase 1g: calls follow each extension's settings (services/web-admin/docs/user-settings.md,
+# ZenConnect Phase 1i: calls follow each extension's settings (services/web-admin/docs/user-settings.md,
 # migrations 023-025, 036). pbx-provisioner renders the rules into the dial plan; pbx-control keeps each
 # extension's status (manual, team chat, office hours) in FreeSWITCH globals the dial plan reads at call time.
-#   tests/phase1g_test.sh              all checks
-#   tests/phase1g_test.sh dnd_manual   selected checks (setup and cleanup always run)
+#   tests/phase1i_test.sh              all checks
+#   tests/phase1i_test.sh dnd_manual   selected checks (setup and cleanup always run)
 # Callee: extension 1000 (linked to admin@acme.local). Callers 1003 (internal) and the carrier (trunk g1-ip,
 # 127.0.0.3:5099, DID +97145553001 -> 1000). Forward target 1005. Settings are written in PostgreSQL the way
 # web-admin stores them, then announced with zc.<tid>.pbx.extension.updated; the row is removed at the end.
@@ -19,7 +19,7 @@ CREDS="$COMPOSE_DIR/secrets/sip-credentials.json"
 LOGINS="$COMPOSE_DIR/secrets/web-admin-logins.txt"
 GEN="$COMPOSE_DIR/telephony/freeswitch/zen-generated"
 PCAP=/usr/share/sip-tester/g711a.pcap
-WORK=$(mktemp -d /tmp/zen_p1g.XXXXXX); chmod 755 "$WORK"
+WORK=$(mktemp -d /tmp/zen_p1i.XXXXXX); chmod 755 "$WORK"
 trap '[ -n "${KEEP_WORK:-}" ] && echo "work files kept in $WORK" || sudo rm -rf "$WORK"' EXIT
 
 set -a; . "$COMPOSE_DIR/.env"; set +a
@@ -28,7 +28,7 @@ CALLEE=1000; CALLER=1003; TARGET=1005
 CAR_IP=127.0.0.3; CAR_PORT=5099; DID=+97145553001
 OUT_NUM=+441632960001
 
-ALL=(no_row ring_seconds dnd_manual status_until chat_presence internal_override offline_forward call_waiting
+ALL=(no_row ring_seconds dnd_manual status_hashes status_until chat_presence internal_override offline_forward call_waiting
      voicemail_off external_calls office_hours company_hours greeting vm_pin vm_email preview)
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 declare -a SUMMARY=(); FAILED=0
@@ -181,6 +181,24 @@ check_ring_seconds() {
   else fail ring_seconds "code=$(code rs) secs=$s"; fi
 }
 
+hget() { fs "hash select/$1/$CALLEE@$A" | tr -d '\r\n' | sed 's/^-ERR.*//'; }  # missing key: "-ERR no reply"
+# the zc_status / zc_rg hashes other dial-plan rules (ring groups) read, keyed <ext>@<domain>
+check_status_hashes() {
+  xset "manual_status = 'dnd', status_until = NULL, $(fwd '{"dnd": {"ring": false, "ring_groups": false}, "available": {"ring_groups": true}}')"
+  wait_var "zc_xs_$SID" dnd 15; sleep 1
+  local s1 r1 s2 r2 s3 r3 i
+  s1=$(hget zc_status); r1=$(hget zc_rg)
+  xset "manual_status = 'auto'"
+  wait_var "zc_xs_$SID" available 15; sleep 1
+  s2=$(hget zc_status); r2=$(hget zc_rg)
+  xreset
+  for i in $(seq 1 15); do s3=$(hget zc_status); r3=$(hget zc_rg); [ -z "$s3$r3" ] && break; sleep 1; done
+  info "dnd: zc_status=$s1 zc_rg=$r1; auto: zc_status=$s2 zc_rg=$r2; no settings row: zc_status='$s3' zc_rg='$r3'"
+  if [ "$s1" = dnd ] && [ "$r1" = 0 ] && [ "$s2" = available ] && [ "$r2" = 1 ] && [ -z "$s3$r3" ]; then
+    pass status_hashes "hashes zc_status / zc_rg ($CALLEE@$A) follow the status and its ring_groups; removed with the settings row"
+  else fail status_hashes "dnd $s1/$r1, auto $s2/$r2, removed '$s3'/'$r3'"; fi
+}
+
 check_dnd_manual() {
   xset "manual_status = 'dnd', status_until = NULL, $(fwd '{"dnd": {"ring": false, "no_answer": {"type": "busy"}}}')"
   wait_var "zc_xs_$SID" dnd 15; local st=$(gvar "zc_xs_$SID")
@@ -304,7 +322,7 @@ check_company_hours() {
   xset "hours_mode = 'company', schedule_id = '$SCHED', after_hours_status = 'dnd', block_outbound_after_hours = false" \
     || { skip company_hours "no office-hours columns (migration 025 not applied)"; return; }
   wait_var "zc_xh_$SID" open 15; local h1=$(gvar "zc_xh_$SID") s1=$(gvar "zc_xs_$SID")
-  ivr_api PUT "/schedules/$SCHED/override" '{"mode":"closed","reason":"phase1g"}' >/dev/null
+  ivr_api PUT "/schedules/$SCHED/override" '{"mode":"closed","reason":"phase1i"}' >/dev/null
   wait_var "zc_xh_$SID" closed 20; local h2=$(gvar "zc_xh_$SID") s2=$(gvar "zc_xs_$SID")
   ivr_api DELETE "/schedules/$SCHED/override" >/dev/null
   wait_var "zc_xh_$SID" open 20; local h3=$(gvar "zc_xh_$SID")
@@ -440,6 +458,6 @@ setup
 for c in "${CHECKS[@]}"; do "check_$c"; done
 teardown
 echo
-echo "== Phase 1g summary =="
+echo "== Phase 1i summary =="
 printf '%s\n' "${SUMMARY[@]}"
 exit $FAILED
