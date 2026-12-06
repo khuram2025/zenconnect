@@ -12,6 +12,7 @@ on:
       - services/pbx-provisioner/**
       - services/pbx-control/**
       - tests/phase1_test.sh
+      - tests/phase1g_test.sh
       - tests/sipp/**
       - tests/tools/**
       - .github/workflows/telephony.yml
@@ -71,6 +72,11 @@ jobs:
           checks=${INPUT_CHECKS:-$P1_CHECKS}
           # shellcheck disable=SC2086
           bash tests/phase1_test.sh $checks
+      - name: phase 1g departments, ring groups, paging
+        if: success() || failure()
+        env:
+          SIPP_DEBUG: '1'
+        run: bash tests/phase1g_test.sh
       - name: container logs
         if: failure()
         run: |
@@ -82,7 +88,7 @@ jobs:
         if: failure()
         run: |
           shopt -s nullglob
-          for f in tests/output/phase1-sipp/*; do
+          for f in tests/output/phase1-sipp/* tests/output/phase1g-sipp/*; do
             [ -f "$f" ] || continue
             echo "::group::$(basename "$f")"; tail -n 80 "$f"; echo "::endgroup::"
           done

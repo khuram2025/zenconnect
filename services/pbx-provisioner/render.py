@@ -10,6 +10,8 @@ No SIP passwords or HA1 hashes are rendered: the edge authenticates against Post
 import re
 from xml.sax.saxutils import escape, quoteattr
 
+import groups
+
 EXT_RE = r"[0-9]{3,6}"
 
 
@@ -75,7 +77,7 @@ def dialplan_xml(t):
         <action application="set" data="continue_on_fail=true"/>
       </condition>
     </extension>
-{caller_xml(t)}{emergency_xml(t)}
+{caller_xml(t)}{emergency_xml(t)}{groups.features_xml(t)}
     <!-- clock for time conditions; global var zen_fake_hour (HH) overrides it for tests -->
     <extension name="zen_clock" continue="true">
       <condition field="${{zen_fake_hour}}" expression="^([0-9]{{2}})$">
@@ -269,6 +271,11 @@ def dialplan_xml(t):
       </condition>
     </extension>""")
 
+    # departments, ring groups and paging groups (migrations 033/034, groups.py)
+    parts.append(groups.groups_xml(t))
+    parts.append(groups.pickup_legs_xml(t))
+    pk = "${zc_pk}" if groups.has_pickup(t) else ""
+
     def local_ext(name, numbers, record):
         rec = (f"""
         <action application="set" data="zen_recording={rec_path}"/>
@@ -281,7 +288,7 @@ def dialplan_xml(t):
         <action application="export" data="dialed_extension=$1"/>
         <action application="bind_meta_app" data="4 b s execute_extension::zen_att_xfer XML {dom}"/>
         <action application="set" data="call_timeout=30"/>{rec}
-        <action application="bridge" data="user/$1@{dom}"/>
+        <action application="bridge" data="user/$1@{dom}{pk}"/>
         <action application="answer"/>
         <action application="sleep" data="500"/>
         <action application="voicemail" data="default {dom} $1"/>
