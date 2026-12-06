@@ -282,7 +282,7 @@ export function NumbersDialog({ tid, flow, dids, onClose }: { tid: string; flow:
   });
   const ringsNow = (d: Did) => (d.target_type === "ivr" ? "another IVR" : `${d.target_type} ${d.target_value}`);
   return (
-    <Dialog open onOpenChange={(v) => !v && onClose()} title={`Numbers for ${flow.name}`} description="Calls to these numbers are answered by this IVR. To stop, point the number somewhere else on Phone lines." footer={<Button variant="secondary" onClick={onClose}>Done</Button>}>
+    <Dialog open onOpenChange={(v) => !v && onClose()} title={`Numbers for ${flow.name}`} description="Calls to these numbers are answered by this IVR. To stop, point the number somewhere else on Voice & chat." footer={<Button variant="secondary" onClick={onClose}>Done</Button>}>
       <div className="space-y-4">
         {ours.length ? (
           <ul className="space-y-1.5">{ours.map((d) => <li key={d.id} className="flex items-center justify-between rounded-lg border border-border px-3 py-2"><span className="font-mono text-[13px]">{d.e164}</span><span className="text-[12px] text-muted-fg">{d.description ?? ""}</span></li>)}</ul>
@@ -297,7 +297,7 @@ export function NumbersDialog({ tid, flow, dids, onClose }: { tid: string; flow:
             <Button onClick={() => { const d = others.find((x) => x.id === pick); if (d) assign.mutate(d); }} disabled={!pick} loading={assign.isPending}>Ring this IVR</Button>
           </div>
         ) : (
-          <p className="text-[12.5px] text-muted-fg">All your numbers already ring it. Add numbers on Phone lines.</p>
+          <p className="text-[12.5px] text-muted-fg">All your numbers already ring it. Add numbers on Voice & chat.</p>
         )}
       </div>
     </Dialog>

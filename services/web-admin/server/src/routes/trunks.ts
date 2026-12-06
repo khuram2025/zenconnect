@@ -7,6 +7,7 @@ import { isUuid, type Tx } from "../lib/db.js";
 import { badRequest, notFound, Problem, type FieldError } from "../lib/problem.js";
 import { parse, z } from "../lib/validate.js";
 import { makeEvent } from "../events/envelope.js";
+import { PHONE_SIDE_LIMITS, TRUNK_TEMPLATES, templateById } from "../lib/trunk-templates.js";
 import { DEFAULT_DIALING, defaultEmergencyNumbers, toE164, type Dialing } from "../lib/dialing.js";
 
 // SIP trunks (carrier connections) and DID numbers, ADR 0014. Rows are written here under RLS as
@@ -19,6 +20,7 @@ type P = { Params: { tid: string; id: string } };
 const PhoneInput = z.string().trim().min(1, "Required").max(40);
 const HOST = /^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
 export const CODECS = ["PCMA", "PCMU", "G722", "G729", "OPUS"] as const;
+export const KINDS = ["carrier", "pbx", "gateway", "sbc", "teams", "byoc"] as const;
 
 /** An IPv4 or IPv6 network in CIDR form, or a bare address (= one host). */
 export function cidrError(v: string): string | null {
@@ -65,7 +67,38 @@ const TrunkFields = {
   enabled: z.boolean(),
   // Write-only. A string sets it, null or "" clears it, absent leaves it as it is.
   password: z.string().max(256).nullable(),
+  // ---- 027: trunk model v2 ----
+  kind: z.enum(KINDS),
+  template_id: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).nullable(),
+  auth_username: z.string().trim().min(1).max(128).nullable(),
+  sip_domain: z.string().trim().regex(HOST, "A domain name, without sip:").nullable(),
+  outbound_proxy: z.string().trim().regex(HOST, "A host name or IPv4 address, without sip: or a port").nullable(),
+  outbound_proxy_port: z.number().int().min(1).max(65535).nullable(),
+  register_expiry_s: z.number().int().min(60, "At least 60 seconds").max(86400),
+  tls_verify: z.boolean(),
+  srtp: z.enum(["off", "offer", "required"]),
+  dtmf_mode: z.enum(["rfc2833", "info", "inband", "auto"]),
+  t38: z.boolean(),
+  allow_refer: z.boolean(),
+  allow_replaces: z.boolean(),
+  send_diversion: z.boolean(),
+  identity_header: z.enum(["none", "pai", "rpid"]),
+  privacy: z.boolean(),
+  public_address: z.string().trim().regex(/^[A-Za-z0-9]([A-Za-z0-9.:-]{0,251}[A-Za-z0-9])?$/, "An IP address or host name").nullable(),
+  allow_inbound: z.boolean(),
+  allow_outbound: z.boolean(),
+  max_inbound: z.number().int().min(1).max(10000).nullable(),
+  max_outbound: z.number().int().min(1).max(10000).nullable(),
+  max_cps: z.number().int().min(1).max(1000).nullable(),
+  max_call_s: z.number().int().min(60, "At least 60 seconds").max(86400).nullable(),
+  inbound_e164: z.boolean(),
 };
+/** Optional on create: the database default applies when absent. */
+const V2_OPTIONAL = [
+  "kind", "template_id", "auth_username", "sip_domain", "outbound_proxy", "outbound_proxy_port", "register_expiry_s", "tls_verify",
+  "srtp", "dtmf_mode", "t38", "allow_refer", "allow_replaces", "send_diversion", "identity_header", "privacy", "public_address",
+  "allow_inbound", "allow_outbound", "max_inbound", "max_outbound", "max_cps", "max_call_s", "inbound_e164",
+] as const;
 const NewTrunk = z.object({
   ...TrunkFields,
   port: TrunkFields.port.default(5060),
@@ -84,6 +117,7 @@ const NewTrunk = z.object({
   max_channels: TrunkFields.max_channels.optional(),
   enabled: TrunkFields.enabled.default(true),
   password: TrunkFields.password.optional(),
+  ...Object.fromEntries(V2_OPTIONAL.map((k) => [k, TrunkFields[k].optional()])) as { [K in (typeof V2_OPTIONAL)[number]]: z.ZodOptional<(typeof TrunkFields)[K]> },
 });
 const EditTrunk = z.object(TrunkFields).partial();
 
@@ -109,7 +143,7 @@ const EditDid = z.object(DidFields).partial();
 const TRUNK_COLS = [
   "name", "host", "port", "transport", "auth_mode", "username", "register", "inbound_cidrs", "codecs",
   "caller_id_mode", "caller_id_number", "caller_id_name", "is_default_outbound", "outbound_prefix", "max_channels",
-  "failover_order", "enabled",
+  "failover_order", "enabled", ...V2_OPTIONAL,
 ] as const;
 const DID_COLS = ["e164", "trunk_id", "target_type", "target_value", "description", "enabled", "use_as_caller_id"] as const;
 
@@ -117,6 +151,10 @@ const TRUNK_SELECT = `
   SELECT t.id, t.name, t.host, t.port, t.transport, t.auth_mode, t.username, t.register,
          t.inbound_cidrs::text[] AS inbound_cidrs, t.codecs, t.caller_id_mode, t.caller_id_number,
          t.caller_id_name, t.failover_order, t.is_default_outbound, t.outbound_prefix, t.max_channels, t.enabled, t.created_at, t.updated_at,
+         t.kind, t.template_id, t.auth_username, t.sip_domain, t.outbound_proxy, t.outbound_proxy_port, t.register_expiry_s,
+         t.tls_verify, t.srtp, t.dtmf_mode, t.t38, t.allow_refer, t.allow_replaces, t.send_diversion, t.identity_header,
+         t.privacy, t.public_address, t.allow_inbound, t.allow_outbound, t.max_inbound, t.max_outbound, t.max_cps, t.max_call_s,
+         t.inbound_e164,
          (t.id IN (SELECT * FROM sip_trunks_with_secret())) AS has_password,
          CASE WHEN s.trunk_id IS NULL THEN NULL
               ELSE json_build_object('state', s.state, 'last_error', s.last_error, 'updated_at', s.updated_at) END AS status,
@@ -137,6 +175,7 @@ const CONSTRAINT_FIELDS: Record<string, FieldError> = {
   sip_trunks_tenant_id_name_key: { field: "name", message: "Another trunk already has this name" },
   sip_trunks_tenant_id_outbound_prefix_key: { field: "outbound_prefix", message: "Another trunk already uses this prefix" },
   sip_trunks_default_outbound_key: { field: "is_default_outbound", message: "Another trunk is already the default" },
+  sip_trunks_srtp_needs_tls: { field: "srtp", message: "Requiring SRTP needs the TLS transport, so the keys are not sent in the clear" },
   did_numbers_e164_key: { field: "e164", message: "This number is already in use on this system" },
 };
 
@@ -152,7 +191,11 @@ export function trunkProblem(e: unknown): Problem | null {
   return null;
 }
 
-type TrunkShape = { auth_mode: string; username?: string | null; register: boolean; inbound_cidrs: string[]; caller_id_mode: string; caller_id_number?: string | null };
+type TrunkShape = {
+  auth_mode: string; username?: string | null; register: boolean; inbound_cidrs: string[]; caller_id_mode: string; caller_id_number?: string | null;
+  srtp?: string; transport?: string; max_channels?: number | null; max_inbound?: number | null; max_outbound?: number | null;
+  outbound_proxy?: string | null; outbound_proxy_port?: number | null;
+};
 
 /** The table's cross-field rules, all at once (the database reports only the first it hits). */
 export function trunkRuleErrors(t: TrunkShape): FieldError[] {
@@ -162,11 +205,18 @@ export function trunkRuleErrors(t: TrunkShape): FieldError[] {
   if (t.auth_mode === "ip" && t.register) add("sip_trunks_ip_not_registered");
   if (t.auth_mode === "ip" && !t.inbound_cidrs.length) add("sip_trunks_inbound_cidrs_required");
   if (t.caller_id_mode === "trunk_number" && !t.caller_id_number) add("sip_trunks_caller_id_number_required");
+  if (t.srtp === "required" && t.transport && t.transport !== "tls") add("sip_trunks_srtp_needs_tls");
+  for (const k of ["max_inbound", "max_outbound"] as const) {
+    const v = t[k];
+    if (v != null && t.max_channels != null && v > t.max_channels) out.push({ field: k, message: `Can't be more than the ${t.max_channels} calls the trunk allows in total` });
+  }
+  if (t.outbound_proxy_port != null && !t.outbound_proxy) out.push({ field: "outbound_proxy", message: "Enter the proxy address, or clear its port" });
   return out;
 }
 
-function checkTrunkRules(t: TrunkShape) {
+function checkTrunkRules(t: TrunkShape & { template_id?: string | null }) {
   const errors = trunkRuleErrors(t);
+  if (t.template_id && !templateById(t.template_id)) errors.push({ field: "template_id", message: "Unknown template" });
   if (errors.length) throw badRequest("Check the highlighted fields", errors);
 }
 
@@ -262,6 +312,51 @@ export async function trunkRoutes(api: FastifyInstance, ctx: Ctx) {
     )).rows;
   const publishDids = (tid: string, rows: Array<{ id: string; e164: string }>) =>
     Promise.all(rows.map((d) => publish(tid, "did.updated", { did_id: d.id, e164: d.e164 })));
+
+  // ---- Templates and overview --------------------------------------------------------------
+
+  api.get<P>("/tenants/:tid/trunk-templates", async (req) => {
+    const { tid } = req.params;
+    await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor"]);
+    return { items: TRUNK_TEMPLATES, limits: PHONE_SIDE_LIMITS };
+  });
+
+  // Calls through the tenant's trunks for the Lines overview: last 24 hours by hour, in and out,
+  // with ASR (answered / attempted), ACD (average talk time of answered calls) and the top failure
+  // causes. From reporting's rpt_calls; per-trunk figures come with 028 (cdrs.trunk_id).
+  api.get<P>("/tenants/:tid/lines/overview", async (req) => {
+    const { tid } = req.params;
+    await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor"]);
+    return ctx.db.tenant(tid, async (c) => {
+      const hours = await c.query<{ hour: string; inbound: number; outbound: number; answered: number }>(
+        `WITH h AS (SELECT generate_series(date_trunc('hour', now()) - interval '23 hours', date_trunc('hour', now()), interval '1 hour') AS hour)
+         SELECT h.hour, count(r.*) FILTER (WHERE r.direction = 'inbound')::int AS inbound,
+                count(r.*) FILTER (WHERE r.direction = 'outbound')::int AS outbound,
+                count(r.*) FILTER (WHERE r.answered_at IS NOT NULL)::int AS answered
+           FROM h LEFT JOIN rpt_calls r ON date_trunc('hour', r.started_at) = h.hour AND r.direction IN ('inbound', 'outbound')
+          GROUP BY h.hour ORDER BY h.hour`,
+      );
+      const totals = await c.query<{ attempted: number; answered: number; acd_sec: number | null; inbound: number; outbound: number }>(
+        `SELECT count(*)::int AS attempted, count(*) FILTER (WHERE answered_at IS NOT NULL)::int AS answered,
+                round(avg(billsec) FILTER (WHERE answered_at IS NOT NULL))::int AS acd_sec,
+                count(*) FILTER (WHERE direction = 'inbound')::int AS inbound,
+                count(*) FILTER (WHERE direction = 'outbound')::int AS outbound
+           FROM rpt_calls WHERE started_at >= now() - interval '24 hours' AND direction IN ('inbound', 'outbound')`,
+      );
+      const causes = await c.query<{ cause: string; calls: number }>(
+        `SELECT hangup_cause AS cause, count(*)::int AS calls FROM rpt_calls
+          WHERE started_at >= now() - interval '24 hours' AND direction IN ('inbound', 'outbound') AND answered_at IS NULL
+            AND hangup_cause IS NOT NULL
+          GROUP BY hangup_cause ORDER BY calls DESC, cause LIMIT 5`,
+      );
+      const t = totals.rows[0]!;
+      return {
+        hours: hours.rows,
+        totals: { ...t, asr: t.attempted ? Math.round((t.answered / t.attempted) * 1000) / 10 : null },
+        failure_causes: causes.rows,
+      };
+    });
+  });
 
   // ---- Trunks ------------------------------------------------------------------------------
 

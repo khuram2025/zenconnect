@@ -116,7 +116,7 @@ function ReceptionistList({ tid, onOpen, onNew }: { tid: string; onOpen: (f: Ivr
                         <MenuItem
                           danger
                           icon={<Trash2 />}
-                          onSelect={() => (blocked ? toast.error(`${nums.map((d) => d.e164).join(", ")} still ring${nums.length === 1 ? "s" : ""} this receptionist. Point ${nums.length === 1 ? "it" : "them"} elsewhere on Phone lines first.`) : setDeleting(f))}
+                          onSelect={() => (blocked ? toast.error(`${nums.map((d) => d.e164).join(", ")} still ring${nums.length === 1 ? "s" : ""} this receptionist. Point ${nums.length === 1 ? "it" : "them"} elsewhere on Voice & chat first.`) : setDeleting(f))}
                         >
                           Delete
                         </MenuItem>
@@ -525,7 +525,7 @@ function NumbersCard({ tid, spec, flowId, live, canAssign, dids }: { tid: string
               <div className="min-w-0">
                 <div className="font-mono text-[13px]">{n}</div>
                 <div className="text-[12px] text-muted-fg">
-                  {!d ? <>Not on <Link className="underline" to={tenantPath(tid, "lines")}>Phone lines</Link> yet; add it there first.</> : here ? (live ? "Rings this receptionist" : "Will ring it once published") : `Rings ${d.target_type === "ivr" ? "another IVR" : `${d.target_type} ${d.target_value}`} now`}
+                  {!d ? <>Not on <Link className="underline" to={tenantPath(tid, "lines")}>Voice &amp; chat</Link> yet; add it there first.</> : here ? (live ? "Rings this receptionist" : "Will ring it once published") : `Rings ${d.target_type === "ivr" ? "another IVR" : `${d.target_type} ${d.target_value}`} now`}
                 </div>
               </div>
               {here ? (
