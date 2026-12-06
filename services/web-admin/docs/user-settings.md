@@ -111,3 +111,15 @@ destination with `voicemail_enabled` false becomes a busy tone.
 no_answer|busy|offline, settings?}` runs exactly these rules (with optional unsaved settings) and
 returns `{status, reason, rings, ring_seconds, destination, steps, office_hours}`. The console's
 "Test the rules" card uses it; the phone system can use it as a reference implementation.
+
+## Bulk import and export (CSV)
+
+`GET /tenants/{tid}/users/export.csv` and `POST /tenants/{tid}/users/import {csv, dry_run}` (tenant
+admins). Columns: `email, display_name, first_name, last_name, mobile, language, time_zone, roles,
+extension, ring_seconds, voicemail_email, disabled`. Only `email` is required; users are matched by
+e-mail, empty cells leave a value unchanged. Roles are separated by `;` (`admin` = tenant_admin). An
+extension number that does not exist yet is created (random SIP password, not returned; reset it on
+the extension). `ring_seconds` and `voicemail_email` go to `extension_settings`. Export puts `'`
+before cells starting with `= + - @` so spreadsheets do not run them as formulas; import removes it.
+Applying is all-or-nothing; new users' first passwords are returned once. Every applied import
+publishes `pbx.extension.created` / `pbx.extension.updated` for the extensions it touched.

@@ -181,6 +181,19 @@ paths:
       summary: Add a user
       requestBody: { content: { application/json: { schema: { type: object, required: [email, display_name, roles], properties: { email: { type: string }, display_name: { type: string }, roles: { type: array, items: { $ref: "#/components/schemas/Role" } }, sip_subscriber_id: { type: [string, "null"] }, password: { type: string } } } } } }
       responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } } }
+  /tenants/{tid}/users/export.csv:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "All users as CSV (UTF-8 with BOM). Columns: email, display_name, first_name, last_name, mobile, language, time_zone, roles (';'-separated, tenant_admin shown as admin), extension, ring_seconds, voicemail_email, disabled (yes/no). Cells starting with = + - @ get a leading apostrophe. Tenant admins only"
+      responses: { "200": { description: CSV file, content: { text/csv: { schema: { type: string } } } } }
+  /tenants/{tid}/users/import:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Create or update users from CSV (same columns as export; only email required; max 2000 rows, 2 MB). dry_run (default true) checks without saving. Applying is all-or-nothing. New users get initial_password once in the answer"
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [csv], properties: { csv: { type: string }, dry_run: { type: boolean, default: true } } } } } }
+      responses:
+        "200": { description: "{applied, results: [{row, email, action: create|update|error, extension_action?: link|create|keep, errors?, initial_password?}]}" }
+        "422": { description: "Bad header (Problem), or a row failed while applying: {applied: false, results} with nothing saved" }
   /tenants/{tid}/users/{id}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
     get: { summary: "One user, with profile fields (first_name, last_name, mobile E.164, language, time_zone)", responses: { "200": { description: OK } } }

@@ -215,6 +215,63 @@ suite("user profile and extension call settings (migration 023)", () => {
     await root.put(`/tenants/${acme}/extensions/${other}/settings`, { hours_mode: "none" });
   });
 
+  it("imports users from CSV with a dry run first, all or nothing", async () => {
+    const csv = [
+      "Email,Display name,first_name,last_name,mobile,roles,extension,ring_seconds,voicemail_email",
+      "new1@acme.test,Noor Hassan,Noor,Hassan,+966511111111,agent;supervisor,2001,25,attach",
+      "\"new2@acme.test\",\"Omar, Jr\",,,,,1002,,",
+      "sara@acme.test,,,,,admin,,40,",
+    ].join("\r\n");
+    const dry = await root.post(`/tenants/${acme}/users/import`, { csv });
+    expect(dry.status).toBe(200);
+    expect(dry.body.applied).toBe(false);
+    expect(dry.body.results.map((r: any) => [r.email, r.action, r.extension_action ?? null])).toEqual([
+      ["new1@acme.test", "create", "create"], ["new2@acme.test", "create", "link"], ["sara@acme.test", "update", null],
+    ]);
+    expect((await dbi.admin.query("SELECT 1 FROM web_users WHERE email = 'new1@acme.test'")).rowCount).toBe(0);
+
+    // One bad row stops the whole import.
+    const bad = await root.post(`/tenants/${acme}/users/import`, { csv: csv + "\r\nbroken,X,,,,,,,", dry_run: false });
+    expect(bad.status).toBe(422);
+    expect(bad.body.results.at(-1)).toMatchObject({ row: 5, action: "error" });
+    expect((await dbi.admin.query("SELECT 1 FROM web_users WHERE email = 'new1@acme.test'")).rowCount).toBe(0);
+
+    h.events.length = 0;
+    const ok = await root.post(`/tenants/${acme}/users/import`, { csv, dry_run: false });
+    expect(ok.status).toBe(200);
+    expect(ok.body.applied).toBe(true);
+    expect(ok.body.results[0].initial_password).toMatch(/^[A-Za-z0-9]{16}$/);
+    expect(ok.body.results[2].initial_password).toBeUndefined();
+    const u1 = (await dbi.admin.query("SELECT u.display_name, u.roles, u.mobile, s.username FROM web_users u JOIN sip_subscribers s ON s.id = u.sip_subscriber_id WHERE email = 'new1@acme.test'")).rows[0];
+    expect(u1).toEqual({ display_name: "Noor Hassan", roles: ["agent", "supervisor"], mobile: "+966511111111", username: "2001" });
+    expect((await dbi.admin.query("SELECT display_name FROM web_users WHERE email = 'new2@acme.test'")).rows[0].display_name).toBe("Omar, Jr");
+    const sara = (await dbi.admin.query("SELECT roles FROM web_users WHERE email = 'sara@acme.test'")).rows[0];
+    expect(sara.roles).toEqual(["tenant_admin"]);
+    const set = await dbi.admin.query("SELECT e.ring_seconds, e.voicemail_email FROM extension_settings e JOIN sip_subscribers s ON s.id = e.subscriber_id WHERE s.username = '2001'");
+    expect(set.rows[0]).toEqual({ ring_seconds: 25, voicemail_email: "attach" });
+    expect(h.events.some((e) => e.type.endsWith("pbx.extension.created") && e.data.extension === "2001")).toBe(true);
+
+    // Re-importing the same file changes nothing new and creates nobody twice.
+    const again = await root.post(`/tenants/${acme}/users/import`, { csv, dry_run: true });
+    expect(again.body.results.map((r: any) => r.action)).toEqual(["update", "update", "update"]);
+  });
+
+  it("rejects files it cannot read and exports a CSV that imports back", async () => {
+    expect((await root.post(`/tenants/${acme}/users/import`, { csv: "name\nx" })).status).toBe(422);
+    expect((await root.post(`/tenants/${acme}/users/import`, { csv: "email,salary\na@acme.test,1" })).status).toBe(422);
+    const out = await root.get(`/tenants/${acme}/users/export.csv`);
+    expect(out.status).toBe(200);
+    expect(String(out.headers["content-type"])).toContain("text/csv");
+    const text = Buffer.from(out.body).toString("utf8");
+    expect(text).toContain("email,display_name,first_name");
+    expect(text).toContain("new1@acme.test,Noor Hassan,Noor,Hassan,'+966511111111,,,agent;supervisor,2001,25,attach,no");
+    expect(text).toContain('"Omar, Jr"');
+    expect(text).not.toMatch(/argon2|password/i);
+    const back = await root.post(`/tenants/${acme}/users/import`, { csv: text, dry_run: true });
+    expect(back.status).toBe(200);
+    expect(back.body.results.every((r: any) => r.action === "update" || r.action === "unchanged")).toBe(true);
+  });
+
   it("deleting the extension deletes its settings", async () => {
     await root.patch(`/tenants/${acme}/users/${user}`, { sip_subscriber_id: null });
     expect((await root.del(`/tenants/${acme}/extensions/${ext}`)).status).toBe(204);

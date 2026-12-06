@@ -20,7 +20,7 @@ function validZone(tz: string): boolean {
   }
 }
 /** Profile fields shared by create and edit; null clears a field. */
-const Profile = {
+export const Profile = {
   first_name: name,
   last_name: name,
   mobile: z.string().trim().regex(/^\+[1-9][0-9]{6,14}$/, "International format, e.g. +966501234567").nullable().optional(),
@@ -29,7 +29,7 @@ const Profile = {
 };
 const PROFILE_KEYS = ["first_name", "last_name", "mobile", "language", "time_zone"] as const;
 
-const roles = z.array(z.enum(TENANT_ROLES as [Role, ...Role[]])).min(1, "Pick at least one role").max(4);
+export const roles = z.array(z.enum(TENANT_ROLES as [Role, ...Role[]])).min(1, "Pick at least one role").max(4);
 const NewUser = z.object({
   email: z.email().max(254).transform((s) => s.toLowerCase()),
   display_name: z.string().trim().min(1).max(120),
