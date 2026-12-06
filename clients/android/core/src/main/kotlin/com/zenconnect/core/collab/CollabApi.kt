@@ -65,6 +65,9 @@ class CollabApi(val api: ZenApi, val tenantId: String) {
     suspend fun people(q: String? = null, limit: Int = 500): List<Person> =
         api.call<PeopleList>("GET", "$p/people", query = mapOf("q" to q?.takeIf { it.isNotBlank() }, "limit" to "$limit")).items
 
+    /** Every extension (with its person, if any) and every person without one. */
+    suspend fun directory(limit: Int = 1000): DirectoryPage = api.call("GET", "$p/directory", query = mapOf("limit" to "$limit"))
+
     suspend fun person(userId: String): Person = api.call("GET", "$p/people/$userId")
 
     suspend fun setFavorite(userId: String, favorite: Boolean) {

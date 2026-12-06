@@ -2,7 +2,7 @@
 // status message with an emoji, clear either after a while).
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { Clear, ExtensionState, PickedStatus, Presence } from "../core/collab";
-import { AVAILABILITY_LABEL, CLEAR_CHOICES, clearUntil, dotClass, EMOJI, MESSAGE_PRESETS, presenceLine, STATUS_CHOICES, statusMessage } from "../core/collab";
+import { AVAILABILITY_LABEL, CLEAR_CHOICES, clearUntil, dotClass, EMOJI, lineText, MESSAGE_PRESETS, presenceLine, STATUS_CHOICES, statusMessage } from "../core/collab";
 import { initialsOf } from "../core/sip-utils";
 import type { Collab } from "./collab-store";
 import * as I from "./icons";
@@ -19,8 +19,10 @@ export function presenceText(p: Presence | null | undefined): string {
   return p ? presenceLine(p) : "";
 }
 
-export function Avatar({ name, presence, blf, size = "md", group, icon }: {
+export function Avatar({ name, presence, blf, regKnown = false, size = "md", group, icon }: {
   name: string;
+  /** Every registered phone is known, so an idle line without `registered` has no phone signed in. */
+  regKnown?: boolean;
   presence?: Presence | null;
   /** A phone-only extension's call state (no person behind it). */
   blf?: ExtensionState | null;
@@ -29,8 +31,9 @@ export function Avatar({ name, presence, blf, size = "md", group, icon }: {
   icon?: ReactNode;
 }) {
   const h = hue(name);
-  const dot = presence !== undefined ? dotClass(presence) : blf ? `pr-blf-${blf.state}` : null;
-  const label = presence ? presence.label || AVAILABILITY_LABEL[presence.availability] : blf ? (blf.state === "idle" ? "Free" : blf.state === "ringing" ? "Ringing" : blf.state === "on_hold" ? "On hold" : "On a call") : "";
+  const phoneOff = blf?.state === "idle" && (blf.registered ?? (regKnown ? false : null)) === false;
+  const dot = presence !== undefined ? dotClass(presence) : blf ? (phoneOff ? "pr-blf-off" : `pr-blf-${blf.state}`) : null;
+  const label = presence ? presence.label || AVAILABILITY_LABEL[presence.availability] : blf ? lineText(blf, regKnown) : "";
   return (
     <span className={cls("av", `av-${size}`, group && "av-group")} style={{ "--h": h } as CSSProperties} aria-hidden="true">
       {icon ?? initialsOf(name)}

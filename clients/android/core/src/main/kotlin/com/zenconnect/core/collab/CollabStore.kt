@@ -80,8 +80,14 @@ class CollabStore(
     val presence: StateFlow<Map<String, Presence>> = _presence
 
     private val _extensions = MutableStateFlow<Map<String, ExtensionState>>(emptyMap())
-    /** Call state of every busy extension (BLF), people or not. */
+    /** Line state of every busy extension (BLF), people or not, and of idle ones whose phone registration is known. */
     val extensions: StateFlow<Map<String, ExtensionState>> = _extensions
+    private val _registrationsKnown = MutableStateFlow(false)
+    /** The server knows every registered phone: an extension missing from [extensions] has none signed in. */
+    val registrationsKnown: StateFlow<Boolean> = _registrationsKnown
+    private val _directory = MutableStateFlow<List<DirectoryEntry>?>(null)
+    /** The Team directory: every extension and every person (null: this server has no directory yet). */
+    val directory: StateFlow<List<DirectoryEntry>?> = _directory
 
     private val _conversations = MutableStateFlow<Map<String, Conversation>>(emptyMap())
     val conversations: StateFlow<Map<String, Conversation>> = _conversations
@@ -159,6 +165,8 @@ class CollabStore(
         _people.value = emptyMap()
         _presence.value = emptyMap()
         _extensions.value = emptyMap()
+        _registrationsKnown.value = false
+        _directory.value = null
         _conversations.value = emptyMap()
         _threads.value = emptyMap()
         _pending.value = emptyList()
@@ -175,10 +183,14 @@ class CollabStore(
             val people = async { api.people() }
             val pres = async { api.presence() }
             val convs = async { api.conversations() }
+            // Older servers have no directory: the Team tab then lists people only.
+            val dir = async { runCatching { api.directory() }.getOrNull() }
             _me.value = me.await()
             val p = pres.await()
             _presence.value = p.items.associateBy { it.userId } + (_me.value?.presence?.let { mapOf(it.userId to it) } ?: emptyMap())
-            _extensions.value = p.extensions.filter { it.state != "idle" }.associateBy { it.extension }
+            _extensions.value = p.extensions.filter { it.state != "idle" || it.registered != null }.associateBy { it.extension }
+            _registrationsKnown.value = p.registrationsKnown
+            _directory.value = dir.await()?.items
             _people.value = people.await().associateBy { it.userId }
             _conversations.value = convs.await().associateBy { it.id }
         }
@@ -213,7 +225,7 @@ class CollabStore(
                 _me.update { m -> if (m != null && m.user.userId == p.userId) m.copy(presence = p) else m }
             }
             "extension.changed" -> decode<ExtensionState>(d)?.let { e ->
-                _extensions.update { if (e.state == "idle") it - e.extension else it + (e.extension to e) }
+                _extensions.update { if (e.state == "idle" && e.registered == null) it - e.extension else it + (e.extension to e) }
             }
             "person.updated" -> d.str("user_id")?.let { id -> scope.launch { guard { val p = api.person(id); _people.update { it + (id to p) } } } }
             "me.updated" -> decode<CollabMe>(d)?.let { m ->
@@ -224,6 +236,7 @@ class CollabStore(
                 val id = d.str("user_id") ?: return
                 val fav = d["favorite"]?.jsonPrimitive?.booleanOrNull ?: return
                 _people.update { ps -> ps[id]?.let { ps + (id to it.copy(favorite = fav)) } ?: ps }
+                _directory.update { d -> d?.map { if (it.userId == id) it.copy(favorite = fav) else it } }
             }
             "conversation.created", "conversation.updated" -> d.str("conversation_id")?.let { id -> scope.launch { reloadConversation(id) } }
             "conversation.removed" -> d.str("conversation_id")?.let { removeLocally(it) }
