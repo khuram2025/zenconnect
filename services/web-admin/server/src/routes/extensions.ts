@@ -73,6 +73,8 @@ export async function extensionRoutes(api: FastifyInstance, ctx: Ctx) {
     const custom = customSip(b.sip_password);
     const out = await ctx.db.tenant(tid, async (c) => {
       const domain = await domainOf(c, tid);
+      const used = await c.query("SELECT 'Ring group' AS kind, name FROM ring_groups WHERE number = $1 UNION ALL SELECT 'Paging group', name FROM paging_groups WHERE number = $1", [b.extension]);
+      if (used.rows[0]) throw badRequest(`${used.rows[0].kind} \u201c${used.rows[0].name}\u201d already uses ${b.extension}`, [{ field: "extension", message: "Number in use" }]);
       const cr = credentials(b.extension, domain, custom);
       const r = await c.query(
         `INSERT INTO sip_subscribers (tenant_id, username, domain, ha1, ha1b, display_name, record_calls)

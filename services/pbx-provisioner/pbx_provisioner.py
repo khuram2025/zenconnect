@@ -33,6 +33,7 @@ import psycopg
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType, StreamConfig
 from nats.js.errors import NotFoundError
 
+import groups
 import render
 
 log = logging.getLogger("pbx-provisioner")
@@ -55,7 +56,7 @@ SIP_IP = ENV("SIP_IP", "127.0.0.1")
 EDGE = f"{SIP_IP}:5060"
 KAM_RPC = ENV("KAMAILIO_RPC_URL", "http://127.0.0.1:8088/RPC")
 TRIGGER_DURABLE = "pbx-provisioner-trunk-did"
-TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*", "zc.*.pbx.routing.*")
+TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*", "zc.*.pbx.group.*", "zc.*.pbx.routing.*")
 # IVR flows a DID points at (ivr-studio owns ZC_IVR): published flow, shared schedules, recordings
 IVR_STREAM = "ZC_IVR"
 IVR_DURABLE = "pbx-provisioner-ivr"
@@ -111,6 +112,7 @@ def read_db():
                                                        "emergency_numbers", "emergency_trunk_id",
                                                        "emergency_caller_id"), row[1:]))
         read_call_policy(cur, tenants)
+        read_groups(cur, tenants)
     for tr in trunks:
         tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
     for d in dids:
@@ -203,6 +205,51 @@ def read_call_policy(cur, tenants):
                 cp[tid]["schedules"][sid] = doc
     for tid, c in cp.items():
         tenants[tid]["call_policy"] = c
+
+
+def read_groups(cur, tenants):
+    """Departments, ring groups and paging groups (033/034) -> groups.resolve() per tenant. Members of
+    a department that records calls are recorded like extensions with record_calls."""
+    import datetime as dt
+    cur.execute("SELECT id::text, tenant_id::text, timezone, weekly, holidays, override FROM ivr_schedules")
+    schedules = {r[0]: {"tenant_id": r[1], "timezone": r[2], "weekly": r[3], "holidays": r[4], "override": r[5]} for r in cur}
+    cur.execute("SELECT id::text, tenant_id::text, name, parent_id::text, hours_mode, schedule_id::text, operator_extension, "
+                "closed_dest, holiday_dest, pickup_enabled, record_calls FROM departments")
+    dcols = ("id", "tenant_id", "name", "parent_id", "hours_mode", "schedule_id", "operator_extension", "closed_dest",
+             "holiday_dest", "pickup_enabled", "record_calls")
+    depts = [dict(zip(dcols, r)) for r in cur]
+    cur.execute("SELECT tenant_id::text, department_id::text, extension FROM department_extensions")
+    dmembers = list(cur.fetchall())
+    cur.execute("SELECT id::text, tenant_id::text, department_id::text, name, number, strategy, ring_seconds, rounds, "
+                "caller_id_prefix, ringback, hours_mode, schedule_id::text, no_answer_dest, closed_dest, holiday_dest, enabled "
+                "FROM ring_groups")
+    gcols = ("id", "tenant_id", "department_id", "name", "number", "strategy", "ring_seconds", "rounds", "caller_id_prefix",
+             "ringback", "hours_mode", "schedule_id", "no_answer_dest", "closed_dest", "holiday_dest", "enabled")
+    rgs = [dict(zip(gcols, r)) for r in cur]
+    cur.execute("SELECT m.ring_group_id::text, s.username, m.external_number FROM ring_group_members m "
+                "LEFT JOIN sip_subscribers s ON s.id = m.subscriber_id ORDER BY m.ring_group_id, m.position")
+    rg_members = {}
+    for gid, ext, num in cur:
+        rg_members.setdefault(gid, []).append({"ext": ext} if ext else {"external": num})
+    cur.execute("SELECT id::text, tenant_id::text, department_id::text, name, number, mode, allowed_callers, max_seconds, enabled "
+                "FROM paging_groups")
+    pcols = ("id", "tenant_id", "department_id", "name", "number", "mode", "allowed_callers", "max_seconds", "enabled")
+    pgs = [dict(zip(pcols, r)) for r in cur]
+    cur.execute("SELECT m.paging_group_id::text, s.username FROM paging_group_members m JOIN sip_subscribers s ON s.id = m.subscriber_id")
+    pg_members = {}
+    for pid, ext in cur:
+        pg_members.setdefault(pid, []).append(ext)
+    now = dt.datetime.now(dt.timezone.utc)
+    for tid, t in tenants.items():
+        groups.resolve(t, {d["id"]: d for d in depts if d["tenant_id"] == tid},
+                       [(d, e) for (ti, d, e) in dmembers if ti == tid],
+                       [g for g in rgs if g["tenant_id"] == tid], rg_members,
+                       [p for p in pgs if p["tenant_id"] == tid], pg_members,
+                       {k: v for k, v in schedules.items() if v["tenant_id"] == tid}, now)
+        rec = {e for d in t["departments"] if d["record_calls"] for e in d["members"]}
+        for e in t["extensions"]:
+            if e["ext"] in rec:
+                e["record_calls"] = True
 
 
 def read_ivr(dids):
@@ -746,7 +793,8 @@ async def main():
     # Only event subjects: zc.*.pbx.cmd.* (e.g. device_check_sync) must stay out of every stream,
     # or JetStream would answer those requests with a PubAck (ADR 0005 §8).
     # telephony owns ZC_PBX: extension, trunk, DID and dialling-rule events (ADR 0004); never pbx.cmd.*
-    subjects = ["zc.*.pbx.dialing.*", "zc.*.pbx.did.*", "zc.*.pbx.extension.*", "zc.*.pbx.routing.*", "zc.*.pbx.trunk.*"]
+    subjects = ["zc.*.pbx.dialing.*", "zc.*.pbx.did.*", "zc.*.pbx.extension.*", "zc.*.pbx.group.*", "zc.*.pbx.routing.*",
+                "zc.*.pbx.trunk.*"]
     try:
         info = await js.stream_info(STREAM)
         if sorted(info.config.subjects or []) != subjects:

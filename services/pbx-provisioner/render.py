@@ -10,6 +10,8 @@ No SIP passwords or HA1 hashes are rendered: the edge authenticates against Post
 import re
 from xml.sax.saxutils import escape, quoteattr
 
+import groups
+
 EXT_RE = r"[0-9]{3,6}"
 
 
@@ -78,7 +80,7 @@ def dialplan_xml(t, ivr_ready=frozenset()):
         <action application="set" data="continue_on_fail=true"/>
       </condition>
     </extension>
-{caller_xml(t)}{emergency_xml(t)}{caller_policy_xml(t)}
+{caller_xml(t)}{emergency_xml(t)}{caller_policy_xml(t)}{groups.features_xml(t)}
     <!-- clock for time conditions; global var zen_fake_hour (HH) overrides it for tests -->
     <extension name="zen_clock" continue="true">
       <condition field="${{zen_fake_hour}}" expression="^([0-9]{{2}})$">
@@ -274,6 +276,11 @@ def dialplan_xml(t, ivr_ready=frozenset()):
       </condition>
     </extension>""")
 
+    # departments, ring groups and paging groups (migrations 033/034, groups.py)
+    parts.append(groups.groups_xml(t))
+    parts.append(groups.pickup_legs_xml(t))
+    pk = "${zc_pk}" if groups.has_pickup(t) else ""
+
     def local_ext(name, numbers, record):
         rec = (f"""
         <action application="set" data="zen_recording={rec_path}"/>
@@ -286,7 +293,7 @@ def dialplan_xml(t, ivr_ready=frozenset()):
         <action application="export" data="dialed_extension=$1"/>
         <action application="bind_meta_app" data="4 b s execute_extension::zen_att_xfer XML {dom}"/>
         <action application="set" data="call_timeout=30"/>{rec}
-        <action application="bridge" data="user/$1@{dom}"/>
+        <action application="bridge" data="user/$1@{dom}{pk}"/>
         <action application="answer"/>
         <action application="sleep" data="500"/>
         <action application="voicemail" data="default {dom} $1"/>
@@ -969,15 +976,16 @@ def ext_handling_xml(t, e, present, rec_path):
         <action application="set" data="zc_xcase=no_answer"/>
         <action application="transfer" data="zxd_{sid} XML {dom}"/>
       </condition>""")
+    pk = "${zc_pk}" if groups.has_pickup(t) else ""  # department pickup (*8) leg, groups.py
     if s.get("call_waiting") is False:
         out.append(f"""
       <condition field="${{limit_usage(hash zc_busy {busy_key})}}" expression="^[1-9]" break="on-true">
         <action application="set" data="zc_xcase=busy"/>
         <action application="transfer" data="zxd_{sid} XML {dom}"/>
       </condition>""")
-        bridge = f"limit_execute\" data=\"hash zc_busy {busy_key} -1 bridge user/{ext}@{dom}"
+        bridge = f"limit_execute\" data=\"hash zc_busy {busy_key} -1 bridge user/{ext}@{dom}{pk}"
     else:
-        bridge = f"bridge\" data=\"user/{ext}@{dom}"
+        bridge = f"bridge\" data=\"user/{ext}@{dom}{pk}"
     out.append(f"""
       <condition>
         <action application="set" data="call_timeout={ring_s}"/>{rec}
@@ -986,15 +994,15 @@ def ext_handling_xml(t, e, present, rec_path):
       </condition>
     </extension>""")
     # destinations by status, case and caller (first match; identical actions share one rule)
-    groups = {}
+    by_act = {}
     for st in STATUSES:
         for case in CASES:
             for who in ("int", "ext"):
                 act = dest_actions(t, e, destination(fwd[st], case, who == "int"), st, case, present)
-                groups.setdefault(act, []).append(f"{st}/{case}/{who}")
+                by_act.setdefault(act, []).append(f"{st}/{case}/{who}")
     conds = []
     default = dest_actions(t, e, {"type": "voicemail"}, "available", "no_answer", present)
-    for act, keys in groups.items():
+    for act, keys in by_act.items():
         conds.append(f"""
       <condition field="${{zc_xstatus}}/${{zc_xcase}}/${{zc_xwho}}" expression="^({'|'.join(keys)})$" break="on-true">{act}
       </condition>""")

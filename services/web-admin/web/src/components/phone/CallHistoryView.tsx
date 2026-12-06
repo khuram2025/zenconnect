@@ -239,7 +239,7 @@ export function CallHistoryView({ tid, ready, onCall, focusNumber, onFocusConsum
         {/* List */}
         <div className="min-w-0 rounded-xl border border-border">
           {list.isPending ? (
-            <div className="space-y-2 p-3" aria-busy="true" aria-label="Loading calls">{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} className="h-12" />)}</div>
+            <div className="space-y-2 p-3" role="status" aria-busy="true" aria-label="Loading calls">{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} className="h-12" />)}</div>
           ) : list.isError ? (
             <div role="alert" className="p-4 text-[13px] text-danger">{errorText(list.error)} <button type="button" className="font-medium underline" onClick={() => void list.refetch()}>Retry</button></div>
           ) : items.length === 0 ? (
