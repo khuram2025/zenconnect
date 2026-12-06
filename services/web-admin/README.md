@@ -54,7 +54,14 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
   5-minute token minted for the signed-in user (aud = the service, tenant roles, ext). Tenant
   paths need membership; tenant-less paths are GET-only and whitelisted. `GET /api/v1/services`
   says which services are reachable, and screens show "not installed here" for the rest.
-- **IVR builder:** the IVR studio ships its own visual editor. The console serves its files
+- **IVRs:** `/t/{tid}/ivr` lists every flow (receptionist or step flow) with live version, numbers and
+  last change; duplicate, rename, delete (refused while a number rings it), and point numbers at it once
+  published. New IVRs start from the receptionist chat, a template or a description (both drafted by
+  `POST /ivr/generate`), or blank. `/t/{tid}/ivr/{id}` is the native step editor
+  (`web/src/components/ivr/`): a column diagram, settings per step (every zenconnect.ivr/v1 node), live
+  `/ivr/validate`, try-a-call with the path highlighted, saved tests, versions with rollback, undo, and
+  Ctrl+S. Steps the phone system can't run yet are labelled (`RUNTIME_NOTE` in `lib/ivr-flow.ts`).
+- **Classic canvas:** the IVR studio ships its own visual editor. The console serves its files
   same-origin at `/api/v1/svc-ui/ivr-studio/` (only listed files, signed-in users, framable only
   by the console) with a small `zc-console.js` that points it at `/api/v1/svc/ivr-studio`, and
   frames it on the IVR builder page. The studio's `<base>/api/v1/...` calls go through the proxy.

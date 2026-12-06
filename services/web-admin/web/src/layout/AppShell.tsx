@@ -39,7 +39,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: `/t/${tid}/queues`, label: "Queues", icon: ListOrdered, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G Q" },
       { to: `/t/${tid}/receptionist`, label: "Digital receptionist", icon: Bot, roles: ["tenant_admin", "developer"], group: "Administration", shortcut: "G D" },
       { to: `/t/${tid}/hours`, label: "Business hours", icon: CalendarClock, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G B" },
-      { to: `/t/${tid}/ivr`, label: "IVR builder", icon: Workflow, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G I" },
+      { to: `/t/${tid}/ivr`, label: "IVRs", icon: Workflow, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G I" },
       { to: `/t/${tid}/phones`, label: "Desk phones", icon: Smartphone, roles: ["tenant_admin", "supervisor"], group: "Administration" },
       { to: `/t/${tid}/channels`, label: "Chat, WhatsApp, email", icon: MessagesSquare, roles: ["tenant_admin", "supervisor"], group: "Administration" },
       { to: `/t/${tid}/integrations`, label: "Integrations", icon: Plug, roles: ["tenant_admin", "supervisor"], group: "Administration" },
