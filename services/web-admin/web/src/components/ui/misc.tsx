@@ -1,4 +1,4 @@
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Eye, EyeOff } from "lucide-react";
 import { useState, type HTMLAttributes, type ReactNode, type TdHTMLAttributes, type ThHTMLAttributes } from "react";
 import { cn } from "@/lib/cn";
 
@@ -76,11 +76,26 @@ export const Td = ({ className, ...p }: TdHTMLAttributes<HTMLTableCellElement>) 
 
 export function CopyField({ label, value, mono = true, secret }: { label: string; value: string; mono?: boolean; secret?: boolean }) {
   const [done, setDone] = useState(false);
+  const [show, setShow] = useState(false);
+  const hidden = secret && !show;
   return (
     <div>
       <div className="mb-1 text-[12px] font-medium text-muted-fg">{label}</div>
       <div className="flex items-center gap-2 rounded-lg border border-border bg-subtle px-3 py-2">
-        <span className={cn("min-w-0 flex-1 truncate text-[13.5px]", mono && "font-mono", secret && "font-semibold tracking-wide")}>{value}</span>
+        <span className={cn("min-w-0 flex-1 truncate text-[13.5px]", mono && "font-mono", secret && "font-semibold tracking-wide")} aria-label={hidden ? `${label} (hidden)` : undefined}>
+          {hidden ? "•".repeat(Math.min(value.length, 20)) : value}
+        </span>
+        {secret && (
+          <button
+            type="button"
+            className="rounded-md p-1 text-muted-fg hover:bg-muted hover:text-fg"
+            aria-label={show ? `Hide ${label}` : `Show ${label}`}
+            aria-pressed={show}
+            onClick={() => setShow((v) => !v)}
+          >
+            {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+          </button>
+        )}
         <button
           type="button"
           className="rounded-md p-1 text-muted-fg hover:bg-muted hover:text-fg"

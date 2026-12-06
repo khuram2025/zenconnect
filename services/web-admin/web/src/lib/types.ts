@@ -5,9 +5,12 @@ export interface Me {
   tenants: Array<{ id: string; slug: string; name: string; sip_domain: string | null }>;
 }
 
+/** Shortest password the server accepts (web sign-in and custom SIP passwords). */
+export const MIN_PASSWORD = 5;
+
 export interface Extension {
   id: string; extension: string; domain: string; display_name: string | null; record_calls: boolean; created_at: string;
-  user_id: string | null; user_name: string | null; user_email: string | null; sip_password?: string;
+  user_id: string | null; user_name: string | null; user_email: string | null; sip_password?: string; custom_password?: boolean;
 }
 
 export interface WebUser {

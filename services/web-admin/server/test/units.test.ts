@@ -3,7 +3,7 @@ import { subjectMatches } from "../src/events/bus.js";
 import { makeEvent, parseEnvelope } from "../src/events/envelope.js";
 import { uuidv7 } from "../src/lib/uuid.js";
 import { TenantLive } from "../src/live/projection.js";
-import { generatePassword, passwordProblem } from "../src/auth/password.js";
+import { generatePassword, passwordProblem, sipPasswordProblem } from "../src/auth/password.js";
 import { TokenIssuer } from "../src/auth/jwt.js";
 import { createLocalJWKSet, jwtVerify } from "jose";
 
@@ -38,11 +38,19 @@ describe("subjects and envelopes (ADR 0003)", () => {
 });
 
 describe("passwords", () => {
-  it("enforces length and variety", () => {
-    expect(passwordProblem("short1")).toMatch(/12/);
-    expect(passwordProblem("alllowercaseletters")).toMatch(/Mix/);
-    expect(passwordProblem("Correct-horse-9")).toBeNull();
+  it("needs at least 5 characters for a sign-in password", () => {
+    expect(passwordProblem("abcd")).toMatch(/5/);
+    expect(passwordProblem("abcde")).toBeNull();
+    expect(passwordProblem("x".repeat(257))).toMatch(/256/);
     expect(passwordProblem(generatePassword())).toBeNull();
+  });
+  it("needs 5 to 64 printable characters without spaces for a custom SIP password", () => {
+    expect(sipPasswordProblem("1234")).toMatch(/5/);
+    expect(sipPasswordProblem("12345")).toBeNull();
+    expect(sipPasswordProblem("P@ss-word!9")).toBeNull();
+    expect(sipPasswordProblem("has space")).toMatch(/spaces/);
+    expect(sipPasswordProblem("pässwort")).toMatch(/spaces/);
+    expect(sipPasswordProblem("x".repeat(65))).toMatch(/64/);
   });
 });
 
