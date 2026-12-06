@@ -255,42 +255,34 @@ test.describe.serial("ZenConnect desktop", () => {
     await expect.poll(async () => (await peerState()).ended).toBe(ended + 1);
   });
 
-  test("Enter right after typing a search calls the match for that search, never an older result", async () => {
+  test("Enter in the People search calls the first match of what is typed now, and nothing when nothing matches", async () => {
     const page = await consolePage();
-    await page.getByTestId("phone-tab-directory").click();
+    await page.getByTestId("phone-tab-people").click();
     const search = page.getByTestId("dir-search");
     const list = page.getByTestId("dir-list");
     await search.fill("");
-    await expect(list.locator("li").first()).toContainText("Omar Caller");
+    await expect(list).toContainText("Omar Caller");
+    await expect(list).toContainText("Lobby phone");
     const invites = () => fake.sipLog.filter((l) => l.startsWith("INVITE 1001->")).length;
     const before = invites();
     const peerBefore = await peerState();
-    fake.phone.directoryDelayMs = 800;
-    try {
-      // QA's case: Omar is the first result, a query that matches nobody, Enter at once.
-      await search.fill("zzz");
-      await search.press("Enter");
-      await expect(page.getByText(/No one matches|No match/i).first()).toBeVisible();
-      await page.waitForTimeout(1000);
-      expect(invites()).toBe(before);
-      expect(await zc((z) => z.phone.call)).toBeNull();
-      // Typing after Enter cancels the waiting call.
-      await search.fill("omar");
-      await search.press("Enter");
-      await search.fill("omarx");
-      await page.waitForTimeout(1500);
-      expect(invites()).toBe(before);
-      // A query that matches: Enter at once waits for its results, then calls that person.
-      await search.fill("lobby");
-      await search.press("Enter");
-      await expect.poll(() => fake.sipLog.includes("INVITE 1001->1003")).toBe(true);
-      expect(invites()).toBe(before + 1);
-      await zc((z) => z.hotkey("hangup"));
-      await expect.poll(() => zc((z) => z.phone.call)).toBeNull();
-      expect((await peerState()).ended).toBe(peerBefore.ended);
-    } finally {
-      fake.phone.directoryDelayMs = 0;
-    }
+    // The whole directory is loaded once and filtered as you type, so Enter never acts on an older result.
+    // A query that matches nobody (and is not a number): Enter calls no one.
+    await search.fill("zzz");
+    await search.press("Enter");
+    await expect(page.getByText(/No one matches|No match/i).first()).toBeVisible();
+    await page.waitForTimeout(1000);
+    expect(invites()).toBe(before);
+    expect(await zc((z) => z.phone.call)).toBeNull();
+    // A query that matches: Enter calls that person.
+    await search.fill("lobby");
+    await expect(list.locator("li")).toHaveCount(1);
+    await search.press("Enter");
+    await expect.poll(() => fake.sipLog.includes("INVITE 1001->1003")).toBe(true);
+    expect(invites()).toBe(before + 1);
+    await zc((z) => z.hotkey("hangup"));
+    await expect.poll(() => zc((z) => z.phone.call)).toBeNull();
+    expect((await peerState()).ended).toBe(peerBefore.ended);
   });
 
   test("no microphone and a blocked microphone are told apart, and neither rings the other phone", async () => {
@@ -309,7 +301,7 @@ test.describe.serial("ZenConnect desktop", () => {
         md.__real ??= md.getUserMedia.bind(md);
         md.getUserMedia = () => Promise.reject(new DOMException("test", name));
       }, c.name);
-      await page.getByTestId("phone-tab-directory").click();
+      await page.getByTestId("phone-tab-people").click();
       await page.getByTestId("dir-search").fill("omar");
       await page.getByRole("button", { name: "Call Omar Caller, extension 1002" }).click();
       const toast = page.locator("[data-sonner-toast]").filter({ hasText: c.title });
@@ -397,7 +389,7 @@ test.describe.serial("ZenConnect desktop", () => {
       });
       expect(found, `axe violations on ${where}`).toEqual([]);
     };
-    for (const t of ["directory", "voicemail", "settings"]) {
+    for (const t of ["people", "calls", "voicemail", "settings"]) {
       await page.getByTestId(`phone-tab-${t}`).click();
       await scan(`Phone > ${t}`);
     }

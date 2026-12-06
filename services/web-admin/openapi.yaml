@@ -283,6 +283,50 @@ paths:
     get:
       summary: "The recording (audio/wav or audio/mpeg, Range supported, private no-store). Only from your own box; playback is audited."
       responses: { "200": { description: Audio }, "206": { description: Partial audio }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/me/calls:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The caller's OWN call history (migration 026): CDRs their extension placed, was dialled on, rang or answered (rpt_calls), or that came in on a DID routed to it. Query type=all|missed|incoming|outgoing|answered, scope=all|internal|external, q, from, to (ISO), with=<number>, min_seconds, recorded=1, cursor, limit. -> {extension, items:[{id, call_id, started_at, answered_at, ended_at, duration_seconds, talk_seconds, direction incoming|outgoing, scope internal|external, status answered|missed|answered_elsewhere|no_answer|busy|failed, party:{number, name, extension, user_id}, via, answered_by, hangup_cause, recorded}], next_cursor}. Newest first by start time. 409 no_extension."
+      responses: { "200": { description: OK } }
+    delete:
+      summary: "Clear my history (calls up to now are hidden for me only; CDRs stay)."
+      responses: { "204": { description: Cleared } }
+  /tenants/{tid}/me/calls/summary:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "{extension, missed_new (since I last looked, 30 days), seen_at, last_missed_at, today:{total, missed, incoming, outgoing, talk_seconds}}. since=<ISO> is the start of the person's day (default UTC midnight)."
+      responses: { "200": { description: OK } }
+  /tenants/{tid}/me/calls/seen:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Marks my missed calls as seen (clears the badge)."
+      responses: { "200": { description: OK } }
+  /tenants/{tid}/me/calls/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string } }]
+    delete:
+      summary: "Removes one of my calls from my history. 404 when it is not mine."
+      responses: { "204": { description: Hidden } }
+  /tenants/{tid}/me/phone-prefs:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "{prefs:{people?:{view grid|list, sort name|extension|status, show_offline, show_phone_only, group}, calls?:{default_type, ...}}, cleared_before}"
+      responses: { "200": { description: OK } }
+    put:
+      summary: "Merges the given sections into my Phone page choices."
+      responses: { "200": { description: OK } }
+  /tenants/{tid}/me/favorites:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "My speed dials: {items:[{kind extension|number, value, label, name, user_id, created_at}]}. Favourite colleagues with an account live in collab (favorites/{user_id})."
+      responses: { "200": { description: OK } }
+  /tenants/{tid}/me/favorites/{kind}/{value}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: kind, in: path, required: true, schema: { type: string, enum: [extension, number] } }, { name: value, in: path, required: true, schema: { type: string } }]
+    put:
+      summary: "Adds or relabels a favourite {label?}. 404 for an unknown extension or a value that isn't dialable. Up to 200."
+      responses: { "200": { description: OK } }
+    delete:
+      summary: "Removes a favourite."
+      responses: { "204": { description: Removed } }
   /tenants/{tid}/agent/sip:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
