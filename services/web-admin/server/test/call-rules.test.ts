@@ -225,6 +225,16 @@ suite("call rules, permissions, rates and quotas (030-032)", () => {
     expect(rep.body.rows.map((r: any) => [r.key, r.calls, Number(r.cost)])).toEqual([["mobile", 3, 2.455], ["international", 1, 0.65]]);
     const csv = await root.get(`${base()}/rate-tables/${t.body.id}/rates.csv`);
     expect(String(csv.body)).toContain("+44,,0.50000,0.10000,30,6,0");
+
+    // a price change, then pricing the window again: charges and totals follow, nothing counted twice
+    const before = (await dbi.admin.query("SELECT calls, cost::float AS cost FROM call_usage WHERE tenant_id = $1 AND subject_type = 'extension' AND subject_id = '1002' AND period = 'month' AND call_class = 'international'", [acme])).rows[0];
+    expect(before).toEqual({ calls: 1, cost: 0.65 });
+    await root.post(`${base()}/rate-tables/${t.body.id}/rates`, { prefix: "+44", per_minute: 1, first_increment: 60, next_increment: 60 });
+    const win = { from: new Date(Date.now() - 3600e3).toISOString(), to: new Date(Date.now() + 3600e3).toISOString() };
+    expect((await root.post(`${base()}/reprice`, win)).body).toEqual({ priced: 4 });
+    expect((await dbi.admin.query("SELECT count(*)::int AS n FROM call_charges")).rows[0].n).toBe(4);
+    const after = await dbi.admin.query("SELECT subject_type, calls, cost::float AS cost FROM call_usage WHERE tenant_id = $1 AND subject_id IN ('1002', '') AND period = 'month' AND call_class = 'international' ORDER BY 1", [acme]);
+    expect(after.rows).toEqual([{ subject_type: "company", calls: 1, cost: 2 }, { subject_type: "extension", calls: 1, cost: 2 }]);
   });
 
   it("warns, then blocks at a quota, and an admin can lift the block", async () => {

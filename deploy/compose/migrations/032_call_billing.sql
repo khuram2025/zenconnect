@@ -673,21 +673,37 @@ END $$;
 ALTER FUNCTION cdrs_price_trigger() OWNER TO zen_call_policy;
 CREATE TRIGGER cdrs_price AFTER INSERT ON cdrs FOR EACH ROW EXECUTE FUNCTION cdrs_price_trigger();
 
--- Re-price stored calls (after a rate change), oldest first. Only rows without a charge yet, unless
--- p_replace: then the period's charges are deleted first (totals are rebuilt from charges).
+-- Price stored calls again (after a rate change), oldest first: the window's charges are taken out of the
+-- usage totals and deleted, then every call in the window is priced as if it had just ended.
 CREATE FUNCTION call_reprice(p_tenant uuid, p_from timestamptz, p_to timestamptz) RETURNS integer
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public
 AS $$
-DECLARE c cdrs; n integer := 0;
+DECLARE c cdrs; ch call_charges; n integer := 0; v_tz text; sub text[]; v_subjects text[][];
 BEGIN
   IF p_tenant IS DISTINCT FROM app_current_tenant() THEN
     RAISE EXCEPTION 'wrong tenant' USING ERRCODE = 'insufficient_privilege';
   END IF;
-  FOR c IN SELECT * FROM cdrs WHERE tenant_id = p_tenant AND start_stamp >= p_from AND start_stamp < p_to
-            AND NOT EXISTS (SELECT 1 FROM call_charges ch WHERE ch.cdr_id = cdrs.id) ORDER BY start_stamp LOOP
-    PERFORM call_price_cdr(c);
-    n := n + 1;
+  v_tz := coalesce((SELECT time_zone FROM tenant_call_settings WHERE tenant_id = p_tenant), 'Asia/Dubai');
+  -- take the window's priced calls out of the totals (the same subjects call_price_cdr added them to), then price again
+  FOR ch IN SELECT * FROM call_charges WHERE tenant_id = p_tenant AND start_stamp >= p_from AND start_stamp < p_to LOOP
+    v_subjects := ARRAY[ARRAY['company', '']];
+    IF ch.extension IS NOT NULL THEN
+      v_subjects := v_subjects || ARRAY[ARRAY['extension', ch.extension]];
+      v_subjects := v_subjects || coalesce((SELECT array_agg(ARRAY['department', x::text]) FROM unnest(call_departments_of(p_tenant, ch.extension)) x), '{}');
+    END IF;
+    FOREACH sub SLICE 1 IN ARRAY v_subjects LOOP
+      UPDATE call_usage u SET calls = greatest(u.calls - 1, 0), seconds = greatest(u.seconds - ch.billed_seconds, 0),
+                              cost = greatest(u.cost - coalesce(ch.cost, 0), 0)
+       WHERE u.tenant_id = p_tenant AND u.subject_type = sub[1] AND u.subject_id = sub[2] AND u.call_class = ch.call_class
+         AND ((u.period = 'day' AND u.period_start = (ch.start_stamp AT TIME ZONE v_tz)::date)
+           OR (u.period = 'month' AND u.period_start = date_trunc('month', ch.start_stamp AT TIME ZONE v_tz)::date));
+    END LOOP;
+    DELETE FROM call_charges WHERE cdr_id = ch.cdr_id;
   END LOOP;
+  FOR c IN SELECT * FROM cdrs WHERE tenant_id = p_tenant AND start_stamp >= p_from AND start_stamp < p_to ORDER BY start_stamp LOOP
+    PERFORM call_price_cdr(c);
+  END LOOP;
+  SELECT count(*) INTO n FROM call_charges WHERE tenant_id = p_tenant AND start_stamp >= p_from AND start_stamp < p_to;
   RETURN n;
 END $$;
 ALTER FUNCTION call_reprice(uuid, timestamptz, timestamptz) OWNER TO zen_call_policy;
