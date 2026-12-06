@@ -23,5 +23,10 @@
     <field var="zen_recording" column="recording_path"/>
     <field var="read_codec"/>
     <field var="write_codec"/>
+    <!-- call rules and pricing (030-032): empty = NULL -->
+    <field var="zc_e164" column="dialed_e164"/>
+    <field var="zc_caller_ext" column="caller_extension"/>
+    <field var="zc_call_class" column="call_class"/>
+    <field var="zc_trunk_id" column="trunk_id"/>
   </schema>
 </configuration>

@@ -51,6 +51,9 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
+      - name: dial plan render unit tests (call rules)
+        working-directory: services/pbx-provisioner
+        run: python3 -m unittest -v test_render_callrules
       - uses: ./.github/actions/telephony-stack
       - name: start stack (same order as make up, images already built)
         run: |
