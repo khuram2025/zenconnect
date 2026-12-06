@@ -43,7 +43,7 @@ interface DialingSettings extends Dialing {
   updated_at: string | null; configured: boolean; default_emergency_numbers: string[];
 }
 interface AcdQueue { id: string; name: string; display_name: string; number: string | null }
-interface IvrFlow { id: string; name: string }
+interface IvrFlow { id: string; name: string; published_version?: number | null }
 
 const STATE: Record<TrunkState | "pending" | "off" | "accepting", { label: string; tone: "success" | "neutral" | "warning" | "danger"; dot: string }> = {
   up: { label: "Connected", tone: "success", dot: "bg-success" },
@@ -544,7 +544,8 @@ function useTargets(tid: string) {
   return {
     extensions: (exts.data?.items ?? []).map((e) => ({ value: e.extension, label: `${e.extension} · ${e.display_name ?? "No name"}` })),
     queues: queues.data ? queues.data.items.filter((q) => q.number).map((q) => ({ value: q.number!, label: `${q.number} · ${q.display_name || q.name}` })) : null,
-    flows: flows.data ? flows.data.items.map((f) => ({ value: f.id, label: f.name })) : null,
+    flows: flows.data ? flows.data.items.map((f) => ({ value: f.id, label: f.published_version ? f.name : `${f.name} (draft, not published)` })) : null,
+    unpublished: new Set((flows.data?.items ?? []).filter((f) => !f.published_version).map((f) => f.id)),
   };
 }
 
@@ -751,7 +752,7 @@ function DidDialog({ tid, did, trunks, dialing, onClose }: { tid: string; did?: 
           </label>
         )}
 
-        {type === "ivr" && <p className="rounded-lg bg-warning/10 px-3 py-2 text-[12.5px] text-warning">The phone system can't send numbers to IVR flows yet; calls to it won't get through until it can. Use a queue or extension for live numbers for now.</p>}
+        {type === "ivr" && value && targets.unpublished.has(value) && <p className="rounded-lg bg-warning/10 px-3 py-2 text-[12.5px] text-warning">This IVR has never been published, so callers to this number would get no answer. Publish it on the IVRs page first.</p>}
 
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Arrives on" htmlFor="d-trunk" error={fe(err, "trunk_id")} hint="Pick a trunk only if the number must come in on it">
