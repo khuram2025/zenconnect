@@ -75,7 +75,7 @@ Without `DATABASE_URL` all of this is off and the policy file decides, as before
 cd services/ai-gateway
 go test ./...                                   # unit + end-to-end tests (mock providers)
 go run ./cmd/devtoken -init dev-keys            # dev signing key + jwks.json (git-ignored)
-AUTH_JWKS_FILE=dev-keys/jwks.json go run ./cmd/ai-gateway
+AUTH_JWKS_FILE=dev-keys/jwks.json AI_GATEWAY_ENABLE_MOCK_PROVIDER=1 go run ./cmd/ai-gateway
 
 TID=6f1c0b8e-2d3a-4b5c-8d9e-0a1b2c3d4e5f
 TOK=$(go run ./cmd/devtoken -keys dev-keys -tid $TID -sub service:agent-runtime)
@@ -85,7 +85,10 @@ curl -s localhost:8091/api/v1/tenants/$TID/ai/chat -H "Authorization: Bearer $TO
 
 With no API keys set, Claude/OpenAI/Gemini are disabled, the local vLLM
 target is tried (and fails if nothing listens on :8000) and the local mock
-answers. The `attempts` array in every response shows that chain. Add keys to
+answers. The mock gives fake answers, so it only runs with
+`AI_GATEWAY_ENABLE_MOCK_PROVIDER=1` (dev and CI). Without that flag, and with no
+working provider, chat answers 503 `providers_unavailable` with its `fallback`,
+so an installation never serves fake AI text. The `attempts` array in every response shows that chain. Add keys to
 `.env` (see `.env.example`) when they are issued; nothing else changes.
 
 Settings tests start a throwaway PostgreSQL from the server binaries on the machine (or use
