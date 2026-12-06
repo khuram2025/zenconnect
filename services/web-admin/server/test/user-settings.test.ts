@@ -163,6 +163,58 @@ suite("user profile and extension call settings (migration 023)", () => {
     expect((await root.del(`/tenants/${acme}/extensions/${other}/greetings/away`)).status).toBe(404);
   });
 
+  it("follows office hours and explains where a call goes", async () => {
+    // Own hours: Sunday to Thursday 08:00-17:00 Riyadh time. 2026-12-07 is a Monday.
+    const bad = await root.put(`/tenants/${acme}/extensions/${other}/settings`, { hours_mode: "own", own_hours: [] });
+    expect(bad.status).toBe(422);
+    expect((await root.put(`/tenants/${acme}/extensions/${other}/settings`, { own_hours: [{ days: ["mon"], open: "17:00", close: "08:00" }] })).status).toBe(422);
+    const saved = await root.put(`/tenants/${acme}/extensions/${other}/settings`, {
+      hours_mode: "own", own_timezone: "Asia/Riyadh", after_hours_status: "away",
+      own_hours: [{ days: ["sun", "mon", "tue", "wed", "thu"], open: "08:00", close: "17:00" }],
+      forwarding: {
+        available: { ring: true, no_answer: { type: "voicemail" } },
+        away: { ring: false, no_answer: { type: "external", value: "+97142000000", internal: { type: "voicemail" } } },
+      },
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.body).toMatchObject({ hours_mode: "own", after_hours_status: "away" });
+
+    const at = (iso: string, extra: Record<string, unknown> = {}) =>
+      root.post(`/tenants/${acme}/extensions/${other}/settings/preview`, { at: iso, ...extra });
+    const inHours = await at("2026-12-07T07:00:00Z"); // 10:00 in Riyadh
+    expect(inHours.status).toBe(200);
+    expect(inHours.body).toMatchObject({ status: "available", rings: true, office_hours: "open", destination: { type: "voicemail" } });
+    const night = await at("2026-12-07T18:00:00Z"); // 21:00
+    expect(night.body).toMatchObject({ status: "away", rings: false, office_hours: "closed", destination: { type: "external", value: "+97142000000" } });
+    expect((await at("2026-12-07T18:00:00Z", { caller: "internal" })).body.destination).toEqual({ type: "voicemail" });
+    // A manual status beats office hours; unsaved settings can be tried without saving.
+    const manual = await at("2026-12-07T07:00:00Z", { settings: { manual_status: "dnd" } });
+    expect(manual.body).toMatchObject({ status: "dnd", reason: "Set on the extension", rings: false });
+    expect((await root.get(`/tenants/${acme}/extensions/${other}/settings`)).body.manual_status).toBe("auto");
+    // Voicemail off turns a voicemail destination into a busy tone.
+    expect((await at("2026-12-07T07:00:00Z", { settings: { voicemail_enabled: false } })).body.destination).toEqual({ type: "busy" });
+  });
+
+  it("follows a company business-hours schedule, holidays included", async () => {
+    const sid = (await dbi.admin.query(
+      `INSERT INTO ivr_schedules (tenant_id, name, timezone, weekly, holidays, created_by, updated_by)
+       VALUES ($1, 'Head office', 'Asia/Riyadh', '[{"days":["mon"],"open":"08:00","close":"17:00"}]',
+               '[{"name":"National Day","date":"2026-12-14"}]', 'test', 'test') RETURNING id`, [acme],
+    )).rows[0].id;
+    expect((await root.put(`/tenants/${acme}/extensions/${other}/settings`, { hours_mode: "company", schedule_id: null })).status).toBe(422);
+    expect((await root.put(`/tenants/${acme}/extensions/${other}/settings`, { hours_mode: "company", schedule_id: "00000000-0000-4000-8000-000000000000" })).status).toBe(422);
+    expect((await root.put(`/tenants/${acme}/extensions/${other}/settings`, { hours_mode: "company", schedule_id: sid, after_hours_status: "out_of_office" })).status).toBe(200);
+    const p = (iso: string) => root.post(`/tenants/${acme}/extensions/${other}/settings/preview`, { at: iso });
+    expect((await p("2026-12-07T07:00:00Z")).body).toMatchObject({ status: "available", office_hours: "open" });
+    const holiday = await p("2026-12-14T07:00:00Z");
+    expect(holiday.body).toMatchObject({ status: "out_of_office", office_hours: "holiday" });
+    expect(holiday.body.reason).toContain("Head office");
+    // Deleting the schedule leaves the extension without one, not broken.
+    await dbi.admin.query("DELETE FROM ivr_schedules WHERE id = $1", [sid]);
+    expect((await root.get(`/tenants/${acme}/extensions/${other}/settings`)).body).toMatchObject({ hours_mode: "company", schedule_id: null });
+    await root.put(`/tenants/${acme}/extensions/${other}/settings`, { hours_mode: "none" });
+  });
+
   it("deleting the extension deletes its settings", async () => {
     await root.patch(`/tenants/${acme}/users/${user}`, { sip_subscriber_id: null });
     expect((await root.del(`/tenants/${acme}/extensions/${ext}`)).status).toBe(204);

@@ -81,3 +81,33 @@ Which status applies: `manual_status` if not `auto`, else the user's collab stat
 - Voicemail and missed-call e-mail go to the linked user's `web_users.email` (column grant for
   `zen_pbx_provisioner`), sent with the appliance's `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`,
   `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_TLS` (`starttls|tls|none`); empty `SMTP_HOST` = no e-mail.
+
+## Office hours and automatic status (migration 025)
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `hours_mode` | `none` | `none` = always in hours; `company` = the `ivr_schedules` row in `schedule_id` (holidays and override included); `own` = `own_hours` |
+| `schedule_id` | null | required for `company`; set to null if that schedule is deleted |
+| `own_hours` | `[]` | `[{days: [mon..sun], open: "HH:MM", close: "HH:MM"}]`, several windows give breaks |
+| `own_timezone` | null | zone for `own_hours`; filled with the user's time zone (else UTC) on save |
+| `after_hours_status` | `out_of_office` | `away`, `dnd` or `out_of_office`: the status outside hours |
+| `block_outbound_after_hours` | false | outside hours only internal and emergency calls |
+
+Schedules are evaluated like IVR schedules (`services/ivr-studio/docs/flow-format.md`, "Schedules").
+
+### Which status applies (first match wins)
+
+1. `manual_status` is not `auto` and `status_until` is empty or still ahead.
+2. The linked user's collab status (`collab_profiles.status`, while its `status_until` is ahead or empty):
+   `dnd` -> dnd, `away` -> away (other values fall through).
+3. Outside office hours (`closed` or `holiday`) -> `after_hours_status`.
+4. `available`.
+
+Then: `forwarding[status].ring` false -> straight to `no_answer`; otherwise ring `ring_seconds`, then
+`no_answer`/`busy`/`offline`; `internal` overrides for callers on another extension; a voicemail
+destination with `voicemail_enabled` false becomes a busy tone.
+
+`POST /tenants/{tid}/extensions/{id}/settings/preview {at?, caller: internal|external, outcome:
+no_answer|busy|offline, settings?}` runs exactly these rules (with optional unsaved settings) and
+returns `{status, reason, rings, ring_seconds, destination, steps, office_hours}`. The console's
+"Test the rules" card uses it; the phone system can use it as a reference implementation.

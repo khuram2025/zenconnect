@@ -153,6 +153,11 @@ paths:
     put:
       summary: "Change call handling (any subset of fields; forwarding statuses sent replace stored ones). Publishes pbx.extension.updated with settings_version. Admins."
       responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/extensions/{id}/settings/preview:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    post:
+      summary: "Where a call would go: {at?, caller: internal|external, outcome: no_answer|busy|offline, settings?: unsaved changes}. Returns {status, reason, rings, ring_seconds, destination, steps, office_hours}. Saves nothing."
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/extensions/{id}/greetings:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
     get: { summary: "Voicemail greetings of the extension ({items: [{kind, duration_ms, sample_rate, sha256, updated_at}]})", responses: { "200": { description: OK } } }
