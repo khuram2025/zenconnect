@@ -264,7 +264,7 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
       </div>
 
       {loading ? (
-        <div className={cn(view === "grid" ? "grid gap-3 sm:grid-cols-2 xl:grid-cols-3" : "space-y-2")} aria-busy="true" aria-label="Loading people">
+        <div className={cn(view === "grid" ? "grid gap-3 sm:grid-cols-2 xl:grid-cols-3" : "space-y-2")} role="status" aria-busy="true" aria-label="Loading people">
           {[0, 1, 2, 3, 4, 5].map((i) => <Skeleton key={i} className={view === "grid" ? "h-40" : "h-14"} />)}
         </div>
       ) : error ? (
