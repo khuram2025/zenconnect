@@ -1401,7 +1401,19 @@ def policy_helpers_xml(t):
         <action application="set" data={a('effective_caller_id_number=' + r['replacement'])} inline="true"/>
       </condition>
     </extension>""")
+    out.append(helper_end_xml("zc_norm", "zc_policy", "zc_cidrw"))
     return "".join(out)
+
+
+def helper_end_xml(*names):
+    """Every helper run with execute_extension ends here: its extensions are continue="true", so
+    without this the hunt would fall through to the context's not_found (404) and end the call."""
+    return "".join(f"""
+    <extension name={a('zc_end_' + n)}>
+      <condition field="destination_number" expression={a('^' + n + '$')}>
+        <action application="log" data={a('DEBUG ZEN-CALLRULES ' + n + ' done')}/>
+      </condition>
+    </extension>""" for n in names)
 
 
 def policy_hook(t, e164):
@@ -1634,13 +1646,14 @@ def inbound_helpers_xml(t, ivr_ready=frozenset()):
             act = """<action application="respond" data="603 Decline"/>"""
         out.append(f"""
     <!-- inbound rule {n}: {_note(r['name'])} -->
-    <extension name={a(f'zc_in_rule_{n}')} continue="true">{head}{''.join(conds)}
+    <extension name={a(f'zc_in_rule_{n}')}>{head}{''.join(conds)}
       <condition>
-        <action application="set" data={a('zc_in_rule=' + r['name'])}/>
+        <action application="set" data={a('zc_in_rule=' + str(r['id']))}/>
         <action application="set" data="zen_route=inbound_rule"/>
         {act}
       </condition>
     </extension>""")
+    out.append(helper_end_xml("zc_inbound"))
     return "".join(out)
 
 

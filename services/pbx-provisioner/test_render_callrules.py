@@ -213,6 +213,22 @@ class Outbound(unittest.TestCase):
         parse(x)
         self.assertNotIn("${system", re.sub(r"<!--.*?-->", "", x, flags=re.S))
 
+    def test_every_helper_ends_before_not_found(self):
+        # execute_extension hunts the helper's extensions (continue="true"); without a final
+        # non-continue extension the hunt falls through to not_found (404) and kills the call
+        x = self.x + trunk_in(self.t)
+        targets = set(re.findall(r'execute_extension" data="(zc_[a-z_]+) XML', x))
+        self.assertTrue({"zc_policy", "zc_norm", "zc_cidrw", "zc_inbound"} <= targets, targets)
+        exts = list(self.root.iter("extension"))
+        names = [e.get("name") for e in exts]
+        for n in targets:
+            hits = [i for i, e in enumerate(exts)
+                    if any(c.get("field") == "destination_number" and c.get("expression") == f"^{n}$" for c in e.findall("condition"))]
+            self.assertTrue(hits, n)
+            last = exts[hits[-1]]
+            self.assertNotEqual(last.get("continue"), "true", n)
+            self.assertLess(hits[-1], names.index("not_found"), n)
+
     def test_deterministic(self):
         self.assertEqual(dialplan(copy.deepcopy(self.t)), self.x)
 

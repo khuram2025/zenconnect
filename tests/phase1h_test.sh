@@ -139,9 +139,11 @@ setup() {
   pub pbx.trunk.created "{\"trunk_id\":\"$TA_\"}"; pub pbx.trunk.created "{\"trunk_id\":\"$TB_\"}"
   pub pbx.did.created "{\"did_id\":\"$DID_ID\",\"e164\":\"$DID\"}"
   routing 'name="zc_in_rule_1"' || true
-  local i; for i in $(seq 1 30); do
-    [ "$(admin_sql "SELECT count(*) FROM kamailio_trunk_address WHERE tag = '$TA_'")" -ge 1 ] && break; sleep 1
+  # the edge must trust both carriers before they call (else 407)
+  local i; for i in $(seq 1 60); do
+    [ "$(admin_sql "SELECT count(DISTINCT tag) FROM kamailio_trunk_address WHERE tag IN ('$TA_', '$TB_')")" -ge 2 ] && break; sleep 1
   done
+  sleep 3   # the edge reloads its address table after the rows change
   info "trunks h1-a=$TA_ h1-b=$TB_; schedule $SCHED ($(sched_var "$SCHED") = $(gvar "$(sched_var "$SCHED")"))"
 }
 teardown() {
