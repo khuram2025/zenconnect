@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "re
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  ArrowDown, ArrowUp, BadgeCheck, ChevronDown, ExternalLink, LayoutDashboard, SlidersHorizontal, Cable, Globe2, Hash, KeyRound, ListOrdered, MoreHorizontal, Pencil, Phone, PhoneIncoming, PhoneOutgoing,
+  Activity, ArrowDown, ArrowUp, BadgeCheck, ChevronDown, ExternalLink, LayoutDashboard, SlidersHorizontal, Cable, Globe2, Hash, KeyRound, ListOrdered, MoreHorizontal, Pencil, Phone, PhoneIncoming, PhoneOutgoing,
   Plus, Search, ShieldAlert, ShieldCheck, Siren, Star, Trash2, Voicemail, Workflow, X,
 } from "lucide-react";
 import { COUNTRIES, defaultEmergencyNumbers, toE164, type Dialing } from "@server/lib/dialing";
@@ -14,6 +14,7 @@ import { STATE, stateOf, type Trunk } from "@/lib/lines";
 import { KIND_LABEL, PHONE_SIDE_LIMITS, templateById, type TrunkTemplate } from "@server/lib/trunk-templates";
 import { LinesOverview } from "@/components/lines/LinesOverview";
 import { AddConnectionDialog } from "@/components/lines/AddConnection";
+import { TrunkHealthView } from "@/components/lines/TrunkHealth";
 import { relative } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { ConfirmDelete, fe, Tabs } from "@/components/admin";
@@ -95,9 +96,11 @@ export function TrunksPage() {
   const dids = useQuery({ queryKey: ["dids", tid], queryFn: () => api<Page<Did>>(`/tenants/${tid}/dids`) });
   const [editTrunk, setEditTrunk] = useState<{ trunk?: Trunk; template?: TrunkTemplate } | null>(null);
   const [adding, setAdding] = useState(false);
+  const [healthId, setHealthId] = useState<string | null>(null);
   const [editDid, setEditDid] = useState<{ did?: Did } | null>(null);
 
   const list = trunks.data?.items ?? [];
+  const healthOf = healthId ? list.find((t) => t.id === healthId) : undefined;
   const up = list.filter((t) => ["up", "accepting"].includes(stateOf(t))).length;
   const def = list.find((t) => t.is_default_outbound && t.enabled);
 
@@ -132,12 +135,14 @@ export function TrunksPage() {
         { id: "dialing", label: <><Globe2 className="h-3.5 w-3.5" />Dialling and emergency</> },
       ]} />
 
-      {tab === "overview" ? (
+      {healthOf ? (
+        <TrunkHealthView tid={tid} trunk={healthOf} isAdmin={isAdmin} onBack={() => setHealthId(null)} onEdit={() => setEditTrunk({ trunk: healthOf })} />
+      ) : tab === "overview" ? (
         <LinesOverview tid={tid} trunks={trunks.data?.items} numbers={dids.data?.items.length} isAdmin={isAdmin}
-          onAdd={() => setAdding(true)} onOpenTrunk={(t) => (isAdmin ? setEditTrunk({ trunk: t }) : setTab("trunks"))} />
+          onAdd={() => setAdding(true)} onOpenTrunk={(t) => setHealthId(t.id)} />
       ) : tab === "trunks" ? (
         <>
-          <TrunkList tid={tid} isAdmin={isAdmin} q={trunks} onEdit={(t) => setEditTrunk({ trunk: t })} onAdd={() => setAdding(true)} />
+          <TrunkList tid={tid} isAdmin={isAdmin} q={trunks} onEdit={(t) => setEditTrunk({ trunk: t })} onAdd={() => setAdding(true)} onHealth={(t) => setHealthId(t.id)} />
           {list.length > 1 && <FailoverCard tid={tid} isAdmin={isAdmin} trunks={list} />}
         </>
       ) : tab === "numbers" ? (
@@ -169,8 +174,8 @@ function Summary({ icon, label, value, muted }: { icon: ReactNode; label: string
 // Trunks
 // ---------------------------------------------------------------------------------------------
 
-function TrunkList({ tid, isAdmin, q, onEdit, onAdd }: {
-  tid: string; isAdmin: boolean; q: ReturnType<typeof useQuery<Page<Trunk>>>; onEdit: (t: Trunk) => void; onAdd: () => void;
+function TrunkList({ tid, isAdmin, q, onEdit, onAdd, onHealth }: {
+  tid: string; isAdmin: boolean; q: ReturnType<typeof useQuery<Page<Trunk>>>; onEdit: (t: Trunk) => void; onAdd: () => void; onHealth: (t: Trunk) => void;
 }) {
   const qc = useQueryClient();
   const [deleting, setDeleting] = useState<Trunk | null>(null);
@@ -216,7 +221,7 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd }: {
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"><Cable className="h-5 w-5" /></div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
-                    <span className="truncate text-[15px] font-semibold">{t.name}</span>
+                    <button type="button" onClick={() => onHealth(t)} className="truncate text-[15px] font-semibold hover:text-primary hover:underline">{t.name}</button>
                     {t.is_default_outbound && <Badge tone="primary"><Star className="h-3 w-3" />Default</Badge>}
                     {!t.is_default_outbound && t.failover_order != null && <Badge tone="info">Fallback {t.failover_order}</Badge>}
                     {t.kind !== "carrier" && <Badge>{KIND_LABEL[t.kind]}</Badge>}
@@ -257,6 +262,7 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd }: {
 
               <div className="mt-auto flex items-center gap-2 pt-4 text-[12px] text-muted-fg">
                 <span className="flex-1">{t.did_count === 1 ? "1 number" : `${t.did_count} numbers`} on this trunk</span>
+                <Button size="sm" variant="ghost" onClick={() => onHealth(t)}><Activity className="h-3.5 w-3.5" />Health and log</Button>
                 {isAdmin && (
                   <Menu>
                     <MenuTrigger asChild><Button size="iconSm" variant="ghost" aria-label={`More for ${t.name}`}><MoreHorizontal className="h-4 w-4" /></Button></MenuTrigger>

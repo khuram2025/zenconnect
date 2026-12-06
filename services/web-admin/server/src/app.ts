@@ -18,6 +18,7 @@ import { extensionRoutes } from "./routes/extensions.js";
 import { extensionSettingsRoutes } from "./routes/extension-settings.js";
 import { bulkUserRoutes } from "./routes/users-bulk.js";
 import { trunkRoutes } from "./routes/trunks.js";
+import { trunkHealthRoutes } from "./routes/trunk-health.js";
 import { userRoutes } from "./routes/users.js";
 import { serviceRoutes } from "./routes/services.js";
 import { recordingRoutes } from "./routes/recordings.js";
@@ -146,6 +147,7 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
     await extensionRoutes(api, ctx);
     await extensionSettingsRoutes(api, ctx);
     await trunkRoutes(api, ctx);
+    await trunkHealthRoutes(api, ctx);
     await userRoutes(api, ctx);
     await bulkUserRoutes(api, ctx);
     await liveRoutes(api, ctx);

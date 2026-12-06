@@ -15,8 +15,8 @@ import { Badge } from "@/components/ui/badge";
 import { EmptyState, Skeleton } from "@/components/ui/misc";
 
 // Lines overview: health strip, every connection (trunks and messaging channels) with its live
-// state, call volume over the last 24 hours, and why calls failed. Per-trunk channels, quality
-// (MOS, jitter, loss) and the event log arrive with migration 028.
+// state and live channels, call volume over the last 24 hours, and why calls failed. Per-trunk
+// health (quality, event log) is TrunkHealthView (migration 028).
 
 type Health = "unchecked" | "ok" | "degraded" | "down";
 interface ChannelAccount { id: string; kind: string; name: string; enabled: boolean; status: Health; status_detail?: string; last_checked_at: string | null }
@@ -55,6 +55,11 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
   const overview = useQuery({
     queryKey: ["lines-overview", tid], queryFn: () => api<Overview>(`/tenants/${tid}/lines/overview`), refetchInterval: 60_000,
   });
+  const usage = useQuery({
+    queryKey: ["trunks-usage", tid], queryFn: () => api<{ items: Array<{ trunk_id: string; live: { in: number; out: number; total: number } | null }>; reporting: boolean }>(`/tenants/${tid}/trunks-usage`),
+    refetchInterval: 10_000,
+  });
+  const liveOf = (id: string) => usage.data?.items.find((u) => u.trunk_id === id)?.live ?? null;
   const hasChannels = useServiceAvailable("channels");
   const channels = useQuery({
     queryKey: ["channels", tid, "accounts"], enabled: hasChannels,
@@ -145,7 +150,7 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
                     <span className="block truncate text-[12px] text-muted-fg">{KIND_LABEL[tr.kind] ?? "SIP carrier"} · {tr.host}:{tr.port} {tr.transport.toUpperCase()}</span>
                   </span>
                   <span className="hidden shrink-0 text-right text-[12px] text-muted-fg sm:block">
-                    {tr.max_channels ? `${tr.max_channels} channels` : "No channel limit"}
+                    {liveOf(tr.id) ? `${liveOf(tr.id)!.total}${tr.max_channels ? ` / ${tr.max_channels}` : ""} in use` : tr.max_channels ? `${tr.max_channels} channels` : "No channel limit"}
                     {tr.status?.updated_at && tr.enabled && <span className="block">{relative(tr.status.updated_at)}</span>}
                   </span>
                   <Badge tone={s.tone}>{stateOf(tr) === "accepting" ? "Accepting calls" : s.label}</Badge>
@@ -174,8 +179,8 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
       </Card>
 
       <div className="grid gap-3 sm:grid-cols-2">
-        <Hint icon={<PhoneIncoming className="h-4 w-4" />} title="Per-trunk channels and call quality">
-          Live channels in use, MOS, jitter and packet loss per trunk, and a full event log, are coming next; they need the phone system to report per trunk.
+        <Hint icon={<PhoneIncoming className="h-4 w-4" />} title="Per-trunk health">
+          Open a connection for live channels, uptime, post-dial delay, call quality (MOS, jitter, loss), failed SIP codes and its event log.{usage.data && !usage.data.reporting ? " Live channel use appears once the phone system reports it." : ""}
         </Hint>
         <Hint icon={<PhoneOutgoing className="h-4 w-4" />} title="Calling rules and billing">
           Outbound and inbound rules, permissions, rates and quotas get their own Call rules page.
