@@ -55,14 +55,14 @@ function problemText(e: unknown): { title: string; text: string; denied: boolean
 }
 
 function useCall(sp: Softphone | null) {
-  return (number: string, name?: string) => {
+  return (number: string, name?: string, opts?: { video?: boolean }) => {
     if (!sp || !sp.enabled || sp.status !== "ready") {
       toast.error("The phone is not connected yet. Check Settings.");
       return;
     }
     try {
-      sp.dial(number, name);
-      toast.success(`Calling ${name ?? fmtPhone(number)}`);
+      sp.dial(number, name, opts);
+      toast.success(`${opts?.video ? "Video calling" : "Calling"} ${name ?? fmtPhone(number)}`);
     } catch (e) {
       toast.error(errorText(e));
     }

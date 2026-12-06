@@ -13,6 +13,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { CommandPalette } from "./CommandPalette";
 import { IncomingCallPopup, PhoneDock } from "@/components/phone/PhoneDock";
 import { MeetingRinger } from "@/components/meet/MeetingRinger";
+import { VideoCallWindow } from "@/components/phone/VideoCall";
 import { PhoneProvider } from "@/lib/phone";
 import { CollabProvider, useCollab, usePresence } from "@/lib/collab";
 import { PresenceDot, StatusButton } from "@/components/collab/presence";
@@ -269,6 +270,7 @@ export function AppShell({ me }: { me: Me }) {
       </div>
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} me={me} nav={nav} />
       <IncomingCallPopup />
+      <VideoCallWindow tid={tid} />
       {tid && <MeetingRinger tid={tid} />}
     </div>
     </CollabProvider>

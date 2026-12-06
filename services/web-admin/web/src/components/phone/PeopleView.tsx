@@ -106,7 +106,7 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
   tid: string;
   /** The phone can place a call now. */
   ready: boolean;
-  onCall: (number: string, name?: string) => void;
+  onCall: (number: string, name?: string, opts?: { video?: boolean }) => void;
   /** Open the Calls view filtered to this number. */
   onHistory: (number: string) => void;
 }) {
@@ -130,8 +130,13 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
   const { open: openChat } = useOpenChat();
   const meetNow = useMeetNow(tid);
   const [scheduleWith, setScheduleWith] = useState<PersonRow | null>(null);
-  // Video: a video meeting that rings them (colleagues with an account; phone-only lines can't join video).
-  const videoCall = (p: PersonRow) => p.user_id && void meetNow({ userIds: [p.user_id], title: `Video call with ${p.name}` });
+  // Video: a one-to-one SIP video call to their extension when my browser phone is ready, otherwise
+  // a video meeting that rings them (people with an account).
+  const canVideo = (p: PersonRow | null) => !!p && !p.is_me && ((ready && !!p.extension) || !!p.user_id);
+  const videoCall = (p: PersonRow) => {
+    if (ready && p.extension) onCall(p.extension, p.name, { video: true });
+    else if (p.user_id) void meetNow({ userIds: [p.user_id], title: `Video call with ${p.name}` });
+  };
 
   const toggleFav = (p: PersonRow) => {
     if (p.user_id && c?.enabled) {
@@ -196,7 +201,7 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
     <li key={p.key} className="list-none"><PersonCard p={p} presence={presenceOf(p)} view={view} ready={ready} chat={!!(c?.enabled && p.user_id)}
       onOpen={() => setOpen(p)} onCall={() => p.extension && onCall(p.extension, p.name)} onChat={() => p.user_id && void openChat(p.user_id)}
       onFav={() => toggleFav(p)} onHistory={() => p.extension && onHistory(p.extension)}
-      onVideo={p.user_id ? () => videoCall(p) : undefined} onSchedule={p.user_id ? () => setScheduleWith(p) : undefined} /></li>
+      onVideo={canVideo(p) ? () => videoCall(p) : undefined} onSchedule={p.user_id ? () => setScheduleWith(p) : undefined} /></li>
   );
 
   return (
@@ -315,7 +320,7 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
       <PersonDialog tid={tid} p={open} presence={open ? presenceOf(open) : null} ready={ready} onOpenChange={(v) => !v && setOpen(null)}
         onCall={onCall} onChat={(id) => void openChat(id)} onFav={() => { if (open) { toggleFav(open); setOpen({ ...open, favorite: !open.favorite }); } }}
         onHistory={(n) => { setOpen(null); onHistory(n); }} chat={!!(c?.enabled && open?.user_id)}
-        onVideo={open?.user_id ? () => videoCall(open) : undefined} onSchedule={open?.user_id ? () => { setScheduleWith(open); setOpen(null); } : undefined} />
+        onVideo={open && canVideo(open) ? () => videoCall(open) : undefined} onSchedule={open?.user_id ? () => { setScheduleWith(open); setOpen(null); } : undefined} />
       {scheduleWith?.user_id && (
         <ScheduleDialog tid={tid} meeting={null} onClose={() => setScheduleWith(null)} preset={[{ user_id: scheduleWith.user_id, name: scheduleWith.name, role: "attendee" }]} />
       )}

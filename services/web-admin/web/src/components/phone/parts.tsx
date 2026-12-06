@@ -2,8 +2,10 @@ import { useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import {
   ArrowRightLeft, Delete, Grid3x3, Mic, MicOff, Pause, Phone, PhoneCall, PhoneIncoming, PhoneMissed, PhoneOff, PhoneOutgoing,
-  Play, RotateCw, Signal, SignalHigh, SignalLow, SignalMedium,
+  Play, RotateCw, Signal, SignalHigh, SignalLow, SignalMedium, Users, Video, VideoOff,
 } from "lucide-react";
+import { toggleCamera, useMoveToMeeting } from "./VideoCall";
+import { useTenantIdOptional } from "@/lib/session";
 import { Button } from "@/components/ui/button";
 import { Avatar } from "@/components/ui/misc";
 import { Tip } from "@/components/ui/tooltip";
@@ -121,6 +123,8 @@ export function InCall({ sp, now, compactKeys }: { sp: Softphone; now: number; c
   const [target, setTarget] = useState("");
   const [busy, setBusy] = useState(false);
   const talking = c.state === "talking";
+  const tid = useTenantIdOptional();
+  const moveToMeeting = useMoveToMeeting(tid);
 
   async function transfer(e: FormEvent) {
     e.preventDefault();
@@ -148,8 +152,8 @@ export function InCall({ sp, now, compactKeys }: { sp: Softphone; now: number; c
           <div className="truncate text-[14px] font-semibold">{c.peerName ?? phone(c.peer)}</div>
           {c.peerName && <div className="truncate font-mono text-[12px] text-muted-fg">{phone(c.peer)}</div>}
           <div className="flex items-center gap-1.5 whitespace-nowrap text-[12px] text-muted-fg">
-            {c.state === "ringing" ? <><PhoneIncoming className="h-3 w-3 text-st-ringing" />Incoming call</>
-              : c.state === "dialing" ? <><PhoneCall className="h-3 w-3" />Ringing…</>
+            {c.state === "ringing" ? <><PhoneIncoming className="h-3 w-3 text-st-ringing" />{c.videoOffered ? "Incoming video call" : "Incoming call"}</>
+              : c.state === "dialing" ? <><PhoneCall className="h-3 w-3" />{c.videoOffered ? "Video calling…" : "Ringing…"}</>
               : c.held ? <><Pause className="h-3 w-3" />On hold · <span className="font-mono tabular">{duration((now - (c.answeredAt ?? now)) / 1000)}</span></>
               : <>In call · <span className="font-mono tabular">{duration((now - (c.answeredAt ?? now)) / 1000)}</span></>}
           </div>
@@ -163,17 +167,21 @@ export function InCall({ sp, now, compactKeys }: { sp: Softphone; now: number; c
       </div>
 
       {c.state === "ringing" ? (
-        <div className="grid grid-cols-2 gap-2">
-          <Button variant="success" data-testid="phone-answer" onClick={sp.answer}><Phone className="h-4 w-4" />Answer</Button>
+        <div className={cn("grid gap-2", c.videoOffered ? "grid-cols-3" : "grid-cols-2")}>
+          {c.videoOffered && <Button variant="success" data-testid="phone-answer-video" onClick={() => sp.answer({ video: true })}><Video className="h-4 w-4" />Video</Button>}
+          <Button variant={c.videoOffered ? "secondary" : "success"} data-testid="phone-answer" onClick={() => sp.answer()}><Phone className="h-4 w-4" />{c.videoOffered ? "Audio" : "Answer"}</Button>
           <Button variant="outlineDanger" onClick={sp.decline}><PhoneOff className="h-4 w-4" />Decline</Button>
         </div>
       ) : (
         <>
-          <div className="grid grid-cols-4 gap-1.5">
+          <div className="grid grid-cols-3 gap-1.5">
             <CtlButton active={c.muted} disabled={!talking} onClick={sp.toggleMute} icon={c.muted ? <MicOff /> : <Mic />} label={c.muted ? "Unmute" : "Mute"} />
+            <CtlButton active={c.video.local} disabled={!talking || busy} onClick={async () => { setBusy(true); try { await toggleCamera(sp); } finally { setBusy(false); } }}
+              icon={c.video.local ? <Video /> : <VideoOff />} label={c.video.local ? "Stop video" : "Video"} testid="call-video" />
             <CtlButton active={c.held} disabled={!talking} onClick={sp.toggleHold} icon={c.held ? <Play /> : <Pause />} label={c.held ? "Resume" : "Hold"} />
             <CtlButton active={panel === "keys"} disabled={!talking} onClick={() => setPanel((p) => (p === "keys" ? "none" : "keys"))} icon={<Grid3x3 />} label="Keypad" />
             <CtlButton active={panel === "transfer"} disabled={!talking} onClick={() => setPanel((p) => (p === "transfer" ? "none" : "transfer"))} icon={<ArrowRightLeft />} label="Transfer" />
+            <CtlButton active={false} disabled={!talking || !tid} onClick={() => void moveToMeeting(sp)} icon={<Users />} label="Meeting" />
           </div>
           {panel === "keys" && talking && <Keypad compact={compactKeys} onKey={sp.dtmf} />}
           {panel === "transfer" && talking && (
@@ -197,10 +205,11 @@ export function InCall({ sp, now, compactKeys }: { sp: Softphone; now: number; c
   );
 }
 
-function CtlButton({ active, disabled, onClick, icon, label }: { active: boolean; disabled: boolean; onClick: () => void; icon: React.ReactNode; label: string }) {
+function CtlButton({ active, disabled, onClick, icon, label, testid }: { active: boolean; disabled: boolean; onClick: () => void; icon: React.ReactNode; label: string; testid?: string }) {
   return (
     <button
       type="button"
+      data-testid={testid}
       onClick={onClick}
       disabled={disabled}
       aria-pressed={active}

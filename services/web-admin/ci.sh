@@ -26,3 +26,18 @@ fi
 
 npm test
 npm run build
+
+# Browser end-to-end tests (real app + Chromium with fake cameras); they need the database above.
+if [ -n "${TEST_PG_ADMIN_URL:-}" ]; then
+  if [ "${CI:-}" = "true" ] && [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
+    npx playwright install --with-deps chromium
+  fi
+  # one-to-one calls switching to video, browser to browser through a tiny SIP relay
+  npx tsx e2e/video-call.e2e.ts
+  # meetings against a real LiveKit server (Docker), when Docker is there
+  if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+    npx tsx e2e/meet.e2e.ts
+  else
+    echo "::warning::no Docker; skipping the meetings end-to-end test (needs a LiveKit server)"
+  fi
+fi

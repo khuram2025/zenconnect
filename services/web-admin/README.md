@@ -142,7 +142,8 @@ idle lifetime of `CLIENT_TOKEN_TTL_DAYS` (default 30) so a phone stays registere
 
 Meetings end to end (real LiveKit, three Chromium windows with fake cameras): `npm run build`, then
 `LIVEKIT_BIN=<livekit-server> npx tsx e2e/meet.e2e.ts` (or leave LIVEKIT_BIN unset to use Docker), with the
-same `TEST_PG_ADMIN_URL` as the unit tests.
+same `TEST_PG_ADMIN_URL` as the unit tests. One-to-one video calls: `npx tsx e2e/video-call.e2e.ts` (two browsers
+registered through a tiny SIP-over-WebSocket relay, no phone system needed). `ci.sh` runs both.
 
 ```sh
 npm run typecheck
