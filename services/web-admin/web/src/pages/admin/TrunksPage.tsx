@@ -645,7 +645,7 @@ function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { tid: st
                   <Field label="Encrypt audio (SRTP)" error={fe(err, "srtp")} hint={f.srtp === "required" && f.transport !== "tls" ? "Requiring SRTP needs the TLS transport" : undefined}>
                     <Segmented value={f.srtp} onChange={(v) => set("srtp", v)} options={[{ value: "off", label: "Off" }, { value: "offer", label: "If possible" }, { value: "required", label: "Required" }]} />
                   </Field>
-                  {f.transport === "tls" && <Toggle id="t-tlsv" label="Check the carrier's certificate" hint="Turn off only for a lab carrier with a self-signed certificate" checked={f.tls_verify} onChange={(v) => set("tls_verify", v)} />}
+                  {f.transport === "tls" && <Toggle id="t-tlsv" label="Check the carrier's certificate" hint="Calls check the certificate chain; Check now also checks the host name. Turn off only for a lab carrier with a self-signed certificate" checked={f.tls_verify} onChange={(v) => set("tls_verify", v)} />}
                 </div>
               </Section>
 
@@ -662,7 +662,7 @@ function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { tid: st
                       { value: "pai", label: "P-Asserted-Identity" }, { value: "rpid", label: "Remote-Party-ID (older carriers)" }, { value: "none", label: "None" },
                     ]} />
                   </Field>
-                  <Toggle id="t-priv" label="Honour withheld numbers" hint="Callers who hide their number are sent with Privacy: id" checked={f.privacy} onChange={(v) => set("privacy", v)} />
+                  <Toggle id="t-priv" label="Honour withheld numbers" hint="Callers who hide their number are sent with Privacy: id. Turning this off is not enforced yet" checked={f.privacy} onChange={(v) => set("privacy", v)} />
                   <Toggle id="t-e164" label="Show incoming numbers as +E.164" hint="Uses your dialling country, so 050… shows as +97150…" checked={f.inbound_e164} onChange={(v) => set("inbound_e164", v)} />
                   <Toggle id="t-div" label="Send Diversion on forwarded calls" hint="Tells the carrier which of your numbers forwarded the call" checked={f.send_diversion} onChange={(v) => set("send_diversion", v)} />
                   <Toggle id="t-refer" label="Let the carrier transfer calls (REFER)" hint="Hands transferred calls back to the carrier, freeing channels" checked={f.allow_refer} onChange={(v) => set("allow_refer", v)} />
