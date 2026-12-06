@@ -45,19 +45,31 @@ const (
 	ChannelChat     = "chat"
 	ChannelWhatsApp = "whatsapp"
 	ChannelEmail    = "email"
+	// Added by migration 029 (services/channels adapters).
+	ChannelMessenger = "messenger"
+	ChannelInstagram = "instagram"
+	ChannelTelegram  = "telegram"
+	ChannelSMS       = "sms"
 )
 
 // Channels lists every channel, in display order.
-var Channels = []string{ChannelVoice, ChannelChat, ChannelWhatsApp, ChannelEmail}
+var Channels = []string{ChannelVoice, ChannelChat, ChannelWhatsApp, ChannelEmail,
+	ChannelMessenger, ChannelInstagram, ChannelTelegram, ChannelSMS}
 
 // ValidChannel reports whether ch is a known channel.
 func ValidChannel(ch string) bool {
-	return ch == ChannelVoice || ch == ChannelChat || ch == ChannelWhatsApp || ch == ChannelEmail
+	for _, c := range Channels {
+		if c == ch {
+			return true
+		}
+	}
+	return false
 }
 
 // DefaultCapacity is an agent's capacity per channel unless configured.
 func DefaultCapacity() map[string]int {
-	return map[string]int{ChannelVoice: 1, ChannelChat: 3, ChannelWhatsApp: 3, ChannelEmail: 2}
+	return map[string]int{ChannelVoice: 1, ChannelChat: 3, ChannelWhatsApp: 3, ChannelEmail: 2,
+		ChannelMessenger: 3, ChannelInstagram: 3, ChannelTelegram: 3, ChannelSMS: 3}
 }
 
 // Target is where a call goes when it leaves a queue: another queue (Value =

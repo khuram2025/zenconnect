@@ -43,7 +43,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: tenantPath(tid, `hours`), label: "Business hours", icon: CalendarClock, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G B" },
       { to: tenantPath(tid, `ivr`), label: "IVRs", icon: Workflow, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G I" },
       { to: tenantPath(tid, `phones`), label: "Desk phones", icon: Smartphone, roles: ["tenant_admin", "supervisor"], group: "Administration" },
-      { to: tenantPath(tid, `channels`), label: "Chat, WhatsApp, email", icon: MessagesSquare, roles: ["tenant_admin", "supervisor"], group: "Administration" },
+      { to: tenantPath(tid, `channels`), label: "Messaging channels", icon: MessagesSquare, roles: ["tenant_admin", "supervisor"], group: "Administration" },
       { to: tenantPath(tid, `integrations`), label: "Integrations", icon: Plug, roles: ["tenant_admin", "supervisor"], group: "Administration" },
       { to: tenantPath(tid, `ai`), label: "AI models and keys", icon: Sparkles, roles: ["tenant_admin"], group: "Administration" },
       { to: tenantPath(tid, `calls`), label: "Call history", icon: PhoneCall, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G C" },

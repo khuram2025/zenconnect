@@ -53,7 +53,7 @@ export function AddConnectionDialog({ tid, countryCode, onPick, onClose }: {
           <Link to={tenantPath(tid, "channels")} onClick={onClose}
             className="flex items-start gap-3 rounded-xl border border-border p-4 transition-colors hover:border-primary hover:bg-primary/5">
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><MessageCircle className="h-5 w-5" /></span>
-            <span><span className="block text-[14px] font-medium">Messaging channel</span><span className="block text-[12.5px] text-muted-fg">WhatsApp, website live chat or a shared mailbox, answered by your agents and AI.</span></span>
+            <span><span className="block text-[14px] font-medium">Messaging channel</span><span className="block text-[12.5px] text-muted-fg">WhatsApp, Messenger, Instagram, Telegram, SMS, website live chat or a shared mailbox, answered by your agents and AI.</span></span>
           </Link>
         </div>
       ) : (

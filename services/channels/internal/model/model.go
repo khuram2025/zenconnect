@@ -12,11 +12,24 @@ const (
 	ChannelChat     = "chat"
 	ChannelWhatsApp = "whatsapp"
 	ChannelEmail    = "email"
+	// 029: social messaging and SMS.
+	ChannelMessenger = "messenger"
+	ChannelInstagram = "instagram"
+	ChannelTelegram  = "telegram"
+	ChannelSMS       = "sms"
 )
+
+// Channels lists every channel, in the order screens show them.
+var Channels = []string{ChannelChat, ChannelWhatsApp, ChannelEmail, ChannelMessenger, ChannelInstagram, ChannelTelegram, ChannelSMS}
 
 // ValidChannel reports whether c is a digital channel this service handles.
 func ValidChannel(c string) bool {
-	return c == ChannelChat || c == ChannelWhatsApp || c == ChannelEmail
+	for _, x := range Channels {
+		if c == x {
+			return true
+		}
+	}
+	return false
 }
 
 // Conversation statuses.
@@ -54,6 +67,10 @@ const (
 	IdentPhone   = "phone"
 	IdentEmail   = "email"
 	IdentVisitor = "web_visitor"
+	// Provider-scoped ids (029): Messenger page-scoped id, Instagram-scoped id, Telegram chat id.
+	IdentMessenger = "messenger"
+	IdentInstagram = "instagram"
+	IdentTelegram  = "telegram"
 )
 
 // Identity is one way to reach a customer.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -260,13 +261,13 @@ func (e *Engine) Enqueue(req EnqueueRequest) EnqueueResult {
 		ch = ChannelVoice
 	}
 	if !ValidChannel(ch) {
-		return EnqueueResult{Code: "invalid", Message: "channel must be voice, chat, whatsapp or email"}
+		return EnqueueResult{Code: "invalid", Message: "channel must be one of " + strings.Join(Channels, ", ")}
 	}
 	if ch == ChannelVoice && (req.CallID == "" || req.ConversationID != "") {
 		return EnqueueResult{Code: "invalid", Message: "voice contacts need call_id and no conversation_id"}
 	}
 	if ch != ChannelVoice && (req.ConversationID == "" || req.CallID != "") {
-		return EnqueueResult{Code: "invalid", Message: "chat, whatsapp and email contacts need conversation_id and no call_id"}
+		return EnqueueResult{Code: "invalid", Message: "digital contacts (non-voice) need conversation_id and no call_id"}
 	}
 	if req.ReplacesContactID != "" {
 		if old := e.contacts[req.ReplacesContactID]; old != nil && old.key() == contactKey(ch, req.CallID, req.ConversationID) &&
