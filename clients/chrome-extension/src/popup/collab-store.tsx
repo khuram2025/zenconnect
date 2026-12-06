@@ -20,6 +20,8 @@ export interface Collab {
   me: Me | null;
   people: Map<string, Person>;
   ext: Map<string, ExtensionState>;
+  /** Every registered phone is known: an extension missing from `ext` has no phone signed in. */
+  regKnown: boolean;
   convs: Conversation[] | null;
   summary: ChatSummary;
   /** Who is typing, per conversation. */
@@ -55,6 +57,7 @@ export function useCollab(tenantId: string | null, meId: string): Collab {
   const [me, setMe] = useState<Me | null>(null);
   const [people, setPeople] = useState<Map<string, Person>>(new Map());
   const [ext, setExt] = useState<Map<string, ExtensionState>>(new Map());
+  const [regKnown, setRegKnown] = useState(false);
   const [convs, setConvs] = useState<Conversation[] | null>(null);
   const [typing, setTyping] = useState<Record<string, Record<string, number>>>({});
   const subs = useRef(new Set<(e: CollabEvent) => void>());
@@ -69,13 +72,14 @@ export function useCollab(tenantId: string | null, meId: string): Collab {
     Promise.all([
       cx<Me>("GET", "me"),
       cx<{ items: Person[] }>("GET", "people?limit=500"),
-      cx<{ items: Presence[]; extensions: ExtensionState[] }>("GET", "presence"),
+      cx<{ items: Presence[]; extensions: ExtensionState[]; registrations_known?: boolean }>("GET", "presence"),
       cx<{ items: Conversation[] }>("GET", "conversations?limit=200"),
     ]).then(
       ([m, p, pr, c]) => {
         setMe(m);
         setPeople(new Map(p.items.map((x) => [x.user_id, x])));
         setExt(new Map((pr.extensions ?? []).map((x) => [x.extension, x])));
+        setRegKnown(!!pr.registrations_known);
         setConvs(sortConversations(c.items));
         setStatus("ready");
         setError(null);
@@ -265,7 +269,7 @@ export function useCollab(tenantId: string | null, meId: string): Collab {
   const summary = useMemo(() => summarize(convs ?? []), [convs]);
 
   return {
-    status, error, link, meId, me, people, ext, convs, summary, typing: typingNow,
+    status, error, link, meId, me, people, ext, regKnown, convs, summary, typing: typingNow,
     nameOf, presenceOf, reload, refreshConv, upsertConv, subscribe,
     setStatus: setStatusFn, setMessage, clearMessage, setFavorite, openDirect,
   };
