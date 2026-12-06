@@ -354,6 +354,10 @@ services:
       NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
       NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
       LIVE_SIMULATOR: "0"
+      # one company per install (appliance, default) or several (multi); ZC_SITE_COMPANY picks the
+      # company when the database holds more than one (services/web-admin/README.md)
+      ZC_DEPLOYMENT: ${ZC_DEPLOYMENT:-appliance}
+      ZC_SITE_COMPANY: ${ZC_SITE_COMPANY:-}
     ports:
       # only the console's TLS proxy (webphone nginx, host network) talks to it
       - "127.0.0.1:8090:8090"
