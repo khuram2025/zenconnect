@@ -154,6 +154,11 @@ export function publicOrigin(req: FastifyRequest): string {
   return `${proto}://${host}`;
 }
 
+/** Where links that leave the browser point (invites, .ics): PUBLIC_URL when set, else the request's address. */
+function linkOrigin(ctx: Ctx, req: FastifyRequest): string {
+  return ctx.cfg.publicUrl ?? publicOrigin(req);
+}
+
 function liveKitUrl(ctx: Ctx, req: FastifyRequest): string {
   const pub = ctx.cfg.livekit?.publicUrl;
   if (pub) return pub;
@@ -197,13 +202,13 @@ export function nextOccurrence(m: Pick<MeetingRow, "starts_at" | "duration_minut
   return null;
 }
 
-function view(m: MeetingRow, req: FastifyRequest, extra: Record<string, unknown> = {}) {
+function view(ctx: Ctx, m: MeetingRow, req: FastifyRequest, extra: Record<string, unknown> = {}) {
   const next = nextOccurrence(m);
   return {
     id: m.id,
     code: m.code,
     code_display: prettyCode(m.code),
-    join_url: `${publicOrigin(req)}/m/${m.code}`,
+    join_url: `${linkOrigin(ctx, req)}/m/${m.code}`,
     title: m.title,
     description: m.description,
     kind: m.kind,
@@ -333,7 +338,7 @@ export async function meetingRoutes(api: FastifyInstance, ctx: Ctx) {
       token,
       identity: who.identity,
       role: who.role,
-      meeting: view(m, req, { passcode: HOSTS.includes(who.role) ? m.passcode : undefined }),
+      meeting: view(ctx, m, req, { passcode: HOSTS.includes(who.role) ? m.passcode : undefined }),
     };
   }
 
@@ -409,7 +414,7 @@ export async function meetingRoutes(api: FastifyInstance, ctx: Ctx) {
       }
       const more = rows.length > limit;
       return {
-        items: rows.slice(0, limit).map((m) => view(m, req, { my_role: m.my_role, invitee_count: m.invitee_count, attended: m.attended, response: m.response })),
+        items: rows.slice(0, limit).map((m) => view(ctx, m, req, { my_role: m.my_role, invitee_count: m.invitee_count, attended: m.attended, response: m.response })),
         next_cursor: more ? "more" : null,
       };
     });
@@ -453,7 +458,7 @@ export async function meetingRoutes(api: FastifyInstance, ctx: Ctx) {
     const ringIds = inv.filter((i) => i.user_id).map((i) => i.user_id as string);
     if (b.ring && ringIds.length) await publish(tid, "meeting.ring", { meeting_id: m.id, user_ids: ringIds, from_user_id: principal.id });
     reply.status(201);
-    return view(m, req, { my_role: "host", passcode: m.passcode, invitees: inv });
+    return view(ctx, m, req, { my_role: "host", passcode: m.passcode, invitees: inv });
   });
 
   api.get<P>("/tenants/:tid/meetings/:id", async (req) => {
@@ -470,7 +475,7 @@ export async function meetingRoutes(api: FastifyInstance, ctx: Ctx) {
            FROM meeting_attendance WHERE meeting_id = $1 GROUP BY identity, user_id, name, guest ORDER BY min(joined_at)`,
         [id],
       );
-      return view(m, req, {
+      return view(ctx, m, req, {
         my_role: role,
         passcode: HOSTS.includes(role) ? m.passcode : m.passcode ? "required" : null,
         invitees: await invitees(c, id),
@@ -517,7 +522,7 @@ export async function meetingRoutes(api: FastifyInstance, ctx: Ctx) {
     });
     await publish(tid, "meeting.updated", { meeting_id: id, by_user_id: principal.id });
     await notifyRoom(id, { type: "settings" });
-    return ctx.db.tenant(tid, async (c) => view(m, req, { my_role: await roleOf(c, m, principal.id), passcode: m.passcode, invitees: await invitees(c, id) }));
+    return ctx.db.tenant(tid, async (c) => view(ctx, m, req, { my_role: await roleOf(c, m, principal.id), passcode: m.passcode, invitees: await invitees(c, id) }));
   });
 
   // Cancel (organizer): everyone in it is disconnected, and it leaves everyone's list.
@@ -555,7 +560,7 @@ export async function meetingRoutes(api: FastifyInstance, ctx: Ctx) {
       return { m, inv: await invitees(c, id) };
     });
     const ics = meetingIcs({
-      uid: `${m.id}@zenconnect`, title: m.title, description: m.description, url: `${publicOrigin(req)}/m/${m.code}`,
+      uid: `${m.id}@zenconnect`, title: m.title, description: m.description, url: `${linkOrigin(ctx, req)}/m/${m.code}`,
       code: prettyCode(m.code), passcode: m.passcode, start: m.starts_at ?? m.created_at, minutes: m.duration_minutes,
       recurrence: m.recurrence, until: m.recurrence_until, organizer: m.organizer_name ?? "ZenConnect",
       attendees: inv.map((i) => ({ name: i.name as string, email: i.email as string | null })), cancelled: m.status === "cancelled",
@@ -588,7 +593,7 @@ export async function meetingRoutes(api: FastifyInstance, ctx: Ctx) {
     if (res.kind === "lobby") {
       await notifyRoom(id, { type: "lobby" });
       await publish(tid, "meeting.lobby.changed", { meeting_id: id });
-      return { status: "waiting", ticket: res.ticket.ticket, lobby_id: res.ticket.id, meeting: view(res.m, req) };
+      return { status: "waiting", ticket: res.ticket.ticket, lobby_id: res.ticket.id, meeting: view(ctx, res.m, req) };
     }
     return res.r;
   });

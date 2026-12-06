@@ -365,6 +365,8 @@ services:
       ZC_SITE_COMPANY: ${ZC_SITE_COMPANY:-}
       # meetings: LIVEKIT_API_KEY/SECRET come from secrets/web-admin.env; browsers use wss://<host>/lk
       LIVEKIT_URL: http://livekit:7880
+      # the address in meeting invites and calendar files (not taken from the request's Host)
+      PUBLIC_URL: ${ZC_PUBLIC_URL:-https://${SIP_IP}:9443}
     ports:
       # only the console's TLS proxy (webphone nginx, host network) talks to it
       - "127.0.0.1:8090:8090"
