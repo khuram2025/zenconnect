@@ -58,6 +58,14 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
   same-origin at `/api/v1/svc-ui/ivr-studio/` (only listed files, signed-in users, framable only
   by the console) with a small `zc-console.js` that points it at `/api/v1/svc/ivr-studio`, and
   frames it on the IVR builder page. The studio's `<base>/api/v1/...` calls go through the proxy.
+- **Digital receptionist and business hours:** native pages on the IVR studio API (`web/src/lib/ivr.ts`).
+  The receptionist page sends each chat turn to `POST /ivr/assistant` with the tenant's queues,
+  extensions and numbers, shows the compiled flow's summary, validation and test calls, and saves and
+  publishes through the flow endpoints; numbers are pointed at it with `PATCH /dids/{id}`
+  (`target_type: "ivr"`) only after it is published. Receptionist flows carry the description prefix
+  "Digital receptionist". Recordings are converted in the browser to 16 kHz mono 16-bit WAV before
+  upload. The business hours page edits shared schedules, imports public holidays and flips the
+  override switch (supervisors may flip it, only admins edit).
 - **Call recordings:** `GET /tenants/{tid}/cdrs/{id}/recording` streams the WAV (byte ranges,
   `?download=1` for a file) from the read-only recordings mount (`RECORDINGS_DIR`). Supervisors
   and tenant admins hear any call, agents only calls their extension was on; the file must sit

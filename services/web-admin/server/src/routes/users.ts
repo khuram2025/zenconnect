@@ -17,6 +17,7 @@ const NewUser = z.object({
   sip_subscriber_id: z.string().regex(/^\d+$/).nullable().optional(),
   password: z.string().optional(),
 });
+const ResetPassword = z.object({ password: z.string().max(256).optional() });
 const EditUser = z.object({
   display_name: z.string().trim().min(1).max(120).optional(),
   roles: roles.optional(),
@@ -99,14 +100,21 @@ export async function userRoutes(api: FastifyInstance, ctx: Ctx) {
     const { tid, id } = req.params;
     const { principal } = await requireTenant(req, ctx.db, tid, ["tenant_admin"]);
     if (!isUuid(id)) throw notFound("User");
-    const password = generatePassword(16);
+    // An admin may type the new password (shown to nobody else); otherwise one is generated.
+    const b = parse(ResetPassword, req.body);
+    const custom = b.password ? b.password : null;
+    if (custom) {
+      const why = passwordProblem(custom);
+      if (why) throw badRequest(why, [{ field: "password", message: why }]);
+    }
+    const password = custom ?? generatePassword(16);
     const h = await hashPassword(password);
     await ctx.db.tenant(tid, async (c) => {
       const r = await c.query("UPDATE web_users SET password_hash = $2, updated_at = now() WHERE id = $1 RETURNING id", [id, h]);
       if (!r.rows[0]) throw notFound("User");
-      await audit(c, tid, principal.id, "admin.user_password_reset", `web_user/${id}`);
+      await audit(c, tid, principal.id, "admin.user_password_reset", `web_user/${id}`, { custom: !!custom });
     });
-    return { initial_password: password };
+    return custom ? { custom: true } : { initial_password: password };
   });
 
   api.delete<P>("/tenants/:tid/users/:id", async (req, reply) => {

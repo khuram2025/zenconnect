@@ -1,7 +1,7 @@
 import { lazy, type ComponentType } from "react";
 import { Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { Loader2 } from "lucide-react";
-import { useMe, homePath, findTenant, rememberTenants, tenantPath } from "@/lib/session";
+import { useMe, homePath, tenantHome, useTenantId, findTenant, rememberTenants, tenantPath } from "@/lib/session";
 import type { Me } from "@/lib/types";
 import { AppShell } from "@/layout/AppShell";
 import { LoginPage } from "@/pages/LoginPage";
@@ -15,6 +15,8 @@ import { NotFoundPage } from "@/pages/NotFoundPage";
 const named = <K extends string>(load: () => Promise<Record<K, ComponentType>>, name: K) => lazy(() => load().then((m) => ({ default: m[name] })));
 const QueuesPage = named(() => import("@/pages/admin/QueuesPage"), "QueuesPage");
 const IvrPage = named(() => import("@/pages/admin/IvrPage"), "IvrPage");
+const ReceptionistPage = named(() => import("@/pages/admin/ReceptionistPage"), "ReceptionistPage");
+const BusinessHoursPage = named(() => import("@/pages/admin/BusinessHoursPage"), "BusinessHoursPage");
 const IntegrationsPage = named(() => import("@/pages/admin/IntegrationsPage"), "IntegrationsPage");
 const ReportsPage = named(() => import("@/pages/live/ReportsPage"), "ReportsPage");
 const InboxPage = named(() => import("@/pages/live/InboxPage"), "InboxPage");
@@ -32,6 +34,13 @@ const WallboardPage = named(() => import("@/pages/live/WallboardPage"), "Wallboa
 const AgentDesktopPage = named(() => import("@/pages/live/AgentDesktopPage"), "AgentDesktopPage");
 const TeamPage = named(() => import("@/pages/live/TeamPage"), "TeamPage");
 const PhonePage = named(() => import("@/pages/PhonePage"), "PhonePage");
+
+/** /<company> opens the first page of the view the user is in (phone in the user view). */
+function TenantHome() {
+  const { data: me } = useMe();
+  const tid = useTenantId();
+  return <Navigate to={me ? tenantHome(me, tid) : tenantPath(tid, "overview")} replace />;
+}
 
 export function App() {
   const { data: me, isLoading } = useMe();
@@ -63,13 +72,15 @@ export function App() {
         <Route path="/platform/admins" element={<AdminsPage />} />
         <Route path="/platform/ai" element={<PlatformAiPage />} />
         <Route path="/:company" element={<CompanyGate me={me} />}>
-          <Route index element={<Navigate to="overview" replace />} />
+          <Route index element={<TenantHome />} />
           <Route path="overview" element={<OverviewPage />} />
           <Route path="extensions" element={<ExtensionsPage />} />
           <Route path="lines" element={<TrunksPage />} />
           <Route path="users" element={<UsersPage />} />
           <Route path="queues" element={<QueuesPage />} />
           <Route path="ivr" element={<IvrPage />} />
+          <Route path="receptionist" element={<ReceptionistPage />} />
+          <Route path="hours" element={<BusinessHoursPage />} />
           <Route path="integrations" element={<IntegrationsPage />} />
           <Route path="ai" element={<AiPage />} />
           <Route path="phones" element={<DevicesPage />} />

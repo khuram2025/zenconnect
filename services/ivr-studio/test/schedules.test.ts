@@ -184,6 +184,10 @@ describe("schedules, prompts and runtime API", () => {
     const bad = await call("POST", "/schedules", { name: "Office", timezone: "Mars/Base", weekly: [] });
     assert.equal(bad.status, 400);
     assert.match(bad.body.detail, /timezone/);
+    // A misspelt field is refused, not dropped ("repeat" instead of "recurring").
+    const typo = await call("POST", "/schedules", { name: "Office", timezone: "Asia/Dubai", weekly: [], holidays: [{ name: "New Year", date: "2027-01-01", repeat: "yearly" }] });
+    assert.equal(typo.status, 400);
+    assert.match(typo.body.detail, /Unknown field "repeat"/);
 
     const c = await call("POST", "/schedules", { name: "Office", timezone: "Asia/Dubai", weekly: office.weekly, holidays: [{ name: "National Day", date: "2026-12-02", end_date: "2026-12-03" }] });
     assert.equal(c.status, 201, JSON.stringify(c.body));

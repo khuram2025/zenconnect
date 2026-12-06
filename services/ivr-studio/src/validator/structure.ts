@@ -333,6 +333,7 @@ export function checkSchedule(s: unknown, p: string, err: (code: string, path: s
     s.weekly.forEach((w, i) => {
       const wp = `${p}.weekly[${i}]`;
       if (!isObj(w)) return err("invalid_type", wp, "An opening window must be an object.");
+      unknownFields(w, WINDOW_KEYS, wp, err);
       if (!Array.isArray(w.days) || w.days.length === 0 || !w.days.every((d) => isStr(d) && DAYS.has(d)))
         err("invalid_value", `${wp}.days`, "days must list mon..sun.");
       if (!isStr(w.open) || !TIME_RE.test(w.open)) err("invalid_value", `${wp}.open`, 'open must be "HH:MM".');
@@ -359,6 +360,7 @@ export function checkScheduleExtras(s: Obj, p: string, err: (code: string, path:
       s.holidays.forEach((h, i) => {
         const hp = `${p}.holidays[${i}]`;
         if (!isObj(h)) return err("invalid_type", hp, "A holiday must be an object.");
+        unknownFields(h, HOLIDAY_KEYS, hp, err);
         if (!isStr(h.name) || !h.name.trim() || h.name.length > 120) err("invalid_value", `${hp}.name`, "A holiday needs a name (up to 120 characters).");
         if (!isStr(h.date) || !validDate(h.date)) err("invalid_value", `${hp}.date`, 'date must be a real "YYYY-MM-DD" date.');
         if (h.end_date !== undefined) {
@@ -377,12 +379,26 @@ export function checkScheduleExtras(s: Obj, p: string, err: (code: string, path:
     const o = s.override;
     if (!isObj(o)) err("invalid_type", `${p}.override`, "override must be an object.");
     else {
+      unknownFields(o, OVERRIDE_KEYS, `${p}.override`, err);
       if (o.mode !== "open" && o.mode !== "closed" && o.mode !== "holiday") err("invalid_value", `${p}.override.mode`, 'override.mode must be "open", "closed" or "holiday".');
       if (o.until !== undefined && (!isStr(o.until) || !Number.isFinite(Date.parse(o.until)))) err("invalid_value", `${p}.override.until`, "override.until must be an RFC 3339 time.");
       if (o.reason !== undefined && (!isStr(o.reason) || o.reason.length > 200)) err("invalid_value", `${p}.override.reason`, "override.reason must be up to 200 characters.");
     }
   }
   if (s.ref !== undefined && (!isStr(s.ref) || !UUID_RE.test(s.ref))) err("invalid_value", `${p}.ref`, "ref must be the id of a shared schedule.");
+}
+
+// Unknown fields are refused, not dropped: a typo such as "repeat" for "recurring" would
+// otherwise save a holiday that silently never repeats (the flow schema is strict too).
+// Holiday-pack suggestions carry "estimated"; clients drop it before saving.
+// set_by/set_at are stamped on a stored override.
+const WINDOW_KEYS = new Set(["days", "open", "close"]);
+const HOLIDAY_KEYS = new Set(["name", "date", "end_date", "recurring", "hours"]);
+const OVERRIDE_KEYS = new Set(["mode", "until", "reason", "set_by", "set_at"]);
+
+function unknownFields(o: Obj, allowed: Set<string>, p: string, err: (code: string, path: string, message: string) => void) {
+  for (const k of Object.keys(o))
+    if (!allowed.has(k)) err("unknown_field", `${p}.${k}`, `Unknown field "${k}". Allowed: ${[...allowed].filter((x) => x !== "set_by" && x !== "set_at").join(", ")}.`);
 }
 
 function validDate(d: string): boolean {

@@ -81,6 +81,48 @@ suite("web-admin API against PostgreSQL with RLS", () => {
     expect(JSON.stringify(ev)).not.toMatch(/password|ha1/);
   });
 
+  it("resets an extension's SIP password to a custom one of 5+ characters, or a generated one", async () => {
+    const made = await root.post(`/tenants/${acme}/extensions`, { extension: "1050", display_name: "Custom", sip_password: "abc12" });
+    expect(made.status).toBe(201);
+    expect(made.body.sip_password).toBeUndefined();
+    expect(made.body.custom_password).toBe(true);
+    const { createHash } = await import("node:crypto");
+    const ha1 = async () => (await dbi.admin.query("SELECT ha1 FROM sip_subscribers WHERE username = '1050'")).rows[0].ha1;
+    expect(await ha1()).toBe(createHash("md5").update("1050:acme.test:abc12").digest("hex"));
+    const id = made.body.id;
+
+    const short = await root.post(`/tenants/${acme}/extensions/${id}/reset_password`, { sip_password: "abcd" });
+    expect(short.status).toBe(422);
+    expect(short.body.errors[0].field).toBe("sip_password");
+    expect((await root.post(`/tenants/${acme}/extensions/${id}/reset_password`, { sip_password: "has space" })).status).toBe(422);
+    expect((await root.post(`/tenants/${acme}/extensions`, { extension: "1051", display_name: "Bad", sip_password: "1234" })).status).toBe(422);
+
+    const custom = await root.post(`/tenants/${acme}/extensions/${id}/reset_password`, { sip_password: "Desk#9" });
+    expect(custom.status).toBe(200);
+    expect(custom.body).toEqual({ extension: "1050", domain: "acme.test", custom_password: true });
+    expect(await ha1()).toBe(createHash("md5").update("1050:acme.test:Desk#9").digest("hex"));
+
+    const gen = await root.post(`/tenants/${acme}/extensions/${id}/reset_password`);
+    expect(gen.body.sip_password).toMatch(/^[A-Za-z0-9]{20}$/);
+    expect(await ha1()).toBe(createHash("md5").update(`1050:acme.test:${gen.body.sip_password}`).digest("hex"));
+
+    // A linked user's sign-in password can be set to a custom one too, and they can then change it themselves.
+    const u = await root.post(`/tenants/${acme}/users`, { email: "custom@acme.test", display_name: "Custom", roles: ["agent"], sip_subscriber_id: id });
+    expect((await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`, { password: "abcd" })).status).toBe(422);
+    const set = await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`, { password: "hello" });
+    expect(set.status).toBe(200);
+    expect(set.body).toEqual({ custom: true });
+    const person = client(h.app);
+    expect((await person.login("custom@acme.test", "hello")).status).toBe(200);
+    expect((await person.post("/auth/password", { current_password: "hello", new_password: "four" })).status).toBe(422);
+    expect((await person.post("/auth/password", { current_password: "hello", new_password: "five5" })).status).toBe(204);
+    expect((await client(h.app).login("custom@acme.test", "five5")).status).toBe(200);
+    expect((await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`)).body.initial_password).toMatch(/^[A-Za-z0-9]{16}$/);
+
+    await root.del(`/tenants/${acme}/users/${u.body.id}`);
+    await root.del(`/tenants/${acme}/extensions/${id}`);
+  });
+
   it("creates tenant users, who see only their own tenant", async () => {
     const ext = (await root.get(`/tenants/${acme}/extensions`)).body.items[0];
     const u = await root.post(`/tenants/${acme}/users`, { email: "Agent@Acme.test", display_name: "Agent A", roles: ["agent"], sip_subscriber_id: ext.id });

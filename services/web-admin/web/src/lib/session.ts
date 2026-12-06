@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "react-router-dom";
 import { api, ApiError } from "./api";
 import type { Me, Role } from "./types";
+import { getViewMode, userHome } from "./view";
 
 export function useMe() {
   return useQuery({
@@ -84,14 +85,20 @@ export function useTenantId() {
   return useTenantIdOptional()!;
 }
 
-/** Where a user lands after sign-in. */
+/** Where a user lands after sign-in: the user view (phone) unless an admin last chose "Admin settings". */
 export function homePath(me: Me): string {
-  const t = me.tenants[0];
-  if (isPlatform(me)) return t ? tenantPath(t, "overview") : "/platform/tenants";
-  if (!t) return "/account";
-  const r = me.user.roles;
-  if (r.includes("tenant_admin")) return tenantPath(t, "overview");
-  if (r.includes("supervisor")) return tenantPath(t, "wallboard");
-  if (r.includes("agent")) return tenantPath(t, "agent");
-  return tenantPath(t, "overview");
+  const t = me.tenants.find((x) => x.id === me.user.tenant_id) ?? me.tenants[0];
+  if (isPlatform(me) && getViewMode(me) === "admin") return t ? tenantPath(t, "overview") : "/platform/tenants";
+  if (!t) return isPlatform(me) ? "/platform/tenants" : "/account";
+  return tenantHome(me, t.id);
+}
+
+/** The first page in a company, for the view the user is in. */
+export function tenantHome(me: Me, tid: string): string {
+  if (getViewMode(me) === "user") return userHome(me, tid);
+  const r = rolesIn(me);
+  const t = me.tenants.find((x) => x.id === tid) ?? tid;
+  if (r.has("tenant_admin") || r.has("developer")) return tenantPath(t, "overview");
+  if (r.has("supervisor")) return tenantPath(t, "wallboard");
+  return userHome(me, tid);
 }
