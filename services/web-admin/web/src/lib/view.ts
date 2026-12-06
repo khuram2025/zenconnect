@@ -1,6 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { Me } from "./types";
-import { tenantPath } from "./session";
+import { COMPANY_SECTIONS, tenantPath } from "./session";
 
 /**
  * Admins use the console in two views. The user view is what everyone gets: phone, team chat,
@@ -70,16 +70,20 @@ export function userHome(me: Me, tid: string): string {
   return tenantPath(me.tenants.find((t) => t.id === tid) ?? tid, me.user.roles.includes("agent") ? "agent" : "phone");
 }
 
-/** Sections of a company that belong to the user view; every other one is an admin page. */
 /** Top-level console paths that are not a company. */
-const NOT_COMPANY = new Set(["account", "login", "platform"]);
+const NOT_COMPANY = new Set(["account", "login", "platform", "setup"]);
 
+/** Sections of a company that belong to the user view; every other one is an admin page. */
 const USER_SECTIONS = new Set(["agent", "phone", "team", "inbox"]);
 
 /** True for a page that only makes sense in the admin view (so opening one switches to it). */
 export function isAdminPath(path: string): boolean {
   if (path.startsWith("/platform/")) return true;
+  let segs = path.split(/[?#]/)[0]!.split("/").filter(Boolean);
+  if (segs[0] === "t") segs = segs.slice(1);
+  if (!segs.length) return false;
+  // Appliance: /<section>/... with no company in the URL.
+  if ((COMPANY_SECTIONS as readonly string[]).includes(segs[0]!)) return !USER_SECTIONS.has(segs[0]!);
   // /<company short name>/<section>/..., or an old /t/<company id>/<section>/... link.
-  const m = path.match(/^\/(?:t\/)?([^/]+)\/([^/]+)/);
-  return !!m && !NOT_COMPANY.has(m[1]!) && !USER_SECTIONS.has(m[2]!);
+  return segs.length > 1 && !NOT_COMPANY.has(segs[0]!) && !USER_SECTIONS.has(segs[1]!);
 }

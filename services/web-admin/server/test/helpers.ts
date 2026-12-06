@@ -59,7 +59,7 @@ export async function freshDatabase(): Promise<{ name: string; admin: pg.Client;
   };
 }
 
-export async function makeApp(dbInfo: { name: string; host: string; port: number }, opts: { simulate?: boolean } = {}) {
+export async function makeApp(dbInfo: { name: string; host: string; port: number }, opts: { simulate?: boolean; deployment?: "appliance" | "multi"; siteCompany?: string } = {}) {
   const cfg = loadConfig({
     NODE_ENV: "test",
     PGHOST: process.env.TEST_PGHOST ?? dbInfo.host,
@@ -69,6 +69,10 @@ export async function makeApp(dbInfo: { name: string; host: string; port: number
     APP_DB_PASSWORD: APP_PASS,
     LIVE_SIMULATOR: opts.simulate ? "1" : "0",
     WEB_ROOT: "/nonexistent",
+    // Most suites check isolation between two companies, so they run as a multi-company install;
+    // appliance.test.ts covers the default one-company appliance.
+    ZC_DEPLOYMENT: opts.deployment ?? "multi",
+    ...(opts.siteCompany ? { ZC_SITE_COMPANY: opts.siteCompany } : {}),
   });
   const db = new Db(cfg.db);
   const sessions = new MemorySessions(3600);

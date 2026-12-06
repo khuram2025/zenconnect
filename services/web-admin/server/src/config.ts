@@ -23,6 +23,15 @@ export interface Config {
   /** Where FreeSWITCH writes recordings; cdrs.recording_path starts with it. */
   fsRecordingsDir: string;
   webRoot: string | null;
+  /**
+   * "appliance" (default): an on-site install for one company. The console hides companies: no
+   * switcher, no company in URLs, extension sign-in needs no company code, and the setup screen
+   * creates the one company. "multi": several companies on one install (hosted edition, later).
+   * Either way every table keeps tenant_id and row-level security underneath.
+   */
+  deployment: "appliance" | "multi";
+  /** Appliance mode: short name of the company to use when the database holds more than one. */
+  siteCompany: string | null;
 }
 
 function int(v: string | undefined, d: number): number {
@@ -76,7 +85,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     // FreeSWITCH voicemail boxes (zc_voicemail volume, read-only) for personal voicemail playback.
     voicemailDir: env.VOICEMAIL_DIR ? env.VOICEMAIL_DIR.replace(/\/$/, "") : env.VOICEMAIL_DIR === "" ? null : production ? "/voicemail" : null,
     webRoot: env.WEB_ROOT ?? null,
+    deployment: env.ZC_DEPLOYMENT === "multi" ? "multi" : "appliance",
+    siteCompany: env.ZC_SITE_COMPANY ? env.ZC_SITE_COMPANY.trim().toLowerCase() : null,
   };
+  if (env.ZC_DEPLOYMENT && env.ZC_DEPLOYMENT !== "multi" && env.ZC_DEPLOYMENT !== "appliance") {
+    throw new Error('ZC_DEPLOYMENT must be "appliance" or "multi"');
+  }
   if (production) {
     if (!cfg.valkeyUrl) throw new Error("VALKEY_URL or VALKEY_PASSWORD is required in production");
     if (!cfg.jwtPrivateKeyPem) throw new Error("JWT_PRIVATE_KEY_PEM is required in production");

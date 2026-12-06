@@ -21,7 +21,6 @@ const Login = z
   })
   .superRefine((b, c) => {
     if (b.extension && b.email) c.addIssue({ code: "custom", path: ["email"], message: "Use an e-mail address or an extension, not both" });
-    else if (b.extension && !b.tenant) c.addIssue({ code: "custom", path: ["tenant"], message: "Enter your company code to sign in with an extension" });
     else if (!b.extension && !b.email) c.addIssue({ code: "custom", path: ["email"], message: "Enter your e-mail address or extension" });
   });
 export type LoginInput = z.infer<typeof Login>;
@@ -50,6 +49,12 @@ export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
    * always verified (a dummy one for unknown accounts) so timing does not tell them apart either.
    */
   const checkLogin = async (b: LoginInput): Promise<string> => {
+    // On an appliance there is one company, so an extension alone is enough.
+    if (b.extension && !b.tenant) {
+      const site = await ctx.site.company();
+      if (!site) throw badRequest("Enter your company code to sign in with an extension", [{ field: "tenant", message: "Enter your company code to sign in with an extension" }]);
+      b = { ...b, tenant: site.slug };
+    }
     const r = await ctx.db.platform((c) =>
       b.extension
         ? c.query("SELECT * FROM auth_find_user_by_extension($1, $2)", [b.tenant, b.extension])
@@ -77,11 +82,17 @@ export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
   /** The signed-in user (with their own extension number) and the tenants they can open. */
   const whoAmI = async (p: Principal) => {
     let tenants: Array<{ id: string; slug: string; name: string; sip_domain: string | null }>;
+    const site = await ctx.site.company();
     if (isPlatformAdmin(p)) {
-      const r = await ctx.db.platform((c) =>
-        c.query("SELECT id, slug, name, sip_domain FROM platform_list_tenants($1)", [p.id]),
-      );
-      tenants = r.rows;
+      if (ctx.site.appliance) {
+        // The system admin of an appliance sees only its company (none before setup).
+        tenants = site ? [{ id: site.id, slug: site.slug, name: site.name, sip_domain: site.sip_domain }] : [];
+      } else {
+        const r = await ctx.db.platform((c) =>
+          c.query("SELECT id, slug, name, sip_domain FROM platform_list_tenants($1)", [p.id]),
+        );
+        tenants = r.rows;
+      }
     } else {
       const r = await ctx.db.tenant(p.tenant_id!, (c) => c.query("SELECT id, slug, name, sip_domain FROM tenants"));
       tenants = r.rows;
@@ -93,7 +104,15 @@ export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
       );
       extension = r.rows[0]?.username ?? null;
     }
-    return { user: { ...p, extension }, tenants };
+    // site.company_id: the company whose pages the console shows without a company in the URL
+    // (appliance), the person's own company for company accounts; null when there is none yet or
+    // with ZC_DEPLOYMENT=multi.
+    const companyId = ctx.site.appliance ? (p.tenant_id ?? site?.id ?? null) : null;
+    return {
+      user: { ...p, extension },
+      tenants,
+      site: { deployment: ctx.cfg.deployment, company_id: companyId, setup_needed: ctx.site.appliance && !site },
+    };
   };
 
   const loginLimit = { config: { rateLimit: { max: 10, timeWindow: "1 minute", keyGenerator: (r: FastifyRequest) => r.ip } } };

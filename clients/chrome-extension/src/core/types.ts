@@ -118,8 +118,11 @@ export interface VoicemailMessage {
 }
 export interface VoicemailBox { extension: string; new: number; total: number; items: VoicemailMessage[] }
 
-/** How to sign in: e-mail, or company (tenant slug or SIP domain) plus extension. Always the web password. */
-export type Credentials = { email: string; password: string } | { tenant: string; extension: string; password: string };
+/**
+ * How to sign in: e-mail, or extension (plus company, tenant slug or SIP domain, on a server with
+ * several companies; a one-company appliance needs none). Always the web password.
+ */
+export type Credentials = { email: string; password: string } | { tenant?: string; extension: string; password: string };
 
 export interface Settings {
   clickToCall: boolean;

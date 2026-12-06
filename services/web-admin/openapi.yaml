@@ -117,6 +117,16 @@ paths:
   /auth/logout: { post: { summary: Sign out, responses: { "204": { description: Signed out } } } }
   /auth/me: { get: { summary: Current user and the tenants they can open, responses: { "200": { description: OK }, "401": { $ref: "#/components/responses/Problem" } } } }
   /auth/session: { get: { summary: "Same as /auth/me, but 204 (not 401) when nobody is signed in; the console's start-up check", responses: { "200": { description: OK }, "204": { description: Not signed in } } } }
+  /site:
+    get:
+      summary: "The install, without sign-in: deployment (appliance = one company, the default; multi), the appliance's company name and short name, and whether first-run setup is still needed"
+      security: []
+      responses: { "200": { description: "{deployment, company: {name, slug} | null, setup_needed}" } }
+  /site/setup:
+    post:
+      summary: "Appliance first run (system admin only): create the one company and its first admin, then continue signed in as that admin. 409 once a company exists or with ZC_DEPLOYMENT=multi"
+      requestBody: { content: { application/json: { schema: { type: object, required: [name, slug, sip_domain, admin], properties: { name: { type: string }, slug: { type: string }, sip_domain: { type: string }, admin: { type: object, required: [email, display_name, password], properties: { email: { type: string }, display_name: { type: string }, password: { type: string, minLength: 5 } } } } } } } }
+      responses: { "201": { description: "{company, admin}; sets the session cookie" }, "409": { description: Already set up, or not an appliance }, "422": { description: Field errors } }
   /auth/password:
     post:
       summary: "Change own password (new one 5 to 256 characters)"

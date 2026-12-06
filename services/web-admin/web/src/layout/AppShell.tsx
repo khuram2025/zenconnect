@@ -15,7 +15,7 @@ import { PhoneProvider } from "@/lib/phone";
 import { CollabProvider, useCollab, usePresence } from "@/lib/collab";
 import { PresenceDot, StatusButton } from "@/components/collab/presence";
 import { cn } from "@/lib/cn";
-import { isPlatform, rolesIn, useSignOut, tenantPath, findTenant } from "@/lib/session";
+import { isAppliance, isPlatform, rolesIn, useSignOut, tenantPath, findTenant } from "@/lib/session";
 import { canAdmin, isAdminPath, useViewMode, userHome } from "@/lib/view";
 import { useTheme } from "@/lib/theme";
 import { ROLE_LABEL, type Me, type Role } from "@/lib/types";
@@ -50,18 +50,26 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: tenantPath(tid, `audit`), label: "Audit log", icon: FileClock, roles: ["tenant_admin"], group: "Administration" },
     );
   }
-  items.push(
-    { to: "/platform/tenants", label: "Tenants", icon: Building2, roles: ["platform_admin"], group: "Platform", shortcut: "G T" },
-    { to: "/platform/admins", label: "Platform admins", icon: Shield, roles: ["platform_admin"], group: "Platform" },
-    { to: "/platform/ai", label: "AI providers", icon: Sparkles, roles: ["platform_admin"], group: "Platform" },
-  );
+  if (isAppliance(me)) {
+    // One company: its settings are the only ones, so there is no company list or site AI page.
+    items.push({ to: "/platform/admins", label: "System admins", icon: Shield, roles: ["platform_admin"], group: "System" });
+  } else {
+    items.push(
+      { to: "/platform/tenants", label: "Tenants", icon: Building2, roles: ["platform_admin"], group: "Platform", shortcut: "G T" },
+      { to: "/platform/admins", label: "Platform admins", icon: Shield, roles: ["platform_admin"], group: "Platform" },
+      { to: "/platform/ai", label: "AI providers", icon: Sparkles, roles: ["platform_admin"], group: "Platform" },
+    );
+  }
   const roles = rolesIn(me);
   return items.filter((i) => i.roles.some((r) => roles.has(r)));
 }
 
 export function AppShell({ me }: { me: Me }) {
   const tenantMatch = useMatch("/:company/*");
-  const tid = findTenant(me, tenantMatch?.params.company)?.id ?? (isPlatform(me) ? undefined : me.tenants[0]?.id);
+  // Appliance: always the one company (its pages have no company in the URL).
+  const tid = isAppliance(me)
+    ? me.site?.company_id ?? undefined
+    : findTenant(me, tenantMatch?.params.company)?.id ?? (isPlatform(me) ? undefined : me.tenants[0]?.id);
   const tenant = me.tenants.find((t) => t.id === tid);
   const nav = useMemo(() => navFor(me, tid), [me, tid]);
   const [view, setView] = useViewMode(me);
@@ -84,7 +92,7 @@ export function AppShell({ me }: { me: Me }) {
   }, [loc.pathname]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const switchView = (to: "user" | "admin") => {
-    if (to === "admin") navigate(tid ? (rolesIn(me).has("tenant_admin") || rolesIn(me).has("developer") ? tenantPath(tid, "overview") : tenantPath(tid, "wallboard")) : "/platform/tenants");
+    if (to === "admin") navigate(tid ? (rolesIn(me).has("tenant_admin") || rolesIn(me).has("developer") ? tenantPath(tid, "overview") : tenantPath(tid, "wallboard")) : isAppliance(me) ? "/platform/admins" : "/platform/tenants");
     else if (tid) navigate(userHome(me, tid));
     setView(to);
   };
@@ -308,7 +316,8 @@ function TenantSwitcher({ me, currentId }: { me: Me; currentId?: string }) {
   const navigate = useNavigate();
   const loc = useLocation();
   const current = me.tenants.find((t) => t.id === currentId);
-  const canSwitch = isPlatform(me) || me.tenants.length > 1;
+  // An appliance serves one company: its name is shown, with nothing to switch to.
+  const canSwitch = !isAppliance(me) && (isPlatform(me) || me.tenants.length > 1);
   const label = current?.name ?? (isPlatform(me) ? "Choose a tenant" : "No tenant");
 
   const body = (

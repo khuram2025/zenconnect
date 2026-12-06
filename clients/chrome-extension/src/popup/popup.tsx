@@ -86,9 +86,10 @@ function SignIn({ onDone }: { onDone: (s: BackgroundState) => void }) {
     let credentials: Credentials;
     if (method === "email") credentials = { email: email.trim(), password };
     else {
-      if (!normalizeTenant(tenant)) return setError("Enter your company, for example acme or acme.example.com");
       if (!/^[0-9]{3,6}$/.test(extension.trim())) return setError("An extension is 3 to 6 digits, for example 1001");
-      credentials = { tenant: normalizeTenant(tenant), extension: extension.trim(), password };
+      // A one-company appliance needs no company; a server with several asks for it.
+      const company = normalizeTenant(tenant);
+      credentials = { ...(company ? { tenant: company } : {}), extension: extension.trim(), password };
     }
     setBusy(true);
     try {
@@ -148,8 +149,8 @@ function SignIn({ onDone }: { onDone: (s: BackgroundState) => void }) {
       ) : (
         <div className="two">
           <label>
-            <span>Company</span>
-            <input name="tenant" value={tenant} onChange={(e) => setTenant(e.target.value)} placeholder="acme" autoComplete="organization" required spellCheck={false} aria-describedby="tenant-help" />
+            <span>Company <span className="muted">(if asked)</span></span>
+            <input name="tenant" value={tenant} onChange={(e) => setTenant(e.target.value)} placeholder="acme" autoComplete="organization" spellCheck={false} aria-describedby="tenant-help" />
           </label>
           <label className="narrow">
             <span>Extension</span>
@@ -157,7 +158,7 @@ function SignIn({ onDone }: { onDone: (s: BackgroundState) => void }) {
           </label>
         </div>
       )}
-      {method === "extension" && <p className="fine muted" id="tenant-help">Your company's short name or its SIP domain, as your administrator gave it.</p>}
+      {method === "extension" && <p className="fine muted" id="tenant-help">Leave the company empty on your own company's phone system. Only a server shared by several companies needs its short name or SIP domain.</p>}
       <label>
         <span>Password</span>
         <input name="password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />

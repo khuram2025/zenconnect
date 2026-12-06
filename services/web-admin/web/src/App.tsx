@@ -1,7 +1,7 @@
 import { lazy, type ComponentType } from "react";
 import { Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { Loader2 } from "lucide-react";
-import { useMe, homePath, tenantHome, useTenantId, findTenant, rememberTenants, tenantPath } from "@/lib/session";
+import { useMe, homePath, tenantHome, useTenantId, findTenant, rememberTenants, tenantPath, isAppliance, isPlatform } from "@/lib/session";
 import type { Me } from "@/lib/types";
 import { AppShell } from "@/layout/AppShell";
 import { LoginPage } from "@/pages/LoginPage";
@@ -10,6 +10,7 @@ import { OverviewPage } from "@/pages/admin/OverviewPage";
 import { ExtensionsPage } from "@/pages/admin/ExtensionsPage";
 import { UsersPage } from "@/pages/admin/UsersPage";
 import { NotFoundPage } from "@/pages/NotFoundPage";
+import { SetupPage } from "@/pages/SetupPage";
 
 // Pages load on first visit, so the sign-in and first screen stay small.
 const named = <K extends string>(load: () => Promise<Record<K, ComponentType>>, name: K) => lazy(() => load().then((m) => ({ default: m[name] })));
@@ -42,6 +43,35 @@ function TenantHome() {
   return <Navigate to={me ? tenantHome(me, tid) : tenantPath(tid, "overview")} replace />;
 }
 
+/** A company's pages; under /<company> on a multi-company install, at the top level on an appliance. */
+function companyPages() {
+  return [
+    <Route key="index" index element={<TenantHome />} />,
+    <Route key="overview" path="overview" element={<OverviewPage />} />,
+    <Route key="extensions" path="extensions" element={<ExtensionsPage />} />,
+    <Route key="lines" path="lines" element={<TrunksPage />} />,
+    <Route key="users" path="users" element={<UsersPage />} />,
+    <Route key="queues" path="queues" element={<QueuesPage />} />,
+    <Route key="ivr" path="ivr" element={<IvrPage />} />,
+    <Route key="receptionist" path="receptionist" element={<ReceptionistPage />} />,
+    <Route key="hours" path="hours" element={<BusinessHoursPage />} />,
+    <Route key="integrations" path="integrations" element={<IntegrationsPage />} />,
+    <Route key="ai" path="ai" element={<AiPage />} />,
+    <Route key="phones" path="phones" element={<DevicesPage />} />,
+    <Route key="calls" path="calls" element={<CallsPage />} />,
+    <Route key="audit" path="audit" element={<AuditPage />} />,
+    <Route key="wallboard" path="wallboard" element={<WallboardPage />} />,
+    <Route key="reports" path="reports" element={<ReportsPage />} />,
+    <Route key="inbox" path="inbox" element={<InboxPage />} />,
+    <Route key="campaigns" path="campaigns" element={<CampaignsPage />} />,
+    <Route key="channels" path="channels" element={<ChannelsPage />} />,
+    <Route key="agent" path="agent" element={<AgentDesktopPage />} />,
+    <Route key="team" path="team" element={<TeamPage />} />,
+    <Route key="team/:cid" path="team/:cid" element={<TeamPage />} />,
+    <Route key="phone" path="phone" element={<PhonePage />} />,
+  ];
+}
+
 export function App() {
   const { data: me, isLoading } = useMe();
   const loc = useLocation();
@@ -62,40 +92,35 @@ export function App() {
     );
   }
   rememberTenants(me);
+  const appliance = isAppliance(me);
+  // First start of an appliance: the system admin names the company and creates its admin.
+  if (me.site?.setup_needed && isPlatform(me)) {
+    return (
+      <Routes>
+        <Route path="/setup" element={<SetupPage />} />
+        <Route path="*" element={<Navigate to="/setup" replace />} />
+      </Routes>
+    );
+  }
   return (
     <Routes>
+      <Route path="/setup" element={<Navigate to={homePath(me)} replace />} />
       <Route path="/login" element={<Navigate to={homePath(me)} replace />} />
       <Route element={<AppShell me={me} />}>
-        <Route index element={<Navigate to={homePath(me)} replace />} />
+        {!appliance && <Route index element={<Navigate to={homePath(me)} replace />} />}
         <Route path="/account" element={<AccountPage />} />
-        <Route path="/platform/tenants" element={<TenantsPage />} />
+        {!appliance && <Route path="/platform/tenants" element={<TenantsPage />} />}
+        {!appliance && <Route path="/platform/ai" element={<PlatformAiPage />} />}
         <Route path="/platform/admins" element={<AdminsPage />} />
-        <Route path="/platform/ai" element={<PlatformAiPage />} />
-        <Route path="/:company" element={<CompanyGate me={me} />}>
-          <Route index element={<TenantHome />} />
-          <Route path="overview" element={<OverviewPage />} />
-          <Route path="extensions" element={<ExtensionsPage />} />
-          <Route path="lines" element={<TrunksPage />} />
-          <Route path="users" element={<UsersPage />} />
-          <Route path="queues" element={<QueuesPage />} />
-          <Route path="ivr" element={<IvrPage />} />
-          <Route path="receptionist" element={<ReceptionistPage />} />
-          <Route path="hours" element={<BusinessHoursPage />} />
-          <Route path="integrations" element={<IntegrationsPage />} />
-          <Route path="ai" element={<AiPage />} />
-          <Route path="phones" element={<DevicesPage />} />
-          <Route path="calls" element={<CallsPage />} />
-          <Route path="audit" element={<AuditPage />} />
-          <Route path="wallboard" element={<WallboardPage />} />
-          <Route path="reports" element={<ReportsPage />} />
-          <Route path="inbox" element={<InboxPage />} />
-          <Route path="campaigns" element={<CampaignsPage />} />
-          <Route path="channels" element={<ChannelsPage />} />
-          <Route path="agent" element={<AgentDesktopPage />} />
-          <Route path="team" element={<TeamPage />} />
-          <Route path="team/:cid" element={<TeamPage />} />
-          <Route path="phone" element={<PhonePage />} />
-        </Route>
+        {appliance ? (
+          <>
+            <Route element={<SiteGate me={me} />}>{companyPages()}</Route>
+            {/* Links from before appliance mode, or from a multi-company install, drop the company. */}
+            <Route path="/:company/*" element={<OldCompanyLink me={me} />} />
+          </>
+        ) : (
+          <Route path="/:company" element={<CompanyGate me={me} />}>{companyPages()}</Route>
+        )}
         <Route path="/t/:tid/*" element={<OldCompanyLink me={me} />} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>
@@ -117,11 +142,24 @@ function CompanyGate({ me }: { me: Me }) {
   return <Outlet />;
 }
 
-/** Old links (/t/<company id>/...) still work: they move to /<short name>/... */
-function OldCompanyLink({ me }: { me: Me }) {
-  const { tid, "*": rest } = useParams();
+/**
+ * Appliance: the company's pages at the top level. "/" opens the first page of the user's view.
+ * Without a company (a system admin before setup) there is nothing to show but the account page.
+ */
+function SiteGate({ me }: { me: Me }) {
   const loc = useLocation();
-  const t = findTenant(me, tid);
+  if (!me.site?.company_id) return loc.pathname === "/" ? <Navigate to="/account" replace /> : <NotFoundPage />;
+  return <Outlet />;
+}
+
+/**
+ * Old links still work: /t/<company id>/... moves to /<short name>/... (multi-company) or to the
+ * page itself (appliance), and so does /<short name>/... on an appliance.
+ */
+function OldCompanyLink({ me }: { me: Me }) {
+  const { tid, company, "*": rest } = useParams();
+  const loc = useLocation();
+  const t = findTenant(me, tid ?? company);
   if (!t) return <NotFoundPage />;
   return <Navigate to={`${tenantPath(t, rest ?? "")}${loc.search}${loc.hash}`} replace />;
 }
