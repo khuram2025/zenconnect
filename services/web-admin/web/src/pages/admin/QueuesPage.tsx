@@ -19,9 +19,17 @@ import { StateChip } from "@/components/live";
 import { agentState } from "@server/live/projection";
 import { cn } from "@/lib/cn";
 import { ConfirmDelete, TableCard, Tabs, fe } from "@/components/admin";
+import { ALL_CHANNELS, CHANNEL_LABEL, DEFAULT_CAPACITY, type AnyChannel } from "@/lib/channels";
+
+/** "1 call · 3 chats · 2 SMS" for the agents table. */
+function capacityText(c: Partial<Capacity>): string {
+  const parts = ALL_CHANNELS.filter((k) => (c[k] ?? 0) > 0).map((k) =>
+    k === "voice" ? "1 call" : k === "chat" ? `${c[k]} chats` : k === "email" ? `${c[k]} emails` : `${c[k]} ${CHANNEL_LABEL[k]}`);
+  return parts.join(" · ") || "Nothing";
+}
 
 // ---- ACD shapes (services/acd/openapi.yaml) ----
-type Channel = "voice" | "chat" | "whatsapp" | "email";
+type Channel = AnyChannel;
 interface SkillLevel { skill_id?: string; name: string; level: number }
 interface Skill { id: string; name: string; description: string | null }
 interface Queue {
@@ -29,15 +37,13 @@ interface Queue {
   sla_seconds: number; ring_timeout_seconds: number; wrap_up_seconds: number; max_wait_seconds: number; max_waiting: number;
   auto_answer: boolean; no_answer_away: boolean; enabled: boolean; skills: SkillLevel[]; members?: string[];
 }
-interface Capacity { voice: number; chat: number; whatsapp: number; email: number }
+type Capacity = Record<AnyChannel, number>;
 interface Agent {
   id: string; extension: string | null; sip_subscriber_id: number | null; user_id: string | null; user_from_extension?: boolean; display_name: string; enabled: boolean;
   skills: SkillLevel[]; capacity: Capacity; live: { state: string; reason: string | null; answered_today?: number } | null;
 }
 
-const CHANNELS: Array<{ id: Channel; label: string }> = [
-  { id: "voice", label: "Voice" }, { id: "chat", label: "Web chat" }, { id: "whatsapp", label: "WhatsApp" }, { id: "email", label: "Email" },
-];
+const CHANNELS: Array<{ id: Channel; label: string }> = ALL_CHANNELS.map((id) => ({ id, label: CHANNEL_LABEL[id] }));
 const STRATEGIES = [
   { value: "longest_idle", label: "Longest idle agent" },
   { value: "fewest_answered", label: "Fewest calls answered today" },
@@ -313,7 +319,7 @@ function AgentsTab({ tid, canEdit }: { tid: string; canEdit: boolean }) {
                 <Td><span className="inline-flex items-center gap-2"><Avatar name={a.display_name} size={26} /><span className="font-medium">{a.display_name}</span>{!a.enabled && <Badge>Disabled</Badge>}</span></Td>
                 <Td className="font-mono">{a.extension ?? <span className="font-sans text-muted-fg">No phone</span>}</Td>
                 <Td className="text-[12.5px]">{a.skills.length ? a.skills.map((s) => `${s.name} ${s.level}`).join(", ") : <span className="text-muted-fg">None</span>}</Td>
-                <Td className="text-[12.5px] text-muted-fg">{[a.capacity.voice ? "1 call" : null, a.capacity.chat ? `${a.capacity.chat} chats` : null, a.capacity.whatsapp ? `${a.capacity.whatsapp} WhatsApp` : null, a.capacity.email ? `${a.capacity.email} emails` : null].filter(Boolean).join(" · ") || "Nothing"}</Td>
+                <Td className="text-[12.5px] text-muted-fg">{capacityText(a.capacity)}</Td>
                 <Td>{a.live ? <StateChip state={agentState(a.live.state)} /> : <span className="text-muted-fg">–</span>}</Td>
                 {canEdit && <Td><RowMenu label={a.display_name} onEdit={() => setEditing(a)} onDelete={() => setDeleting(a)} /></Td>}
               </tr>
@@ -352,7 +358,7 @@ function AgentDialog({ tid, agent, taken, onClose }: { tid: string; agent: Agent
     display_name: agent?.display_name ?? "",
     enabled: agent?.enabled ?? true,
     skills: (agent?.skills ?? []).map((s) => ({ name: s.name, level: s.level })),
-    capacity: agent?.capacity ?? { voice: 1, chat: 3, whatsapp: 3, email: 2 },
+    capacity: { ...DEFAULT_CAPACITY, ...agent?.capacity },
   }));
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }));
   const allUsers = (users.data?.items ?? []).filter((u) => !u.disabled);
@@ -444,7 +450,7 @@ function AgentDialog({ tid, agent, taken, onClose }: { tid: string; agent: Agent
         <Field label="Skills"><SkillRows value={f.skills} onChange={(v) => set("skills", v)} skills={skills.data?.items ?? []} hint="Levels from 1 (basic) to 5 (expert). Queues can require a minimum level." /></Field>
         <div>
           <div className="mb-2 text-[13px] font-medium">Contacts at the same time</div>
-          <div className="grid gap-4 sm:grid-cols-4">{!noPhone && cap("voice", "Calls", 1)}{cap("chat", "Web chats", 50)}{cap("whatsapp", "WhatsApp", 50)}{cap("email", "Emails", 50)}</div>
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">{!noPhone && cap("voice", "Calls", 1)}{ALL_CHANNELS.filter((k) => k !== "voice").map((k) => <div key={k}>{cap(k, k === "chat" ? "Web chats" : k === "email" ? "Emails" : CHANNEL_LABEL[k], 50)}</div>)}</div>
           <p className="mt-1.5 text-[12px] text-muted-fg">0 means this agent never gets that channel.</p>
         </div>
         <label className="flex items-center justify-between rounded-lg border border-border p-4">
@@ -453,7 +459,7 @@ function AgentDialog({ tid, agent, taken, onClose }: { tid: string; agent: Agent
         </label>
         {!agent && (
           <button type="button" className="text-[12.5px] font-medium text-primary hover:underline" onClick={() => { setNoPhone(!noPhone); setF((p) => ({ ...p, extension: "", user_id: "", link_user: NOBODY, display_name: "" })); }}>
-            {noPhone ? "Back to an agent with a phone" : "Agent without a phone (chats, WhatsApp and email only)"}
+            {noPhone ? "Back to an agent with a phone" : "Agent without a phone (messaging and email only)"}
           </button>
         )}
       </form>

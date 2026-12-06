@@ -15,9 +15,10 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { EmptyState, Skeleton } from "@/components/ui/misc";
+import { ALL_CHANNELS, CHANNEL_LABEL, DEFAULT_CAPACITY, type AnyChannel } from "@/lib/channels";
 
 // ACD shapes (services/acd/openapi.yaml)
-type Channel = "voice" | "chat" | "whatsapp" | "email";
+type Channel = AnyChannel;
 interface SkillLevel { skill_id?: string; name: string; level: number }
 interface Skill { id: string; name: string; description: string | null }
 interface Queue { id: string; name: string; display_name: string; number: string | null; channels: Channel[]; enabled: boolean; members?: string[] | null }
@@ -27,9 +28,7 @@ interface Agent {
   live: { state: string; reason: string | null; answered_today?: number } | null;
 }
 
-const CHANNELS: Array<{ id: Channel; label: string; max: number }> = [
-  { id: "voice", label: "Calls", max: 1 }, { id: "chat", label: "Web chat", max: 50 }, { id: "whatsapp", label: "WhatsApp", max: 50 }, { id: "email", label: "E-mail", max: 50 },
-];
+const CHANNELS: Array<{ id: Channel; label: string; max: number }> = ALL_CHANNELS.map((id) => ({ id, label: id === "voice" ? "Calls" : CHANNEL_LABEL[id], max: id === "voice" ? 1 : 50 }));
 const STATE: Record<string, { label: string; tone: "success" | "warning" | "info" | "neutral" }> = {
   available: { label: "Available", tone: "success" }, reserved: { label: "Ringing", tone: "info" }, on_call: { label: "On a call", tone: "info" },
   wrap_up: { label: "Wrap-up", tone: "info" }, away: { label: "Away", tone: "warning" }, logged_out: { label: "Logged out", tone: "neutral" },
@@ -48,7 +47,7 @@ export function CallCenterTab({ tid, extension, displayName, canEdit }: { tid: s
   const agent = agents.data?.items.find((a) => a.extension === extension) ?? null;
 
   const [enabled, setEnabled] = useState(true);
-  const [cap, setCap] = useState<Capacity>({ voice: 1, chat: 3, whatsapp: 3, email: 2 });
+  const [cap, setCap] = useState<Capacity>({ ...DEFAULT_CAPACITY });
   const [mySkills, setMySkills] = useState<SkillLevel[]>([]);
   const [inQueues, setInQueues] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
@@ -58,7 +57,7 @@ export function CallCenterTab({ tid, extension, displayName, canEdit }: { tid: s
   useEffect(() => {
     if (!agent) return;
     setEnabled(agent.enabled);
-    setCap({ ...({ voice: 1, chat: 3, whatsapp: 3, email: 2 } as Capacity), ...agent.capacity });
+    setCap({ ...DEFAULT_CAPACITY, ...agent.capacity });
     setMySkills(agent.skills.map((s) => ({ name: s.name, level: s.level })));
   }, [agent]);
   useEffect(() => setInQueues(new Set(memberOf)), [memberOf]);
@@ -128,7 +127,7 @@ export function CallCenterTab({ tid, extension, displayName, canEdit }: { tid: s
           </label>
           <div>
             <div className="mb-2 text-[13px] font-medium">At the same time</div>
-            <div className="grid gap-3 sm:grid-cols-4">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               {CHANNELS.map((c) => (
                 <label key={c.id} className="space-y-1">
                   <span className="block text-[12.5px] text-muted-fg">{c.label}</span>

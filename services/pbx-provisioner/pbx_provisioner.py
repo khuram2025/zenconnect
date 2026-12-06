@@ -80,11 +80,15 @@ def read_db():
     with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
         cur.execute("SELECT id::text, slug, sip_domain FROM tenants WHERE sip_domain IS NOT NULL ORDER BY sip_domain")
         tenants = {tid: {"id": tid, "slug": slug, "sip_domain": dom, "extensions": []} for tid, slug, dom in cur}
-        cur.execute("SELECT tenant_id::text, username, coalesce(display_name, ''), record_calls "
+        cur.execute("SELECT tenant_id::text, username, coalesce(display_name, ''), record_calls, id "
                     "FROM sip_subscribers ORDER BY username")
-        for tid, user, name, rec in cur:
+        by_sid = {}
+        for tid, user, name, rec, sid in cur:
             if tid in tenants:
-                tenants[tid]["extensions"].append({"ext": user, "name": name, "record_calls": rec})
+                e = {"ext": user, "name": name, "record_calls": rec, "sid": sid, "settings": None}
+                tenants[tid]["extensions"].append(e)
+                by_sid[sid] = e
+        read_ext_settings(cur, by_sid)
         cur.execute("SELECT id::text, tenant_id::text, name, host, port, transport, auth_mode, username, register, "
                     "inbound_cidrs::text[], codecs, caller_id_mode, caller_id_number, is_default_outbound, "
                     "outbound_prefix, max_channels, enabled, failover_order, caller_id_name FROM sip_trunks ORDER BY name, id")
@@ -228,6 +232,104 @@ def sync_ivr(dids):
     return ready
 
 
+def read_ext_settings(cur, by_sid):
+    """Call handling (023-025) per extension: the settings row as stored (to_jsonb keeps this working
+    across schema versions), the linked user's mobile/e-mail/team-chat status, greeting kinds, and the
+    company schedule its office hours follow."""
+    cur.execute("SELECT subscriber_id, to_jsonb(e) FROM extension_settings e")
+    for sid, row in cur:
+        if sid in by_sid:
+            by_sid[sid]["settings"] = row
+    cur.execute("SELECT sip_subscriber_id, id::text, mobile, email FROM web_users WHERE sip_subscriber_id IS NOT NULL")
+    for sid, uid, mobile, email in cur:
+        if sid in by_sid:
+            by_sid[sid].update(user_id=uid, mobile=mobile, email=email)
+    try:
+        cur.execute("SELECT user_id::text, status, status_until FROM collab_profiles")
+        chat = {uid: (st, until.isoformat() if until else None) for uid, st, until in cur}
+    except psycopg.errors.InsufficientPrivilege:
+        cur.connection.rollback()
+        chat = {}
+        log.warning("no read access to collab_profiles (migration 036); team-chat status comes from events only")
+    for e in by_sid.values():
+        if e.get("user_id") in chat:
+            e["chat"] = chat[e["user_id"]]
+    cur.execute("SELECT subscriber_id, kind, sha256 FROM voicemail_greetings")
+    for sid, kind, sha in cur:
+        if sid in by_sid:
+            by_sid[sid].setdefault("greeting_sha", {})[kind] = sha
+            by_sid[sid].setdefault("greetings", set()).add(kind)
+    sched_ids = {str(e["settings"].get("schedule_id")) for e in by_sid.values()
+                 if e.get("settings") and e["settings"].get("hours_mode") == "company" and e["settings"].get("schedule_id")}
+    docs = {}
+    if sched_ids:
+        cur.execute("SELECT s.id::text, ivr_schedule_doc(s) FROM ivr_schedules s WHERE s.id::text = ANY(%s)", (sorted(sched_ids),))
+        docs = dict(cur.fetchall())
+    for e in by_sid.values():
+        st = e.get("settings")
+        if st and st.get("hours_mode") == "company":
+            e["schedule"] = docs.get(str(st.get("schedule_id")))
+
+
+def sync_greetings(tenants):
+    """Recorded voicemail greetings (024) -> /zen-generated/vm-greetings/<id>/<kind>.wav, written only
+    when the stored sha256 differs from the file; files of removed greetings are deleted."""
+    root = OUT / "vm-greetings"
+    want = {}
+    for t in tenants.values():
+        for e in t["extensions"]:
+            for kind, sha in (e.get("greeting_sha") or {}).items():
+                want[(e["sid"], kind)] = sha
+    todo = []
+    for (sid, kind), sha in want.items():
+        f = root / str(sid) / f"{kind}.wav"
+        if not f.exists() or hashlib.sha256(f.read_bytes()).hexdigest() != sha:
+            todo.append((sid, kind, sha))
+    if todo:
+        with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+            for sid, kind, sha in todo:
+                cur.execute("SELECT audio FROM voicemail_greetings WHERE subscriber_id = %s AND kind = %s", (sid, kind))
+                row = cur.fetchone()
+                if row and hashlib.sha256(bytes(row[0])).hexdigest() == sha:
+                    write_atomic_bytes(root / str(sid) / f"{kind}.wav", bytes(row[0]))
+                    log.info("voicemail greeting %s/%s written", sid, kind)
+    if root.exists():
+        for d in root.iterdir():
+            for f in d.glob("*.wav"):
+                if (int(d.name) if d.name.isdigit() else None, f.stem) not in want:
+                    f.unlink()
+                    log.info("voicemail greeting %s/%s removed", d.name, f.stem)
+            if d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+
+
+def ext_status_doc(tenants):
+    """What pbx-control needs to keep each handled extension's status in FreeSWITCH (no secrets: no
+    PIN). E-mail only for extensions that send voicemail by e-mail."""
+    exts = {}
+    for t in tenants.values():
+        for e in t["extensions"]:
+            s = e.get("settings")
+            if s is None:
+                continue
+            fwd = render.merge_forwarding(s.get("forwarding"))
+            hours = None
+            if s.get("hours_mode") == "company":
+                hours = e.get("schedule")  # None: schedule gone -> always in hours
+            elif s.get("hours_mode") == "own":
+                hours = {"timezone": s.get("own_timezone") or "UTC", "weekly": s.get("own_hours") or []}
+            mail = s.get("voicemail_email") if s.get("voicemail_email") in ("notify", "attach", "attach_delete") else None
+            exts[str(e["sid"])] = {
+                "tenant_id": t["id"], "domain": t["sip_domain"], "extension": e["ext"], "user_id": e.get("user_id"),
+                "manual_status": s.get("manual_status") or "auto", "status_until": s.get("status_until"),
+                "hours": hours, "after_hours_status": s.get("after_hours_status") or "out_of_office",
+                "ring_groups": {st: bool(fwd[st].get("ring_groups")) for st in render.STATUSES},
+                "chat": e.get("chat"),
+                "voicemail_email": mail, "email": e.get("email") if mail else None,
+            }
+    return {"generated_at": time.time(), "extensions": exts}
+
+
 def load_features():
     """Ring groups / time conditions per domain. tenants.json is the seed file and, until a PBX
     feature API exists, still the source of these dial-plan features."""
@@ -274,6 +376,10 @@ def render_all():
         ivr_ready = STATE.get("ivr_ready", set())
     features = load_features()
     pins = ensure_pins(tenants)
+    try:
+        sync_greetings(tenants)
+    except Exception as e:  # noqa: BLE001  (greetings are optional: the default prompt plays)
+        log.error("voicemail greeting sync failed: %s", e)
     wanted = {}
     for t in tenants.values():
         t.update(features.get(t["sip_domain"], {"ring_groups": [], "time_conditions": []}))
@@ -298,6 +404,12 @@ def render_all():
         "caller_id_number": tr["caller_id_number"], "max_channels": tr["max_channels"],
         "failover_order": tr["failover_order"], "transport": tr["transport"], "host": tr["host"]} for tr in trunks},
         indent=1, sort_keys=True) + "\n"
+    # for pbx-control: inputs of each extension's status (manual, team chat, office hours)
+    doc = ext_status_doc(tenants)
+    old = STATE.get("ext_status")
+    if old is None or old != doc["extensions"] or not (OUT / "ext-status.json").exists():
+        write_atomic(OUT / "ext-status.json", json.dumps(doc, indent=1, sort_keys=True, default=str) + "\n")
+        STATE["ext_status"] = doc["extensions"]
     STATE["edge_rows"] = edge_rows(trunks)
     STATE["gw_info"] = {render.gateway_name(tr): (tr["tenant_id"], tr["id"])
                         for tr in trunks if tr["enabled"] and tr["auth_mode"] == "register" and tr["register"]}

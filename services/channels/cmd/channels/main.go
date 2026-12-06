@@ -16,6 +16,9 @@ import (
 	"time"
 
 	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/email"
+	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/meta"
+	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/sms"
+	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/telegram"
 	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/webchat"
 	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/whatsapp"
 	"github.com/khuram2025/zenconnect/services/channels/internal/auth"
@@ -97,10 +100,17 @@ func run(log *slog.Logger) error {
 	}
 
 	wa := &whatsapp.Adapter{Client: &whatsapp.Client{}}
+	publicURL := env("CHANNELS_PUBLIC_URL", "http://127.0.0.1:8100")
+	fb := &meta.Adapter{}
+	tg := &telegram.Adapter{PublicURL: publicURL}
+	tx := &sms.Adapter{PublicURL: publicURL}
 	smtp := &email.Sender{}
 	svc := &core.Service{
 		Store: st, Bus: bus, Box: box, Log: log,
-		Adapters: map[string]core.Adapter{model.ChannelChat: webchat.Adapter{}, model.ChannelWhatsApp: wa, model.ChannelEmail: smtp},
+		Adapters: map[string]core.Adapter{
+			model.ChannelChat: webchat.Adapter{}, model.ChannelWhatsApp: wa, model.ChannelEmail: smtp,
+			model.ChannelMessenger: fb, model.ChannelInstagram: fb, model.ChannelTelegram: tg, model.ChannelSMS: tx,
+		},
 	}
 	if u := os.Getenv("AI_GATEWAY_URL"); u != "" {
 		tok := os.Getenv("AI_GATEWAY_TOKEN")
@@ -117,11 +127,15 @@ func run(log *slog.Logger) error {
 	trust, _ := strconv.ParseBool(os.Getenv("CHANNELS_TRUST_PROXY"))
 	poller := &email.Poller{Svc: svc, Log: log}
 	srv := &server.Server{
-		Svc: svc, Log: log, PublicURL: env("CHANNELS_PUBLIC_URL", "http://127.0.0.1:8100"),
+		Svc: svc, Log: log, PublicURL: publicURL,
 		Verifier: &auth.Verifier{Keys: keys, Issuer: env("AUTH_ISSUER", "zenconnect"), Audience: env("AUTH_AUDIENCE", "channels")},
 		Webchat:  &webchat.Handler{Svc: svc, Tokens: webchat.NewTokens(visitorKey), Hub: hub, Log: log, TrustProxy: trust},
 		WhatsApp: &whatsapp.Handler{Svc: svc, Log: log},
-		Checkers: map[string]server.Checker{model.ChannelWhatsApp: wa.Check, model.ChannelEmail: poller.Check},
+		Hooks:    hooks(svc, log, tx),
+		Checkers: map[string]server.Checker{
+			model.ChannelWhatsApp: wa.Check, model.ChannelEmail: poller.Check,
+			model.ChannelMessenger: fb.Check, model.ChannelInstagram: fb.Check, model.ChannelTelegram: tg.Check, model.ChannelSMS: tx.Check,
+		},
 		Media: func(ctx context.Context, a model.Account, sec map[string]string, ref string) ([]byte, string, error) {
 			return wa.FetchMedia(ctx, a, sec, ref)
 		},
@@ -160,4 +174,21 @@ func run(log *slog.Logger) error {
 	err = hs.Shutdown(sctx)
 	svc.Wait()
 	return err
+}
+
+// hooks are the webhook routes of the channels added in 029.
+func hooks(svc *core.Service, log *slog.Logger, tx *sms.Adapter) map[string]http.HandlerFunc {
+	fb := &meta.Handler{Svc: svc, Log: log, Channel: model.ChannelMessenger}
+	ig := &meta.Handler{Svc: svc, Log: log, Channel: model.ChannelInstagram}
+	tg := &telegram.Handler{Svc: svc, Log: log}
+	sm := &sms.Handler{Svc: svc, Log: log, Adapter: tx}
+	return map[string]http.HandlerFunc{
+		"GET /webhooks/messenger/{key}":   fb.Verify,
+		"POST /webhooks/messenger/{key}":  fb.Receive,
+		"GET /webhooks/instagram/{key}":   ig.Verify,
+		"POST /webhooks/instagram/{key}":  ig.Receive,
+		"POST /webhooks/telegram/{key}":   tg.Receive,
+		"POST /webhooks/sms/{key}":        sm.Inbound,
+		"POST /webhooks/sms/{key}/status": sm.Status,
+	}
 }

@@ -129,6 +129,12 @@ class Dialplan(unittest.TestCase):
         allowed = e.findall("condition")[1]
         self.assertEqual(allowed.get("expression"), "^(1001|1002)$")
 
+    def test_pickup_on_extensions_with_call_handling(self):
+        t = tenant()
+        t["extensions"][1].update(sid="s-1001", settings={"ring_seconds": 20, "call_waiting": False})
+        x = render.dialplan_xml(t)
+        self.assertIn("bridge user/1001@acme.local${zc_pk}", x)  # migration 023 per-extension rules keep *8 pickup
+
     def test_features_and_pickup(self):
         p = self.ext("zc_group_pickup")
         self.assertIn(f"zcd{SALES.replace('-', '')[:12]}@{DOM}", ET.tostring(p, encoding="unicode"))

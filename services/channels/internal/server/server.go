@@ -40,6 +40,8 @@ type Server struct {
 	Log      *slog.Logger
 	Webchat  *webchat.Handler
 	WhatsApp *whatsapp.Handler
+	// Hooks are more provider webhooks ("POST /webhooks/telegram/{key}" -> handler), 029.
+	Hooks    map[string]http.HandlerFunc
 	Checkers map[string]Checker
 	Media    MediaFetcher
 	// PublicURL is how customers and Meta reach this service (for webhook and embed hints).
@@ -85,6 +87,9 @@ func (s *Server) Handler() http.Handler {
 	if s.WhatsApp != nil {
 		mux.HandleFunc("GET /webhooks/whatsapp/{key}", s.WhatsApp.Verify)
 		mux.HandleFunc("POST /webhooks/whatsapp/{key}", s.WhatsApp.Receive)
+	}
+	for pattern, h := range s.Hooks {
+		mux.HandleFunc(pattern, h)
 	}
 	return securityHeaders(mux)
 }
@@ -301,7 +306,7 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if f.Channel != "" && !model.ValidChannel(f.Channel) {
-		problem(w, 400, "invalid_parameter", "channel must be chat, whatsapp or email", "")
+		problem(w, 400, "invalid_parameter", "channel must be chat, whatsapp, email, messenger, instagram, telegram or sms", "")
 		return
 	}
 	if f.CustomerID != "" && !uuidRe.MatchString(f.CustomerID) {
@@ -721,8 +726,8 @@ func (s *Server) view(a model.Account) accountView {
 	v := accountView{Account: a}
 	base := strings.TrimRight(s.PublicURL, "/")
 	switch a.Kind {
-	case model.ChannelWhatsApp:
-		v.WebhookURL = base + "/webhooks/whatsapp/" + a.PublicKey
+	case model.ChannelWhatsApp, model.ChannelMessenger, model.ChannelInstagram, model.ChannelTelegram, model.ChannelSMS:
+		v.WebhookURL = base + "/webhooks/" + a.Kind + "/" + a.PublicKey
 	case model.ChannelChat:
 		v.EmbedCode = fmt.Sprintf(`<script src="%s/widget.js" data-key="%s" async></script>`, base, a.PublicKey)
 	}
@@ -732,7 +737,7 @@ func (s *Server) view(a model.Account) accountView {
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	kind := r.URL.Query().Get("kind")
 	if kind != "" && !model.ValidChannel(kind) {
-		problem(w, 400, "invalid_parameter", "kind must be chat, whatsapp or email", "")
+		problem(w, 400, "invalid_parameter", "kind must be chat, whatsapp, email, messenger, instagram, telegram or sms", "")
 		return
 	}
 	var list []model.Account

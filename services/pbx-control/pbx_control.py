@@ -60,6 +60,7 @@ import nats
 from nats.js.api import StorageType, StreamConfig
 from nats.js.errors import NotFoundError
 
+import extstatus
 import ivr
 
 log = logging.getLogger("pbx-control")
@@ -77,8 +78,8 @@ FS_RECORDINGS_DIR = ENV("FS_RECORDINGS_DIR", "/var/lib/freeswitch/recordings")
 FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemail")
 RECORDINGS_DIR = ENV("RECORDINGS_DIR", "/recordings")
 PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-ESL_EVENTS = ("CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
-              "CHANNEL_HANGUP_COMPLETE CHANNEL_EXECUTE_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency zc::ivr "
+ESL_EVENTS = ("RELOADXML CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
+              "CHANNEL_HANGUP_COMPLETE CHANNEL_EXECUTE_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency zc::ivr vm::maintenance "
               "sofia::gateway_state "
               "sofia::register sofia::unregister sofia::expire")
 REG_EVENTS = ("sofia::register", "sofia::unregister", "sofia::expire")
@@ -302,6 +303,7 @@ class Control:
         self.bridged_to = {}     # A-leg call_id -> leg it is bridged to
         self.exec_wait = {}      # sendmsg event-uuid -> Future(CHANNEL_EXECUTE_COMPLETE event)
         self.ivr = ivr.Runtime(self)
+        self.xs = extstatus.ExtStatus(self)   # extension status globals for call handling (023-025, 036)
         self.registered = {}     # (tid, ext) -> a phone is registered (last state published)
 
     # --- tenant directory
@@ -454,6 +456,12 @@ class Control:
         if name == "CUSTOM" and e.get("Event-Subclass") == "zc::ivr":
             self.ivr.start(e)
             return
+        if name == "RELOADXML":
+            self.xs.reset()  # the dial plan's X-PRE-PROCESS defaults overwrote the ring-group globals
+            return
+        if name == "CUSTOM" and e.get("Event-Subclass") == "vm::maintenance":
+            asyncio.create_task(self.xs.on_voicemail(e))
+            return
         if name == "CHANNEL_HANGUP_COMPLETE":
             self.ivr.hangup(u)
         if name in ("CHANNEL_HOLD", "CHANNEL_UNHOLD"):
@@ -492,19 +500,44 @@ class Control:
             if a_id in self.calls:
                 self.bridged_to[a_id] = b_id
             self.ivr.bridged(a_id)
-            for leg in (e.get("Bridge-A-Unique-ID"), e.get("Bridge-B-Unique-ID")):
-                call = self.calls.get(leg)
-                if call:
-                    other = e.get("Other-Leg-Destination-Number")
-                    call.add_ext(other)
-                    if (call.answered_by is None and not call.app_answered and call.direction in ("internal", "inbound")
-                            and other and EXT_RE.match(other)):
-                        call.answered_by = other
+            legs = [leg for leg in (a_id, b_id) if leg in self.calls]
+            if legs:
+                other = e.get("Other-Leg-Destination-Number")
+                if other and EXT_RE.match(other):
+                    self.bridged_extension(legs, other)
+                elif b_id:
+                    asyncio.create_task(self.bridged_contact(legs, b_id))
             return
         call = self.a_leg(e)
         if call is None:
             return
         asyncio.create_task(self.on_a_leg(e, name, u, call))
+
+    def bridged_extension(self, legs, ext):
+        """A tenant A-leg was bridged to extension `ext`: it rang there, and that extension answered it
+        (unless the call was answered before the bridge, e.g. an ACD agent after the queue)."""
+        for leg in legs:
+            call = self.calls.get(leg)
+            if call:
+                call.add_ext(ext)
+                if call.answered_by is None and not call.app_answered and call.direction in ("internal", "inbound"):
+                    call.answered_by = ext
+
+    async def bridged_contact(self, legs, b_id):
+        """The far leg's number is not an extension. Phones whose registered contact user is not their
+        extension (browser phones over WSS register a random user) show up like that: the leg's
+        destination_number is the contact user. A leg dialled as user/<ext>@<domain> carries the
+        extension as dialed_user, so ask FreeSWITCH for it (trunk legs have none)."""
+        try:
+            ext = await self.esl.api(f"uuid_getvar {b_id} dialed_user")
+            dom = await self.esl.api(f"uuid_getvar {b_id} dialed_domain") if EXT_RE.match(ext or "") else ""
+        except Exception as ex:  # noqa: BLE001
+            log.debug("bridge %s: no dialed_user: %s", b_id, ex)
+            return
+        call = next((self.calls[leg] for leg in legs if leg in self.calls), None)
+        if not call or not EXT_RE.match(ext or "") or (dom or "").lower() != (self.domain(call.tid) or "").lower():
+            return
+        self.bridged_extension(legs, ext)
 
     async def on_a_leg(self, e, name, u, call):
         async with call.lock:
@@ -1734,6 +1767,16 @@ async def main():
         await nc.subscribe(subj, queue="pbx-control", cb=ctl.on_command)
     for action in ("set_state", "answer", "hold", "resume", "hangup", "transfer"):
         await nc.subscribe(f"zc.*.pbx.cmd.{action}", queue="pbx-control", cb=ctl.on_desktop)
+    async def on_presence(m):
+        parts = m.subject.split(".")
+        try:
+            ev = json.loads(m.data)
+        except ValueError:
+            return
+        if len(parts) == 5 and ev.get("tenantid") == parts[1] and isinstance(ev.get("data"), dict):
+            ctl.xs.on_presence(parts[1], ev["data"])
+    await nc.subscribe("zc.*.collab.presence.changed", cb=on_presence)
+    asyncio.create_task(ctl.xs.run(STATE))
     log.info("serving call.cmd.*, pbx.cmd.device_check_sync, pbx.cmd.vm_list|vm_update and pbx.cmd.registrations; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
     await ctl.esl.run()
 
