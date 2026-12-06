@@ -25,6 +25,7 @@ import { recordingRoutes } from "./routes/recordings.js";
 import { liveRoutes } from "./routes/live.js";
 import { phoneRoutes } from "./routes/phone.js";
 import { callHistoryRoutes } from "./routes/call-history.js";
+import { analyticsCallRoutes } from "./routes/analytics-calls.js";
 import { departmentRoutes } from "./routes/departments.js";
 import { meetingRoutes } from "./routes/meetings.js";
 import { callRuleRoutes } from "./routes/call-rules.js";
@@ -165,6 +166,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site }): Prom
     await recordingRoutes(api, ctx);
     await phoneRoutes(api, ctx);
     await callHistoryRoutes(api, ctx);
+    await analyticsCallRoutes(api, ctx);
     await departmentRoutes(api, ctx);
     await meetingRoutes(api, ctx);
     await callRuleRoutes(api, ctx);
