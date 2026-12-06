@@ -22,12 +22,24 @@ export async function verifyPassword(hashed: string | null, plain: string): Prom
   }
 }
 
-/** Password rules shown in the UI: 12+ characters, not all one class. */
+/** Minimum length for every password a person types (web sign-in and SIP), checked server-side. */
+export const MIN_PASSWORD_LENGTH = 5;
+
+/** Web sign-in password rules shown in the UI: 5 to 256 characters. Lockout and Argon2id hashing still apply. */
 export function passwordProblem(p: string): string | null {
-  if (p.length < 12) return "Use at least 12 characters";
+  if (p.length < MIN_PASSWORD_LENGTH) return `Use at least ${MIN_PASSWORD_LENGTH} characters`;
   if (p.length > 256) return "Use at most 256 characters";
-  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((r) => r.test(p)).length;
-  if (classes < 2) return "Mix letters with numbers or symbols";
+  return null;
+}
+
+/**
+ * Custom SIP password rules: 5 to 64 printable ASCII characters without spaces, so it can be typed on
+ * a desk phone keypad or web form and survives every SIP digest client unchanged.
+ */
+export function sipPasswordProblem(p: string): string | null {
+  if (p.length < MIN_PASSWORD_LENGTH) return `Use at least ${MIN_PASSWORD_LENGTH} characters`;
+  if (p.length > 64) return "Use at most 64 characters";
+  if (!/^[\x21-\x7e]+$/.test(p)) return "Use letters, numbers and symbols only, without spaces";
   return null;
 }
 

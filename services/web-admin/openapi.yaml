@@ -119,7 +119,7 @@ paths:
   /auth/session: { get: { summary: "Same as /auth/me, but 204 (not 401) when nobody is signed in; the console's start-up check", responses: { "200": { description: OK }, "204": { description: Not signed in } } } }
   /auth/password:
     post:
-      summary: Change own password
+      summary: "Change own password (new one 5 to 256 characters)"
       requestBody: { content: { application/json: { schema: { type: object, properties: { current_password: { type: string }, new_password: { type: string } } } } } }
       responses: { "204": { description: Changed }, "422": { $ref: "#/components/responses/Problem" } }
   /auth/jwks.json: { get: { security: [], summary: Public Ed25519 keys for service JWTs (ADR 0003 §5), responses: { "200": { description: JWKS } } } }
@@ -141,7 +141,7 @@ paths:
     get: { summary: List extensions, responses: { "200": { description: OK } } }
     post:
       summary: Create an extension; publishes zc.<tid>.pbx.extension.created
-      requestBody: { content: { application/json: { schema: { type: object, required: [extension, display_name], properties: { extension: { type: string }, display_name: { type: string }, record_calls: { type: boolean } } } } } }
+      requestBody: { content: { application/json: { schema: { type: object, required: [extension, display_name], properties: { extension: { type: string }, display_name: { type: string }, record_calls: { type: boolean }, sip_password: { type: string, minLength: 5, maxLength: 64, description: "Optional custom SIP password, printable ASCII without spaces; when set it is not returned (custom_password: true). Empty = generated and returned once." } } } } } }
       responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Extension" } } } }, "409": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/extensions/{id}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
@@ -149,7 +149,10 @@ paths:
     delete: { summary: Delete; publishes extension.deleted, responses: { "204": { description: Deleted } } }
   /tenants/{tid}/extensions/{id}/reset_password:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
-    post: { summary: New random SIP password (returned once), responses: { "200": { description: OK } } }
+    post:
+      summary: New SIP password. Custom when sip_password is given (5 to 64 printable ASCII, no spaces; answer has custom_password true), otherwise random and returned once as sip_password
+      requestBody: { required: false, content: { application/json: { schema: { type: object, properties: { sip_password: { type: string, minLength: 5, maxLength: 64 } } } } } }
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/users:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get: { summary: List users, responses: { "200": { description: OK } } }
@@ -163,7 +166,10 @@ paths:
     delete: { summary: Delete a user, responses: { "204": { description: Deleted } } }
   /tenants/{tid}/users/{id}/reset_password:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
-    post: { summary: New temporary password (returned once), responses: { "200": { description: OK } } }
+    post:
+      summary: New sign-in password. Custom when password is given (5 to 256 characters; answer is custom true), otherwise random and returned once as initial_password
+      requestBody: { required: false, content: { application/json: { schema: { type: object, properties: { password: { type: string, minLength: 5, maxLength: 256 } } } } } }
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/cdrs:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/limit" }, { $ref: "#/components/parameters/cursor" }, { name: q, in: query, schema: { type: string } }]
     get: { summary: Call detail records, newest first (read-only), responses: { "200": { description: OK } } }

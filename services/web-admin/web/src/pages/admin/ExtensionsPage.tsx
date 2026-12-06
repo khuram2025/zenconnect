@@ -1,20 +1,23 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { CircleDot, KeyRound, MoreHorizontal, Pencil, Phone, Plus, Search, Trash2 } from "lucide-react";
 import { api, ApiError, del, errorText, patch, post } from "@/lib/api";
 import { rolesIn, useMe, useTenantId } from "@/lib/session";
-import type { Extension, Page } from "@/lib/types";
+import { MIN_PASSWORD, type Extension, type Page } from "@/lib/types";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Dialog } from "@/components/ui/dialog";
-import { Field, Input } from "@/components/ui/input";
+import { Field, Input, PasswordInput } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Avatar, CopyField, EmptyState, PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 import { relative } from "@/lib/format";
+import { cn } from "@/lib/cn";
+
+type Creds = { title: string; extension: string; domain: string; sip_password?: string; signin_password?: string; kind: "sip" | "signin" };
 
 export function ExtensionsPage() {
   const tid = useTenantId();
@@ -26,7 +29,8 @@ export function ExtensionsPage() {
   const [creating, setCreating] = useState(params.get("new") === "1");
   const [editing, setEditing] = useState<Extension | null>(null);
   const [deleting, setDeleting] = useState<Extension | null>(null);
-  const [creds, setCreds] = useState<{ extension: string; domain: string; sip_password: string; title: string } | null>(null);
+  const [creds, setCreds] = useState<Creds | null>(null);
+  const [resetting, setResetting] = useState<Extension | null>(null);
 
   useEffect(() => {
     if (params.get("new")) setParams({}, { replace: true });
@@ -38,12 +42,6 @@ export function ExtensionsPage() {
     return (data?.items ?? []).filter((e) => !s || e.extension.includes(s) || (e.display_name ?? "").toLowerCase().includes(s) || (e.user_name ?? "").toLowerCase().includes(s));
   }, [data, q]);
   const refresh = () => qc.invalidateQueries({ queryKey: ["extensions", tid] });
-
-  const reset = useMutation({
-    mutationFn: (e: Extension) => post<{ extension: string; domain: string; sip_password: string }>(`/tenants/${tid}/extensions/${e.id}/reset_password`),
-    onSuccess: (r) => setCreds({ ...r, title: `New SIP password for ${r.extension}` }),
-    onError: (e) => toast.error(errorText(e)),
-  });
 
   return (
     <div className="mx-auto max-w-7xl px-6 py-8">
@@ -101,7 +99,7 @@ export function ExtensionsPage() {
                         </MenuTrigger>
                         <MenuContent>
                           <MenuItem icon={<Pencil />} onSelect={() => setEditing(e)}>Edit</MenuItem>
-                          <MenuItem icon={<KeyRound />} onSelect={() => reset.mutate(e)}>Reset SIP password</MenuItem>
+                          <MenuItem icon={<KeyRound />} onSelect={() => setResetting(e)}>Reset password</MenuItem>
                           <MenuSeparator />
                           <MenuItem icon={<Trash2 />} danger onSelect={() => setDeleting(e)}>Delete</MenuItem>
                         </MenuContent>
@@ -123,7 +121,7 @@ export function ExtensionsPage() {
         onClose={() => { setCreating(false); setEditing(null); }}
         onSaved={(r) => {
           refresh();
-          if (r.sip_password) setCreds({ extension: r.extension, domain: r.domain, sip_password: r.sip_password, title: `Extension ${r.extension} is ready` });
+          if (r.sip_password || r.custom_password) setCreds({ kind: "sip", extension: r.extension, domain: r.domain, sip_password: r.sip_password, title: `Extension ${r.extension} is ready` });
           else toast.success(`Extension ${r.extension} saved`);
         }}
       />
@@ -155,20 +153,36 @@ export function ExtensionsPage() {
         }
       />
 
+      <ResetPasswordDialog ext={resetting} tid={tid} onClose={() => setResetting(null)} onDone={setCreds} />
+
       <Dialog
         open={!!creds}
         onOpenChange={(v) => !v && setCreds(null)}
         title={creds?.title ?? ""}
-        description="Copy the password now. It is shown only once and is not stored anywhere in readable form."
-        footer={<Button onClick={() => setCreds(null)}>I have saved it</Button>}
+        description={
+          creds?.sip_password || creds?.signin_password
+            ? "Copy the password now. It is shown only once and is not stored anywhere in readable form. Use the eye button to see it."
+            : "The password you typed is saved. It is not stored anywhere in readable form, so keep a copy if you need one."
+        }
+        footer={<Button onClick={() => setCreds(null)}>{creds?.sip_password || creds?.signin_password ? "I have saved it" : "Done"}</Button>}
       >
-        {creds && (
+        {creds?.kind === "sip" && (
           <div className="grid gap-3 sm:grid-cols-2">
             <CopyField label="Username" value={creds.extension} />
             <CopyField label="Domain / realm" value={creds.domain} />
-            <div className="sm:col-span-2"><CopyField label="SIP password" value={creds.sip_password} secret /></div>
+            {creds.sip_password && <div className="sm:col-span-2"><CopyField label="SIP password" value={creds.sip_password} secret /></div>}
             <p className="text-[12.5px] text-muted-fg sm:col-span-2">
               Point the phone's proxy at the appliance address on port 5060 (UDP or TCP) or 5061 (TLS). The domain is the tenant domain, not the IP address.
+            </p>
+          </div>
+        )}
+        {creds?.kind === "signin" && (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <CopyField label="Extension" value={creds.extension} />
+            <CopyField label="Company" value={creds.domain} />
+            {creds.signin_password && <div className="sm:col-span-2"><CopyField label="Sign-in password" value={creds.signin_password} secret /></div>}
+            <p className="text-[12.5px] text-muted-fg sm:col-span-2">
+              They sign in to the console and apps with their company and extension, or their e-mail, and this password. It is not the phone's SIP password.
             </p>
           </div>
         )}
@@ -188,6 +202,7 @@ function ExtensionDialog({ open, ext, tid, existing, onClose, onSaved }: {
   const [number, setNumber] = useState("");
   const [name, setName] = useState("");
   const [record, setRecord] = useState(false);
+  const [sipPw, setSipPw] = useState("");
   const [err, setErr] = useState<ApiError | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -207,6 +222,7 @@ function ExtensionDialog({ open, ext, tid, existing, onClose, onSaved }: {
       setName("");
       setRecord(false);
     }
+    setSipPw("");
   }, [open, ext]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function submit(e: FormEvent) {
@@ -216,7 +232,7 @@ function ExtensionDialog({ open, ext, tid, existing, onClose, onSaved }: {
     try {
       const r = ext
         ? await patch<Extension>(`/tenants/${tid}/extensions/${ext.id}`, { display_name: name, record_calls: record })
-        : await post<Extension>(`/tenants/${tid}/extensions`, { extension: number, display_name: name, record_calls: record });
+        : await post<Extension>(`/tenants/${tid}/extensions`, { extension: number, display_name: name, record_calls: record, ...(sipPw ? { sip_password: sipPw } : {}) });
       onSaved(r);
       onClose();
     } catch (e) {
@@ -231,11 +247,11 @@ function ExtensionDialog({ open, ext, tid, existing, onClose, onSaved }: {
       open={open}
       onOpenChange={(v) => !v && onClose()}
       title={ext ? `Edit extension ${ext.extension}` : "New extension"}
-      description={ext ? undefined : "A random SIP password is generated and shown once."}
+      description={ext ? undefined : "Type a SIP password, or leave it empty and a random one is generated and shown once."}
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button type="submit" form="ext-form" loading={busy} disabled={!name || !number}>{ext ? "Save changes" : "Create extension"}</Button>
+          <Button type="submit" form="ext-form" loading={busy} disabled={!name || !number || (!ext && sipPw.length > 0 && sipPw.length < MIN_PASSWORD)}>{ext ? "Save changes" : "Create extension"}</Button>
         </>
       }
     >
@@ -249,6 +265,11 @@ function ExtensionDialog({ open, ext, tid, existing, onClose, onSaved }: {
             <Input id="ext-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Reception" autoFocus aria-invalid={!!err?.fieldError("display_name")} />
           </Field>
         </div>
+        {!ext && (
+          <Field label="SIP password (optional)" htmlFor="ext-pw" error={err?.fieldError("sip_password")} hint={`Leave empty to generate a strong one. At least ${MIN_PASSWORD} characters, no spaces.`}>
+            <PasswordInput id="ext-pw" autoComplete="new-password" value={sipPw} onChange={(e) => setSipPw(e.target.value)} className="font-mono" aria-invalid={!!err?.fieldError("sip_password")} />
+          </Field>
+        )}
         <label htmlFor="ext-rec" className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-border p-3.5">
           <span>
             <span className="block text-[13.5px] font-medium">Record calls</span>
@@ -256,6 +277,122 @@ function ExtensionDialog({ open, ext, tid, existing, onClose, onSaved }: {
           </span>
           <Switch id="ext-rec" checked={record} onCheckedChange={setRecord} />
         </label>
+      </form>
+    </Dialog>
+  );
+}
+
+/**
+ * Reset an extension's phone (SIP) password, or the sign-in password of the user linked to it.
+ * The admin types a custom password (hidden until they press the eye) or lets one be generated.
+ */
+function ResetPasswordDialog({ ext, tid, onClose, onDone }: {
+  ext: Extension | null;
+  tid: string;
+  onClose: () => void;
+  onDone: (c: Creds) => void;
+}) {
+  const [which, setWhich] = useState<"sip" | "signin">("sip");
+  const [mode, setMode] = useState<"custom" | "generate">("custom");
+  const [pw, setPw] = useState("");
+  const [err, setErr] = useState<ApiError | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!ext) return;
+    setWhich("sip");
+    setMode("custom");
+    setPw("");
+    setErr(null);
+  }, [ext]);
+
+  if (!ext) return null;
+  const field = which === "sip" ? "sip_password" : "password";
+  const tooShort = mode === "custom" && pw.length < MIN_PASSWORD;
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (!ext || tooShort) return;
+    setBusy(true);
+    setErr(null);
+    const typed = mode === "custom" ? pw : undefined;
+    try {
+      if (which === "sip") {
+        const r = await post<{ extension: string; domain: string; sip_password?: string }>(
+          `/tenants/${tid}/extensions/${ext.id}/reset_password`,
+          typed ? { sip_password: typed } : {},
+        );
+        onDone({ kind: "sip", extension: r.extension, domain: r.domain, sip_password: r.sip_password, title: `New SIP password for ${r.extension}` });
+      } else {
+        const r = await post<{ initial_password?: string }>(`/tenants/${tid}/users/${ext.user_id}/reset_password`, typed ? { password: typed } : {});
+        onDone({ kind: "signin", extension: ext.extension, domain: ext.domain, signin_password: r.initial_password, title: `New sign-in password for ${ext.user_name ?? ext.extension}` });
+      }
+      toast.success(which === "sip" ? `SIP password for ${ext.extension} changed` : "Sign-in password changed");
+      onClose();
+    } catch (e) {
+      if (e instanceof ApiError) setErr(e);
+      else toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const choice = (active: boolean) =>
+    cn(
+      "flex-1 rounded-lg border px-3 py-2 text-left text-[13px] transition-colors",
+      active ? "border-primary bg-primary/5 font-medium text-fg" : "border-border text-muted-fg hover:bg-muted",
+    );
+
+  return (
+    <Dialog
+      open={!!ext}
+      onOpenChange={(v) => !v && onClose()}
+      title={`Reset password for ${ext.extension}`}
+      description={ext.display_name ?? undefined}
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button type="submit" form="reset-form" loading={busy} disabled={tooShort}>Reset password</Button>
+        </>
+      }
+    >
+      <form id="reset-form" onSubmit={submit} className="space-y-4">
+        {ext.user_id && (
+          <div className="space-y-1.5">
+            <div className="text-[13px] font-medium">Which password</div>
+            <div className="flex gap-2" role="radiogroup" aria-label="Which password">
+              <button type="button" role="radio" aria-checked={which === "sip"} className={choice(which === "sip")} onClick={() => { setWhich("sip"); setErr(null); }}>
+                Phone (SIP)
+                <span className="block text-[12px] font-normal text-muted-fg">Desk phone, softphone, web phone</span>
+              </button>
+              <button type="button" role="radio" aria-checked={which === "signin"} className={choice(which === "signin")} onClick={() => { setWhich("signin"); setErr(null); }}>
+                Sign-in
+                <span className="block text-[12px] font-normal text-muted-fg">{ext.user_name ?? "Linked user"}: console and apps</span>
+              </button>
+            </div>
+          </div>
+        )}
+        <div className="space-y-1.5">
+          <div className="text-[13px] font-medium">New password</div>
+          <div className="flex gap-2" role="radiogroup" aria-label="New password">
+            <button type="button" role="radio" aria-checked={mode === "custom"} className={choice(mode === "custom")} onClick={() => setMode("custom")}>Type my own</button>
+            <button type="button" role="radio" aria-checked={mode === "generate"} className={choice(mode === "generate")} onClick={() => setMode("generate")}>Generate a strong one</button>
+          </div>
+        </div>
+        {mode === "custom" ? (
+          <Field
+            label={which === "sip" ? "SIP password" : "Sign-in password"}
+            htmlFor="reset-pw"
+            error={err?.fieldError(field)}
+            hint={which === "sip" ? `At least ${MIN_PASSWORD} characters, no spaces.` : `At least ${MIN_PASSWORD} characters.`}
+          >
+            <PasswordInput id="reset-pw" autoComplete="new-password" autoFocus value={pw} onChange={(e) => setPw(e.target.value)} className="font-mono" aria-invalid={!!err?.fieldError(field)} />
+          </Field>
+        ) : (
+          <p className="text-[12.5px] text-muted-fg">A random password is made and shown once, hidden until you press the eye button.</p>
+        )}
+        {which === "sip" && <p className="text-[12.5px] text-muted-fg">Phones using the old password stop registering until you enter the new one on them.</p>}
+        {err && !err.errors.length && <p className="text-[13px] text-danger">{err.detail ?? err.title}</p>}
       </form>
     </Dialog>
   );
