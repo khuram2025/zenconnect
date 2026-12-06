@@ -69,3 +69,52 @@ describe("microphone diagnostics (web/src/lib/audio.ts)", () => {
     expect(new Set(["missing", "blocked", "busy"].map((k) => micProblem(k))).size).toBe(3);
   });
 });
+
+describe("typed numbers to E.164 (server/src/lib/dialing.ts)", async () => {
+  const { toE164 } = await import("../src/lib/dialing");
+  const ae = { country_code: "971", national_prefix: "0", international_prefix: "00" };
+  const ok = (v: string, d?: Parameters<typeof toE164>[1]) => toE164(v, d);
+
+  it("reads international, local and older broken forms", () => {
+    expect(ok("+971 4 234 5678")).toEqual({ ok: true, e164: "+97142345678" });
+    expect(ok("00971 4 234 5678")).toEqual({ ok: true, e164: "+97142345678" });
+    expect(ok("+00971 4 234 5678")).toEqual({ ok: true, e164: "+97142345678" });
+    expect(ok("(04) 234-5678", ae)).toEqual({ ok: true, e164: "+97142345678" });
+    expect(ok("+04 234 5678", ae)).toEqual({ ok: true, e164: "+97142345678" });
+    expect(ok("050 123 4567", ae)).toEqual({ ok: true, e164: "+971501234567" });
+    expect(ok("971501234567", ae)).toEqual({ ok: true, e164: "+971501234567" });
+  });
+
+  it("uses the country's own prefixes", () => {
+    const us = { country_code: "1", national_prefix: "", international_prefix: "011" };
+    expect(ok("(212) 555-0100", us)).toEqual({ ok: true, e164: "+12125550100" });
+    expect(ok("1 212 555 0100", us)).toEqual({ ok: true, e164: "+12125550100" });
+    expect(ok("011 44 20 7946 0000", us)).toEqual({ ok: true, e164: "+442079460000" });
+    expect(ok("0044 20 7946 0000", us)).toEqual({ ok: true, e164: "+442079460000" });
+    const qa = { country_code: "974", national_prefix: "", international_prefix: "00" };
+    expect(ok("4412 3456", qa)).toEqual({ ok: true, e164: "+97444123456" });
+  });
+
+  it("says what is wrong", () => {
+    expect(ok("04 234 5678")).toMatchObject({ ok: false, message: expect.stringMatching(/country/) });
+    expect(ok("234 5678", ae)).toMatchObject({ ok: false, message: expect.stringMatching(/Start with 0/) });
+    expect(ok("+971 4", ae)).toMatchObject({ ok: false, message: "This number is too short" });
+    expect(ok("12+34")).toMatchObject({ ok: false });
+    expect(ok("call me")).toMatchObject({ ok: false });
+    expect(ok("")).toMatchObject({ ok: false, message: "Enter a number" });
+  });
+});
+
+describe("Team directory line presence (web/src/lib/line-presence.ts)", () => {
+  const line = (state: "idle" | "ringing" | "on_call" | "on_hold", registered: boolean | null) => ({ extension: "1100", state, user_id: null, since: "2026-12-06T01:00:00Z", registered });
+  it("shows a phone-only extension's call and registration", async () => {
+    const { linePresence } = await import("../../web/src/lib/line-presence");
+    expect(linePresence("1100", line("idle", true), true)).toMatchObject({ availability: "available", label: "Phone online", phone_online: true });
+    expect(linePresence("1100", line("idle", false), true)).toMatchObject({ availability: "offline", label: "Phone offline" });
+    expect(linePresence("1100", null, true)).toMatchObject({ availability: "offline", label: "Phone offline", phone_online: false });
+    expect(linePresence("1100", null, false)).toMatchObject({ availability: "offline", label: "Phone status unknown", phone_online: null });
+    expect(linePresence("1100", line("ringing", true), true)).toMatchObject({ availability: "available", activity: "ringing" });
+    expect(linePresence("1100", line("on_call", true), true)).toMatchObject({ availability: "busy", activity: "on_call", on_call_since: "2026-12-06T01:00:00Z" });
+    expect(linePresence("1100", line("on_hold", null), false)).toMatchObject({ availability: "busy", label: "On hold" });
+  });
+});

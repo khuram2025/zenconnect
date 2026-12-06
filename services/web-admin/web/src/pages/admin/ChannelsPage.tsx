@@ -1,7 +1,8 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Activity, Bot, Code2, Copy, Globe, Mail, MessageCircle, MessageSquare, MoreHorizontal, Pencil, Plus, Power, Trash2 } from "lucide-react";
+import { Activity, Bot, Code2, Copy, Globe, Mail, MoreHorizontal, Pencil, Plus, Power, Trash2 } from "lucide-react";
+import { CHANNEL_ICON, type DigitalChannel } from "@/lib/channels";
 import { ApiError, errorText } from "@/lib/api";
 import { rolesIn, useMe, useTenantId } from "@/lib/session";
 import type { Page } from "@/lib/types";
@@ -20,7 +21,7 @@ import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/compo
 import { CopyField, EmptyState, PageHeader, Skeleton } from "@/components/ui/misc";
 
 // ---- channels service shapes (services/channels/openapi.yaml) ----
-export type Channel = "chat" | "whatsapp" | "email";
+export type Channel = DigitalChannel;
 type Health = "unchecked" | "ok" | "degraded" | "down";
 interface Account {
   id: string; kind: Channel; name: string; public_key: string; enabled: boolean; config: Record<string, unknown>;
@@ -30,9 +31,13 @@ interface Account {
 interface AcdQueue { id: string; name: string; display_name: string; channels: string[] }
 
 export const CHANNEL: Record<Channel, { label: string; icon: typeof Mail; noun: string; blurb: string }> = {
-  chat: { label: "Web chat", icon: MessageSquare, noun: "chat widget", blurb: "A chat window on your website, answered by agents (or an AI agent first)." },
-  whatsapp: { label: "WhatsApp", icon: MessageCircle, noun: "WhatsApp number", blurb: "A WhatsApp Business number through Meta's Cloud API." },
-  email: { label: "Email", icon: Mail, noun: "mailbox", blurb: "A shared mailbox read over IMAP and answered over SMTP." },
+  chat: { label: "Web chat", icon: CHANNEL_ICON.chat, noun: "chat widget", blurb: "A chat window on your website, answered by agents (or an AI agent first)." },
+  whatsapp: { label: "WhatsApp", icon: CHANNEL_ICON.whatsapp, noun: "WhatsApp number", blurb: "A WhatsApp Business number through Meta's Cloud API." },
+  messenger: { label: "Messenger", icon: CHANNEL_ICON.messenger, noun: "Facebook Page", blurb: "Messages to your Facebook Page, through Meta's Messenger Platform." },
+  instagram: { label: "Instagram", icon: CHANNEL_ICON.instagram, noun: "Instagram account", blurb: "Direct messages to an Instagram professional account linked to a Facebook Page." },
+  telegram: { label: "Telegram", icon: CHANNEL_ICON.telegram, noun: "Telegram bot", blurb: "Private chats with your Telegram bot. Create one with @BotFather." },
+  sms: { label: "SMS", icon: CHANNEL_ICON.sms, noun: "SMS number", blurb: "Text messages to and from a Twilio or Telnyx number." },
+  email: { label: "Email", icon: CHANNEL_ICON.email, noun: "mailbox", blurb: "A shared mailbox read over IMAP and answered over SMTP." },
 };
 const HEALTH: Record<Health, { label: string; tone: "success" | "neutral" | "warning" | "danger" }> = {
   ok: { label: "Working", tone: "success" },
@@ -74,6 +79,46 @@ const KIND_FIELDS: Record<Channel, { title: string; fields: Spec[] }> = {
       { key: "verify_token", label: "Webhook verify token", secret: true, hint: "Any phrase; paste the same into Meta's webhook settings.", half: true },
     ],
   },
+  messenger: {
+    title: "Messenger Platform",
+    fields: [
+      { key: "page_id", label: "Facebook Page ID", required: true, hint: "Page settings > About > Page transparency, or Meta Business Suite.", half: true },
+      { key: "graph_version", label: "Graph API version", placeholder: "v21.0", half: true },
+      { key: "page_access_token", label: "Page access token", secret: true, hint: "A long-lived Page token with pages_messaging." },
+      { key: "app_secret", label: "App secret", secret: true, hint: "Used to verify that webhooks come from Meta.", half: true },
+      { key: "verify_token", label: "Webhook verify token", secret: true, hint: "Any phrase; paste the same into Meta's webhook settings.", half: true },
+    ],
+  },
+  instagram: {
+    title: "Instagram messaging",
+    fields: [
+      { key: "page_id", label: "Linked Facebook Page ID", required: true, hint: "The Page your Instagram professional account is connected to.", half: true },
+      { key: "instagram_id", label: "Instagram account ID", hint: "Filled in by Check if left empty.", half: true },
+      { key: "graph_version", label: "Graph API version", placeholder: "v21.0", half: true },
+      { key: "page_access_token", label: "Page access token", secret: true, hint: "Needs instagram_basic and instagram_manage_messages." },
+      { key: "app_secret", label: "App secret", secret: true, half: true },
+      { key: "verify_token", label: "Webhook verify token", secret: true, half: true },
+    ],
+  },
+  telegram: {
+    title: "Telegram bot",
+    fields: [
+      { key: "bot_username", label: "Bot username", placeholder: "acme_support_bot", half: true },
+      { key: "bot_token", label: "Bot token", secret: true, hint: "From @BotFather. Check connects the webhook for you.", half: true },
+    ],
+  },
+  sms: {
+    title: "SMS provider",
+    fields: [
+      { key: "provider", label: "Provider", type: "select", required: true, options: [{ value: "twilio", label: "Twilio" }, { value: "telnyx", label: "Telnyx" }], half: true },
+      { key: "from_number", label: "Your number", required: true, placeholder: "+971501234567", half: true },
+      { key: "account_sid", label: "Twilio account SID", placeholder: "AC…", hint: "Twilio only.", half: true },
+      { key: "auth_token", label: "Twilio auth token", secret: true, hint: "Twilio only. Also verifies webhooks.", half: true },
+      { key: "messaging_profile_id", label: "Telnyx messaging profile ID", hint: "Telnyx only.", half: true },
+      { key: "api_key", label: "Telnyx API key", secret: true, hint: "Telnyx only.", half: true },
+      { key: "public_key", label: "Telnyx public key", hint: "Telnyx only. Mission Control > Keys & credentials > Public key; verifies webhooks." },
+    ],
+  },
   email: {
     title: "Mailbox",
     fields: [
@@ -95,6 +140,8 @@ const KIND_FIELDS: Record<Channel, { title: string; fields: Spec[] }> = {
     ],
   },
 };
+/** SMS fields that apply to one provider only. */
+const SMS_ONLY: Record<string, string> = { account_sid: "twilio", auth_token: "twilio", messaging_profile_id: "telnyx", api_key: "telnyx", public_key: "telnyx" };
 const ROUTING: Spec[] = [
   { key: "priority", label: "Priority", type: "number", placeholder: "0", hint: "0 to 9; higher is answered first.", half: true },
   { key: "language", label: "Default language", type: "select", options: [{ value: "auto", label: "Detect" }, { value: "en", label: "English" }, { value: "ar", label: "Arabic" }], half: true },
@@ -115,6 +162,20 @@ const BOT: Spec[] = [
   { key: "bot.route", label: "AI gateway route", placeholder: "chat", half: true },
   { key: "bot.system_prompt", label: "Instructions for the AI agent", type: "textarea", placeholder: "You answer questions about our products. Be brief." },
 ];
+
+/** Second line of an account card: what it is connected to. */
+function whereText(a: Account): string {
+  const c = (k: string) => get(a.config, k) as string | undefined;
+  switch (a.kind) {
+    case "email": return c("address") ?? "–";
+    case "whatsapp": return `Number ID ${c("phone_number_id") ?? "–"}`;
+    case "messenger": return `Page ${c("page_id") ?? "–"}`;
+    case "instagram": return c("instagram_id") ? `Account ${c("instagram_id")}` : `Page ${c("page_id") ?? "–"}`;
+    case "telegram": return c("bot_username") ? `@${c("bot_username")}` : "Bot";
+    case "sms": return `${c("from_number") ?? "–"} via ${c("provider") === "telnyx" ? "Telnyx" : "Twilio"}`;
+    default: return (get(a.config, "allowed_origins") as string[] | undefined)?.join(", ") || "Any website";
+  }
+}
 
 const get = (o: Record<string, unknown>, k: string): unknown => k.split(".").reduce<unknown>((v, p) => (v && typeof v === "object" ? (v as Record<string, unknown>)[p] : undefined), o);
 
@@ -170,8 +231,8 @@ export function ChannelsPage() {
   return (
     <div className="mx-auto max-w-7xl px-6 py-8">
       <PageHeader
-        title="Chat, WhatsApp and email"
-        description="The website chat, WhatsApp numbers and mailboxes your agents answer. Conversations go through the same queues as calls."
+        title="Messaging channels"
+        description="Website chat, WhatsApp, Messenger, Instagram, Telegram, SMS and mailboxes your agents answer. Conversations go through the same queues as calls."
         actions={add}
       />
       <ServiceGate service="channels">
@@ -180,7 +241,7 @@ export function ChannelsPage() {
         ) : accounts.error ? (
           <Card><EmptyState title="Channels could not be loaded" description={errorText(accounts.error)} /></Card>
         ) : items.length === 0 ? (
-          <div className="grid gap-4 md:grid-cols-3">
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
             {(Object.keys(CHANNEL) as Channel[]).map((k) => {
               const C = CHANNEL[k];
               return (
@@ -201,7 +262,7 @@ export function ChannelsPage() {
               const h = HEALTH[a.status] ?? HEALTH.unchecked;
               const queue = get(a.config, "queue_name") as string | undefined;
               const bot = get(a.config, "bot.enabled") === true;
-              const where = a.kind === "email" ? (get(a.config, "address") as string) : a.kind === "whatsapp" ? `Number ID ${get(a.config, "phone_number_id") ?? "–"}` : ((get(a.config, "allowed_origins") as string[] | undefined)?.join(", ") || "Any website");
+              const where = whereText(a);
               return (
                 <Card key={a.id} className={cn("flex flex-col p-5", !a.enabled && "opacity-70")}>
                   <div className="flex items-start gap-3">
@@ -221,7 +282,7 @@ export function ChannelsPage() {
                   <div className="mt-auto flex items-center gap-2 pt-4 text-[12px] text-muted-fg">
                     <span className="flex-1">{a.kind !== "chat" && a.last_checked_at ? `Checked ${relative(a.last_checked_at)}` : ""}</span>
                     {a.kind !== "chat" && <Button size="sm" variant="ghost" loading={check.isPending && check.variables?.id === a.id} onClick={() => check.mutate(a)}><Activity className="h-3.5 w-3.5" />Check</Button>}
-                    {(a.kind === "chat" || a.kind === "whatsapp") && <Button size="sm" variant="ghost" onClick={() => setSetup(a)}>{a.kind === "chat" ? <Code2 className="h-3.5 w-3.5" /> : <Globe className="h-3.5 w-3.5" />}{a.kind === "chat" ? "Embed" : "Webhook"}</Button>}
+                    {a.kind !== "email" && <Button size="sm" variant="ghost" onClick={() => setSetup(a)}>{a.kind === "chat" ? <Code2 className="h-3.5 w-3.5" /> : <Globe className="h-3.5 w-3.5" />}{a.kind === "chat" ? "Embed" : "Webhook"}</Button>}
                     {isAdmin && (
                       <Menu>
                         <MenuTrigger asChild><Button size="iconSm" variant="ghost" aria-label={`More for ${a.name}`}><MoreHorizontal className="h-4 w-4" /></Button></MenuTrigger>
@@ -254,25 +315,33 @@ export function ChannelsPage() {
   );
 }
 
+const SETUP: Partial<Record<Channel, { title: string; steps: string }>> = {
+  whatsapp: { title: "Connect the WhatsApp webhook", steps: "In your Meta app, open WhatsApp > Configuration > Webhook, paste these, and subscribe to the messages field." },
+  messenger: { title: "Connect the Messenger webhook", steps: "In your Meta app, open Messenger > Settings > Webhooks, paste these, add your Page, and subscribe to messages, message_deliveries, message_reads and message_echoes." },
+  instagram: { title: "Connect the Instagram webhook", steps: "In your Meta app, open Instagram > Webhooks (or Messenger > Instagram settings), paste these and subscribe to messages. Allow access to messages in the Instagram app's privacy settings." },
+  telegram: { title: "Connect the Telegram bot", steps: "Press Check on the card. It tells Telegram to send this bot's messages to the address below, so this system must be reachable over HTTPS from the internet." },
+  sms: { title: "Connect your SMS number", steps: "Twilio: Phone Numbers > your number > Messaging > A message comes in: Webhook, HTTP POST. Telnyx: Messaging > your profile > Inbound webhook URL. Delivery reports are set per message." },
+};
+
 function SetupDialog({ account, onClose }: { account: Account; onClose: () => void }) {
+  const chat = account.kind === "chat";
+  const meta = account.kind === "whatsapp" || account.kind === "messenger" || account.kind === "instagram";
+  const info = SETUP[account.kind];
   return (
-    <Dialog open onOpenChange={(v) => !v && onClose()} wide title={account.kind === "chat" ? "Put the chat on your website" : "Connect the WhatsApp webhook"}
-      description={account.kind === "chat" ? "Paste this before </body> on every page that should show the chat button." : "In your Meta app, open WhatsApp > Configuration > Webhook, paste these, and subscribe to the messages field."}
+    <Dialog open onOpenChange={(v) => !v && onClose()} wide title={chat ? "Put the chat on your website" : info?.title ?? "Set up"}
+      description={chat ? "Paste this before </body> on every page that should show the chat button." : info?.steps}
       footer={<Button onClick={onClose}>Done</Button>}>
       <div className="space-y-4">
-        {account.kind === "chat" && account.embed_code && (
+        {chat && account.embed_code && (
           <div>
             <div className="mb-1 text-[12px] font-medium text-muted-fg">Embed code</div>
             <pre className="whitespace-pre-wrap break-all rounded-lg border border-border bg-subtle p-3 font-mono text-[12.5px] leading-relaxed">{account.embed_code}</pre>
             <Button size="sm" variant="secondary" className="mt-2" onClick={() => navigator.clipboard?.writeText(account.embed_code!).then(() => toast.success("Embed code copied"), () => {})}><Copy className="h-3.5 w-3.5" />Copy code</Button>
           </div>
         )}
-        {account.kind === "whatsapp" && (
-          <>
-            {account.webhook_url && <CopyField label="Callback URL" value={account.webhook_url} />}
-            <p className="text-[12.5px] text-muted-fg">Verify token: the one you entered for this number{account.secret_fields.includes("verify_token") ? "" : " (none is set yet; edit the channel to add one)"}.</p>
-          </>
-        )}
+        {!chat && account.webhook_url && <CopyField label={account.kind === "sms" ? "Inbound message URL" : account.kind === "telegram" ? "Webhook address" : "Callback URL"} value={account.webhook_url} />}
+        {meta && <p className="text-[12.5px] text-muted-fg">Verify token: the one you entered for this channel{account.secret_fields.includes("verify_token") ? "" : " (none is set yet; edit the channel to add one)"}.</p>}
+        {!chat && account.webhook_url?.startsWith("http://") && <p className="text-[12.5px] text-warning">This address is not HTTPS. Meta, Telegram and SMS providers only deliver to a public HTTPS address; set the system's public URL first.</p>}
       </div>
     </Dialog>
   );
@@ -284,12 +353,13 @@ function AccountDialog({ tid, kind, account, onClose }: { tid: string; kind: Cha
   const queues = useQuery({ queryKey: ["acd", tid, "queues"], queryFn: () => svc<Page<AcdQueue>>("acd", `tenants/${tid}/queues?limit=200`) });
   const queueOptions = (queues.data?.items ?? []).filter((q) => !q.channels || q.channels.includes(kind)).map((q) => ({ value: q.name, label: q.display_name || q.name }));
   const all = [...KIND_FIELDS[kind].fields, ...ROUTING, ...MESSAGES, ...BOT];
-  const [name, setName] = useState(account?.name ?? (kind === "chat" ? "Website chat" : kind === "whatsapp" ? "WhatsApp" : "Support mailbox"));
+  const [name, setName] = useState(account?.name ?? (kind === "chat" ? "Website chat" : kind === "email" ? "Support mailbox" : C.label));
   const [queue, setQueue] = useState((account && (get(account.config, "queue_name") as string)) ?? "");
   const [vals, setVals] = useState<Record<string, unknown>>(() => {
     const v: Record<string, unknown> = {};
     for (const f of all) if (!f.secret) v[f.key] = account ? get(account.config, f.key) : undefined;
     if (!account && kind === "chat") Object.assign(v, { position: "right", color: "#2563eb", ask_name: true });
+    if (!account && kind === "sms") Object.assign(v, { provider: "twilio" });
     if (!account && kind === "email") Object.assign(v, { imap_tls: "tls", smtp_tls: "starttls", imap_port: 993, smtp_port: 587, mark_seen: true });
     return v;
   });
@@ -384,7 +454,7 @@ function AccountDialog({ tid, kind, account, onClose }: { tid: string; kind: Cha
             <Select id="ch-queue" value={queue} onValueChange={setQueue} options={queueOptions} placeholder={queues.isLoading ? "Loading…" : "Choose a queue"} />
           </Field>
         </div>
-        {section(KIND_FIELDS[kind].title, KIND_FIELDS[kind].fields)}
+        {section(KIND_FIELDS[kind].title, KIND_FIELDS[kind].fields.filter((f) => kind !== "sms" || !SMS_ONLY[f.key] || SMS_ONLY[f.key] === vals.provider))}
         {section("Routing", ROUTING)}
         {section("Automatic messages", MESSAGES)}
         {section("AI agent", BOT)}

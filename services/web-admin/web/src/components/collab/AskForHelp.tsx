@@ -9,6 +9,7 @@ import { cn } from "@/lib/cn";
 import { errorText } from "@/lib/api";
 import { collab, collabKey, useCollab, usePeople, type Availability, type Conversation, type Person } from "@/lib/collab";
 import { PresenceAvatar, presenceText } from "./presence";
+import { tenantPath } from "@/lib/session";
 
 /** The call the agent is on, shared with the request as a call card. */
 export interface HelpCall { call_id: string; number?: string | null; name?: string | null; direction?: string | null; queue?: string | null; started_at?: number | null }
@@ -89,7 +90,7 @@ export function AskForHelp({ call, className }: { call?: HelpCall | null; classN
       setNote("");
       const cid = conv.id;
       toast.success(targets.length === 1 ? `Asked ${targets[0]!.display_name} for help` : `Asked ${targets.length} supervisors for help`, {
-        action: { label: "Open chat", onClick: () => navigate(`/t/${c.tid}/team/${cid}`) },
+        action: { label: "Open chat", onClick: () => navigate(tenantPath(c.tid, `team/${cid}`)) },
       });
     } catch (e) {
       toast.error(errorText(e));

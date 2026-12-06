@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { LinkExtension } from "./LinkExtension";
 import { Link, useNavigate } from "react-router-dom";
 import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
-import { Grid3x3, History, MicOff, Phone, PhoneIncoming, PhoneMissed, PhoneOff } from "lucide-react";
+import { Grid3x3, History, MicOff, Phone, PhoneIncoming, PhoneMissed, PhoneOff, Video } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Avatar } from "@/components/ui/misc";
@@ -14,6 +15,7 @@ import { usePhone } from "@/lib/phone";
 import { errorText } from "@/lib/api";
 import type { Softphone } from "@/lib/softphone";
 import { ConnectionProblem, Dialer, InCall, RecentCalls, StatusDot } from "./parts";
+import { tenantPath } from "@/lib/session";
 
 type Tab = "keypad" | "recent" | "missed";
 
@@ -87,7 +89,7 @@ export function PhonePanel({ tid, sp, now, compact, onDialled }: { tid: string; 
 }
 
 /** Phone button in the top bar: status, missed-call badge, live call timer; opens the full phone. */
-export function PhoneDock({ tid, isAdmin }: { tid: string | undefined; isAdmin: boolean }) {
+export function PhoneDock({ tid }: { tid: string | undefined }) {
   const { phone: sp, reason } = usePhone();
   const [open, setOpen] = useState(false);
   const now = useNow();
@@ -119,7 +121,7 @@ export function PhoneDock({ tid, isAdmin }: { tid: string | undefined; isAdmin: 
       description: `${e.direction === "outgoing" ? `The call to ${e.peerName ?? phone(e.peer)} was not placed.` : `The call from ${e.peerName ?? phone(e.peer)} could not be answered.`} ${e.reason ?? ""}`,
       icon: <MicOff className="h-4 w-4 text-danger" />,
       duration: 15_000,
-      action: tid ? { label: "Audio settings", onClick: () => navigate(`/t/${tid}/phone?tab=settings`) } : undefined,
+      action: tid ? { label: "Audio settings", onClick: () => navigate(tenantPath(tid, `phone?tab=settings`)) } : undefined,
     });
   }, [sp?.lastEnded, tid, navigate]);
 
@@ -192,21 +194,9 @@ export function PhoneDock({ tid, isAdmin }: { tid: string | undefined; isAdmin: 
                 <PhonePanel tid={tid} sp={sp} now={now} compact />
               </>
             ) : (
-              <div className="space-y-3 py-2 text-center">
-                <span className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-muted text-muted-fg"><Phone className="h-5 w-5" /></span>
-                <div className="text-[13.5px] font-medium">No extension on your account</div>
-                <p className="text-[12.5px] text-muted-fg">
-                  {isAdmin
-                    ? "Link an extension to your user to make and take calls from this browser."
-                    : "Ask an administrator to link an extension to your account. You can then make and take calls from this browser."}
-                </p>
-                {isAdmin && (
-                  <Link to={`/t/${tid}/users`} onClick={() => setOpen(false)}
-                    className="inline-flex h-8 items-center rounded-lg border border-border bg-card px-3 text-[12.5px] font-medium hover:bg-muted">
-                    Open Users
-                  </Link>
-                )}
-              </div>
+              tid ? <LinkExtension tid={tid} compact onDone={() => setOpen(false)} /> : (
+                <p className="py-2 text-center text-[12.5px] text-muted-fg">Open a company to use the phone.</p>
+              )
             )}
           </div>
         </Popover.Content>
@@ -226,14 +216,15 @@ export function IncomingCallPopup() {
       <div className="flex items-center gap-3">
         <Avatar name={c.peerName ?? c.peer} size={44} className="animate-ring rounded-full" />
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium uppercase tracking-[0.06em] text-st-ringing"><PhoneIncoming className="h-3.5 w-3.5" />Incoming call</div>
+          <div className="flex items-center gap-1.5 text-[11.5px] font-medium uppercase tracking-[0.06em] text-st-ringing">{c.videoOffered ? <Video className="h-3.5 w-3.5" /> : <PhoneIncoming className="h-3.5 w-3.5" />}{c.videoOffered ? "Incoming video call" : "Incoming call"}</div>
           <div className="truncate text-[15px] font-semibold">{c.peerName ?? phone(c.peer)}</div>
           {c.peerName && <div className="truncate font-mono text-[12px] text-muted-fg">{phone(c.peer)}</div>}
         </div>
       </div>
-      <div className="mt-3 grid grid-cols-2 gap-2">
+      <div className={cn("mt-3 grid gap-2", c.videoOffered ? "grid-cols-3" : "grid-cols-2")}>
         <Button variant="outlineDanger" onClick={sp.decline}><PhoneOff className="h-4 w-4" />Decline</Button>
-        <Button variant="success" onClick={sp.answer} data-testid="popup-answer"><Phone className="h-4 w-4" />Answer</Button>
+        <Button variant={c.videoOffered ? "secondary" : "success"} onClick={() => sp.answer()} data-testid="popup-answer"><Phone className="h-4 w-4" />{c.videoOffered ? "Audio" : "Answer"}</Button>
+        {c.videoOffered && <Button variant="success" onClick={() => sp.answer({ video: true })} data-testid="popup-answer-video"><Video className="h-4 w-4" />Video</Button>}
       </div>
     </div>
   );

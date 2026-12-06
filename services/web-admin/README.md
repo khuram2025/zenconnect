@@ -28,6 +28,12 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
 
 ## Data and contracts
 
+- Meetings (ADR 0017, migration 037): `/api/v1/tenants/{tid}/meetings...` for signed-in people,
+  `/api/v1/public/meet/{code}...` for guests, LiveKit webhooks at `/api/v1/meetings/livekit/webhook`.
+  Needs `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` (and `LIVEKIT_URL`, default `http://livekit:7880`
+  in production); without them the Meet page says meetings are not installed. Browsers connect to
+  `wss://<console host>/lk` unless `LIVEKIT_PUBLIC_URL` is set. Invite links and `.ics` files use `PUBLIC_URL`
+  (compose: `https://<SIP_IP>:9443`, or `ZC_PUBLIC_URL` in `.env`) instead of the request's Host.
 - Reads and writes the telephony tables (`tenants`, `sip_subscribers`, `cdrs`) under row-level
   security; never creates parallel tenant or extension tables. CDRs are read-only.
 - Owns migration `deploy/compose/migrations/003_web_users.sql`: `web_users` (people who sign in,
@@ -54,10 +60,25 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
   5-minute token minted for the signed-in user (aud = the service, tenant roles, ext). Tenant
   paths need membership; tenant-less paths are GET-only and whitelisted. `GET /api/v1/services`
   says which services are reachable, and screens show "not installed here" for the rest.
-- **IVR builder:** the IVR studio ships its own visual editor. The console serves its files
+- **IVRs:** `/t/{tid}/ivr` lists every flow (receptionist or step flow) with live version, numbers and
+  last change; duplicate, rename, delete (refused while a number rings it), and point numbers at it once
+  published. New IVRs start from the receptionist chat, a template or a description (both drafted by
+  `POST /ivr/generate`), or blank. `/t/{tid}/ivr/{id}` is the native step editor
+  (`web/src/components/ivr/`): a column diagram, settings per step (every zenconnect.ivr/v1 node), live
+  `/ivr/validate`, try-a-call with the path highlighted, saved tests, versions with rollback, undo, and
+  Ctrl+S. Steps the phone system can't run yet are labelled (`RUNTIME_NOTE` in `lib/ivr-flow.ts`).
+- **Classic canvas:** the IVR studio ships its own visual editor. The console serves its files
   same-origin at `/api/v1/svc-ui/ivr-studio/` (only listed files, signed-in users, framable only
   by the console) with a small `zc-console.js` that points it at `/api/v1/svc/ivr-studio`, and
   frames it on the IVR builder page. The studio's `<base>/api/v1/...` calls go through the proxy.
+- **Digital receptionist and business hours:** native pages on the IVR studio API (`web/src/lib/ivr.ts`).
+  The receptionist page sends each chat turn to `POST /ivr/assistant` with the tenant's queues,
+  extensions and numbers, shows the compiled flow's summary, validation and test calls, and saves and
+  publishes through the flow endpoints; numbers are pointed at it with `PATCH /dids/{id}`
+  (`target_type: "ivr"`) only after it is published. Receptionist flows carry the description prefix
+  "Digital receptionist". Recordings are converted in the browser to 16 kHz mono 16-bit WAV before
+  upload. The business hours page edits shared schedules, imports public holidays and flips the
+  override switch (supervisors may flip it, only admins edit).
 - **Call recordings:** `GET /tenants/{tid}/cdrs/{id}/recording` streams the WAV (byte ranges,
   `?download=1` for a file) from the read-only recordings mount (`RECORDINGS_DIR`). Supervisors
   and tenant admins hear any call, agents only calls their extension was on; the file must sit
@@ -97,16 +118,43 @@ npm run build && npm start  # one process on :8090
 Set `ZC_BOOTSTRAP_ADMIN_EMAIL` and `ZC_BOOTSTRAP_ADMIN_PASSWORD` for the first start; the first
 platform admin is created only if none exists.
 
+### One company per appliance (default)
+
+ZenConnect ships as an on-site appliance for one company, so `ZC_DEPLOYMENT` defaults to
+`appliance`:
+
+- First start: the installer's system admin (`ZC_BOOTSTRAP_ADMIN_*`) signs in and gets the setup
+  screen (`POST /api/v1/site/setup`), which names the company and creates its first admin. The
+  console then continues as that admin, a normal company account that can have an extension. The
+  system account stays for recovery ("System admins").
+- Console URLs have no company: `/phone`, `/ai`, `/users`. Old `/<short name>/...` and
+  `/t/<id>/...` links redirect. No company switcher, no Tenants page, no separate site AI page:
+  the company's AI settings are the only ones.
+- `GET /api/v1/site` (no sign-in) gives `{deployment, company: {name, slug} | null, setup_needed}`,
+  so the sign-in page greets people with the company name and extension sign-in needs no company
+  code (also `POST /auth/token`, so the apps can leave it empty).
+- A second company is refused (409 `one_company`). If the database already holds several (a lab
+  install), `ZC_SITE_COMPANY=<short name>` picks one; otherwise the oldest is used. People of
+  another company still sign in and see only their own.
+
+`ZC_DEPLOYMENT=multi` keeps the multi-company console (company in every URL, Tenants page, site
+AI keys) for a later hosted edition. Every table keeps `tenant_id` and row-level security either way.
+
 ## Native clients
 
 The Chrome extension, Android app and desktop app sign in with `POST /api/v1/auth/token`
-(`{email, password, client, device_name?}`) and get `{access_token, token_type: "Bearer",
+(`{email, password, client, device_name?}`, or `{extension, tenant?, password, client}`; `tenant` can be left out on an appliance) and get `{access_token, token_type: "Bearer",
 expires_in, user, tenants}`. They then send `Authorization: Bearer <access_token>` on every call
 (no cookie, no `X-Requested-With`). It is the same session as the console's cookie, with a sliding
 idle lifetime of `CLIENT_TOKEN_TTL_DAYS` (default 30) so a phone stays registered for calls;
 `POST /api/v1/auth/token/revoke` signs it out, and disabling the user ends it.
 
 ## Tests
+
+Meetings end to end (real LiveKit, three Chromium windows with fake cameras): `npm run build`, then
+`LIVEKIT_BIN=<livekit-server> npx tsx e2e/meet.e2e.ts` (or leave LIVEKIT_BIN unset to use Docker), with the
+same `TEST_PG_ADMIN_URL` as the unit tests. One-to-one video calls: `npx tsx e2e/video-call.e2e.ts` (two browsers
+registered through a tiny SIP-over-WebSocket relay, no phone system needed). `ci.sh` runs both.
 
 ```sh
 npm run typecheck

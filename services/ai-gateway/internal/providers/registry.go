@@ -57,3 +57,19 @@ func Build(cfgs map[string]config.ProviderConfig, getenv func(string) string) (m
 	}
 	return out, missing
 }
+
+// MockDisabledReason is logged for policy-file mock providers left out because
+// AI_GATEWAY_ENABLE_MOCK_PROVIDER is not 1.
+const MockDisabledReason = "mock provider gives fake answers; set AI_GATEWAY_ENABLE_MOCK_PROVIDER=1 to use it (dev and CI only)"
+
+// DropMocks removes the policy file's mock providers from provs and records
+// them in missing, so an installation with no real provider answers
+// 503 providers_unavailable (with its fallback) instead of fake text.
+func DropMocks(cfgs map[string]config.ProviderConfig, provs map[string]ai.Provider, missing map[string]string) {
+	for name, c := range cfgs {
+		if c.Type == "mock" {
+			delete(provs, name)
+			missing[name] = MockDisabledReason
+		}
+	}
+}

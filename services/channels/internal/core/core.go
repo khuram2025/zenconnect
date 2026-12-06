@@ -165,7 +165,7 @@ func Routing(a model.Account) model.Routing {
 		switch a.Kind {
 		case model.ChannelChat:
 			r.IdleCloseMins = 30
-		case model.ChannelWhatsApp:
+		case model.ChannelWhatsApp, model.ChannelMessenger, model.ChannelInstagram, model.ChannelTelegram, model.ChannelSMS:
 			r.IdleCloseMins = 24 * 60
 		}
 	}

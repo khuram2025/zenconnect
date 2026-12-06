@@ -30,6 +30,34 @@ export interface PhoneCall {
   held: boolean;
   /** The microphone this call sends (its label), and whether it is test media rather than a real device. */
   mic: { label: string; test: boolean } | null;
+  /** The caller offered video (incoming), or I placed a video call (outgoing). */
+  videoOffered: boolean;
+  /** Video flowing on this call: my camera (or screen), and the other side's. */
+  video: { local: boolean; remote: boolean; screen: boolean };
+}
+
+/** Live video streams of the current call, for the video window. */
+export interface CallMedia {
+  local: MediaStream | null;
+  remote: MediaStream | null;
+}
+
+const CAMERA_PREF = "zc.meet.media";
+/** The camera chosen on the meeting prejoin screen, if any, at up to 720p. */
+function cameraConstraints(): MediaTrackConstraints {
+  let camId: string | undefined;
+  try {
+    camId = (JSON.parse(localStorage.getItem(CAMERA_PREF) ?? "{}") as { camId?: string }).camId;
+  } catch {
+    /* none saved */
+  }
+  return { ...(camId ? { deviceId: { ideal: camId } } : {}), width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 } };
+}
+
+const hasVideo = (sdp: string | undefined) => !!sdp && /^m=video [1-9]/m.test(sdp);
+
+function videoTransceiver(pc: RTCPeerConnection): RTCRtpTransceiver | undefined {
+  return pc.getTransceivers().find((t) => t.currentDirection !== "stopped" && t.direction !== "stopped" && (t.receiver.track?.kind === "video" || t.sender.track?.kind === "video"));
 }
 
 export interface CallQuality {
@@ -198,6 +226,10 @@ export function useSoftphone(tid: string, available: boolean) {
   const [log, setLog] = useState<CallLogEntry[]>([]);
   const [seenAt, setSeenAt] = useState(0);
   const [lastEnded, setLastEnded] = useState<CallLogEntry | null>(null);
+  const [media, setMedia] = useState<CallMedia>({ local: null, remote: null });
+  /** My camera track while it is on (stopped when turned off or the call ends), and a shared screen. */
+  const camTrack = useRef<MediaStreamTrack | null>(null);
+  const screenTrack = useRef<MediaStreamTrack | null>(null);
   const ua = useRef<JsSIP.UA | null>(null);
   const session = useRef<RTCSession | null>(null);
   const audio = useRef<HTMLAudioElement | null>(null);
@@ -229,7 +261,7 @@ export function useSoftphone(tid: string, available: boolean) {
   const patch = useCallback((p: Partial<PhoneCall>) => setCall((c) => (c ? { ...c, ...p } : c)), []);
 
   const attach = useCallback(
-    (s: RTCSession, direction: PhoneCall["direction"], dialled?: string, dialledName?: string) => {
+    (s: RTCSession, direction: PhoneCall["direction"], dialled?: string, dialledName?: string, videoOffered = false) => {
       session.current = s;
       let peer = dialled ?? s.remote_identity?.uri?.user ?? "unknown";
       let peerName = dialledName || s.remote_identity?.display_name || null;
@@ -238,7 +270,8 @@ export function useSoftphone(tid: string, available: boolean) {
       let declinedByMe = false;
       let statsTimer: ReturnType<typeof setInterval> | null = null;
       setQuality(null);
-      setCall({ id: s.id, direction, peer, peerName, state: direction === "incoming" ? "ringing" : "dialing", startedAt, answeredAt: null, muted: false, held: false, mic: null });
+      setCall({ id: s.id, direction, peer, peerName, state: direction === "incoming" ? "ringing" : "dialing", startedAt, answeredAt: null, muted: false, held: false, mic: null, videoOffered, video: { local: false, remote: false, screen: false } });
+      setMedia({ local: null, remote: null });
       // getUserMedia's own error says whether the microphone is missing, blocked or busy.
       let micError: string | null = null;
       s.on("getusermediafailed", (e: unknown) => {
@@ -265,15 +298,46 @@ export function useSoftphone(tid: string, available: boolean) {
         }
       } else ringback.current.start();
 
+      // Which way video flows, from the negotiated direction and whether the remote track has frames.
+      let lastRemote: MediaStreamTrack | null = null;
+      const readVideo = () => {
+        const pc = s.connection;
+        if (!pc || session.current !== s) return;
+        const t = videoTransceiver(pc);
+        const dir = t?.currentDirection ?? null;
+        const rt = t?.receiver.track ?? null;
+        const remote = !!rt && rt.readyState === "live" && !rt.muted && (dir === "sendrecv" || dir === "recvonly");
+        const lt = t?.sender.track ?? null;
+        const local = !!lt && lt.readyState === "live" && (dir === "sendrecv" || dir === "sendonly" || t?.direction === "sendrecv");
+        const screen = !!lt && lt === screenTrack.current;
+        if (rt && rt !== lastRemote) {
+          lastRemote = rt;
+          rt.addEventListener("mute", readVideo);
+          rt.addEventListener("unmute", readVideo);
+          rt.addEventListener("ended", readVideo);
+        }
+        setMedia((m) => {
+          const nextRemote = remote && rt ? (m.remote?.getVideoTracks()[0] === rt ? m.remote : new MediaStream([rt])) : null;
+          const nextLocal = local && lt ? (m.local?.getVideoTracks()[0] === lt ? m.local : new MediaStream([lt])) : null;
+          return nextRemote === m.remote && nextLocal === m.local ? m : { remote: nextRemote, local: nextLocal };
+        });
+        setCall((c) => (c?.id === s.id && (c.video.local !== local || c.video.remote !== remote || c.video.screen !== screen) ? { ...c, video: { local, remote, screen } } : c));
+      };
+      (s as unknown as { __readVideo: () => void }).__readVideo = readVideo;
       const playRemote = () => {
         const pc = s.connection;
         if (!pc || !audio.current) return;
         const stream = new MediaStream();
-        pc.getReceivers().forEach((r) => r.track && stream.addTrack(r.track));
+        pc.getReceivers().forEach((r) => r.track?.kind === "audio" && stream.addTrack(r.track));
         audio.current.srcObject = stream;
         void routeOutput(audio.current, audioPrefs().output).then(() => audio.current?.play().catch(() => {}));
+        readVideo();
       };
-      s.on("peerconnection", (e: { peerconnection: RTCPeerConnection }) => e.peerconnection.addEventListener("track", playRemote));
+      s.on("peerconnection", (e: { peerconnection: RTCPeerConnection }) => {
+        e.peerconnection.addEventListener("track", playRemote);
+        // a re-INVITE that adds or drops video settles here
+        e.peerconnection.addEventListener("signalingstatechange", () => e.peerconnection.signalingState === "stable" && setTimeout(readVideo, 0));
+      });
       // Early media (183 with SDP): the network plays its own ringback or announcement.
       s.on("progress", (e: { originator: string; response?: { status_code?: number; body?: string } }) => {
         if (e.originator === "remote" && e.response?.body) {
@@ -300,6 +364,9 @@ export function useSoftphone(tid: string, available: boolean) {
         answeredAt = Date.now();
         patch({ state: "talking", answeredAt });
         readMic();
+        const vt = s.connection && videoTransceiver(s.connection);
+        if (vt?.sender.track?.kind === "video") camTrack.current = vt.sender.track;
+        readVideo();
         if (!statsTimer) startStats();
       });
       s.on("hold", () => patch({ held: true }));
@@ -321,7 +388,15 @@ export function useSoftphone(tid: string, available: boolean) {
         ring.current.stop();
         ringback.current.stop();
         if (statsTimer) clearInterval(statsTimer);
-        if (session.current === s) session.current = null;
+        if (session.current === s) {
+          session.current = null;
+          camTrack.current?.stop();
+          screenTrack.current?.stop();
+          camTrack.current = null;
+          screenTrack.current = null;
+          setMedia({ local: null, remote: null });
+        }
+        s.connection?.getSenders().forEach((x) => x.track?.kind === "video" && x.track.stop());
         if (audio.current) audio.current.srcObject = null;
         setCall((c) => (c?.id === s.id ? null : c));
         const seconds = answeredAt ? Math.round((Date.now() - answeredAt) / 1000) : 0;
@@ -423,7 +498,7 @@ export function useSoftphone(tid: string, available: boolean) {
         s.terminate({ status_code: 486, reason_phrase: "Busy Here" });
         return;
       }
-      attach(e.session, "incoming");
+      attach(e.session, "incoming", undefined, undefined, hasVideo((e.request as unknown as { body?: string } | undefined)?.body));
     });
     u.start();
     return () => {
@@ -438,11 +513,48 @@ export function useSoftphone(tid: string, available: boolean) {
     };
   }, [login, attach, addLog]);
 
-  const mediaOptions = {
-    mediaConstraints: { audio: micConstraints(), video: false },
+  const mediaOptions = (video = false) => ({
+    mediaConstraints: { audio: micConstraints(), video: video ? cameraConstraints() : false },
     pcConfig: { iceServers: [] as RTCIceServer[] },
-    rtcOfferConstraints: { offerToReceiveAudio: true, offerToReceiveVideo: false },
-  };
+    rtcOfferConstraints: { offerToReceiveAudio: true, offerToReceiveVideo: video },
+  });
+
+  /** Sends a re-INVITE with the connection's current tracks (JsSIP builds the offer). */
+  function renegotiate(s: RTCSession): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const ok = s.renegotiate({ rtcOfferConstraints: { offerToReceiveAudio: true, offerToReceiveVideo: true } } as never, () => resolve());
+      if (!ok) reject(new Error("The call is busy changing media. Try again in a moment."));
+    });
+  }
+
+  /** Puts a video track on the call (or takes it off with null), adding a video line if there is none. */
+  async function sendVideo(track: MediaStreamTrack | null) {
+    const s = session.current;
+    const pc = s?.connection;
+    if (!s || !pc || !s.isEstablished()) throw new Error("No call in progress");
+    const t = videoTransceiver(pc);
+    let needOffer = false;
+    if (track) {
+      if (t) {
+        await t.sender.replaceTrack(track);
+        if (t.direction !== "sendrecv") {
+          t.direction = "sendrecv";
+          needOffer = true;
+        }
+      } else {
+        pc.addTrack(track, new MediaStream([track]));
+        needOffer = true;
+      }
+    } else if (t) {
+      await t.sender.replaceTrack(null);
+      if (t.direction !== "recvonly") {
+        t.direction = "recvonly";
+        needOffer = true;
+      }
+    }
+    if (needOffer) await renegotiate(s);
+    (s as unknown as { __readVideo?: () => void }).__readVideo?.();
+  }
 
   const missed = log.filter((e) => e.result === "missed" && e.at > seenAt).length;
 
@@ -470,16 +582,62 @@ export function useSoftphone(tid: string, available: boolean) {
       setLog([]);
       if (logKey) store.set(logKey, []);
     },
-    dial(target: string, name?: string) {
+    media,
+    dial(target: string, name?: string, opts: { video?: boolean } = {}) {
       if (!ua.current || status !== "ready" || !login) throw new Error("The browser phone is not connected");
       if (session.current) throw new Error("Finish the current call first");
       const clean = target.replace(/[\s()-]/g, "");
-      const s = ua.current.call(`sip:${clean}@${login.sip_domain}`, mediaOptions);
-      attach(s, "outgoing", clean, name);
+      const s = ua.current.call(`sip:${clean}@${login.sip_domain}`, mediaOptions(!!opts.video));
+      attach(s, "outgoing", clean, name, !!opts.video);
     },
-    answer() {
+    /** Answers; with video it also turns my camera on (the caller's video shows either way). */
+    answer(opts: { video?: boolean } = {}) {
       ring.current.stop();
-      session.current?.answer(mediaOptions);
+      session.current?.answer(mediaOptions(!!opts.video));
+    },
+    /** Turns my camera on or off mid-call (a re-INVITE adds the video line the first time). */
+    async setCamera(on: boolean) {
+      if (on) {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: cameraConstraints() });
+        const track = stream.getVideoTracks()[0]!;
+        track.contentHint = "motion";
+        try {
+          await sendVideo(track);
+        } catch (e) {
+          track.stop();
+          throw e;
+        }
+        camTrack.current?.stop();
+        camTrack.current = track;
+        screenTrack.current?.stop();
+        screenTrack.current = null;
+      } else {
+        await sendVideo(null);
+        camTrack.current?.stop();
+        camTrack.current = null;
+        screenTrack.current?.stop();
+        screenTrack.current = null;
+      }
+    },
+    /** Shares a screen or window instead of the camera; stopping it goes back to the camera if it was on. */
+    async shareScreen(on: boolean) {
+      if (on) {
+        const stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15, max: 30 } }, audio: false });
+        const track = stream.getVideoTracks()[0]!;
+        track.contentHint = "detail";
+        await sendVideo(track);
+        screenTrack.current = track;
+        track.addEventListener("ended", () => {
+          if (screenTrack.current !== track) return;
+          screenTrack.current = null;
+          void sendVideo(camTrack.current && camTrack.current.readyState === "live" ? camTrack.current : null).catch(() => {});
+        });
+      } else {
+        const t = screenTrack.current;
+        screenTrack.current = null;
+        await sendVideo(camTrack.current && camTrack.current.readyState === "live" ? camTrack.current : null);
+        t?.stop();
+      }
     },
     decline() {
       const s = session.current;

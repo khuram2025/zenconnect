@@ -4,7 +4,7 @@
 // profile card on click.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ExtensionState, Person, Presence } from "../core/collab";
-import { statusMessage } from "../core/collab";
+import { lineText, statusMessage } from "../core/collab";
 import type { DirectoryEntry, DirectoryResult } from "../core/types";
 import type { Collab } from "./collab-store";
 import * as I from "./icons";
@@ -133,14 +133,14 @@ export function PeopleView({ ready, hasExtension, onDial, onChat, autoFocus, col
     const msg = statusMessage(r.presence);
     const sub = r.presence !== undefined && r.userId
       ? presenceText(r.presence) || "Offline"
-      : r.blf ? `Ext ${r.extension} · ${r.blf.state === "idle" ? "Free" : r.blf.state === "ringing" ? "Ringing" : r.blf.state === "on_hold" ? "On hold" : "On a call"}` : `Ext ${r.extension}${r.label ? ` · ${r.label}` : ""}`;
+      : r.blf ? `Ext ${r.extension} · ${lineText(r.blf, collab.regKnown)}` : `Ext ${r.extension}${r.label ? ` · ${r.label}` : ""}`;
     return (
       <li key={r.key} data-ext={r.extension ?? undefined} data-user={r.userId ?? undefined} className={cls(live && "rich")}>
         {live ? (
           <button className="row-main" data-row onClick={() => setCard(r.key)} aria-label={`${r.name}${r.isMe ? " (you)" : ""}. ${sub}${msg ? `. ${msg}` : ""}. Open profile`}>
-            <Avatar name={r.name} presence={r.userId ? r.presence ?? null : undefined} blf={r.blf} />
+            <Avatar name={r.name} presence={r.userId ? r.presence ?? null : undefined} blf={r.blf} regKnown={collab.regKnown} />
             <span className="who-text">
-              <span className="name">{r.name}{r.isMe && <span className="tag">You</span>}{r.person?.favorite && !r.isMe && <I.Star filled className="fav-mark" width={12} height={12} />}</span>
+              <span className="name">{r.name}{r.isMe && <span className="tag">You</span>}{!r.userId && <span className="tag" title="No one signs in with this extension: call only">Phone only</span>}{r.person?.favorite && !r.isMe && <I.Star filled className="fav-mark" width={12} height={12} />}</span>
               <span className="sub muted">{sub}{r.extension && r.userId ? <span className="ext"> · {r.extension}</span> : null}</span>
               {msg && <span className="sub status-msg">{msg}</span>}
             </span>
@@ -225,6 +225,7 @@ export function PeopleView({ ready, hasExtension, onDial, onChat, autoFocus, col
         <ProfileCard
           row={cardRow}
           ready={ready}
+          regKnown={collab.regKnown}
           onClose={() => setCard(null)}
           onDial={(n) => { setCard(null); onDial(n); }}
           onChat={(id) => { setCard(null); onChat(id); }}
@@ -235,8 +236,9 @@ export function PeopleView({ ready, hasExtension, onDial, onChat, autoFocus, col
   );
 }
 
-function ProfileCard({ row, ready, onClose, onDial, onChat, onFavorite }: {
+function ProfileCard({ row, ready, regKnown, onClose, onDial, onChat, onFavorite }: {
   row: Row;
+  regKnown: boolean;
   ready: boolean;
   onClose: () => void;
   onDial: (n: string) => void;
@@ -259,10 +261,16 @@ function ProfileCard({ row, ready, onClose, onDial, onChat, onFavorite }: {
       <div className="sheet profile" role="dialog" aria-modal="true" aria-label={`${row.name}'s profile`} ref={box} data-testid="profile-card"
         onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } }}>
         <button className="icon-btn sheet-close" aria-label="Close" onClick={onClose}><I.X width={16} height={16} /></button>
-        <Avatar name={row.name} presence={row.userId ? pres ?? null : undefined} blf={row.blf} size="xl" />
+        <Avatar name={row.name} presence={row.userId ? pres ?? null : undefined} blf={row.blf} regKnown={regKnown} size="xl" />
         <div className="pc-name">{row.name}</div>
         {(p?.title || p?.department) && <div className="muted pc-title">{[p.title, p.department].filter(Boolean).join(" · ")}</div>}
         {row.userId && <div className={cls("pc-presence", pres && `tx-${pres.availability}`)} data-testid="profile-presence">{presenceText(pres) || "Offline"}</div>}
+        {!row.userId && row.extension && (
+          <>
+            <div className="pc-presence" data-testid="profile-presence">{lineText(row.blf, regKnown)}</div>
+            <div className="muted fine">No one signs in with this extension, so it can be called but not chatted with.</div>
+          </>
+        )}
         {msg && <div className="pc-msg">{msg}{pres?.message_until ? <span className="muted fine"> · until {new Date(pres.message_until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span> : null}</div>}
         {!row.isMe && (
           <div className="pc-actions">

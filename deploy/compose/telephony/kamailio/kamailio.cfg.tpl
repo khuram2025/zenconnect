@@ -66,6 +66,8 @@ loadmodule "jsonrpcs.so"
 
 modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio_ctl")
 modparam("tls", "config", "/etc/kamailio/tls.cfg")
+# per-connection TLS client settings ($xavp(tls=>server_id), $xavp(tls=>server_name) = SNI)
+modparam("tls", "xavp_cfg", "tls")
 modparam("tm", "fr_timer", 5000)
 modparam("tm", "fr_inv_timer", 60000)
 modparam("rr", "append_fromtag", 0)
@@ -151,6 +153,7 @@ request_route {
 	# FreeSWITCH -> endpoint: follow the Route built from the Path header.
 	if (route(FROM_PBX)) {
 		loose_route();
+		route(TRUNK_OPTS);
 		if (is_method("REGISTER")) route(PBX_REGISTER);
 		if (is_method("INVITE")) route(RTP_FROM_PBX);
 		route(RELAY);
@@ -208,6 +211,17 @@ route[VIA_PROXY] {
 	return -1;
 }
 
+# The trunk's tag (pbx-provisioner edge_tag): disabled:<id>, noinbound:<id>, or <id>[|flags]
+# with R = the carrier may transfer (REFER), N = no INVITE with Replaces, S = calls must offer SRTP.
+route[TRUNK_TAG] {
+	$var(tid) = $avp(trunk_tag);
+	$var(tfl) = "";
+	if ($avp(trunk_tag) =~ "\|") {
+		$var(tid) = $(avp(trunk_tag){s.select,0,|});
+		$var(tfl) = $(avp(trunk_tag){s.select,1,|});
+	}
+}
+
 route[CARRIER] {
 	if ($avp(trunk_tag) =~ "^disabled:") {
 		sl_send_reply("403", "Trunk disabled");
@@ -221,7 +235,20 @@ route[CARRIER] {
 		sl_send_reply("405", "Method Not Allowed");
 		exit;
 	}
-	append_hf("X-Zen-Trunk: $avp(trunk_tag)\r\n");
+	if ($avp(trunk_tag) =~ "^noinbound:") {
+		sl_send_reply("403", "Incoming calls not allowed on this trunk");
+		exit;
+	}
+	route(TRUNK_TAG);
+	if ($var(tfl) =~ "N" && is_present_hf("Replaces")) {
+		sl_send_reply("403", "Replaces not allowed on this trunk");
+		exit;
+	}
+	if ($var(tfl) =~ "S" && !(has_body("application/sdp") && sdp_with_transport("RTP/SAVP"))) {
+		sl_send_reply("488", "SRTP required");
+		exit;
+	}
+	append_hf("X-Zen-Trunk: $var(tid)\r\n");
 	# the first Diversion number, for the DID lookup when neither the request URI nor To holds the DID
 	if (is_present_hf("Diversion")) {
 		$var(dv) = $(hdr(Diversion){re.subst,/^[^<]*<?(sips?|tel):([^@;>]+).*$/\2/});
@@ -243,13 +270,19 @@ route[PBX_REGISTER] {
 	$var(p) = "5060";
 	if ($var(t) == "tls") $var(p) = "5061";
 	$var(cu) = $(ct{nameaddr.uri});
+	# the trunk's public address (027 public_address: host or host:port) when the edge sits behind NAT
+	$var(hp) = "__SIP_IP__:" + $var(p);
+	if ($avp(zt_pub) != $null && $avp(zt_pub) != "") {
+		$var(hp) = $avp(zt_pub);
+		if (!($var(hp) =~ ":")) $var(hp) = $var(hp) + ":" + $var(p);
+	}
 	if ($var(cu) != $null && $var(cu) != "" && $ct != "*") {
 		$var(gw) = $(var(cu){uri.param,gw});
 		remove_hf("Contact");
 		if ($var(gw) != "") {
-			append_hf("Contact: <sip:$(var(cu){uri.user})@__SIP_IP__:$var(p);transport=$var(t);gw=$var(gw)>\r\n");
+			append_hf("Contact: <sip:$(var(cu){uri.user})@$var(hp);transport=$var(t);gw=$var(gw)>\r\n");
 		} else {
-			append_hf("Contact: <sip:$(var(cu){uri.user})@__SIP_IP__:$var(p);transport=$var(t)>\r\n");
+			append_hf("Contact: <sip:$(var(cu){uri.user})@$var(hp);transport=$var(t)>\r\n");
 		}
 	}
 	$avp(reg_transport) = $var(t);
@@ -276,6 +309,37 @@ failure_route[PBX_REGISTER_FAILED] {
 		} else {
 			t_reply("408", "No response from carrier (timeout)");
 		}
+	}
+}
+
+# FreeSWITCH -> carrier (a trunk gateway's REGISTER or call): the gateway's Contact carries the edge's
+# per-trunk options (pbx-provisioner render.trunk_opts): zt trunk, zh next hop host~port~transport,
+# zv=1 verify the carrier's TLS certificate, zs SRTP off|offer|required, zp public address.
+route[TRUNK_OPTS] {
+	$avp(zt_srtp) = $null;
+	$avp(zt_pub) = $null;
+	if (!is_method("INVITE|REGISTER|OPTIONS")) return;
+	$var(cu) = $(ct{nameaddr.uri});
+	if ($var(cu) == $null || $var(cu) == "" || $(var(cu){uri.param,zt}) == "") return;
+	$avp(zt_srtp) = $(var(cu){uri.param,zs});
+	$avp(zt_pub) = $(var(cu){uri.param,zp});
+	$var(zh) = $(var(cu){uri.param,zh});
+	$var(sni) = $rd;
+	if ($var(zh) != "") {
+		$var(sni) = $(var(zh){s.select,0,~});
+		$du = "sip:" + $var(sni) + ":" + $(var(zh){s.select,1,~}) + ";transport=" + $(var(zh){s.select,2,~});
+	}
+	if ($(var(cu){uri.param,zv}) == "1") {
+		# TLS client profile zc-verify (tls.cfg): the carrier's certificate must chain to a public CA;
+		# SNI is the carrier's host name
+		$xavp(tls=>server_id) = "zc-verify";
+		$xavp(tls[0]=>server_name) = $var(sni);
+	}
+	if (is_method("INVITE")) {
+		# the options are for the edge only: the carrier gets the gateway's Contact without them
+		$var(cc) = $(var(cu){re.subst,/;z[thvsp]=[^;>]*//g});
+		remove_hf("Contact");
+		append_hf("Contact: <$var(cc)>\r\n");
 	}
 }
 
@@ -360,6 +424,13 @@ route[WITHINDLG] {
 	if ((proto == WS || proto == WSS) && is_method("INVITE|UPDATE|REFER|SUBSCRIBE|NOTIFY") && is_present_hf("Contact")) {
 		add_contact_alias();
 	}
+	if (is_method("REFER") && !route(FROM_PBX) && allow_source_address("1")) {
+		route(TRUNK_TAG);
+		if (!($var(tfl) =~ "R")) {
+			sl_send_reply("403", "Transfer not allowed on this trunk");
+			exit;
+		}
+	}
 	if (loose_route()) {
 		# FreeSWITCH -> WebSocket client (ACK, BYE, re-INVITE): the client's Contact is a .invalid host;
 		# the alias Kamailio added to it holds the ws connection (ip~port~proto)
@@ -393,6 +464,8 @@ route[RTP_TO_PBX] {
 	if (!has_body("application/sdp")) return;
 	$avp(rtpcommon) = "trust-address replace-origin replace-session-connection";
 	$avp(rtpanswer) = "direction=priv direction=pub " + $avp(rtpcommon);
+	# browsers: one telephone-event (8000) per call; see RTP_FROM_PBX
+	if (proto == WS || proto == WSS) $avp(rtpcommon) = $avp(rtpcommon) + " codec-strip=telephone-event/48000";
 	rtpengine_offer("direction=pub direction=priv $avp(rtpcommon) ICE=remove rtcp-mux-demux transport-protocol=RTP/AVP");
 	t_on_reply("RTP_REPLY");
 }
@@ -402,8 +475,21 @@ route[RTP_FROM_PBX] {
 	if (!has_body("application/sdp")) return;
 	$avp(rtpcommon) = "trust-address replace-origin replace-session-connection";
 	$avp(rtpanswer) = "direction=pub direction=priv " + $avp(rtpcommon);
-	if ($ru =~ "transport=wss?" || $du =~ "transport=wss?") {
-		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=UDP/TLS/RTP/SAVPF ICE=force rtcp-mux-offer generate-mid SDES-off");
+	if ($avp(zt_srtp) != $null && $avp(zt_srtp) != "") {
+		# a call out a trunk: off = RTP, offer = SRTP if the carrier takes it (OSRTP), required = SRTP
+		if ($avp(zt_pub) =~ "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$") $avp(rtpcommon) = $avp(rtpcommon) + " media-address=" + $avp(zt_pub);
+		if ($avp(zt_srtp) == "required") {
+			rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/SAVP");
+		} else if ($avp(zt_srtp) == "offer") {
+			rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/AVP OSRTP-offer");
+		} else {
+			rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/AVP");
+		}
+	} else if ($ru =~ "transport=wss?" || $du =~ "transport=wss?") {
+		# Browsers get one telephone-event (8000). With telephone-event/48000 too, FreeSWITCH's re-offer for
+		# a stream change (audio call -> video) renumbers the two, and the browser refuses the changed
+		# payload type (JsSIP 500).
+		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=UDP/TLS/RTP/SAVPF ICE=force rtcp-mux-offer generate-mid SDES-off codec-strip=telephone-event/48000");
 	} else if ($ru =~ "transport=tls") {
 		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/SAVP");
 	} else {

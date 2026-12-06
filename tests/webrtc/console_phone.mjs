@@ -46,10 +46,12 @@ try {
   await page.getByText(/In call/).first().waitFor({ timeout: 20000 });
   out.outbound = { connectedMs: Date.now() - t0 };
   await page.waitForTimeout(Number(env('HOLD_MS', '5000')));
-  await page.getByRole('button', { name: 'End call' }).click();
+  await page.getByTestId('phone-hangup').click();
   await page.getByText(/In call/).first().waitFor({ state: 'detached', timeout: 10000 }).catch(() => {});
   out.outbound.ended = true;
 
+  // the browser phone's own End call (testid phone-hangup); once a queue call is answered the agent desktop
+  // shows its call controls with a second End call button that hangs up through pbx-control
   // 3) incoming queue call
   log({ phase: 'ready_for_queue' });
   // the incoming-call popup (shown on every page); the desktop's own call card has another Answer button
@@ -63,7 +65,7 @@ try {
   await page.getByText(/In call/).first().waitFor({ timeout: 10000 });
   out.incoming.answeredMs = Date.now() - t1;
   await page.waitForTimeout(3000);
-  await page.getByRole('button', { name: 'End call' }).click();
+  await page.getByTestId('phone-hangup').click();
   out.incoming.ended = true;
 } catch (e) {
   out.error = String(e.message || e).split('\n')[0];

@@ -1,8 +1,8 @@
-import { useDeferredValue, useMemo, useState, useSyncExternalStore } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useDeferredValue, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { AtSign, BellOff, MessageCircle, MessagesSquare, Phone, Pin, Search, Settings2, SquarePen, Star, Users, X } from "lucide-react";
+import { AtSign, BellOff, MessageCircle, MessagesSquare, Phone, Pin, Search, Settings2, SquarePen, Star, UserPlus, Users, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Field, Input } from "@/components/ui/input";
@@ -12,14 +12,15 @@ import { Tip } from "@/components/ui/tooltip";
 import { ServiceGate } from "@/lib/svc";
 import { errorText } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { rolesIn, useMe, useTenantId } from "@/lib/session";
+import { rolesIn, useMe, useTenantId, tenantPath } from "@/lib/session";
 import {
-  collab, collabKey, conversationTitle, enableDesktopNotifications, otherMember, plainText, useCollab, useCollabMe, useConversations, usePeople,
-  usePresence, useTyping, type Availability, type Conversation, type Message, type Person,
+  chatUrlNames, collab, collabKey, conversationTitle, enableDesktopNotifications, entryKey, linePresence, otherMember, plainText, useCollab, useCollabMe, useConversations,
+  useDirectory, useExtensionState, usePeople, usePresence, useRegistrationsKnown, useTyping, type Availability, type Conversation, type DirectoryEntry,
+  type ExtensionState, type Message, type Person, type Presence,
 } from "@/lib/collab";
 import { ChatView, GroupAvatar } from "@/components/collab/ChatView";
 import { PeoplePicker } from "@/components/collab/PeoplePicker";
-import { PresenceAvatar, presenceText } from "@/components/collab/presence";
+import { PresenceAvatar, PresenceLabel, presenceText } from "@/components/collab/presence";
 import { ProfileDialog, useCallPerson, useOpenChat, useToggleFavorite } from "@/components/collab/actions";
 import { listTime } from "@/components/collab/text";
 
@@ -39,21 +40,30 @@ function Team() {
   const tid = useTenantId();
   const { data: me } = useMe();
   const c = useCollab();
-  const { cid } = useParams();
+  const { cid: param } = useParams();
   const navigate = useNavigate();
+  const loc = useLocation();
   const qc = useQueryClient();
   const enabled = !!c?.enabled;
   // Re-render on presence changes (for the online count).
   useSyncExternalStore(c?.store.subscribe ?? noop, () => c?.store.version ?? 0);
   const convs = useConversations(tid, enabled);
   const people = usePeople(tid, enabled);
+  const dir = useDirectory(tid, enabled);
   const byId = useMemo(() => new Map((people.data ?? []).map((p) => [p.user_id, p])), [people.data]);
+  // Chats open at readable addresses (/acme/team/sara-khan); links by chat id still work.
+  const myUserId = me?.user.id;
+  const names = useMemo(() => (convs.data && people.data && myUserId ? chatUrlNames(convs.data, myUserId, byId) : null), [convs.data, people.data, myUserId, byId]);
+  const cid = param ? names?.idOf.get(param) ?? param : undefined;
+  const chatPath = (id: string) => tenantPath(tid, `team/${names?.slugOf.get(id) ?? id}`);
   const [tab, setTab] = useState<Tab>("chats");
   const [q, setQ] = useState("");
   const dq = useDeferredValue(q.trim());
   const [picker, setPicker] = useState(false);
   const [settings, setSettings] = useState(false);
   const [profile, setProfile] = useState<Person | null>(null);
+  const [lineCard, setLineCard] = useState<DirectoryEntry | null>(null);
+  const regKnown = c?.store.registrationsKnown ?? false;
   const roles = me ? rolesIn(me) : new Set<string>();
   const isSupervisor = roles.has("supervisor") || roles.has("tenant_admin");
 
@@ -62,10 +72,14 @@ function Team() {
   const single = useQuery({
     queryKey: collabKey(tid, "conversation", cid),
     queryFn: () => collab<Conversation>(tid, `conversations/${cid}`),
-    enabled: enabled && !!cid && !!convs.data && !active,
+    enabled: enabled && !!cid && /^[0-9a-f-]{36}$/i.test(cid) && !!convs.data && !active,
     retry: false,
   });
   const conv = active ?? single.data ?? null;
+  const canonical = active && names?.slugOf.get(active.id);
+  useEffect(() => {
+    if (canonical && param !== canonical) navigate(`${tenantPath(tid, `team/${canonical}`)}${loc.search}`, { replace: true });
+  }, [canonical, param, tid, loc.search, navigate]);
 
   const create = useMutation({
     mutationFn: (v: { user_ids: string[]; title?: string; announcement?: boolean }) =>
@@ -77,7 +91,7 @@ function Team() {
       qc.setQueryData<Conversation[]>(collabKey(tid, "conversations"), (old) => (old ? [conv, ...old.filter((x) => x.id !== conv.id)] : old));
       setPicker(false);
       setTab("chats");
-      navigate(`/t/${tid}/team/${conv.id}`);
+      navigate(tenantPath(tid, `team/${conv.id}`));
     },
     onError: (e) => toast.error(errorText(e)),
   });
@@ -91,7 +105,8 @@ function Team() {
   }
 
   const unread = (convs.data ?? []).reduce((n, x) => n + (x.me.muted ? 0 : x.me.unread), 0);
-  const online = (people.data ?? []).filter((p) => p.user_id !== me.user.id && ((c?.store.presence.get(p.user_id) ?? p.presence)?.availability ?? "offline") !== "offline").length;
+  const online = (dir.data?.items ?? []).filter((x) => !x.is_me && entryPresence(x, c?.store, regKnown).availability !== "offline").length;
+  const openEntry = (x: DirectoryEntry) => (x.user_id ? setProfile(entryPerson(x, byId)) : setLineCard(x));
 
   return (
     <div className="grid h-[calc(100vh-56px)] grid-cols-1 md:grid-cols-[340px_1fr]">
@@ -136,19 +151,19 @@ function Team() {
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
           {tab === "chats" ? (
-            <ChatList tid={tid} myId={me.user.id} convs={convs.data} loading={convs.isLoading} people={byId} q={dq} activeId={cid ?? null} onNew={() => setPicker(true)} onPeople={() => setTab("people")} />
+            <ChatList tid={tid} myId={me.user.id} convs={convs.data} loading={convs.isLoading} people={byId} q={dq} activeId={cid ?? null} chatPath={chatPath} onNew={() => setPicker(true)} onPeople={() => setTab("people")} />
           ) : (
-            <PeopleList myId={me.user.id} people={people.data} loading={people.isLoading} q={dq} onProfile={setProfile} />
+            <PeopleList entries={dir.data?.items} truncated={!!dir.data?.truncated} loading={dir.isLoading} error={dir.error} q={dq} isAdmin={roles.has("tenant_admin")} onOpen={openEntry} />
           )}
         </div>
       </aside>
 
       <section className={cn("min-h-0 min-w-0 bg-subtle", !cid && "hidden md:block")}>
         {conv ? (
-          <ChatView key={conv.id} conv={conv} people={byId} onBack={() => navigate(`/t/${tid}/team`)} onOpenProfile={(uid) => setProfile(byId.get(uid) ?? null)} isSupervisor={isSupervisor} />
+          <ChatView key={conv.id} conv={conv} people={byId} onBack={() => navigate(tenantPath(tid, `team`))} onOpenProfile={(uid) => setProfile(byId.get(uid) ?? null)} isSupervisor={isSupervisor} />
         ) : cid && (single.isError || (convs.data && !single.isLoading && !active && !single.data)) ? (
           <div className="flex h-full items-center justify-center p-6">
-            <EmptyState icon={<MessagesSquare />} title="This chat isn't available" description="It may have been removed, or you are no longer a member." action={<Button variant="secondary" onClick={() => navigate(`/t/${tid}/team`)}>Back to chats</Button>} />
+            <EmptyState icon={<MessagesSquare />} title="This chat isn't available" description="It may have been removed, or you are no longer a member." action={<Button variant="secondary" onClick={() => navigate(tenantPath(tid, `team`))}>Back to chats</Button>} />
           </div>
         ) : cid ? (
           <div className="p-6"><Skeleton className="h-full min-h-64" /></div>
@@ -167,6 +182,7 @@ function Team() {
         onDone={(v) => create.mutate(v)}
       />
       <ProfileDialog person={profile} onOpenChange={(v) => !v && setProfile(null)} />
+      <LineDialog entry={lineCard} isAdmin={roles.has("tenant_admin")} onOpenChange={(v) => !v && setLineCard(null)} />
       <NotificationSettings tid={tid} open={settings} onOpenChange={setSettings} />
     </div>
   );
@@ -175,9 +191,9 @@ function Team() {
 // ---- chats ----------------------------------------------------------------------------
 
 function ChatList({
-  tid, myId, convs, loading, people, q, activeId, onNew, onPeople,
+  tid, myId, convs, loading, people, q, activeId, chatPath, onNew, onPeople,
 }: {
-  tid: string; myId: string; convs: Conversation[] | undefined; loading: boolean; people: Map<string, Person>; q: string; activeId: string | null; onNew: () => void; onPeople: () => void;
+  tid: string; myId: string; convs: Conversation[] | undefined; loading: boolean; people: Map<string, Person>; q: string; activeId: string | null; chatPath: (id: string) => string; onNew: () => void; onPeople: () => void;
 }) {
   const navigate = useNavigate();
   const list = useMemo(() => {
@@ -210,7 +226,7 @@ function ChatList({
   }
   const pinned = list.filter((x) => x.me.pinned);
   const rest = list.filter((x) => !x.me.pinned);
-  const row = (x: Conversation) => <ChatRow key={x.id} conv={x} myId={myId} people={people} active={x.id === activeId} onClick={() => navigate(`/t/${tid}/team/${x.id}`)} />;
+  const row = (x: Conversation) => <ChatRow key={x.id} conv={x} myId={myId} people={people} active={x.id === activeId} onClick={() => navigate(chatPath(x.id))} />;
   return (
     <div>
       {pinned.length > 0 && (
@@ -231,7 +247,7 @@ function ChatList({
               const sender = h.sender_id === myId ? "You" : people.get(h.sender_id ?? "")?.display_name ?? "Someone";
               return (
                 <li key={h.id}>
-                  <button className="block w-full border-b border-border px-4 py-2.5 text-left hover:bg-muted/60" onClick={() => navigate(`/t/${tid}/team/${h.conversation_id}`)}>
+                  <button className="block w-full border-b border-border px-4 py-2.5 text-left hover:bg-muted/60" onClick={() => navigate(chatPath(h.conversation_id))}>
                     <div className="flex items-baseline gap-2 text-[12px] text-muted-fg">
                       <span className="min-w-0 flex-1 truncate">{sender}{cv ? ` in ${conversationTitle(cv, myId, people)}` : ""}</span>
                       <span>{listTime(h.created_at)}</span>
@@ -302,65 +318,143 @@ function ChatRow({ conv, myId, people, active, onClick }: { conv: Conversation; 
 
 // ---- people ---------------------------------------------------------------------------
 
-function PeopleList({ myId, people, loading, q, onProfile }: { myId: string; people: Person[] | undefined; loading: boolean; q: string; onProfile: (p: Person) => void }) {
+/** Live presence of a directory entry: the person's presence, or the line of an extension nobody signs in with. */
+function entryPresence(x: DirectoryEntry, store: { presence: Map<string, Presence>; extensions: Map<string, ExtensionState> } | undefined, regKnown: boolean): Presence {
+  if (x.user_id) return store?.presence.get(x.user_id) ?? x.presence ?? linePresence(x.extension ?? "", null, false);
+  return linePresence(x.extension ?? "", store?.extensions.get(x.extension ?? "") ?? x.line, regKnown);
+}
+
+/** The profile card's Person for a directory entry with a user. */
+function entryPerson(x: DirectoryEntry, byId: Map<string, Person>): Person {
+  return byId.get(x.user_id!) ?? {
+    user_id: x.user_id!, display_name: x.name, email: x.email ?? "", extension: x.extension, roles: x.roles,
+    title: x.title, department: x.department, favorite: x.favorite, presence: x.presence,
+  };
+}
+
+function matches(x: DirectoryEntry, s: string) {
+  return (
+    x.name.toLowerCase().includes(s) || (x.label ?? "").toLowerCase().includes(s) || (x.email ?? "").toLowerCase().includes(s) ||
+    (x.extension ?? "").startsWith(s) || (x.department ?? "").toLowerCase().includes(s) || (x.title ?? "").toLowerCase().includes(s)
+  );
+}
+
+function PeopleList({
+  entries, truncated, loading, error, q, isAdmin, onOpen,
+}: { entries: DirectoryEntry[] | undefined; truncated: boolean; loading: boolean; error: unknown; q: string; isAdmin: boolean; onOpen: (x: DirectoryEntry) => void }) {
   const c = useCollab()!;
-  // Read live presence for ordering; the store changes on every presence event.
+  // Read live presence for ordering; the store changes on every presence and line event.
   const version = useSyncExternalStore(c.store.subscribe, () => c.store.version);
   const list = useMemo(() => {
     const s = q.toLowerCase();
-    const avail = (p: Person) => ORDER[(c.store.presence.get(p.user_id) ?? p.presence)?.availability ?? "offline"];
-    return (people ?? [])
-      .filter((p) => p.user_id !== myId)
-      .filter((p) => !s || p.display_name.toLowerCase().includes(s) || p.email.toLowerCase().includes(s) || (p.extension ?? "").startsWith(s) || (p.department ?? "").toLowerCase().includes(s) || (p.title ?? "").toLowerCase().includes(s))
-      .sort((a, b) => avail(a) - avail(b) || a.display_name.localeCompare(b.display_name));
+    const avail = (x: DirectoryEntry) => ORDER[entryPresence(x, c.store, c.store.registrationsKnown).availability];
+    return (entries ?? [])
+      .filter((x) => !x.is_me)
+      .filter((x) => !s || matches(x, s))
+      .sort((a, b) => avail(a) - avail(b) || a.name.localeCompare(b.name) || (a.extension ?? "").localeCompare(b.extension ?? ""));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [people, q, myId, c.store, version]);
+  }, [entries, q, c.store, version]);
   if (loading) return <div className="space-y-2 p-4">{[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-12" />)}</div>;
-  if (!list.length) return <p className="px-4 py-8 text-center text-[13px] text-muted-fg">{q ? `Nobody matches "${q}".` : "No colleagues yet."}</p>;
-  const favs = list.filter((p) => p.favorite);
-  const rest = list.filter((p) => !p.favorite);
+  if (error && !entries) return <p className="px-4 py-8 text-center text-[13px] text-danger">{errorText(error)}</p>;
+  if (!list.length) return <p className="px-4 py-8 text-center text-[13px] text-muted-fg">{q ? `Nobody matches "${q}".` : "No colleagues or extensions yet."}</p>;
+  const favs = list.filter((x) => x.favorite);
+  const rest = list.filter((x) => !x.favorite);
+  const row = (x: DirectoryEntry) => <EntryRow key={entryKey(x)} x={x} isAdmin={isAdmin} onOpen={onOpen} />;
   return (
-    <div>
+    <div data-testid="team-directory">
       {favs.length > 0 && (
         <>
           <SectionLabel>Favourites</SectionLabel>
-          <ul>{favs.map((p) => <PersonRow key={p.user_id} p={p} onProfile={onProfile} />)}</ul>
-          {rest.length > 0 && <SectionLabel>Everyone</SectionLabel>}
+          <ul>{favs.map(row)}</ul>
         </>
       )}
-      <ul>{rest.map((p) => <PersonRow key={p.user_id} p={p} onProfile={onProfile} />)}</ul>
+      {rest.length > 0 && <SectionLabel>{favs.length > 0 ? "Everyone" : `Everyone · ${list.length}`}</SectionLabel>}
+      <ul>{rest.map(row)}</ul>
+      {truncated && <p className="px-4 py-3 text-[12px] text-muted-fg">Showing the first {entries?.length}. Search to find others.</p>}
     </div>
   );
 }
 
-function PersonRow({ p, onProfile }: { p: Person; onProfile: (p: Person) => void }) {
-  const live = usePresence(p.user_id) ?? p.presence;
+function EntryRow({ x, isAdmin, onOpen }: { x: DirectoryEntry; isAdmin: boolean; onOpen: (x: DirectoryEntry) => void }) {
+  const person = usePresence(x.user_id);
+  const line = useExtensionState(x.extension);
+  const regKnown = useRegistrationsKnown();
+  const live = x.user_id ? person ?? x.presence : linePresence(x.extension ?? "", line ?? x.line, regKnown);
   const { open, busy } = useOpenChat();
   const call = useCallPerson();
   const fav = useToggleFavorite();
-  const callable = !!p.extension && live?.activity !== "on_call" && live?.activity !== "ringing";
+  const callable = !!x.extension && live?.activity !== "on_call" && live?.activity !== "ringing";
+  const sub = [live ? presenceText(live) : "Offline", x.label, x.title].filter(Boolean).join(" · ");
   return (
-    <li className="group flex items-center gap-3 px-4 py-2 hover:bg-muted/60">
-      <button className="flex min-w-0 flex-1 items-center gap-3 text-left" onClick={() => onProfile(p)}>
-        <PresenceAvatar userId={p.user_id} name={p.display_name} size={36} presence={live} />
+    <li className="group flex items-center gap-3 px-4 py-2 hover:bg-muted/60" data-testid="team-entry" data-extension={x.extension ?? undefined}>
+      <button className="flex min-w-0 flex-1 items-center gap-3 text-left" onClick={() => onOpen(x)}>
+        <PresenceAvatar userId={x.user_id ?? `x:${x.extension}`} name={x.name} size={36} presence={live} />
         <div className="min-w-0 flex-1">
           <div className="flex items-baseline gap-1.5">
-            <span className="truncate text-[13.5px] font-medium">{p.display_name}</span>
-            {p.extension && <span className="shrink-0 font-mono text-[11.5px] text-muted-fg">{p.extension}</span>}
+            <span className="truncate text-[13.5px] font-medium">{x.name}</span>
+            {x.extension && <span className="shrink-0 font-mono text-[11.5px] text-muted-fg">{x.extension}</span>}
+            {!x.user_id && <span className="shrink-0 rounded bg-muted px-1 text-[10.5px] font-medium text-muted-fg">Phone only</span>}
           </div>
-          <div className="truncate text-[12px] text-muted-fg">{live ? presenceText(live) : "Offline"}{p.title ? ` · ${p.title}` : ""}</div>
+          <div className="truncate text-[12px] text-muted-fg">{sub}</div>
         </div>
       </button>
       <div className="flex shrink-0 items-center gap-0.5 md:hidden md:group-hover:flex md:group-focus-within:flex">
-        <Tip label="Chat"><Button size="iconSm" variant="ghost" loading={busy} onClick={() => void open(p.user_id)} aria-label={`Chat with ${p.display_name}`}><MessageCircle className="h-4 w-4" /></Button></Tip>
-        {p.extension && <Tip label={callable ? `Call ${p.extension}` : "On a call"}><Button size="iconSm" variant="ghost" disabled={!callable} onClick={() => call(p.extension)} aria-label={`Call ${p.display_name}`}><Phone className="h-4 w-4" /></Button></Tip>}
-        <Tip label={p.favorite ? "Remove favourite" : "Add to favourites"}>
-          <Button size="iconSm" variant="ghost" onClick={() => void fav(p)} aria-label={p.favorite ? "Remove favourite" : "Add to favourites"}>
-            <Star className={cn("h-4 w-4", p.favorite && "fill-amber-400 text-amber-400")} />
-          </Button>
-        </Tip>
+        {x.user_id ? (
+          <Tip label="Chat"><Button size="iconSm" variant="ghost" loading={busy} onClick={() => void open(x.user_id!)} aria-label={`Chat with ${x.name}`}><MessageCircle className="h-4 w-4" /></Button></Tip>
+        ) : (
+          <Tip label={isAdmin ? "No one signs in with this extension. Link it to a user to chat." : "No one signs in with this extension, so chat is off"}>
+            <span><Button size="iconSm" variant="ghost" disabled aria-label={`Chat with ${x.name} (not available)`}><MessageCircle className="h-4 w-4" /></Button></span>
+          </Tip>
+        )}
+        {x.extension && <Tip label={callable ? `Call ${x.extension}` : live?.activity === "ringing" ? "Ringing" : "On a call"}><Button size="iconSm" variant="ghost" disabled={!callable} onClick={() => call(x.extension)} aria-label={`Call ${x.name}`}><Phone className="h-4 w-4" /></Button></Tip>}
+        {x.user_id && (
+          <Tip label={x.favorite ? "Remove favourite" : "Add to favourites"}>
+            <Button size="iconSm" variant="ghost" onClick={() => void fav(entryPersonLite(x))} aria-label={x.favorite ? "Remove favourite" : "Add to favourites"}>
+              <Star className={cn("h-4 w-4", x.favorite && "fill-amber-400 text-amber-400")} />
+            </Button>
+          </Tip>
+        )}
       </div>
     </li>
+  );
+}
+
+const entryPersonLite = (x: DirectoryEntry): Person => ({
+  user_id: x.user_id!, display_name: x.name, email: x.email ?? "", extension: x.extension, roles: x.roles,
+  title: x.title, department: x.department, favorite: x.favorite, presence: x.presence,
+});
+
+/** Card for an extension nobody signs in with: line state and a call button. */
+function LineDialog({ entry, isAdmin, onOpenChange }: { entry: DirectoryEntry | null; isAdmin: boolean; onOpenChange: (v: boolean) => void }) {
+  const tid = useTenantId();
+  const line = useExtensionState(entry?.extension);
+  const regKnown = useRegistrationsKnown();
+  const call = useCallPerson();
+  const navigate = useNavigate();
+  if (!entry) return null;
+  const p = linePresence(entry.extension ?? "", line ?? entry.line, regKnown);
+  return (
+    <Dialog open={!!entry} onOpenChange={onOpenChange} title={entry.name} description={`Extension ${entry.extension}`}>
+      <div className="space-y-4">
+        <div className="flex items-center gap-4">
+          <PresenceAvatar userId={`x:${entry.extension}`} name={entry.name} size={64} presence={p} />
+          <div className="min-w-0 space-y-1">
+            <PresenceLabel p={p} className="text-[14px]" />
+            <div className="text-[12.5px] text-muted-fg">No one signs in to ZenConnect with this extension, so it can be called but not chatted with.</div>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2 border-t border-border pt-4">
+          <Button disabled={p.activity === "on_call" || p.activity === "ringing"} onClick={() => { call(entry.extension); onOpenChange(false); }}>
+            <Phone className="h-4 w-4" />Call {entry.extension}
+          </Button>
+          {isAdmin && (
+            <Button variant="secondary" onClick={() => { onOpenChange(false); navigate(tenantPath(tid, "users")); }}>
+              <UserPlus className="h-4 w-4" />Link to a user
+            </Button>
+          )}
+        </div>
+      </div>
+    </Dialog>
   );
 }
 

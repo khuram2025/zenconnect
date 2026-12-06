@@ -15,13 +15,22 @@ import { authRoutes, SESSION_COOKIE } from "./routes/auth.js";
 import { platformRoutes } from "./routes/platform.js";
 import { tenantRoutes } from "./routes/tenant.js";
 import { extensionRoutes } from "./routes/extensions.js";
+import { extensionSettingsRoutes } from "./routes/extension-settings.js";
+import { bulkUserRoutes } from "./routes/users-bulk.js";
 import { trunkRoutes } from "./routes/trunks.js";
+import { trunkHealthRoutes } from "./routes/trunk-health.js";
 import { userRoutes } from "./routes/users.js";
 import { serviceRoutes } from "./routes/services.js";
 import { recordingRoutes } from "./routes/recordings.js";
 import { liveRoutes } from "./routes/live.js";
 import { phoneRoutes } from "./routes/phone.js";
+import { callHistoryRoutes } from "./routes/call-history.js";
+import { departmentRoutes } from "./routes/departments.js";
+import { meetingRoutes } from "./routes/meetings.js";
+import { callRuleRoutes } from "./routes/call-rules.js";
 import type { LiveHub } from "./live/hub.js";
+import { Site } from "./lib/site.js";
+import { siteRoutes } from "./routes/site.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -43,9 +52,12 @@ export interface Ctx {
   issuer: TokenIssuer;
   bus: Bus;
   live: LiveHub;
+  /** One company per appliance (ZC_DEPLOYMENT=appliance) or several (multi). */
+  site: Site;
 }
 
-export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
+export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site }): Promise<FastifyInstance> {
+  const ctx: Ctx = { ...input, site: input.site ?? new Site(input.cfg, input.db) };
   const app = Fastify({
     logger: ctx.cfg.production ? { level: "info" } : { level: process.env.LOG_LEVEL ?? "info" },
     // Only trust X-Forwarded-For behind a known reverse proxy, or login rate limits can be bypassed.
@@ -62,17 +74,17 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
 
   // Security headers on every response.
   // The softphone's SIP WebSocket is same-origin (/sip/ws) unless SIP_WSS_URL points elsewhere.
-  const connectSrc = ["'self'", ctx.cfg.sipWssUrl ? new URL(ctx.cfg.sipWssUrl).origin : null].filter(Boolean).join(" ");
+  const connectSrc = ["'self'", ctx.cfg.sipWssUrl ? new URL(ctx.cfg.sipWssUrl).origin : null, ctx.cfg.livekit?.publicUrl ? new URL(ctx.cfg.livekit.publicUrl).origin : null].filter(Boolean).join(" ");
   app.addHook("onSend", async (req, reply, payload) => {
     reply.header("X-Content-Type-Options", "nosniff");
     // Service UIs embedded in the console (/api/v1/svc-ui/...) may be framed by the console itself.
     const embeddable = req.url.startsWith("/api/v1/svc-ui/");
     reply.header("X-Frame-Options", embeddable ? "SAMEORIGIN" : "DENY");
     reply.header("Referrer-Policy", "same-origin");
-    reply.header("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)");
+    reply.header("Permissions-Policy", "camera=(self), geolocation=(), microphone=(self), display-capture=(self)");
     reply.header(
       "Content-Security-Policy",
-      `default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ${connectSrc}; media-src 'self' blob:; font-src 'self' data:; frame-ancestors ${embeddable ? "'self'" : "'none'"}; base-uri 'none'; form-action 'self'`,
+      `default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src ${connectSrc}; media-src 'self' blob:; font-src 'self' data:; frame-ancestors ${embeddable ? "'self'" : "'none'"}; base-uri 'none'; form-action 'self'`,
     );
     if (ctx.cfg.cookieSecure) reply.header("Strict-Transport-Security", "max-age=31536000");
     reply.header("X-Correlation-Id", req.id);
@@ -87,6 +99,8 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
   app.addHook("onRequest", async (req) => {
     if (!req.url.startsWith("/api/")) return;
     const bearer = bearerToken(req.headers.authorization);
+    // LiveKit's webhook signs its own body (routes/meetings.ts) and carries no session.
+    if (req.url === "/api/v1/meetings/livekit/webhook") return;
     if (!bearer && !["GET", "HEAD", "OPTIONS"].includes(req.method) && req.headers["x-requested-with"] !== "zenconnect") {
       throw new Problem(403, "csrf", "Missing X-Requested-With header");
     }
@@ -117,6 +131,9 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
       p = new Problem(429, "rate_limited", "Too many attempts", "Wait a minute and try again");
     }
     if (!p && (err as { validation?: unknown }).validation) p = new Problem(400, "bad_request", "Bad request", (err as Error).message);
+    // Fastify's own client errors (empty or broken JSON body, unsupported media type, too large) keep their 4xx.
+    const sc = (err as { statusCode?: number }).statusCode;
+    if (!p && sc && sc >= 400 && sc < 500) p = new Problem(sc, sc === 413 ? "too_large" : sc === 415 ? "unsupported_media_type" : "bad_request", "Bad request", (err as Error).message);
     if (!p) {
       req.log.error(err);
       p = new Problem(500, "internal", "Something went wrong", `Reference ${req.id}`);
@@ -134,15 +151,23 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
 
   await app.register(async (api) => {
     await authRoutes(api, ctx);
+    await siteRoutes(api, ctx);
     await platformRoutes(api, ctx);
     await tenantRoutes(api, ctx);
     await extensionRoutes(api, ctx);
+    await extensionSettingsRoutes(api, ctx);
     await trunkRoutes(api, ctx);
+    await trunkHealthRoutes(api, ctx);
     await userRoutes(api, ctx);
+    await bulkUserRoutes(api, ctx);
     await liveRoutes(api, ctx);
     await serviceRoutes(api, ctx);
     await recordingRoutes(api, ctx);
     await phoneRoutes(api, ctx);
+    await callHistoryRoutes(api, ctx);
+    await departmentRoutes(api, ctx);
+    await meetingRoutes(api, ctx);
+    await callRuleRoutes(api, ctx);
   }, { prefix: "/api/v1" });
 
   // Built single-page app, with history-API fallback.

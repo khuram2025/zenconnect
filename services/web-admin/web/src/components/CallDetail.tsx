@@ -7,6 +7,7 @@ import { ApiError, errorText } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { duration } from "@/lib/format";
 import { svc, useServiceAvailable } from "@/lib/svc";
+import { tenantPath } from "@/lib/session";
 import {
   lineAt, list, ratioPct, scorePct, scoreTone, SPEAKER_LABEL,
   type CallInsights, type ConversationView, type RecordingRow, type TranscriptLine,
@@ -83,7 +84,7 @@ export function CallDetail({ tid, callId, audioSrc, fallbackSeconds, privileged,
                       <span className="min-w-0 flex-1 truncate">{e.scorecard_name}</span>
                       {e.needs_review && <Badge tone="warning">Needs review</Badge>}
                       {e.status === "disputed" && <Badge tone="danger">Disputed</Badge>}
-                      <Link to={`/t/${tid}/quality?evaluation=${e.id}`} className="text-[12px] font-medium text-primary hover:underline">Open</Link>
+                      <Link to={tenantPath(tid, `quality?evaluation=${e.id}`)} className="text-[12px] font-medium text-primary hover:underline">Open</Link>
                     </li>
                   ))}
                 </ul>

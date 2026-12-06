@@ -7,6 +7,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -129,6 +130,58 @@ func (t *Tx) People(ctx context.Context, viewer, q string, limit int) ([]Person,
 	})
 }
 
+// Entry is one line of the tenant directory: every extension (with the person who has it, if any)
+// and every person without an extension.
+type Entry struct {
+	UserID     *string  `json:"user_id"`
+	Extension  *string  `json:"extension"`
+	Name       string   `json:"name"`
+	Label      *string  `json:"label"` // the extension's own name when a person with another name has it
+	Email      *string  `json:"email"`
+	Roles      []string `json:"roles"`
+	Title      *string  `json:"title"`
+	Department *string  `json:"department"`
+	Favorite   bool     `json:"favorite"`
+}
+
+// Directory lists the tenant's extensions and people: favourites of viewer first, then by name.
+// It returns up to limit+1 rows so the caller can tell the list was cut.
+func (t *Tx) Directory(ctx context.Context, viewer, q string, limit int) ([]Entry, error) {
+	rows, err := t.tx.Query(ctx, `
+		WITH d AS (
+		  SELECT s.username AS extension, s.display_name AS ext_name, u.id AS uid, u.display_name, u.email::text AS email, u.roles
+		    FROM sip_subscribers s
+		    LEFT JOIN web_users u ON u.sip_subscriber_id = s.id AND NOT u.disabled
+		  UNION ALL
+		  SELECT NULL, NULL, u.id, u.display_name, u.email::text, u.roles
+		    FROM web_users u
+		   WHERE NOT u.disabled AND u.sip_subscriber_id IS NULL
+		)
+		SELECT d.uid::text, d.extension, COALESCE(d.display_name, d.ext_name, 'Extension ' || d.extension),
+		       CASE WHEN d.display_name IS NOT NULL AND d.ext_name IS NOT NULL AND d.ext_name <> d.display_name THEN d.ext_name END,
+		       d.email, COALESCE(d.roles, '{}'), p.title, p.department, (f.target_user_id IS NOT NULL) AS fav
+		  FROM d
+		  LEFT JOIN collab_profiles p ON p.user_id = d.uid
+		  LEFT JOIN collab_favorites f ON f.user_id = $1::uuid AND f.target_user_id = d.uid
+		 WHERE $2 = '' OR d.extension LIKE $2 || '%' OR d.display_name ILIKE '%' || $2 || '%' OR d.ext_name ILIKE '%' || $2 || '%'
+		    OR d.email ILIKE '%' || $2 || '%' OR p.department ILIKE '%' || $2 || '%' OR p.title ILIKE '%' || $2 || '%'
+		 ORDER BY fav DESC, lower(COALESCE(d.display_name, d.ext_name, d.extension)), d.extension NULLS LAST, d.uid
+		 LIMIT $3`, viewer, likeSafe(q), limit+1)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Entry, error) {
+		var e Entry
+		err := r.Scan(&e.UserID, &e.Extension, &e.Name, &e.Label, &e.Email, &e.Roles, &e.Title, &e.Department, &e.Favorite)
+		return e, err
+	})
+}
+
+// likeSafe drops LIKE wildcards from a search string.
+func likeSafe(q string) string {
+	return strings.NewReplacer("%", "", "_", "", "\\", "").Replace(q)
+}
+
 // PersonByID returns one enabled person.
 func (t *Tx) PersonByID(ctx context.Context, viewer, id string) (Person, error) {
 	var p Person
@@ -219,6 +272,20 @@ func (t *Tx) SaveProfile(ctx context.Context, user string, p Profile) error {
 		  title = EXCLUDED.title, department = EXCLUDED.department, prefs = EXCLUDED.prefs, updated_at = now()`,
 		t.TenantID, user, p.Status, p.StatusUntil, nul(p.Message), nul(p.MessageEmoji), p.MessageUntil, p.Title, p.Department, p.Prefs)
 	return mapErr(err)
+}
+
+// LoadExtensions implements presence.ExtensionLoader: every extension of the tenant.
+func (s *Store) LoadExtensions(ctx context.Context, tid string) ([]string, error) {
+	var out []string
+	err := s.InTenant(ctx, tid, func(t *Tx) error {
+		rows, err := t.tx.Query(ctx, `SELECT username FROM sip_subscribers ORDER BY username`)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	})
+	return out, err
 }
 
 // LoadPresenceTenant implements presence.Loader.

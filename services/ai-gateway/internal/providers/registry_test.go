@@ -27,3 +27,24 @@ func TestBuildSkipsMissingKeys(t *testing.T) {
 		t.Error("vllm locality")
 	}
 }
+
+func TestDropMocks(t *testing.T) {
+	cfgs := map[string]config.ProviderConfig{
+		"mock-local": {Type: "mock", Locality: "local"},
+		"vllm":       {Type: "openai", BaseURL: "http://127.0.0.1:8000/v1"},
+	}
+	provs, missing := Build(cfgs, func(string) string { return "" })
+	if provs["mock-local"] == nil || provs["vllm"] == nil {
+		t.Fatalf("Build should create both: %v", provs)
+	}
+	DropMocks(cfgs, provs, missing)
+	if _, ok := provs["mock-local"]; ok {
+		t.Fatal("mock provider still present")
+	}
+	if provs["vllm"] == nil {
+		t.Fatal("real provider removed")
+	}
+	if missing["mock-local"] != MockDisabledReason {
+		t.Fatalf("missing = %v", missing)
+	}
+}

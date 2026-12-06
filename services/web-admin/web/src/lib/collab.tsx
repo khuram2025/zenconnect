@@ -29,11 +29,41 @@ export interface Presence {
   agent_reason: string | null;
   clients: string[];
   on_call_since: string | null;
+  /** A phone (desk phone, softphone, app) is registered on the extension; null when unknown or no extension. */
+  phone_online?: boolean | null;
   since: string;
   last_seen_at: string | null;
 }
 
-export interface ExtensionState { extension: string; state: "idle" | "ringing" | "on_call" | "on_hold"; user_id: string | null; since: string | null }
+export interface ExtensionState {
+  extension: string;
+  state: "idle" | "ringing" | "on_call" | "on_hold";
+  user_id: string | null;
+  since: string | null;
+  /** A phone is signed in on the extension; null while the phone system has not said. */
+  registered?: boolean | null;
+}
+
+/** One line of the Team directory: an extension (with its person, if any) or a person without one. */
+export interface DirectoryEntry {
+  user_id: string | null;
+  extension: string | null;
+  name: string;
+  label: string | null;
+  email: string | null;
+  roles: string[];
+  title: string | null;
+  department: string | null;
+  favorite: boolean;
+  is_me: boolean;
+  presence: Presence | null;
+  line: ExtensionState | null;
+}
+
+/** Stable key of a directory entry. */
+export const entryKey = (e: DirectoryEntry) => (e.user_id ? `u:${e.user_id}` : `x:${e.extension}`);
+
+export { linePresence } from "./line-presence";
 
 export interface Person {
   user_id: string;
@@ -105,7 +135,10 @@ export interface MessagePage { items: Message[]; has_more: boolean }
 
 class LiveStore {
   presence = new Map<string, Presence>();
+  /** Line state per extension, idle ones included (they carry the phone registration). */
   extensions = new Map<string, ExtensionState>();
+  /** The phone system listed every registered phone: an extension not in `extensions` has none. */
+  registrationsKnown = false;
   typing = new Map<string, Map<string, number>>(); // conversation -> user -> until (ms)
   version = 0;
   private listeners = new Set<() => void>();
@@ -117,9 +150,10 @@ class LiveStore {
     this.version++;
     for (const l of this.listeners) l();
   }
-  setPresence(list: Presence[], exts?: ExtensionState[]) {
+  setPresence(list: Presence[], exts?: ExtensionState[], registrationsKnown?: boolean) {
     this.presence = new Map(list.map((p) => [p.user_id, p]));
     if (exts) this.extensions = new Map(exts.map((e) => [e.extension, e]));
+    if (registrationsKnown !== undefined) this.registrationsKnown = registrationsKnown;
     this.emit();
   }
   putPresence(p: Presence) {
@@ -128,8 +162,7 @@ class LiveStore {
   }
   putExtension(e: ExtensionState) {
     const m = new Map(this.extensions);
-    if (e.state === "idle") m.delete(e.extension);
-    else m.set(e.extension, e);
+    m.set(e.extension, e);
     this.extensions = m;
     this.emit();
   }
@@ -199,6 +232,13 @@ export function useExtensionState(ext: string | null | undefined): ExtensionStat
   return useSyncExternalStore(c?.store.subscribe ?? noopSub, get, get);
 }
 
+/** Whether every phone registration is known (see LiveStore.registrationsKnown). */
+export function useRegistrationsKnown(): boolean {
+  const c = useContext(Ctx);
+  const get = useCallback(() => !!c?.store.registrationsKnown, [c]);
+  return useSyncExternalStore(c?.store.subscribe ?? noopSub, get, get);
+}
+
 export function useTyping(cid: string | null): string[] {
   const c = useContext(Ctx);
   const get = useCallback(() => (cid && c ? c.store.typing.get(cid) ?? EMPTY_TYPING : EMPTY_TYPING), [c, cid]);
@@ -213,6 +253,16 @@ export function usePeople(tid: string, enabled = true) {
   return useQuery({
     queryKey: collabKey(tid, "people"),
     queryFn: () => collab<{ items: Person[] }>(tid, "people?limit=500").then((r) => r.items),
+    enabled,
+    staleTime: 60_000,
+  });
+}
+
+/** The Team directory: every extension and every person (services/collab GET directory). */
+export function useDirectory(tid: string, enabled = true) {
+  return useQuery({
+    queryKey: collabKey(tid, "directory"),
+    queryFn: () => collab<{ items: DirectoryEntry[]; truncated: boolean; registrations_known: boolean }>(tid, "directory?limit=1000"),
     enabled,
     staleTime: 60_000,
   });
@@ -274,6 +324,32 @@ export function conversationTitle(c: Conversation, myId: string, people: Map<str
   return c.title ?? "Group";
 }
 
+/** Readable name for a chat's URL: letters and digits of any script, dashes between words. */
+export function urlName(s: string) {
+  return s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/, "");
+}
+
+/**
+ * Readable URL names for chats: a direct chat is named after the colleague (/acme/team/sara-khan),
+ * a group after its title (/acme/team/night-shift). Equal names get -2, -3 ... in the order the chats
+ * were made, so an existing chat keeps its name. Chats not in the list still open by id.
+ */
+export function chatUrlNames(convs: Conversation[], myId: string, people: Map<string, Person>) {
+  const slugOf = new Map<string, string>();
+  const idOf = new Map<string, string>();
+  const sorted = [...convs].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+  for (const c of sorted) {
+    const base = urlName(conversationTitle(c, myId, people)) || "chat";
+    let name = base;
+    for (let n = 2; idOf.has(name) || isUuidLike(name); n++) name = `${base}-${n}`;
+    slugOf.set(c.id, name);
+    idOf.set(name, c.id);
+  }
+  return { slugOf, idOf };
+}
+
+const isUuidLike = (s: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
+
 export function otherMember(c: Conversation, myId: string) {
   return c.kind === "direct" ? c.members.find((m) => m.user_id !== myId)?.user_id ?? null : null;
 }
@@ -334,9 +410,15 @@ export function CollabProvider({ me, tid, children }: { me: Me; tid: string | un
         void qc.invalidateQueries({ queryKey: collabKey(t, "conversations") });
       }, 250);
     };
-    const loadPresence = () =>
-      collab<{ items: Presence[]; extensions: ExtensionState[] }>(t, "presence")
-        .then((r) => store.setPresence(r.items, r.extensions))
+    let regRetries = 0;
+    let regTimer: ReturnType<typeof setTimeout> | null = null;
+    const loadPresence = (): Promise<void> =>
+      collab<{ items: Presence[]; extensions: ExtensionState[]; registrations_known?: boolean }>(t, "presence")
+        .then((r) => {
+          store.setPresence(r.items, r.extensions, !!r.registrations_known);
+          // The server asks the phone system in the background on first use: look again shortly.
+          if (!r.registrations_known && regRetries++ < 3) regTimer = setTimeout(() => void loadPresence(), 6000);
+        })
         .catch(() => {});
 
     es.onmessage = (ev) => {
@@ -366,6 +448,7 @@ export function CollabProvider({ me, tid, children }: { me: Me; tid: string | un
         case "person.updated":
         case "favorite.changed":
           void qc.invalidateQueries({ queryKey: collabKey(t, "people") });
+          void qc.invalidateQueries({ queryKey: collabKey(t, "directory") });
           break;
         case "me.updated":
           qc.setQueryData(collabKey(t, "me"), d);
@@ -455,6 +538,7 @@ export function CollabProvider({ me, tid, children }: { me: Me; tid: string | un
       es.close();
       clearInterval(sweep);
       if (refreshTimer) clearTimeout(refreshTimer);
+      if (regTimer) clearTimeout(regTimer);
       connectionId.current = null;
       setConnected(false);
     };

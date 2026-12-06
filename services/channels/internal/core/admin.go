@@ -28,7 +28,15 @@ var Specs = map[string]AccountSpec{
 	model.ChannelChat:     {Kind: model.ChannelChat},
 	model.ChannelWhatsApp: {Kind: model.ChannelWhatsApp, Secrets: []string{"access_token", "app_secret", "verify_token"}, Required: []string{"phone_number_id"}},
 	model.ChannelEmail:    {Kind: model.ChannelEmail, Secrets: []string{"imap_password", "smtp_password"}, Required: []string{"address", "imap_host", "smtp_host"}},
+	// 029
+	model.ChannelMessenger: {Kind: model.ChannelMessenger, Secrets: []string{"page_access_token", "app_secret", "verify_token"}, Required: []string{"page_id"}},
+	model.ChannelInstagram: {Kind: model.ChannelInstagram, Secrets: []string{"page_access_token", "app_secret", "verify_token"}, Required: []string{"page_id"}},
+	model.ChannelTelegram:  {Kind: model.ChannelTelegram, Secrets: []string{"bot_token"}},
+	model.ChannelSMS:       {Kind: model.ChannelSMS, Secrets: []string{"auth_token", "api_key"}, Required: []string{"provider", "from_number"}},
 }
+
+// kindList is the message for an unknown kind.
+const kindList = "chat, whatsapp, email, messenger, instagram, telegram or sms"
 
 var (
 	queueNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
@@ -57,7 +65,7 @@ func newPublicKey() string {
 // ValidateConfig checks an account's config for its kind.
 func ValidateConfig(kind string, raw json.RawMessage) error {
 	if _, ok := Specs[kind]; !ok {
-		return &FieldError{"kind", "chat, whatsapp or email"}
+		return &FieldError{"kind", kindList}
 	}
 	var m map[string]any
 	if len(raw) == 0 {
@@ -123,6 +131,42 @@ func ValidateConfig(kind string, raw json.RawMessage) error {
 		if v := str("graph_version"); v != "" && !regexp.MustCompile(`^v[0-9]{1,3}\.[0-9]{1,2}$`).MatchString(v) {
 			return &FieldError{"config.graph_version", "like v21.0"}
 		}
+	case model.ChannelMessenger, model.ChannelInstagram:
+		if !digitsRe.MatchString(str("page_id")) {
+			return &FieldError{"config.page_id", "the numeric Facebook Page id"}
+		}
+		if v := str("instagram_id"); v != "" && !digitsRe.MatchString(v) {
+			return &FieldError{"config.instagram_id", "the numeric Instagram account id"}
+		}
+		if err := apiBase(str("api_base")); err != nil {
+			return err
+		}
+	case model.ChannelTelegram:
+		if v := str("bot_username"); v != "" && !regexp.MustCompile(`^@?[A-Za-z0-9_]{5,32}$`).MatchString(v) {
+			return &FieldError{"config.bot_username", "like @AcmeSupportBot"}
+		}
+		if err := apiBase(str("api_base")); err != nil {
+			return err
+		}
+	case model.ChannelSMS:
+		switch str("provider") {
+		case "twilio":
+			if !regexp.MustCompile(`^AC[0-9a-fA-F]{32}$`).MatchString(str("account_sid")) {
+				return &FieldError{"config.account_sid", "the Twilio Account SID (AC followed by 32 characters)"}
+			}
+		case "telnyx":
+			if pk := str("public_key"); pk == "" || len(pk) < 40 || len(pk) > 60 {
+				return &FieldError{"config.public_key", "the Telnyx public key for webhook signatures (base64)"}
+			}
+		default:
+			return &FieldError{"config.provider", "twilio or telnyx"}
+		}
+		if !e164Re.MatchString(str("from_number")) {
+			return &FieldError{"config.from_number", "your SMS number in +E.164 form"}
+		}
+		if err := apiBase(str("api_base")); err != nil {
+			return err
+		}
 	case model.ChannelEmail:
 		if !emailRe.MatchString(str("address")) {
 			return &FieldError{"config.address", "email address"}
@@ -170,7 +214,7 @@ func validSecrets(kind string, in map[string]string) error {
 // CreateAccount adds a channel account.
 func (s *Service) CreateAccount(ctx context.Context, tid string, in AccountInput) (model.Account, error) {
 	if _, ok := Specs[in.Kind]; !ok {
-		return model.Account{}, &FieldError{"kind", "chat, whatsapp or email"}
+		return model.Account{}, &FieldError{"kind", kindList}
 	}
 	if in.Name == nil || strings.TrimSpace(*in.Name) == "" || len(*in.Name) > 100 {
 		return model.Account{}, &FieldError{"name", "1-100 characters"}
@@ -357,4 +401,15 @@ func (s *Service) ConversationView(ctx context.Context, tx *store.Tx, c model.Co
 		c.ReplyWindowOpen = &open
 	}
 	return c, nil
+}
+
+func apiBase(b string) error {
+	if b == "" {
+		return nil
+	}
+	u, err := url.Parse(b)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return &FieldError{"config.api_base", "URL"}
+	}
+	return nil
 }

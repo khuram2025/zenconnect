@@ -20,11 +20,29 @@ export interface Presence {
   agent_reason: string | null;
   clients: string[];
   on_call_since: string | null;
+  /** A phone is registered on the person's extension (no app open + phone online = "Available on phone"). */
+  phone_online?: boolean | null;
   since: string;
   last_seen_at: string | null;
 }
 
-export interface ExtensionState { extension: string; state: "idle" | "ringing" | "on_call" | "on_hold"; user_id: string | null; since: string | null }
+export interface ExtensionState {
+  extension: string;
+  state: "idle" | "ringing" | "on_call" | "on_hold";
+  user_id: string | null;
+  since: string | null;
+  /** A phone is signed in on the extension; null/absent while the phone system has not said. */
+  registered?: boolean | null;
+}
+
+/** Text for an extension's line (phone-only extensions): call state, else whether its phone is signed in. */
+export function lineText(blf: ExtensionState | null | undefined, regKnown: boolean): string {
+  if (blf?.state === "ringing") return "Ringing";
+  if (blf?.state === "on_hold") return "On hold";
+  if (blf?.state === "on_call") return "On a call";
+  const reg = blf?.registered ?? (regKnown ? false : null);
+  return reg === true ? "Phone online" : reg === false ? "Phone offline" : "Free";
+}
 
 export interface Person {
   user_id: string;

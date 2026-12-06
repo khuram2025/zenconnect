@@ -60,6 +60,10 @@ suite("web-admin API against PostgreSQL with RLS", () => {
     expect(r.body.errors.map((e: any) => e.field).sort()).toEqual(["name", "sip_domain", "slug"]);
     const dup = await root.post("/platform/tenants", { name: "Acme again", slug: "acme", sip_domain: "other.test" });
     expect(dup.status).toBe(409);
+    // Console links are /<short name>/<page>, so names the console uses itself are refused.
+    const reserved = await root.post("/platform/tenants", { name: "Platform Co", slug: "platform", sip_domain: "platform.test" });
+    expect(reserved.status).toBe(422);
+    expect(reserved.body.errors.map((e: any) => e.field)).toEqual(["slug"]);
   });
 
   it("creates an extension with HA1 only, returns the password once and publishes an event", async () => {
@@ -75,6 +79,48 @@ suite("web-admin API against PostgreSQL with RLS", () => {
     const ev = h.events.find((e) => e.type === "zc.pbx.extension.created");
     expect(ev?.subject).toBe(`zc.${acme}.pbx.extension.created`);
     expect(JSON.stringify(ev)).not.toMatch(/password|ha1/);
+  });
+
+  it("resets an extension's SIP password to a custom one of 5+ characters, or a generated one", async () => {
+    const made = await root.post(`/tenants/${acme}/extensions`, { extension: "1050", display_name: "Custom", sip_password: "abc12" });
+    expect(made.status).toBe(201);
+    expect(made.body.sip_password).toBeUndefined();
+    expect(made.body.custom_password).toBe(true);
+    const { createHash } = await import("node:crypto");
+    const ha1 = async () => (await dbi.admin.query("SELECT ha1 FROM sip_subscribers WHERE username = '1050'")).rows[0].ha1;
+    expect(await ha1()).toBe(createHash("md5").update("1050:acme.test:abc12").digest("hex"));
+    const id = made.body.id;
+
+    const short = await root.post(`/tenants/${acme}/extensions/${id}/reset_password`, { sip_password: "abcd" });
+    expect(short.status).toBe(422);
+    expect(short.body.errors[0].field).toBe("sip_password");
+    expect((await root.post(`/tenants/${acme}/extensions/${id}/reset_password`, { sip_password: "has space" })).status).toBe(422);
+    expect((await root.post(`/tenants/${acme}/extensions`, { extension: "1051", display_name: "Bad", sip_password: "1234" })).status).toBe(422);
+
+    const custom = await root.post(`/tenants/${acme}/extensions/${id}/reset_password`, { sip_password: "Desk#9" });
+    expect(custom.status).toBe(200);
+    expect(custom.body).toEqual({ extension: "1050", domain: "acme.test", custom_password: true });
+    expect(await ha1()).toBe(createHash("md5").update("1050:acme.test:Desk#9").digest("hex"));
+
+    const gen = await root.post(`/tenants/${acme}/extensions/${id}/reset_password`);
+    expect(gen.body.sip_password).toMatch(/^[A-Za-z0-9]{20}$/);
+    expect(await ha1()).toBe(createHash("md5").update(`1050:acme.test:${gen.body.sip_password}`).digest("hex"));
+
+    // A linked user's sign-in password can be set to a custom one too, and they can then change it themselves.
+    const u = await root.post(`/tenants/${acme}/users`, { email: "custom@acme.test", display_name: "Custom", roles: ["agent"], sip_subscriber_id: id });
+    expect((await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`, { password: "abcd" })).status).toBe(422);
+    const set = await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`, { password: "hello" });
+    expect(set.status).toBe(200);
+    expect(set.body).toEqual({ custom: true });
+    const person = client(h.app);
+    expect((await person.login("custom@acme.test", "hello")).status).toBe(200);
+    expect((await person.post("/auth/password", { current_password: "hello", new_password: "four" })).status).toBe(422);
+    expect((await person.post("/auth/password", { current_password: "hello", new_password: "five5" })).status).toBe(204);
+    expect((await client(h.app).login("custom@acme.test", "five5")).status).toBe(200);
+    expect((await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`)).body.initial_password).toMatch(/^[A-Za-z0-9]{16}$/);
+
+    await root.del(`/tenants/${acme}/users/${u.body.id}`);
+    await root.del(`/tenants/${acme}/extensions/${id}`);
   });
 
   it("creates tenant users, who see only their own tenant", async () => {
@@ -143,6 +189,9 @@ suite("web-admin API against PostgreSQL with RLS", () => {
     const id = (await dbi.admin.query("SELECT id FROM web_users WHERE email = 'temp@acme.test'")).rows[0].id;
     expect((await root.patch(`/tenants/${acme}/users/${id}`, { disabled: true })).status).toBe(200);
     expect((await c.get("/auth/me")).status).toBe(401);
+    // The console's start-up check says "not signed in" without an error status.
+    expect((await c.get("/auth/session")).status).toBe(204);
+    expect((await root.get("/auth/session")).body.user.email).toBeTruthy();
   });
 
   it("signs native clients in with a bearer token that works without cookie or CSRF header", async () => {
@@ -306,6 +355,12 @@ suite("live wallboard and agent desktop (simulated)", () => {
       const p = await c.post(`/svc/acd/tenants/${tid}/skills`, { name: "lang_ar" });
       expect(p.status).toBe(201);
       expect(JSON.parse(seen.at(-1)!.body)).toEqual({ name: "lang_ar" });
+      // A DELETE that says JSON but sends nothing (curl -H 'Content-Type: application/json') has no body.
+      const empty = await h.app.inject({ method: "DELETE", url: `/api/v1/svc/acd/tenants/${tid}/skills/s1`, headers: { ...alice.headers(), "content-type": "application/json" } });
+      expect(empty.statusCode).toBe(200);
+      expect(seen.at(-1)).toMatchObject({ method: "DELETE", body: "" });
+      const broken = await h.app.inject({ method: "POST", url: `/api/v1/svc/acd/tenants/${tid}/skills`, headers: { ...alice.headers(), "content-type": "application/json" }, payload: "{nope" });
+      expect(broken.statusCode).toBe(400);
       // CSRF header is still required through the proxy.
       expect((await c.post(`/svc/acd/tenants/${tid}/skills`, { name: "x" }, { "x-requested-with": "" })).status).toBe(403);
 

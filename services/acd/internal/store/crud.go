@@ -281,7 +281,7 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 		}
 		for _, x := range *in.Channels {
 			if !engine.ValidChannel(x) {
-				return &FieldError{"channels", "each one of voice, chat, whatsapp, email"}
+				return &FieldError{"channels", "each one of " + strings.Join(engine.Channels, ", ")}
 			}
 		}
 		if len(q.Channels) == 0 {
@@ -555,7 +555,9 @@ type AgentInput struct {
 	Capacity        map[string]int  `json:"capacity"` // per channel; given channels replace, others keep
 }
 
-const agentCols = `a.id::text, a.sip_subscriber_id, s.username, a.user_id::text, a.display_name, a.enabled,
+const agentCols = `a.id::text, a.sip_subscriber_id, s.username, a.user_id::text,
+  (SELECT u.id::text FROM web_users u WHERE u.sip_subscriber_id = a.sip_subscriber_id AND NOT u.disabled LIMIT 1),
+  a.display_name, a.enabled,
   a.capacity, a.created_at, a.updated_at,
   coalesce((SELECT json_agg(json_build_object('skill_id', k.id, 'name', k.name, 'level', ak.level) ORDER BY k.name)
               FROM acd_agent_skills ak JOIN acd_skills k ON k.id = ak.skill_id WHERE ak.agent_id = a.id), '[]')`
@@ -574,9 +576,16 @@ func listAgents(ctx context.Context, tx pgx.Tx, id string) ([]Agent, error) {
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Agent, error) {
 		var a Agent
 		var skills, capacity []byte
-		if err := r.Scan(&a.ID, &a.SipSubscriberID, &a.Extension, &a.UserID, &a.DisplayName, &a.Enabled,
+		var linked *string
+		if err := r.Scan(&a.ID, &a.SipSubscriberID, &a.Extension, &a.ownUserID, &linked, &a.DisplayName, &a.Enabled,
 			&capacity, &a.CreatedAt, &a.UpdatedAt, &skills); err != nil {
 			return a, err
+		}
+		// A user set on the agent wins; otherwise whoever owns the extension
+		// signs in as this agent, so relinking the extension moves the agent.
+		a.UserID = a.ownUserID
+		if a.UserID == nil && linked != nil {
+			a.UserID, a.UserFromExtension = linked, true
 		}
 		a.Capacity = engine.DefaultCapacity()
 		if err := json.Unmarshal(capacity, &a.Capacity); err != nil {
@@ -703,8 +712,8 @@ func (s *Store) UpdateAgent(ctx context.Context, tid, id string, in AgentInput) 
 		if err != nil {
 			return err
 		}
-		if !given && a.UserID != nil {
-			userID = *a.UserID
+		if !given && a.ownUserID != nil {
+			userID = *a.ownUserID
 		}
 		if sub == nil && userID == nil {
 			return &FieldError{"user_id", "an agent without an extension needs a user"}
@@ -803,7 +812,7 @@ func mergeCapacity(base, in map[string]int) (map[string]int, error) {
 	}
 	for ch, n := range in {
 		if !engine.ValidChannel(ch) {
-			return nil, &FieldError{"capacity", "keys are voice, chat, whatsapp, email"}
+			return nil, &FieldError{"capacity", "keys are " + strings.Join(engine.Channels, ", ")}
 		}
 		if n < 0 || n > 50 || (ch == engine.ChannelVoice && n > 1) {
 			return nil, &FieldError{"capacity." + ch, "0-50 (voice 0 or 1)"}

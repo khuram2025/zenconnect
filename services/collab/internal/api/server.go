@@ -66,6 +66,7 @@ func (s *Server) Handler() http.Handler {
 	h("POST "+t+"/me/activity", s.postActivity)
 	h("GET "+t+"/presence", s.listPresence)
 	h("GET "+t+"/people", s.listPeople)
+	h("GET "+t+"/directory", s.listDirectory)
 	h("GET "+t+"/people/{user_id}", s.getPerson)
 	h("PUT "+t+"/favorites/{user_id}", s.putFavorite)
 	h("DELETE "+t+"/favorites/{user_id}", s.deleteFavorite)
@@ -610,7 +611,7 @@ func (s *Server) listPresence(w http.ResponseWriter, r *http.Request) {
 	if exts == nil {
 		exts = []presence.ExtensionView{}
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "extensions": exts})
+	writeJSON(w, 200, map[string]any{"items": items, "extensions": exts, "registrations_known": s.Presence.RegistrationsKnown(c.TenantID)})
 }
 
 type personView struct {
@@ -656,6 +657,68 @@ func (s *Server) listPeople(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"items": s.withPresence(r.Context(), c.TenantID, people), "next_cursor": nil})
+}
+
+type entryView struct {
+	store.Entry
+	IsMe     bool                    `json:"is_me"`
+	Presence *presence.View          `json:"presence"`
+	Line     *presence.ExtensionView `json:"line"`
+}
+
+// listDirectory is the Team directory: every extension of the tenant (with the person who has it, or
+// on its own, like a desk phone in reception) and every person without an extension, each with
+// presence (people) and line state (extensions). Only entries with a user_id can be chatted with.
+func (s *Server) listDirectory(w http.ResponseWriter, r *http.Request) {
+	c := who(r)
+	limit, ok := intParam(w, r, "limit", 500, 1, 1000)
+	if !ok {
+		return
+	}
+	q := cleanText(r.URL.Query().Get("q"))
+	if runes(q) > 80 {
+		invalid(w, "q", "Search with 80 characters or fewer.")
+		return
+	}
+	var list []store.Entry
+	err := s.Store.InTenant(r.Context(), c.TenantID, func(tx *store.Tx) error {
+		var err error
+		list, err = tx.Directory(r.Context(), c.UserID, q, int(limit))
+		return err
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	truncated := len(list) > int(limit)
+	if truncated {
+		list = list[:limit]
+	}
+	all, _, err := s.Presence.List(r.Context(), c.TenantID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	by := make(map[string]presence.View, len(all))
+	for _, v := range all {
+		by[v.UserID] = v
+	}
+	out := make([]entryView, len(list))
+	for i, e := range list {
+		out[i] = entryView{Entry: e}
+		if e.UserID != nil {
+			out[i].IsMe = *e.UserID == c.UserID
+			if v, ok := by[*e.UserID]; ok {
+				out[i].Presence = &v
+			}
+		}
+		if e.Extension != nil {
+			if l, err := s.Presence.Line(r.Context(), c.TenantID, *e.Extension); err == nil {
+				out[i].Line = &l
+			}
+		}
+	}
+	writeJSON(w, 200, map[string]any{"items": out, "truncated": truncated, "registrations_known": s.Presence.RegistrationsKnown(c.TenantID)})
 }
 
 func (s *Server) getPerson(w http.ResponseWriter, r *http.Request) {
