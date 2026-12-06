@@ -8,7 +8,7 @@
 #   j1-tls     TLS register trunk, carrier registrar on SIP_IP:5089 with a self-signed certificate (tls_verify)
 #   j1-tcp     TCP register trunk, carrier registrar on SIP_IP:5088, SIP domain carrier.example (next hop = host)
 #   j1-nohost  ip trunk on nohost.invalid (trunk_check DNS failure)
-# Needs extension 1000 and 1003 credentials (phones are SIPp on 25062/25063/25070).
+# Needs extension 1000 and 1003 credentials (phones are SIPp on 25062/25063/25064/25070).
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -236,20 +236,28 @@ check_cdr_internal() {
 }
 
 check_cps() {
+  # Three calls in a burst just after a second boundary: with max_cps 1 at least one must be refused
+  # (503, 500 after the edge) without reaching the carrier, whatever second the rate window starts in.
   trunk_set "$J1" "max_cps = 1"
-  carrier_uas uas_answer.xml 5087 out_cps 2
+  carrier_uas uas_answer.xml 5087 out_cps 3
+  # the carrier sipp must be listening before the first call (a just-started one answers nothing)
+  local i; for i in $(seq 1 50); do sudo ss -lun "sport = :5087" | grep -q "$CAR_IP:5087" && break; sleep 0.1; done
+  sleep "0.$(printf %09d $(( 1000000000 - 10#$(date +%N) )))"
   uac 1003 "800441632960105" 25063 26100 2500 cps_a & local a=$!
-  sleep 0.3
-  uac 1000 "800441632960106" 25062 26000 1000 cps_b; local rb=$?
-  wait $a; local ra=$?
+  uac 1000 "800441632960106" 25062 26000 2500 cps_b & local b=$!
+  uac 1000 "800441632960107" 25064 26200 2500 cps_c & local c=$!
+  wait $a $b $c
   sudo kill $CAR 2>/dev/null; wait $CAR 2>/dev/null
   sleep 1
+  local codes="$(code_of cps_a) $(code_of cps_b) $(code_of cps_c)" n_ok=0 n_ref=0 x
+  for x in $codes; do case "$x" in 200) n_ok=$((n_ok + 1));; 500|503) n_ref=$((n_ref + 1));; esac; done
+  local inv; inv=$(invites out_cps)
   local ev; ev=$(events_of "$J1" cps_hit)
-  info "max_cps 1: first rc=$ra, second $(code_of cps_b); carrier INVITEs $(invites out_cps); cps_hit events: $ev"
+  info "max_cps 1, three calls in a burst: codes $codes; carrier INVITEs $inv; cps_hit events: $ev"
   reset_limits
-  if [ $ra -eq 0 ] && [[ "$(code_of cps_b)" =~ ^50[03]$ ]] && [ "$(invites out_cps)" = 1 ] && [ "${ev%%|*}" -ge 1 ]; then
-    pass cps "max_cps 1: a second call in the same second is refused (503, 500 after the edge) without reaching the carrier; trunk_events cps_hit written"
-  else fail cps "first=$ra second=$(code_of cps_b) invites=$(invites out_cps) ev=$ev"; fi
+  if [ $n_ok -ge 1 ] && [ $n_ref -ge 1 ] && [ $((n_ok + n_ref)) -eq 3 ] && [ "$inv" = "$n_ok" ] && [ "${ev%%|*}" -ge 1 ]; then
+    pass cps "max_cps 1: of three calls in one burst at least one is refused (503, 500 after the edge) without reaching the carrier; trunk_events cps_hit written"
+  else fail cps "codes=$codes invites=$inv ev=$ev"; fi
 }
 
 check_call_failed() {
