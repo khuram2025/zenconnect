@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEven
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  AlertCircle, ArrowRightLeft, Bot, Check, CheckCheck, Clock, FileText, Inbox, Loader2, Mail, MessageCircle, MessageSquare,
+  AlertCircle, ArrowRightLeft, Bot, Check, CheckCheck, Clock, FileText, Inbox, Loader2, Mail, MessageSquare,
   Paperclip, Phone, PhoneIncoming, PhoneMissed, PhoneOutgoing, Plus, Send,
 } from "lucide-react";
 import { ApiError, errorText } from "@/lib/api";
@@ -18,11 +18,12 @@ import { Dialog } from "@/components/ui/dialog";
 import { Field, Input, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Avatar, EmptyState, Skeleton } from "@/components/ui/misc";
+import { CHANNEL_ICON, CHANNEL_LABEL, DIGITAL, type DigitalChannel } from "@/lib/channels";
 
 // ---- channels service shapes (services/channels/openapi.yaml) ----
-type Channel = "chat" | "whatsapp" | "email";
+type Channel = DigitalChannel;
 type Status = "bot" | "queued" | "offered" | "assigned" | "backlog" | "closed";
-interface Identity { kind: "phone" | "email" | "web_visitor"; value: string }
+interface Identity { kind: "phone" | "email" | "web_visitor" | "messenger" | "instagram" | "telegram"; value: string }
 interface Customer { id: string; display_name: string; language?: string; identities?: Identity[] }
 interface Conversation {
   id: string; account_id: string; channel: Channel; customer_id: string; status: Status; subject?: string; language?: string;
@@ -43,8 +44,10 @@ interface TimelineItem {
 }
 interface Account { id: string; kind: Channel; name: string; enabled: boolean }
 
-const ICON: Record<Channel, typeof Mail> = { chat: MessageSquare, whatsapp: MessageCircle, email: Mail };
-const LABEL: Record<Channel, string> = { chat: "Web chat", whatsapp: "WhatsApp", email: "Email" };
+const ICON: Record<Channel, typeof Mail> = CHANNEL_ICON;
+const LABEL: Record<Channel, string> = CHANNEL_LABEL;
+/** Channels an agent can write to first (services/channels core.Start). */
+const STARTABLE: Channel[] = ["whatsapp", "sms", "email"];
 const STATUS: Record<Status, { label: string; tone: "neutral" | "primary" | "success" | "warning" | "info" }> = {
   bot: { label: "AI agent", tone: "info" },
   queued: { label: "Waiting", tone: "warning" },
@@ -100,7 +103,7 @@ export function InboxPage() {
           <div className="space-y-3 border-b border-border px-4 pb-3 pt-4">
             <div className="flex items-center justify-between">
               <h1 className="text-[17px] font-semibold tracking-tight">Inbox</h1>
-              {isSup && (accounts.data?.items ?? []).some((a) => a.kind !== "chat" && a.enabled) && (
+              {isSup && (accounts.data?.items ?? []).some((a) => STARTABLE.includes(a.kind) && a.enabled) && (
                 <Button size="sm" variant="secondary" onClick={() => setComposing(true)}><Plus className="h-3.5 w-3.5" />New</Button>
               )}
             </div>
@@ -108,7 +111,7 @@ export function InboxPage() {
               <Tabs value={view} onChange={(v) => { setView(v); setOpenId(null); }} tabs={[{ id: "mine", label: "Mine" }, ...(isSup ? [{ id: "open" as const, label: "All open" }] : []), { id: "closed", label: "Closed" }]} />
             </div>
             <Select value={channel || "all"} onValueChange={(v) => { setChannel(v === "all" ? "" : (v as Channel)); setOpenId(null); }}
-              options={[{ value: "all", label: "All channels" }, { value: "chat", label: "Web chat" }, { value: "whatsapp", label: "WhatsApp" }, { value: "email", label: "Email" }]} />
+              options={[{ value: "all", label: "All channels" }, ...DIGITAL.map((c) => ({ value: c, label: CHANNEL_LABEL[c] }))]} />
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
             {list.isLoading ? (
@@ -116,7 +119,7 @@ export function InboxPage() {
             ) : list.error ? (
               <EmptyState icon={<AlertCircle />} title="Conversations could not be loaded" description={errorText(list.error)} />
             ) : items.length === 0 ? (
-              <EmptyState icon={<Inbox />} title={view === "closed" ? "Nothing closed yet" : "All caught up"} description={view === "mine" ? "New chats, WhatsApp messages and emails are offered here when you are available." : undefined} />
+              <EmptyState icon={<Inbox />} title={view === "closed" ? "Nothing closed yet" : "All caught up"} description={view === "mine" ? "New chats, messages and emails are offered here when you are available." : undefined} />
             ) : (
               <ul>
                 {items.map((c) => <ConversationRow key={c.id} c={c} active={c.id === openId} mine={c.offer_user_id === me?.user.id && c.status === "offered"} onClick={() => setOpenId(c.id)} />)}
@@ -128,7 +131,7 @@ export function InboxPage() {
         {/* ---- thread ---- */}
         <main className={cn("min-h-0 min-w-0 flex-col bg-subtle", openId ? "flex" : "hidden md:flex")}>
           {open ? <Thread key={open.id} tid={tid} c={open} meId={me?.user.id ?? ""} onBack={() => setOpenId(null)} /> : (
-            <div className="flex flex-1 items-center justify-center"><EmptyState icon={<MessageSquare />} title="Pick a conversation" description="Chats, WhatsApp messages and emails from your queues show up on the left." /></div>
+            <div className="flex flex-1 items-center justify-center"><EmptyState icon={<MessageSquare />} title="Pick a conversation" description="Chats, messages and emails from your queues show up on the left." /></div>
           )}
         </main>
 
@@ -137,7 +140,7 @@ export function InboxPage() {
           {open ? <CustomerPanel tid={tid} c={open} /> : null}
         </aside>
       </div>
-      {composing && <NewConversationDialog tid={tid} accounts={(accounts.data?.items ?? []).filter((a) => a.kind !== "chat" && a.enabled)} onClose={(id) => { setComposing(false); if (id) { setView("mine"); setOpenId(id); } }} />}
+      {composing && <NewConversationDialog tid={tid} accounts={(accounts.data?.items ?? []).filter((a) => STARTABLE.includes(a.kind) && a.enabled)} onClose={(id) => { setComposing(false); if (id) { setView("mine"); setOpenId(id); } }} />}
     </ServiceGate>
   );
 }
@@ -436,13 +439,15 @@ function NewConversationDialog({ tid, accounts, onClose }: { tid: string; accoun
       method: "POST",
       body: acc?.kind === "email"
         ? { account_id: accountId, to, name: name || undefined, subject, text }
+        : acc?.kind === "sms"
+        ? { account_id: accountId, to, name: name || undefined, text }
         : { account_id: accountId, to, name: name || undefined, template: { name: tpl.name, language: tpl.language, params: tpl.params ? tpl.params.split("|").map((s) => s.trim()) : [] } },
     }),
     onSuccess: (r) => { toast.success("Sent"); onClose(r.conversation.id); },
   });
   const err = (f: string) => (start.error instanceof ApiError ? start.error.fieldError(f) : undefined);
   return (
-    <Dialog open wide onOpenChange={(v) => !v && onClose()} title="New conversation" description="Write to a customer first. It is assigned to you and not routed through a queue."
+    <Dialog open wide onOpenChange={(v) => !v && onClose()} title="New conversation" description="Write to a customer first by WhatsApp, SMS or email. It is assigned to you and not routed through a queue."
       footer={<><Button variant="secondary" onClick={() => onClose()}>Cancel</Button><Button loading={start.isPending} onClick={() => start.mutate()}><Send className="h-4 w-4" />Send</Button></>}>
       <div className="grid gap-3 sm:grid-cols-2">
         {start.error && !(start.error instanceof ApiError && start.error.errors.length) && <p className="rounded-lg border border-danger/30 bg-danger/5 px-3 py-2 text-[13px] text-danger sm:col-span-2">{errorText(start.error)}</p>}
@@ -454,6 +459,8 @@ function NewConversationDialog({ tid, accounts, onClose }: { tid: string; accoun
             <Field label="Subject" htmlFor="nc-sub" error={err("subject")}><Input id="nc-sub" value={subject} onChange={(e) => setSubject(e.target.value)} /></Field>
             <div className="sm:col-span-2"><Field label="Message" htmlFor="nc-text" error={err("text")}><Textarea id="nc-text" rows={6} value={text} onChange={(e) => setText(e.target.value)} /></Field></div>
           </>
+        ) : acc?.kind === "sms" ? (
+          <div className="sm:col-span-2"><Field label="Message" htmlFor="nc-text" error={err("text")} hint={`${text.length} characters${text.length > 160 ? `, sent as ${Math.ceil(text.length / 153)} parts` : ""}`}><Textarea id="nc-text" rows={4} value={text} onChange={(e) => setText(e.target.value)} /></Field></div>
         ) : (
           <>
             <Field label="Template" htmlFor="nc-tpl" hint="WhatsApp starts a conversation only with an approved template." error={err("template")}><Input id="nc-tpl" value={tpl.name} onChange={(e) => setTpl({ ...tpl, name: e.target.value })} placeholder="order_update" /></Field>
@@ -485,7 +492,7 @@ function CustomerPanel({ tid, c }: { tid: string; c: Conversation }) {
       {(cust?.identities ?? []).length > 0 && (
         <dl className="mt-5 space-y-2 text-[12.5px]">
           {(cust?.identities ?? []).filter((i) => i.kind !== "web_visitor").map((i) => (
-            <div key={i.kind + i.value} className="flex items-center gap-2"><dt className="text-muted-fg">{i.kind === "phone" ? <Phone className="h-3.5 w-3.5" /> : <Mail className="h-3.5 w-3.5" />}</dt><dd className="min-w-0 truncate font-medium">{i.value}</dd></div>
+            <div key={i.kind + i.value} className="flex items-center gap-2"><dt className="text-muted-fg">{i.kind === "phone" ? <Phone className="h-3.5 w-3.5" /> : i.kind === "email" ? <Mail className="h-3.5 w-3.5" /> : (() => { const I = CHANNEL_ICON[i.kind as Channel] ?? MessageSquare; return <I className="h-3.5 w-3.5" />; })()}</dt><dd className="min-w-0 truncate font-medium" title={i.value}>{i.kind === "phone" || i.kind === "email" ? i.value : `${CHANNEL_LABEL[i.kind as Channel] ?? i.kind} user`}</dd></div>
           ))}
         </dl>
       )}

@@ -120,7 +120,7 @@ func build() *Catalog {
 			Values: []string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}},
 		{Name: "queue", Label: "Queue", Kind: DimAttribute, Entity: "queue", Description: "Contact center queue (filter by name, number or id)"},
 		{Name: "agent", Label: "Agent", Kind: DimAttribute, Entity: "agent", Description: "Human agent (filter by extension, name or id)"},
-		{Name: "channel", Label: "Channel", Kind: DimAttribute, Description: "voice, chat, whatsapp or email"},
+		{Name: "channel", Label: "Channel", Kind: DimAttribute, Description: "voice, chat, whatsapp, messenger, instagram, telegram, sms or email"},
 		{Name: "language", Label: "Language", Kind: DimAttribute, Description: "Language code of the contact or AI session, e.g. en, ar"},
 		{Name: "intent", Label: "Intent", Kind: DimAttribute, Description: "Caller intent detected by the IVR or AI agent"},
 		{Name: "priority", Label: "Priority", Kind: DimAttribute, Description: "Queue priority 0-9"},

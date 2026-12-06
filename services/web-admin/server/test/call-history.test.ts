@@ -20,7 +20,7 @@ suite("my call history, favourites and phone prefs", () => {
   /** One CDR (and optionally its rpt_calls row), minutes ago. */
   const call = async (key: string, tid: string, o: {
     from: string; to: string; ago: number; talk?: number; cause?: string; route?: string; recorded?: boolean;
-    rpt?: { extensions: string[]; answered_by?: string | null; name?: string; direction?: string };
+    rpt?: { extensions: string[]; answered_by?: string | null; name?: string; direction?: string; dialled?: string };
   }) => {
     const uuid = randomUUID();
     const start = new Date(Date.now() - o.ago * 60_000);
@@ -39,7 +39,7 @@ suite("my call history, favourites and phone prefs", () => {
         `INSERT INTO rpt_calls (tenant_id, call_id, direction, caller_id_number, caller_id_name, destination_number, extensions,
                                 answered_by_extension, started_at, answered_at, ended_at, billsec)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-        [tid, uuid, o.rpt.direction ?? "inbound", o.from, o.rpt.name ?? null, o.to, o.rpt.extensions, o.rpt.answered_by ?? null, start, answer, end, talk],
+        [tid, uuid, o.rpt.direction ?? "inbound", o.from, o.rpt.name ?? null, o.rpt.dialled ?? o.to, o.rpt.extensions, o.rpt.answered_by ?? null, start, answer, end, talk],
       );
     }
     cdr[key] = r.rows[0]!.id;
@@ -116,6 +116,14 @@ suite("my call history, favourites and phone prefs", () => {
     expect(b.body.items[2]).toMatchObject({ direction: "incoming", party: { name: "Alice Agent" } });
   });
 
+  it("shows the DID a caller dialled (from rpt_calls; the CDR has the extension after the transfer)", async () => {
+    await call("didAnswered", acme, { from: "+971507777777", to: "1001", ago: 8, talk: 20, rpt: { extensions: ["1001"], answered_by: "1001", dialled: "+97145550001" } });
+    const r = await alice.get(`/tenants/${acme}/me/calls?limit=1`);
+    expect(r.body.items[0]).toMatchObject({ id: cdr.didAnswered, direction: "incoming", status: "answered", via: "+97145550001", party: { number: "+971507777777" } });
+    expect((await alice.get(`/tenants/${acme}/me/calls?q=5550001`)).body.items.map((i: any) => i.id)).toContain(cdr.didAnswered);
+    expect((await alice.del(`/tenants/${acme}/me/calls/${cdr.didAnswered}`)).status).toBe(204);
+  });
+
   it("filters by type, scope, person, text, duration, recording and date, and pages", async () => {
     const ids = async (qs: string) => (await alice.get(`/tenants/${acme}/me/calls?${qs}`)).body.items.map((i: any) => i.id);
     expect(await ids("type=missed")).toEqual([cdr.didMissed]);
@@ -183,7 +191,7 @@ suite("my call history, favourites and phone prefs", () => {
     expect((await alice.get(`/tenants/${acme}/me/calls`)).body.items).toEqual([]);
     expect((await bob.get(`/tenants/${acme}/me/calls`)).body.items.length).toBeGreaterThan(0);
     const n = await dbi.admin.query("SELECT count(*)::int AS n FROM cdrs WHERE tenant_id = $1", [acme]);
-    expect(n.rows[0].n).toBe(9);
+    expect(n.rows[0].n).toBe(10);
   });
 
   it("keeps view choices per section and favourites for lines and numbers", async () => {

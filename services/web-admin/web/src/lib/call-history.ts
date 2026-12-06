@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCollab } from "@/lib/collab";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { api, del, errorText, post } from "@/lib/api";
@@ -112,7 +113,8 @@ export function useMyCalls(tid: string, f: Partial<HistoryFilters>, enabled = tr
     enabled,
     retry: false,
     placeholderData: (prev) => prev,
-    refetchInterval: 60_000,
+    // Only while the tab is visible (react-query pauses intervals in the background).
+    refetchInterval: 15_000,
   });
 }
 
@@ -139,22 +141,41 @@ export function useCallSummary(tid: string, enabled = true) {
     queryFn: () => api<CallSummary>(`/tenants/${tid}/me/calls/summary?since=${encodeURIComponent(localMidnight())}`),
     enabled,
     retry: false,
-    refetchInterval: 30_000,
+    refetchInterval: 15_000,
   });
 }
 
-/** Refreshes history a moment after a call on this browser ends (the PBX writes the CDR at hangup). */
-export function useRefreshOnCallEnd(tid: string, sp: Softphone | null) {
+/**
+ * Refreshes history a moment after any call on my extension ends: one on this browser, or one my
+ * line had anywhere else (desk phone, other app, a call that rang me and went to voicemail), seen
+ * through the live line state collab streams. The PBX writes the CDR at hangup.
+ */
+export function useRefreshOnCallEnd(tid: string, sp: Softphone | null, ext: string | null | undefined) {
   const qc = useQueryClient();
+  const c = useCollab();
   const last = sp?.lastEnded?.id;
   const first = useRef(true);
+  const refresh = useCallback(() => setTimeout(() => void qc.invalidateQueries({ queryKey: historyKey(tid) }), 1500), [qc, tid]);
   useEffect(() => {
     if (first.current) { first.current = false; return; }
     if (!last) return;
-    const t = setTimeout(() => void qc.invalidateQueries({ queryKey: historyKey(tid) }), 2500);
+    const t = refresh();
     return () => clearTimeout(t);
-  }, [last, tid, qc]);
+  }, [last, refresh]);
+  // My line going back to idle after ringing or a call.
+  const getLine = useCallback(() => (ext && c ? c.store.extensions.get(ext)?.state ?? null : null), [c, ext]);
+  const line = useSyncExternalStore(c?.store.subscribe ?? noopSub, getLine, getLine);
+  const prev = useRef(line);
+  useEffect(() => {
+    const was = prev.current;
+    prev.current = line;
+    if (was && was !== "idle" && (line === "idle" || line === null)) {
+      const t = refresh();
+      return () => clearTimeout(t);
+    }
+  }, [line, refresh]);
 }
+const noopSub = () => () => {};
 
 export function useMarkSeen(tid: string) {
   const qc = useQueryClient();

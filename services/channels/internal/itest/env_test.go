@@ -40,6 +40,9 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/email"
+	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/meta"
+	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/sms"
+	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/telegram"
 	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/webchat"
 	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/whatsapp"
 	"github.com/khuram2025/zenconnect/services/channels/internal/auth"
@@ -77,6 +80,8 @@ type env struct {
 	imap  string // host:port
 	ai    *fakeAI
 	hub   *webchat.Hub
+	prov  *fakeProv // Messenger/Instagram Graph, Telegram, Twilio and Telnyx stand-in (029)
+	smsA  *sms.Adapter
 }
 
 func newEnv(t *testing.T) *env {
@@ -130,10 +135,15 @@ func newEnv(t *testing.T) *env {
 	e.ai = newFakeAI(t)
 
 	wa := &whatsapp.Adapter{Client: &whatsapp.Client{}}
+	e.prov = newFakeProv(t)
+	fb := &meta.Adapter{}
+	tg := &telegram.Adapter{PublicURL: "https://zc.example"}
+	e.smsA = &sms.Adapter{PublicURL: "https://zc.example"}
 	e.svc = &core.Service{
 		Store: st, Bus: e.bus, Box: box, Log: log, ACDTimeout: time.Second,
-		Adapters: map[string]core.Adapter{model.ChannelChat: webchat.Adapter{}, model.ChannelWhatsApp: wa, model.ChannelEmail: &email.Sender{}},
-		Bot:      &bot.Client{BaseURL: e.ai.srv.URL, Token: func(context.Context, string) (string, error) { return "svc-token", nil }},
+		Adapters: map[string]core.Adapter{model.ChannelChat: webchat.Adapter{}, model.ChannelWhatsApp: wa, model.ChannelEmail: &email.Sender{},
+			model.ChannelMessenger: fb, model.ChannelInstagram: fb, model.ChannelTelegram: tg, model.ChannelSMS: e.smsA},
+		Bot: &bot.Client{BaseURL: e.ai.srv.URL, Token: func(context.Context, string) (string, error) { return "svc-token", nil }},
 	}
 	e.svc.Background(ctx)
 	e.hub = &webchat.Hub{}
@@ -150,7 +160,16 @@ func newEnv(t *testing.T) *env {
 		Verifier: &auth.Verifier{Keys: auth.StaticKeys(keys), Issuer: "zenconnect", Audience: "channels"},
 		Webchat:  &webchat.Handler{Svc: e.svc, Tokens: webchat.NewTokens(nil), Hub: e.hub, Log: log},
 		WhatsApp: &whatsapp.Handler{Svc: e.svc, Log: log},
-		Checkers: map[string]server.Checker{model.ChannelWhatsApp: wa.Check},
+		Checkers: map[string]server.Checker{model.ChannelWhatsApp: wa.Check, model.ChannelMessenger: fb.Check, model.ChannelInstagram: fb.Check,
+			model.ChannelTelegram: tg.Check, model.ChannelSMS: e.smsA.Check},
+		Hooks: map[string]http.HandlerFunc{
+			"GET /webhooks/messenger/{key}":   (&meta.Handler{Svc: e.svc, Log: log, Channel: model.ChannelMessenger}).Verify,
+			"POST /webhooks/messenger/{key}":  (&meta.Handler{Svc: e.svc, Log: log, Channel: model.ChannelMessenger}).Receive,
+			"POST /webhooks/instagram/{key}":  (&meta.Handler{Svc: e.svc, Log: log, Channel: model.ChannelInstagram}).Receive,
+			"POST /webhooks/telegram/{key}":   (&telegram.Handler{Svc: e.svc, Log: log}).Receive,
+			"POST /webhooks/sms/{key}":        (&sms.Handler{Svc: e.svc, Log: log, Adapter: e.smsA}).Inbound,
+			"POST /webhooks/sms/{key}/status": (&sms.Handler{Svc: e.svc, Log: log, Adapter: e.smsA}).Status,
+		},
 		Media: func(ctx context.Context, a model.Account, s map[string]string, ref string) ([]byte, string, error) {
 			return wa.FetchMedia(ctx, a, s, ref)
 		},

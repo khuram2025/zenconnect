@@ -263,7 +263,7 @@ function GeneralTab({ u, setU, exts, selfId, fieldErr, tid }: {
           <Field label="Extension" htmlFor="u-ext" error={fieldErr("sip_subscriber_id")}>
             <Select id="u-ext" value={u.sip_subscriber_id ?? "none"} onValueChange={(v) => set("sip_subscriber_id", v === "none" ? null : v)} options={extOptions} />
           </Field>
-          <Field label="Outgoing caller ID" hint={<>Set on <Link className="text-primary hover:underline" to={tenantPath(tid, "lines")}>Phone lines</Link>, under Numbers</>}>
+          <Field label="Outgoing caller ID" hint={<>Set on <Link className="text-primary hover:underline" to={tenantPath(tid, "lines")}>Voice &amp; chat</Link>, under Numbers</>}>
             <Input value={callerId ? callerId.e164 : ext ? "Company default" : "No extension"} disabled />
           </Field>
           <div className="sm:col-span-2">

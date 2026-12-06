@@ -107,7 +107,7 @@ export function PhonePage() {
     refetchInterval: 30_000,
   });
   const summary = useCallSummary(tid, hasExt);
-  useRefreshOnCallEnd(tid, sp);
+  useRefreshOnCallEnd(tid, sp, me?.user.extension);
   const call = useCall(sp);
   const ready = !!sp && sp.enabled && sp.status === "ready" && !sp.call;
   const onHistory = useCallback((n: string) => { setFocusNumber(n); setTab("calls"); }, []); // eslint-disable-line react-hooks/exhaustive-deps
