@@ -208,6 +208,22 @@ class CollabFlowTest {
 
     private fun back() = androidx.test.uiautomator.UiDevice.getInstance(InstrumentationRegistry.getInstrumentation()).pressBack()
 
+    /**
+     * Closes a ModalBottomSheet with the back key. A back press that lands while the sheet is
+     * still animating open is dropped, so wait for idle first and press again every 2 s until
+     * the sheet is gone.
+     */
+    private fun closeSheet(tag: String) {
+        compose.waitForIdle()
+        var lastPress = 0L
+        waitFor("$tag closed") {
+            if (!tagShown(tag)) return@waitFor true
+            val now = System.currentTimeMillis()
+            if (now - lastPress > 2_000) { lastPress = now; back() }
+            false
+        }
+    }
+
     private fun tagShown(tag: String) = compose.onAllNodes(hasTestTag(tag), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
     private fun textShown(tag: String, text: String) = compose.onAllNodes(hasTestTag(tag) and hasText(text, substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
     private fun sent(prefix: String) = requests.filter { it.startsWith(prefix) }
@@ -240,8 +256,7 @@ class CollabFlowTest {
         compose.onNodeWithTag("person_1003").performClick()
         waitFor("profile card") { tagShown("person_call") }
         shot("2-profile")
-        back()
-        waitFor("profile closed") { !tagShown("person_sheet") }
+        closeSheet("person_sheet")
         compose.onNodeWithTag("person_1002").performTouchInput { longClick() }
         waitFor("favourite saved") { sent("PUT $base/favorites/$bob").isNotEmpty() }
         compose.onNodeWithTag("filter_favourites").performClick()
