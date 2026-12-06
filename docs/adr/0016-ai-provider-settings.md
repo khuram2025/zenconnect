@@ -1,7 +1,7 @@
 # ADR 0016: AI provider keys and per-task model choices
 
 Status: accepted (2026-12-05)
-Owner: services/ai-gateway. Screens: services/web-admin (`/t/<tid>/ai`, `/platform/ai`).
+Owner: services/ai-gateway. Screens: services/web-admin (`/<company short name>/ai`, e.g. `/acme/ai`, `/platform/ai`).
 Migration: `deploy/compose/migrations/019_ai_settings.sql`.
 
 ## Context

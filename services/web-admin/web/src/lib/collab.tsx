@@ -274,6 +274,32 @@ export function conversationTitle(c: Conversation, myId: string, people: Map<str
   return c.title ?? "Group";
 }
 
+/** Readable name for a chat's URL: letters and digits of any script, dashes between words. */
+export function urlName(s: string) {
+  return s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/, "");
+}
+
+/**
+ * Readable URL names for chats: a direct chat is named after the colleague (/acme/team/sara-khan),
+ * a group after its title (/acme/team/night-shift). Equal names get -2, -3 ... in the order the chats
+ * were made, so an existing chat keeps its name. Chats not in the list still open by id.
+ */
+export function chatUrlNames(convs: Conversation[], myId: string, people: Map<string, Person>) {
+  const slugOf = new Map<string, string>();
+  const idOf = new Map<string, string>();
+  const sorted = [...convs].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+  for (const c of sorted) {
+    const base = urlName(conversationTitle(c, myId, people)) || "chat";
+    let name = base;
+    for (let n = 2; idOf.has(name) || isUuidLike(name); n++) name = `${base}-${n}`;
+    slugOf.set(c.id, name);
+    idOf.set(name, c.id);
+  }
+  return { slugOf, idOf };
+}
+
+const isUuidLike = (s: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
+
 export function otherMember(c: Conversation, myId: string) {
   return c.kind === "direct" ? c.members.find((m) => m.user_id !== myId)?.user_id ?? null : null;
 }

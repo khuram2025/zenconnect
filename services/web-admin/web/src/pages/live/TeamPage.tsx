@@ -1,5 +1,5 @@
-import { useDeferredValue, useMemo, useState, useSyncExternalStore } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useDeferredValue, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { AtSign, BellOff, MessageCircle, MessagesSquare, Phone, Pin, Search, Settings2, SquarePen, Star, Users, X } from "lucide-react";
@@ -12,9 +12,9 @@ import { Tip } from "@/components/ui/tooltip";
 import { ServiceGate } from "@/lib/svc";
 import { errorText } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { rolesIn, useMe, useTenantId } from "@/lib/session";
+import { rolesIn, useMe, useTenantId, tenantPath } from "@/lib/session";
 import {
-  collab, collabKey, conversationTitle, enableDesktopNotifications, otherMember, plainText, useCollab, useCollabMe, useConversations, usePeople,
+  chatUrlNames, collab, collabKey, conversationTitle, enableDesktopNotifications, otherMember, plainText, useCollab, useCollabMe, useConversations, usePeople,
   usePresence, useTyping, type Availability, type Conversation, type Message, type Person,
 } from "@/lib/collab";
 import { ChatView, GroupAvatar } from "@/components/collab/ChatView";
@@ -39,8 +39,9 @@ function Team() {
   const tid = useTenantId();
   const { data: me } = useMe();
   const c = useCollab();
-  const { cid } = useParams();
+  const { cid: param } = useParams();
   const navigate = useNavigate();
+  const loc = useLocation();
   const qc = useQueryClient();
   const enabled = !!c?.enabled;
   // Re-render on presence changes (for the online count).
@@ -48,6 +49,11 @@ function Team() {
   const convs = useConversations(tid, enabled);
   const people = usePeople(tid, enabled);
   const byId = useMemo(() => new Map((people.data ?? []).map((p) => [p.user_id, p])), [people.data]);
+  // Chats open at readable addresses (/acme/team/sara-khan); links by chat id still work.
+  const myUserId = me?.user.id;
+  const names = useMemo(() => (convs.data && people.data && myUserId ? chatUrlNames(convs.data, myUserId, byId) : null), [convs.data, people.data, myUserId, byId]);
+  const cid = param ? names?.idOf.get(param) ?? param : undefined;
+  const chatPath = (id: string) => tenantPath(tid, `team/${names?.slugOf.get(id) ?? id}`);
   const [tab, setTab] = useState<Tab>("chats");
   const [q, setQ] = useState("");
   const dq = useDeferredValue(q.trim());
@@ -62,10 +68,14 @@ function Team() {
   const single = useQuery({
     queryKey: collabKey(tid, "conversation", cid),
     queryFn: () => collab<Conversation>(tid, `conversations/${cid}`),
-    enabled: enabled && !!cid && !!convs.data && !active,
+    enabled: enabled && !!cid && /^[0-9a-f-]{36}$/i.test(cid) && !!convs.data && !active,
     retry: false,
   });
   const conv = active ?? single.data ?? null;
+  const canonical = active && names?.slugOf.get(active.id);
+  useEffect(() => {
+    if (canonical && param !== canonical) navigate(`${tenantPath(tid, `team/${canonical}`)}${loc.search}`, { replace: true });
+  }, [canonical, param, tid, loc.search, navigate]);
 
   const create = useMutation({
     mutationFn: (v: { user_ids: string[]; title?: string; announcement?: boolean }) =>
@@ -77,7 +87,7 @@ function Team() {
       qc.setQueryData<Conversation[]>(collabKey(tid, "conversations"), (old) => (old ? [conv, ...old.filter((x) => x.id !== conv.id)] : old));
       setPicker(false);
       setTab("chats");
-      navigate(`/t/${tid}/team/${conv.id}`);
+      navigate(tenantPath(tid, `team/${conv.id}`));
     },
     onError: (e) => toast.error(errorText(e)),
   });
@@ -136,7 +146,7 @@ function Team() {
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
           {tab === "chats" ? (
-            <ChatList tid={tid} myId={me.user.id} convs={convs.data} loading={convs.isLoading} people={byId} q={dq} activeId={cid ?? null} onNew={() => setPicker(true)} onPeople={() => setTab("people")} />
+            <ChatList tid={tid} myId={me.user.id} convs={convs.data} loading={convs.isLoading} people={byId} q={dq} activeId={cid ?? null} chatPath={chatPath} onNew={() => setPicker(true)} onPeople={() => setTab("people")} />
           ) : (
             <PeopleList myId={me.user.id} people={people.data} loading={people.isLoading} q={dq} onProfile={setProfile} />
           )}
@@ -145,10 +155,10 @@ function Team() {
 
       <section className={cn("min-h-0 min-w-0 bg-subtle", !cid && "hidden md:block")}>
         {conv ? (
-          <ChatView key={conv.id} conv={conv} people={byId} onBack={() => navigate(`/t/${tid}/team`)} onOpenProfile={(uid) => setProfile(byId.get(uid) ?? null)} isSupervisor={isSupervisor} />
+          <ChatView key={conv.id} conv={conv} people={byId} onBack={() => navigate(tenantPath(tid, `team`))} onOpenProfile={(uid) => setProfile(byId.get(uid) ?? null)} isSupervisor={isSupervisor} />
         ) : cid && (single.isError || (convs.data && !single.isLoading && !active && !single.data)) ? (
           <div className="flex h-full items-center justify-center p-6">
-            <EmptyState icon={<MessagesSquare />} title="This chat isn't available" description="It may have been removed, or you are no longer a member." action={<Button variant="secondary" onClick={() => navigate(`/t/${tid}/team`)}>Back to chats</Button>} />
+            <EmptyState icon={<MessagesSquare />} title="This chat isn't available" description="It may have been removed, or you are no longer a member." action={<Button variant="secondary" onClick={() => navigate(tenantPath(tid, `team`))}>Back to chats</Button>} />
           </div>
         ) : cid ? (
           <div className="p-6"><Skeleton className="h-full min-h-64" /></div>
@@ -175,9 +185,9 @@ function Team() {
 // ---- chats ----------------------------------------------------------------------------
 
 function ChatList({
-  tid, myId, convs, loading, people, q, activeId, onNew, onPeople,
+  tid, myId, convs, loading, people, q, activeId, chatPath, onNew, onPeople,
 }: {
-  tid: string; myId: string; convs: Conversation[] | undefined; loading: boolean; people: Map<string, Person>; q: string; activeId: string | null; onNew: () => void; onPeople: () => void;
+  tid: string; myId: string; convs: Conversation[] | undefined; loading: boolean; people: Map<string, Person>; q: string; activeId: string | null; chatPath: (id: string) => string; onNew: () => void; onPeople: () => void;
 }) {
   const navigate = useNavigate();
   const list = useMemo(() => {
@@ -210,7 +220,7 @@ function ChatList({
   }
   const pinned = list.filter((x) => x.me.pinned);
   const rest = list.filter((x) => !x.me.pinned);
-  const row = (x: Conversation) => <ChatRow key={x.id} conv={x} myId={myId} people={people} active={x.id === activeId} onClick={() => navigate(`/t/${tid}/team/${x.id}`)} />;
+  const row = (x: Conversation) => <ChatRow key={x.id} conv={x} myId={myId} people={people} active={x.id === activeId} onClick={() => navigate(chatPath(x.id))} />;
   return (
     <div>
       {pinned.length > 0 && (
@@ -231,7 +241,7 @@ function ChatList({
               const sender = h.sender_id === myId ? "You" : people.get(h.sender_id ?? "")?.display_name ?? "Someone";
               return (
                 <li key={h.id}>
-                  <button className="block w-full border-b border-border px-4 py-2.5 text-left hover:bg-muted/60" onClick={() => navigate(`/t/${tid}/team/${h.conversation_id}`)}>
+                  <button className="block w-full border-b border-border px-4 py-2.5 text-left hover:bg-muted/60" onClick={() => navigate(chatPath(h.conversation_id))}>
                     <div className="flex items-baseline gap-2 text-[12px] text-muted-fg">
                       <span className="min-w-0 flex-1 truncate">{sender}{cv ? ` in ${conversationTitle(cv, myId, people)}` : ""}</span>
                       <span>{listTime(h.created_at)}</span>

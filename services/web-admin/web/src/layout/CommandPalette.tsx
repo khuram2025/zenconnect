@@ -5,7 +5,7 @@ import { Building2, CornerDownLeft, LogOut, Moon, Search } from "lucide-react";
 import type { Me } from "@/lib/types";
 import type { NavItem } from "./AppShell";
 import { Kbd } from "@/components/ui/misc";
-import { useSignOut } from "@/lib/session";
+import { useSignOut, tenantPath } from "@/lib/session";
 import { useTheme } from "@/lib/theme";
 
 const item = "flex cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-[13.5px] text-fg data-[selected=true]:bg-muted";
@@ -46,7 +46,7 @@ export function CommandPalette({ open, onOpenChange, me, nav }: { open: boolean;
               {me.tenants.length > 1 && (
                 <Command.Group heading="Tenants" className="[&_[cmdk-group-heading]]:px-3 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-[11.5px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-muted-fg">
                   {me.tenants.map((t) => (
-                    <Command.Item key={t.id} value={`tenant ${t.name} ${t.slug} ${t.sip_domain ?? ""}`} onSelect={() => go(() => navigate(`/t/${t.id}/overview`))} className={item}>
+                    <Command.Item key={t.id} value={`tenant ${t.name} ${t.slug} ${t.sip_domain ?? ""}`} onSelect={() => go(() => navigate(tenantPath(t, `overview`)))} className={item}>
                       <Building2 className="h-4 w-4 text-muted-fg" />
                       {t.name}
                       <span className="ml-auto font-mono text-[12px] text-muted-fg">{t.sip_domain}</span>

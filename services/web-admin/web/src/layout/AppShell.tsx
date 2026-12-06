@@ -15,7 +15,7 @@ import { PhoneProvider } from "@/lib/phone";
 import { CollabProvider, useCollab, usePresence } from "@/lib/collab";
 import { PresenceDot, StatusButton } from "@/components/collab/presence";
 import { cn } from "@/lib/cn";
-import { isPlatform, rolesIn, useSignOut } from "@/lib/session";
+import { isPlatform, rolesIn, useSignOut, tenantPath, findTenant } from "@/lib/session";
 import { useTheme } from "@/lib/theme";
 import { ROLE_LABEL, type Me, type Role } from "@/lib/types";
 
@@ -25,25 +25,25 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
   const items: NavItem[] = [];
   if (tid) {
     items.push(
-      { to: `/t/${tid}/agent`, label: "Agent desktop", icon: Headset, roles: ["agent"], group: "Workspace", shortcut: "G A" },
-      { to: `/t/${tid}/phone`, label: "Phone", icon: BookUser, roles: ["agent", "supervisor", "tenant_admin", "developer"], group: "Workspace", shortcut: "G P" },
-      { to: `/t/${tid}/wallboard`, label: "Live wallboard", icon: Activity, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G W" },
-      { to: `/t/${tid}/team`, label: "Team chat", icon: MessageCircle, roles: ["agent", "supervisor", "tenant_admin", "developer"], group: "Workspace", shortcut: "G H", badge: "team" },
-      { to: `/t/${tid}/inbox`, label: "Inbox", icon: Inbox, roles: ["agent", "supervisor", "tenant_admin"], group: "Workspace", shortcut: "G N" },
-      { to: `/t/${tid}/campaigns`, label: "Campaigns", icon: Megaphone, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G M" },
-      { to: `/t/${tid}/reports`, label: "Reports", icon: BarChart3, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G R" },
-      { to: `/t/${tid}/overview`, label: "Overview", icon: LayoutDashboard, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G O" },
-      { to: `/t/${tid}/lines`, label: "Phone lines", icon: Cable, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G L" },
-      { to: `/t/${tid}/extensions`, label: "Extensions", icon: Phone, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G E" },
-      { to: `/t/${tid}/users`, label: "Users", icon: Users, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G U" },
-      { to: `/t/${tid}/queues`, label: "Queues", icon: ListOrdered, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G Q" },
-      { to: `/t/${tid}/ivr`, label: "IVR builder", icon: Workflow, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G I" },
-      { to: `/t/${tid}/phones`, label: "Desk phones", icon: Smartphone, roles: ["tenant_admin", "supervisor"], group: "Administration" },
-      { to: `/t/${tid}/channels`, label: "Chat, WhatsApp, email", icon: MessagesSquare, roles: ["tenant_admin", "supervisor"], group: "Administration" },
-      { to: `/t/${tid}/integrations`, label: "Integrations", icon: Plug, roles: ["tenant_admin", "supervisor"], group: "Administration" },
-      { to: `/t/${tid}/ai`, label: "AI models and keys", icon: Sparkles, roles: ["tenant_admin"], group: "Administration" },
-      { to: `/t/${tid}/calls`, label: "Call history", icon: PhoneCall, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G C" },
-      { to: `/t/${tid}/audit`, label: "Audit log", icon: FileClock, roles: ["tenant_admin"], group: "Administration" },
+      { to: tenantPath(tid, `agent`), label: "Agent desktop", icon: Headset, roles: ["agent"], group: "Workspace", shortcut: "G A" },
+      { to: tenantPath(tid, `phone`), label: "Phone", icon: BookUser, roles: ["agent", "supervisor", "tenant_admin", "developer"], group: "Workspace", shortcut: "G P" },
+      { to: tenantPath(tid, `wallboard`), label: "Live wallboard", icon: Activity, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G W" },
+      { to: tenantPath(tid, `team`), label: "Team chat", icon: MessageCircle, roles: ["agent", "supervisor", "tenant_admin", "developer"], group: "Workspace", shortcut: "G H", badge: "team" },
+      { to: tenantPath(tid, `inbox`), label: "Inbox", icon: Inbox, roles: ["agent", "supervisor", "tenant_admin"], group: "Workspace", shortcut: "G N" },
+      { to: tenantPath(tid, `campaigns`), label: "Campaigns", icon: Megaphone, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G M" },
+      { to: tenantPath(tid, `reports`), label: "Reports", icon: BarChart3, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G R" },
+      { to: tenantPath(tid, `overview`), label: "Overview", icon: LayoutDashboard, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G O" },
+      { to: tenantPath(tid, `lines`), label: "Phone lines", icon: Cable, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G L" },
+      { to: tenantPath(tid, `extensions`), label: "Extensions", icon: Phone, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G E" },
+      { to: tenantPath(tid, `users`), label: "Users", icon: Users, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G U" },
+      { to: tenantPath(tid, `queues`), label: "Queues", icon: ListOrdered, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G Q" },
+      { to: tenantPath(tid, `ivr`), label: "IVR builder", icon: Workflow, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G I" },
+      { to: tenantPath(tid, `phones`), label: "Desk phones", icon: Smartphone, roles: ["tenant_admin", "supervisor"], group: "Administration" },
+      { to: tenantPath(tid, `channels`), label: "Chat, WhatsApp, email", icon: MessagesSquare, roles: ["tenant_admin", "supervisor"], group: "Administration" },
+      { to: tenantPath(tid, `integrations`), label: "Integrations", icon: Plug, roles: ["tenant_admin", "supervisor"], group: "Administration" },
+      { to: tenantPath(tid, `ai`), label: "AI models and keys", icon: Sparkles, roles: ["tenant_admin"], group: "Administration" },
+      { to: tenantPath(tid, `calls`), label: "Call history", icon: PhoneCall, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G C" },
+      { to: tenantPath(tid, `audit`), label: "Audit log", icon: FileClock, roles: ["tenant_admin"], group: "Administration" },
     );
   }
   items.push(
@@ -56,8 +56,8 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
 }
 
 export function AppShell({ me }: { me: Me }) {
-  const tenantMatch = useMatch("/t/:tid/*");
-  const tid = tenantMatch?.params.tid ?? (isPlatform(me) ? undefined : me.tenants[0]?.id);
+  const tenantMatch = useMatch("/:company/*");
+  const tid = findTenant(me, tenantMatch?.params.company)?.id ?? (isPlatform(me) ? undefined : me.tenants[0]?.id);
   const tenant = me.tenants.find((t) => t.id === tid);
   const nav = useMemo(() => navFor(me, tid), [me, tid]);
   const groups = [...new Set(nav.map((n) => n.group))];
@@ -252,7 +252,7 @@ function OpenChatListener({ tid }: { tid: string | undefined }) {
     if (!tid) return;
     const on = (e: Event) => {
       const id = (e as CustomEvent<{ conversation_id?: string }>).detail?.conversation_id;
-      if (id) navigate(`/t/${tid}/team/${id}`);
+      if (id) navigate(tenantPath(tid, `team/${id}`));
     };
     window.addEventListener("zc:open-chat", on);
     return () => window.removeEventListener("zc:open-chat", on);
@@ -296,8 +296,8 @@ function TenantSwitcher({ me, currentId }: { me: Me; currentId?: string }) {
             key={t.id}
             icon={t.id === currentId ? <Check className="text-primary" /> : <Building2 />}
             onSelect={() => {
-              const section = loc.pathname.match(/^\/t\/[^/]+\/([^/]+)/)?.[1] ?? "overview";
-              navigate(`/t/${t.id}/${section}`);
+              const section = (currentId && loc.pathname.match(/^\/[^/]+\/([^/]+)/)?.[1]) || "overview";
+              navigate(tenantPath(t, `${section}`));
             }}
           >
             <span className="truncate">{t.name}</span>

@@ -7,10 +7,19 @@ import { isUuid } from "../lib/db.js";
 import { parse, z } from "../lib/validate.js";
 import { makeEvent, PLATFORM } from "../events/envelope.js";
 
+/** Short names the console uses as its own top-level paths (/login, /platform, /api ...). The web app's
+ * links are /<short name>/<page>, so a company may not take one of these. Keep in step with
+ * web/src/lib/session.ts RESERVED_SLUGS. */
+export const RESERVED_SLUGS = new Set([
+  "account", "admin", "api", "app", "assets", "auth", "favicon", "healthz", "help", "login", "logout",
+  "platform", "readyz", "settings", "static", "svc", "t",
+]);
+
 const domainRe = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
 const NewTenant = z.object({
   name: z.string().trim().min(2).max(80),
-  slug: z.string().trim().regex(/^[a-z][a-z0-9-]{1,30}$/, "Lower-case letters, digits and dashes, starting with a letter"),
+  slug: z.string().trim().regex(/^[a-z][a-z0-9-]{1,30}$/, "Lower-case letters, digits and dashes, starting with a letter")
+    .refine((s) => !RESERVED_SLUGS.has(s), "This short name is used by the console itself; pick another"),
   sip_domain: z.string().trim().toLowerCase().regex(domainRe, "A domain such as acme.local or pbx.acme.com"),
 });
 const RenameTenant = z.object({ name: z.string().trim().min(2).max(80) });

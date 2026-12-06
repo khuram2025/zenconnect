@@ -1,7 +1,8 @@
 import { lazy, type ComponentType } from "react";
-import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { Loader2 } from "lucide-react";
-import { useMe, homePath } from "@/lib/session";
+import { useMe, homePath, findTenant, rememberTenants, tenantPath } from "@/lib/session";
+import type { Me } from "@/lib/types";
 import { AppShell } from "@/layout/AppShell";
 import { LoginPage } from "@/pages/LoginPage";
 import { AccountPage } from "@/pages/AccountPage";
@@ -51,6 +52,7 @@ export function App() {
       </Routes>
     );
   }
+  rememberTenants(me);
   return (
     <Routes>
       <Route path="/login" element={<Navigate to={homePath(me)} replace />} />
@@ -60,7 +62,7 @@ export function App() {
         <Route path="/platform/tenants" element={<TenantsPage />} />
         <Route path="/platform/admins" element={<AdminsPage />} />
         <Route path="/platform/ai" element={<PlatformAiPage />} />
-        <Route path="/t/:tid">
+        <Route path="/:company" element={<CompanyGate me={me} />}>
           <Route index element={<Navigate to="overview" replace />} />
           <Route path="overview" element={<OverviewPage />} />
           <Route path="extensions" element={<ExtensionsPage />} />
@@ -83,8 +85,32 @@ export function App() {
           <Route path="team/:cid" element={<TeamPage />} />
           <Route path="phone" element={<PhonePage />} />
         </Route>
+        <Route path="/t/:tid/*" element={<OldCompanyLink me={me} />} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>
   );
+}
+
+/** Shows the company's pages only for a company the user belongs to; the URL uses its short name. */
+function CompanyGate({ me }: { me: Me }) {
+  const { company } = useParams();
+  const loc = useLocation();
+  const t = findTenant(me, company);
+  if (!t) return <NotFoundPage />;
+  // Typed with capitals, or an id pasted in place of the short name: show the canonical URL.
+  if (company !== t.slug) {
+    const rest = loc.pathname.split("/").slice(2).join("/");
+    return <Navigate to={`${tenantPath(t, rest)}${loc.search}${loc.hash}`} replace />;
+  }
+  return <Outlet />;
+}
+
+/** Old links (/t/<company id>/...) still work: they move to /<short name>/... */
+function OldCompanyLink({ me }: { me: Me }) {
+  const { tid, "*": rest } = useParams();
+  const loc = useLocation();
+  const t = findTenant(me, tid);
+  if (!t) return <NotFoundPage />;
+  return <Navigate to={`${tenantPath(t, rest ?? "")}${loc.search}${loc.hash}`} replace />;
 }
