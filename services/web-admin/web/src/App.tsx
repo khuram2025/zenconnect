@@ -15,6 +15,7 @@ import { NotFoundPage } from "@/pages/NotFoundPage";
 const named = <K extends string>(load: () => Promise<Record<K, ComponentType>>, name: K) => lazy(() => load().then((m) => ({ default: m[name] })));
 const QueuesPage = named(() => import("@/pages/admin/QueuesPage"), "QueuesPage");
 const IvrPage = named(() => import("@/pages/admin/IvrPage"), "IvrPage");
+const IvrEditorPage = named(() => import("@/pages/admin/IvrEditorPage"), "IvrEditorPage");
 const ReceptionistPage = named(() => import("@/pages/admin/ReceptionistPage"), "ReceptionistPage");
 const BusinessHoursPage = named(() => import("@/pages/admin/BusinessHoursPage"), "BusinessHoursPage");
 const IntegrationsPage = named(() => import("@/pages/admin/IntegrationsPage"), "IntegrationsPage");
@@ -79,6 +80,7 @@ export function App() {
           <Route path="users" element={<UsersPage />} />
           <Route path="queues" element={<QueuesPage />} />
           <Route path="ivr" element={<IvrPage />} />
+          <Route path="ivr/:flowId" element={<IvrEditorPage />} />
           <Route path="receptionist" element={<ReceptionistPage />} />
           <Route path="hours" element={<BusinessHoursPage />} />
           <Route path="integrations" element={<IntegrationsPage />} />

@@ -732,7 +732,7 @@ function DidDialog({ tid, did, trunks, dialing, onClose }: { tid: string; did?: 
             <Select id="d-target" value={value} onValueChange={setValue} options={options} placeholder={`Choose ${type === "ivr" ? "a flow" : type === "queue" ? "a queue" : "an extension"}`} />
           ) : options && !options.length ? (
             <p className="rounded-lg border border-dashed border-border px-3 py-2 text-[13px] text-muted-fg">
-              {type === "queue" ? "No queues with a number yet. Give a queue a number on the Queues page." : type === "ivr" ? "No IVR flows yet. Build one in the IVR builder." : "No extensions yet. Create one on the Extensions page."}
+              {type === "queue" ? "No queues with a number yet. Give a queue a number on the Queues page." : type === "ivr" ? "No IVR flows yet. Build one on the IVRs page." : "No extensions yet. Create one on the Extensions page."}
             </p>
           ) : (
             <Input id="d-target" value={value} onChange={(e) => setValue(e.target.value)} className="font-mono" />
