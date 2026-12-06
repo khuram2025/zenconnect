@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# ZenConnect Phase 1h: who answered, for phones whose registered contact user is not their extension.
-#   tests/phase1h_test.sh              all checks
-#   tests/phase1h_test.sh contact_user selected checks
+# ZenConnect Phase 1k: who answered, for phones whose registered contact user is not their extension.
+#   tests/phase1k_test.sh              all checks
+#   tests/phase1k_test.sh contact_user selected checks
 # Browser phones (SIP over WSS) register a random contact user (e.g. sip:e55tdjn6@x.invalid), so the
 # leg FreeSWITCH rings carries that user as its destination number, not the extension. pbx-control
 # must still report the extension as answered_by_extension (call.answered) and among the call's
@@ -18,7 +18,7 @@ TOOLS="$ROOT/tests/tools"
 VENV="$ROOT/tests/.venv"
 CREDS="$COMPOSE_DIR/secrets/sip-credentials.json"
 PCAP=/usr/share/sip-tester/g711a.pcap
-WORK=$(mktemp -d /tmp/zen_p1h.XXXXXX); chmod 755 "$WORK"
+WORK=$(mktemp -d /tmp/zen_p1k.XXXXXX); chmod 755 "$WORK"
 set -a; . "$COMPOSE_DIR/.env"; set +a
 IP=$SIP_IP; A=acme.local
 CALLEE=1000; CALLER=1003; PORT=25091
@@ -94,6 +94,6 @@ check_classic_contact() {
 }
 
 for c in "${CHECKS[@]}"; do "check_$c"; done
-echo "== Phase 1h summary =="
+echo "== Phase 1k summary =="
 printf '%s\n' "${SUMMARY[@]}"
 exit $FAILED
