@@ -57,7 +57,7 @@ def directory_xml(t, pins):
 """
 
 
-def dialplan_xml(t):
+def dialplan_xml(t, ivr_ready=frozenset()):
     dom, tid = t["sip_domain"], t["id"]
     exts = [e["ext"] for e in t["extensions"]]
     present = set(exts)
@@ -311,7 +311,11 @@ def dialplan_xml(t):
             parts.append(ext_handling_xml(t, e, present, rec_path))
 
     parts.append(out_block_xml(t))
-    parts.extend(outbound_xml(t))
+    if outbound_policy_active(t):
+        parts.append(policy_helpers_xml(t))
+    if inbound_policy_active(t):
+        parts.append(inbound_helpers_xml(t, ivr_ready))
+    parts.extend(rules_xml(t) if (_cp(t) or {}).get("rules") else outbound_xml(t))
 
     parts.append("""
     <extension name="not_found">
@@ -643,7 +647,7 @@ def _outbound_ext(t, tr, expr, repl, name):
         <action application="set" data="zc_trunk_id={tr['id']}" inline="true"/>
         <action application="set" data="zc_dial={repl}"/>
         <action application="set" data="hangup_after_bridge=true"/>
-        <action application="set" data="fail_on_single_reject={NO_FAILOVER}"/>{_cid_actions(t, tr)}{limit_action(tr, dom if fo else None)}
+        <action application="set" data="fail_on_single_reject={NO_FAILOVER}"/>{policy_hook(t, repl) if outbound_policy_active(t) else ''}{_cid_actions(t, tr)}{cidrw_hook(t)}{limit_action(tr, dom if fo else None)}
         <action application="bridge" data="{escape(legs)}"/>
       </condition>
     </extension>"""
@@ -780,7 +784,7 @@ def trunk_in_xml(dids, tenants, trunks, ivr_ready=frozenset()):
       <condition field="${{zc_caller_named}}" expression="^$" break="never">
         <action application="set" data={a(f"effective_caller_id_name=${{caller_id_number}} ({label})")}/>
       </condition>
-      <condition>
+      <condition>{inbound_hook(t)}
         {route}
       </condition>"""
         for f, field in fields:
@@ -1078,3 +1082,588 @@ def ring_group_defaults(t):
 
 
 EXT_RE_C = re.compile(rf"^{EXT_RE}$")
+
+
+# ----------------------------------------------------------------------------- call rules (030-032, 040)
+# Outbound rules, permission profiles, number lists, blocks, limits and caller ID rewrites, and inbound
+# rules, rendered from tenant["call_policy"] (pbx_provisioner.read_call_policy). The order matches
+# call_policy_check() in 032 (web-admin's "Test a number"): emergency (earlier, never limited), the
+# extension's own checks (external_calls, after-hours: caller_policy_xml), internal numbers, then
+#   rule match (or the 014/020 prefix/default routes when no rule is enabled) -> number in E.164 ->
+#   class -> outbound block list -> profile classes (allow list passes) -> active blocks ->
+#   per-person and company limits, longest call -> caller ID (route, then the trunk's mode) -> rewrite.
+# A refusal answers 403 (484 for an incomplete number) and sets zen_route=denied_<reason> for the CDR.
+# A tenant with nothing restrictive renders exactly as before.
+ALL_CLASSES = ("local", "national", "mobile", "tollfree", "international", "premium", "high_risk")
+DENY_TEXT = {
+    "rule_block": "Blocked by an outbound rule", "no_rule": "No outbound rule for this number",
+    "number_blocked": "This number is blocked", "class_not_allowed": "Not allowed by your call permissions",
+    "blocked_quota": "Calling limit reached", "blocked_fraud": "Blocked by the fraud guard",
+    "blocked_manual": "Blocked by an administrator", "limit": "Too many calls at once",
+    "caller_blocked": "Caller blocked", "anonymous": "Anonymous calls are not accepted",
+}
+ANON_RE = r"^(?:|anonymous|restricted|unknown|unavailable|private|0000000000)$"
+
+
+def _note(s):
+    """Text for an XML comment (admin-written names): escaped, no '--', one line."""
+    return re.sub(r"-{2,}", "-", escape(" ".join(str(s).split())))
+
+
+def range_re(lo, hi):
+    """Regex for the digit strings of len(lo) between lo and hi (same length, lo <= hi)."""
+    if lo == hi:
+        return re.escape(lo)
+    if len(lo) == 1:
+        return f"[{lo}-{hi}]"
+    if lo[0] == hi[0]:
+        return lo[0] + "(?:" + range_re(lo[1:], hi[1:]) + ")"
+    n = len(lo) - 1
+    alts = [lo[0] + "(?:" + range_re(lo[1:], "9" * n) + ")"]
+    if int(hi[0]) - int(lo[0]) > 1:
+        a_, b_ = int(lo[0]) + 1, int(hi[0]) - 1
+        alts.append((f"[{a_}-{b_}]" if a_ != b_ else str(a_)) + f"[0-9]{{{n}}}")
+    alts.append(hi[0] + "(?:" + range_re("0" * n, hi[1:]) + ")")
+    return "(?:" + "|".join(alts) + ")"
+
+
+def prefix_token_re(tok):
+    """A prefix token of an outbound rule (call_prefix_match): digits/+ literally, or lo-hi on the
+    first len(lo) characters."""
+    m = re.fullmatch(r"([0-9]+)-([0-9]+)", tok)
+    if not m:
+        return re.escape(tok)
+    lo, hi = m.group(1), m.group(2)[:len(m.group(1))]
+    hi = hi.ljust(len(lo), "9") if len(hi) < len(lo) else hi
+    if hi < lo:
+        return None
+    return range_re(lo, hi)
+
+
+def prefixes_re(tokens):
+    alts = [x for x in (prefix_token_re(t) for t in tokens) if x]
+    return "^(?:" + "|".join(alts) + ")" if alts else None
+
+
+def lengths_re(tokens):
+    """call_length_match: characters without a leading +."""
+    alts = []
+    for t in tokens:
+        lo, _, hi = t.partition("-")
+        if lo.isdigit() and (not hi or hi.isdigit()):
+            alts.append(f".{{{int(lo)},{int(hi or lo)}}}")
+    return "^\\+?(?:" + "|".join(alts) + ")$" if alts else None
+
+
+def ext_tokens_match(tokens, ext):
+    """call_ext_match for one extension."""
+    for t in tokens:
+        if "-" in t:
+            lo, hi = t.split("-", 1)
+            if len(ext) == len(lo) and lo <= ext <= hi:
+                return True
+        elif ext == t:
+            return True
+    return False
+
+
+def pattern_re(p):
+    """call_number_lists / inbound caller patterns: +E.164, or a prefix ending in *."""
+    return "^" + re.escape(p[:-1]) if p.endswith("*") else "^" + re.escape(p) + "$"
+
+
+def alt_re(patterns):
+    return "(?:" + "|".join(pattern_re(p)[1:] for p in patterns) + ")"
+
+
+def _exts_re(exts):
+    return "^(" + "|".join(sorted(set(exts))) + ")$"
+
+
+def _cp(t):
+    return t.get("call_policy")
+
+
+def _profile_of(cp, ext):
+    return cp["profiles"].get(cp["ext_profile"].get(ext) or cp.get("default_profile"))
+
+
+def _restricted(p):
+    return p is not None and (set(ALL_CLASSES) - set(p.get("allowed_classes") or ())
+                              or p.get("max_call_seconds") or p.get("max_concurrent"))
+
+
+def outbound_policy_active(t):
+    """Anything that can refuse or limit an outside call, or change its caller ID."""
+    cp = _cp(t)
+    if not cp:
+        return False
+    s = cp.get("settings") or {}
+    exts = [e["ext"] for e in t["extensions"]]
+    used = {cp["ext_profile"].get(x) or cp.get("default_profile") for x in exts} | {cp.get("default_profile")}
+    return bool(cp.get("rules") or [x for x in cp.get("lists", []) if x["direction"] == "out"] or cp.get("blocks")
+                or s.get("max_concurrent_external") or any(_restricted(cp["profiles"].get(p)) for p in used)
+                or [r for r in cp.get("rewrites", []) if r["direction"] == "out"])
+
+
+def inbound_policy_active(t):
+    cp = _cp(t)
+    return bool(cp and ((cp.get("settings") or {}).get("reject_anonymous") or cp.get("inbound")
+                        or [x for x in cp.get("lists", []) if x["direction"] == "in"]
+                        or [r for r in cp.get("rewrites", []) if r["direction"] == "in"]))
+
+
+def _deny(reason):
+    return f"""
+        <action application="set" data="zc_deny={reason}"/>
+        <action application="transfer" data="zc_denied XML ${{domain_name}}"/>"""
+
+
+def policy_helpers_xml(t):
+    """Helper extensions run with execute_extension from the routes: zc_norm (number -> zc_e164),
+    zc_policy (class, lists, profile, blocks, limits), zc_cidrw (outgoing caller ID rewrite) and the
+    refusals. They match only their own names, so their place in the context does not matter."""
+    cp = _cp(t)
+    dom, tid = t["sip_domain"], t["id"]
+    d = t.get("dialing")
+    out = ["""
+    <!-- call rules (030-032): refusals -->
+    <extension name="zc_denied">
+      <condition field="destination_number" expression="^zc_denied$">
+        <action application="set" data="zen_route=denied_${zc_deny}"/>
+        <action application="log" data="NOTICE ZEN-CALLRULES ${zc_caller_ext} may not call ${zc_e164} (${zc_deny})"/>
+        <action application="pre_answer"/>
+        <action application="playback" data=""" + a(NO_ROUTE_SOUND) + """/>
+      </condition>"""]
+    for k, txt in DENY_TEXT.items():
+        out.append(f"""
+      <condition field="${{zc_deny}}" expression="^{k}$" break="on-true">
+        <action application="respond" data={a('403 ' + txt)}/>
+      </condition>""")
+    out.append("""
+      <condition>
+        <action application="respond" data="403 Call not allowed"/>
+      </condition>
+    </extension>
+    <extension name="zc_denied_limit">
+      <condition field="destination_number" expression="^zc_denied_limit$">
+        <action application="set" data="zc_deny=limit"/>
+        <action application="transfer" data="zc_denied XML ${domain_name}"/>
+      </condition>
+    </extension>
+    <extension name="zc_incomplete">
+      <condition field="destination_number" expression="^zc_incomplete$">
+        <action application="set" data="zen_route=address_incomplete"/>
+        <action application="respond" data="484 Address Incomplete - dial the area code"/>
+      </condition>
+    </extension>""")
+    # zc_norm: ${zc_n} (a route's number) -> zc_e164, when the dialled digits were not a full number
+    for i, (pat, repl) in enumerate(dial_forms(d)):
+        out.append(f"""
+    <extension name={a(f'zc_norm_{i}')} continue="true">
+      <condition field="destination_number" expression="^zc_norm$"/>
+      <condition field="${{zc_e164}}" expression="^$"/>
+      <condition field="${{zc_n}}" expression={a('^' + pat + '$')}>
+        <action application="set" data={a('zc_e164=' + repl)} inline="true"/>
+      </condition>
+    </extension>""")
+    # zc_policy
+    head = """
+      <condition field="destination_number" expression="^zc_policy$"/>"""
+    out.append(f"""
+    <extension name="zc_pol_incomplete">{head}
+      <condition field="${{zc_e164}}" expression="^$">
+        <action application="transfer" data="zc_incomplete XML {dom}"/>
+      </condition>
+    </extension>""")
+    by_len = {}
+    for prefix, cls in cp.get("classes", []):
+        by_len.setdefault(len(prefix), {}).setdefault(cls, []).append(prefix)
+    for n in sorted(by_len, reverse=True):
+        for cls in sorted(by_len[n]):
+            pre = "|".join(re.escape(p) for p in sorted(by_len[n][cls]))
+            out.append(f"""
+    <extension name={a(f'zc_cls_{n}_{cls}')} continue="true">{head}
+      <condition field="${{zc_call_class}}" expression="^$"/>
+      <condition field="${{zc_e164}}" expression={a(f'^(?:{pre})')}>
+        <action application="set" data="zc_call_class={cls}" inline="true"/>
+      </condition>
+    </extension>""")
+    cc = (d or {}).get("country_code")
+    if cc:
+        out.append(f"""
+    <extension name="zc_cls_national" continue="true">{head}
+      <condition field="${{zc_call_class}}" expression="^$"/>
+      <condition field="${{zc_e164}}" expression={a(f'^\\+{cc}')}>
+        <action application="set" data="zc_call_class=national" inline="true"/>
+      </condition>
+    </extension>""")
+    out.append(f"""
+    <extension name="zc_cls_international" continue="true">{head}
+      <condition field="${{zc_call_class}}" expression="^$">
+        <action application="set" data="zc_call_class=international" inline="true"/>
+      </condition>
+    </extension>""")
+    lists = [x for x in cp.get("lists", []) if x["direction"] == "out"]
+    allow = [x["pattern"] for x in lists if x["kind"] == "allow"]
+    block = [x["pattern"] for x in lists if x["kind"] == "block"]
+    if allow:
+        out.append(f"""
+    <extension name="zc_pol_allowed" continue="true">{head}
+      <condition field="${{zc_e164}}" expression={a('^' + alt_re(allow))}>
+        <action application="set" data="zc_out_allowed=true" inline="true"/>
+      </condition>
+    </extension>""")
+    if block:
+        out.append(f"""
+    <extension name="zc_pol_number_blocked" continue="true">{head}
+      <condition field="${{zc_e164}}" expression={a('^' + alt_re(block))}>{_deny('number_blocked')}
+      </condition>
+    </extension>""")
+    # profiles: which extensions have which profile; a forwarded outside caller (no extension) has the default
+    exts = sorted(e["ext"] for e in t["extensions"])
+    groups = {}
+    for x in exts:
+        groups.setdefault(cp["ext_profile"].get(x) or cp.get("default_profile"), []).append(x)
+    if cp.get("default_profile"):
+        groups.setdefault(cp["default_profile"], []).append("")
+    for pid in sorted(groups, key=lambda p: (cp["profiles"].get(p) or {}).get("name") or ""):
+        p = cp["profiles"].get(pid)
+        if not p:
+            continue
+        who = a(_exts_re(groups[pid]))
+        allowed = [c for c in ALL_CLASSES if c in (p.get("allowed_classes") or ())]
+        if set(ALL_CLASSES) - set(allowed):
+            not_allowed = "^(?!(?:" + "|".join(allowed) + ")$)" if allowed else "^"
+            out.append(f"""
+    <extension name={a('zc_pol_profile_' + str(pid))} continue="true">{head}
+      <!-- {_note(p['name'])}: {', '.join(allowed) or 'internal only'} -->
+      <condition field="${{zc_caller_ext}}" expression={who}/>
+      <condition field="${{zc_out_allowed}}" expression="^$"/>
+      <condition field="${{zc_call_class}}" expression={a(not_allowed)}>{_deny('class_not_allowed')}
+      </condition>
+    </extension>""")
+    for b in cp.get("blocks", []):
+        if b["subject_type"] == "company":
+            who = None
+        elif b["subject_type"] == "extension":
+            who = [b["subject_id"]] if b["subject_id"] in exts else []
+        else:
+            who = [x for x in cp.get("dept_exts", {}).get(b["subject_id"], []) if x in exts]
+        if who == []:
+            continue
+        cond = f"""
+      <condition field="${{zc_caller_ext}}" expression={a(_exts_re(who))}/>""" if who else ""
+        cls = [c for c in b.get("classes") or [] if c in ALL_CLASSES]
+        out.append(f"""
+    <extension name={a('zc_pol_block_' + str(b['id']))} continue="true">{head}
+      <!-- {_note(b['message'][:120])} -->{cond}
+      <condition field="${{zc_call_class}}" expression={a('^(' + '|'.join(cls) + ')$' if cls else '^.')}>{_deny('blocked_' + b['reason'])}
+      </condition>
+    </extension>""")
+    # limits and the longest call (after every refusal, so a refused call takes no slot)
+    s = cp.get("settings") or {}
+    for pid in sorted(groups, key=lambda p: (cp["profiles"].get(p) or {}).get("name") or ""):
+        p = cp["profiles"].get(pid)
+        members = [x for x in groups[pid] if x]
+        if not p or not members or not (p.get("max_concurrent") or p.get("max_call_seconds")):
+            continue
+        acts = ""
+        if p.get("max_concurrent"):
+            acts += f"""
+        <action application="limit" data="hash zc_ext_out {tid}-${{zc_caller_ext}} {int(p['max_concurrent'])} zc_denied_limit XML {dom}"/>"""
+        if p.get("max_call_seconds"):
+            acts += f"""
+        <action application="set" data="execute_on_answer=sched_hangup +{int(p['max_call_seconds'])} allotted_timeout"/>"""
+        out.append(f"""
+    <extension name={a('zc_pol_limit_' + str(pid))} continue="true">{head}
+      <condition field="${{zc_caller_ext}}" expression={a(_exts_re(members))}>{acts}
+      </condition>
+    </extension>""")
+    if s.get("max_concurrent_external"):
+        out.append(f"""
+    <extension name="zc_pol_company_limit" continue="true">{head}
+      <condition>
+        <action application="limit" data="hash zc_co_out {tid} {int(s['max_concurrent_external'])} zc_denied_limit XML {dom}"/>
+      </condition>
+    </extension>""")
+    # outgoing caller ID rewrite: first matching rule, for the route's first trunk
+    rw = [r for r in cp.get("rewrites", []) if r["direction"] == "out"]
+    for i, r in enumerate(rw):
+        trunk = f"""
+      <condition field="${{zc_trunk_id}}" expression={a('^' + r['trunk_id'] + '$')}/>""" if r.get("trunk_id") else ""
+        out.append(f"""
+    <extension name={a(f'zc_cidrw_{i}')} continue="true">
+      <condition field="destination_number" expression="^zc_cidrw$"/>
+      <condition field="${{zc_cidrw_done}}" expression="^$"/>{trunk}
+      <condition field="${{effective_caller_id_number}}" expression={a(r['pattern'])}>
+        <action application="set" data="zc_cidrw_done=true" inline="true"/>
+        <action application="set" data={a('effective_caller_id_number=' + r['replacement'])} inline="true"/>
+      </condition>
+    </extension>""")
+    out.append(helper_end_xml("zc_norm", "zc_policy", "zc_cidrw"))
+    return "".join(out)
+
+
+def helper_end_xml(*names):
+    """Every helper run with execute_extension ends here: its extensions are continue="true", so
+    without this the hunt would fall through to the context's not_found (404) and end the call."""
+    return "".join(f"""
+    <extension name={a('zc_end_' + n)}>
+      <condition field="destination_number" expression={a('^' + n + '$')}>
+        <action application="log" data={a('DEBUG ZEN-CALLRULES ' + n + ' done')}/>
+      </condition>
+    </extension>""" for n in names)
+
+
+def policy_hook(t, e164):
+    """Actions a route runs once it knows the number (E.164 or a ${zc_n} to normalise)."""
+    return f"""
+        <action application="set" data="zc_e164={e164}"/>
+        <action application="execute_extension" data="zc_policy XML {t['sip_domain']}"/>"""
+
+
+def cidrw_hook(t):
+    cp = _cp(t)
+    if not cp or not [r for r in cp.get("rewrites", []) if r["direction"] == "out"]:
+        return ""
+    return f"""
+        <action application="execute_extension" data="zc_cidrw XML {t['sip_domain']}"/>"""
+
+
+def out_trunks(t):
+    return {tr["id"]: tr for tr in _enabled_trunks(t) if tr.get("allow_outbound", True) is not False}
+
+
+def rule_callers(t, r):
+    """Extensions a rule is for (None = everyone, also forwarded outside callers)."""
+    cp = _cp(t)
+    if not r.get("from_extensions") and not r.get("from_department_ids"):
+        return None
+    exts = {e["ext"] for e in t["extensions"] if ext_tokens_match(r.get("from_extensions") or [], e["ext"])}
+    for dep in r.get("from_department_ids") or []:
+        exts |= set(cp.get("dept_exts", {}).get(str(dep), []))
+    return sorted(exts)
+
+
+def rules_xml(t):
+    """Enabled outbound rules, first match by priority; they replace the prefix/default routes."""
+    cp = _cp(t)
+    dom = t["sip_domain"]
+    d = t.get("dialing")
+    trunks = out_trunks(t)
+    out = []
+    # the dialled digits as a full number (no trunk prefix stripping, like normalize_dialed(.., false))
+    for i, (pat, repl) in enumerate(dial_forms(d)):
+        out.append(f"""
+    <extension name={a(f'zc_e164_{i}')} continue="true">
+      <condition field="${{zc_e164}}" expression="^$"/>
+      <condition field="destination_number" expression={a('^' + pat + '$')}>
+        <action application="set" data={a('zc_e164=' + repl)} inline="true"/>
+      </condition>
+    </extension>""")
+    for n, r in enumerate(cp["rules"], 1):
+        field = "${zc_e164}" if r["match_on"] == "e164" else "destination_number"
+        conds = []
+        if r["match_on"] == "e164":
+            conds.append(f"""
+      <condition field="${{zc_e164}}" expression="^\\+"/>""")
+        else:
+            conds.append(f"""
+      <condition field="destination_number" expression="^\\+?[0-9*#]+$"/>""")
+        who = rule_callers(t, r)
+        if who is not None:
+            if not who:
+                continue
+            conds.append(f"""
+      <condition field="${{zc_caller_ext}}" expression={a(_exts_re(who))}/>""")
+        pre = prefixes_re(r.get("prefixes") or [])
+        if pre:
+            conds.append(f"""
+      <condition field={a(field)} expression={a(pre)}/>""")
+        ln = lengths_re(r.get("lengths") or [])
+        if ln:
+            conds.append(f"""
+      <condition field={a(field)} expression={a(ln)}/>""")
+        label = f"<!-- rule {n}: {_note(r['name'])} -->"
+        if r["action"] == "block":
+            body = f"""
+      <condition>
+        <action application="set" data={a('zc_rule=' + str(r['id']))}/>{_deny('rule_block')}
+      </condition>"""
+        else:
+            routes = [x for x in sorted(r.get("routes") or [], key=lambda x: x["position"]) if x["trunk_id"] in trunks]
+            if not routes:
+                body = f"""
+      <condition>
+        <action application="set" data="zen_route=no_route"/>
+        <action application="respond" data="503 No trunk for this rule"/>
+      </condition>"""
+            else:
+                nums = "".join(f"""
+      <condition field={a(field)} expression={a('^(?:.{' + str(int(x['strip'])) + '})?(.*)$' if x['strip'] else '^(.*)$')}>
+        <action application="set" data={a(f"zc_dial_{k}={x['prepend'] or ''}$1")}/>
+      </condition>""" for k, x in enumerate(routes, 1))
+                first = trunks[routes[0]["trunk_id"]]
+                legs = "|".join(_leg(trunks[x["trunk_id"]], f"${{zc_dial_{k}}}",
+                                     x.get("caller_id") or (trunks[x["trunk_id"]].get("caller_id_number")
+                                                            if k > 1 and trunks[x["trunk_id"]]["caller_id_mode"] == "trunk_number" else None))
+                                for k, x in enumerate(routes, 1))
+                cid = routes[0].get("caller_id")
+                cid_xml = (f"""
+        <action application="set" data="effective_caller_id_number={escape(cid)}"/>
+      </condition>
+      <condition>""" if cid else _cid_actions(t, first))
+                lim = ""
+                if first.get("max_channels"):
+                    over = "zc_rovf_" + str(r["id"]) if len(routes) > 1 else None
+                    lim = f"""
+        <action application="limit" data="hash zc_trunk {first['id']} {first['max_channels']} {over + ' XML ' + dom if over else '!NORMAL_TEMPORARY_FAILURE'}"/>"""
+                    if over:
+                        rest = "|".join(_leg(trunks[x["trunk_id"]], f"${{zc_dial_{k}}}", x.get("caller_id")
+                                             or (trunks[x["trunk_id"]].get("caller_id_number") if trunks[x["trunk_id"]]["caller_id_mode"] == "trunk_number" else None))
+                                        for k, x in enumerate(routes, 1) if k > 1)
+                        out.append(f"""
+    <extension name={a(over)}>
+      <condition field="destination_number" expression={a('^' + over + '$')}>
+        <action application="set" data="zc_trunk_id={routes[1]['trunk_id']}"/>
+        <action application="bridge" data="{escape(rest)}"/>
+      </condition>
+    </extension>""")
+                body = nums + f"""
+      <condition>
+        <action application="set" data={a('zc_rule=' + str(r['id']))}/>
+        <action application="set" data="zc_trunk_id={first['id']}" inline="true"/>
+        <action application="set" data="zen_route=outbound_rule"/>
+        <action application="set" data="zc_n=${{zc_dial_1}}"/>
+        <action application="execute_extension" data="zc_norm XML {dom}"/>
+        <action application="set" data="zc_dial=${{zc_e164}}"/>
+        <action application="execute_extension" data="zc_policy XML {dom}"/>
+        <action application="set" data="hangup_after_bridge=true"/>
+        <action application="set" data="fail_on_single_reject={NO_FAILOVER}"/>{cid_xml}{cidrw_hook(t)}{lim}
+        <action application="bridge" data="{escape(legs)}"/>
+      </condition>"""
+        out.append(f"""
+    {label}
+    <extension name={a(f'outbound_rule_{n}')}>{''.join(conds)}{body}
+    </extension>""")
+    out.append("""
+    <!-- outbound rules are on and none matched -->
+    <extension name="outbound_no_rule">
+      <condition field="destination_number" expression="^\\+?[0-9*#]{3,}$">""" + _deny("no_rule") + """
+      </condition>
+    </extension>""")
+    return out
+
+
+def inbound_helpers_xml(t, ivr_ready=frozenset()):
+    """zc_inbound, run by a DID route before its own destination: caller rewrite, anonymous rejection,
+    blocked callers, inbound rules (first match by priority; schedules by zc_sch_<id> from pbx-control)."""
+    cp = _cp(t)
+    dom = t["sip_domain"]
+    head = """
+      <condition field="destination_number" expression="^zc_inbound$"/>"""
+    out = [f"""
+    <!-- call rules (030): incoming calls by caller, number called and business hours -->
+    <extension name="zc_in_init" continue="true">{head}
+      <condition>
+        <action application="set" data="zc_cin=${{caller_id_number}}" inline="true"/>
+      </condition>
+    </extension>"""]
+    for i, r in enumerate([r for r in cp.get("rewrites", []) if r["direction"] == "in"]):
+        trunk = f"""
+      <condition field="${{zc_trunk_id}}" expression={a('^' + r['trunk_id'] + '$')}/>""" if r.get("trunk_id") else ""
+        out.append(f"""
+    <extension name={a(f'zc_inrw_{i}')} continue="true">{head}
+      <condition field="${{zc_inrw_done}}" expression="^$"/>{trunk}
+      <condition field="${{zc_cin}}" expression={a(r['pattern'])}>
+        <action application="set" data="zc_inrw_done=true" inline="true"/>
+        <action application="set" data={a('zc_cin=' + r['replacement'])} inline="true"/>
+        <action application="set_profile_var" data={a('caller_id_number=' + r['replacement'])}/>
+      </condition>
+    </extension>""")
+    if (cp.get("settings") or {}).get("reject_anonymous"):
+        out.append(f"""
+    <extension name="zc_in_anonymous" continue="true">{head}
+      <condition field="${{zc_cin}}" expression={a(ANON_RE)}>{_deny('anonymous')}
+      </condition>
+    </extension>""")
+    lists = [x for x in cp.get("lists", []) if x["direction"] == "in"]
+    allow = [x["pattern"] for x in lists if x["kind"] == "allow"]
+    block = [x["pattern"] for x in lists if x["kind"] == "block"]
+    if allow:
+        out.append(f"""
+    <extension name="zc_in_allowed" continue="true">{head}
+      <condition field="${{zc_cin}}" expression={a('^' + alt_re(allow))}>
+        <action application="set" data="zc_in_allowed=true" inline="true"/>
+      </condition>
+    </extension>""")
+    if block:
+        out.append(f"""
+    <extension name="zc_in_blocked" continue="true">{head}
+      <condition field="${{zc_in_allowed}}" expression="^$"/>
+      <condition field="${{zc_cin}}" expression={a('^' + alt_re(block))}>{_deny('caller_blocked')}
+      </condition>
+    </extension>""")
+    dids = {d["id"]: d["e164"] for d in t.get("dids", [])}
+    state_re = {"open": "^open$", "closed": "^closed$", "holiday": "^holiday$", "not_open": "^(closed|holiday)$"}
+    for n, r in enumerate(cp.get("inbound", []), 1):
+        conds = []
+        if r.get("did_ids"):
+            nums = [dids[x] for x in r["did_ids"] if x in dids]
+            if not nums:
+                continue
+            conds.append(f"""
+      <condition field="${{zc_did}}" expression={a('^(' + '|'.join(re.escape(x) for x in sorted(nums)) + ')$')}/>""")
+        if r["caller_match"] == "anonymous":
+            conds.append(f"""
+      <condition field="${{zc_cin}}" expression={a(ANON_RE)}/>""")
+        elif r["caller_match"] == "numbers":
+            if not r.get("caller_patterns"):
+                continue
+            conds.append(f"""
+      <condition field="${{zc_cin}}" expression={a('^' + alt_re(r['caller_patterns']))}/>""")
+        if r["schedule_state"] != "always":
+            if not r.get("schedule_id"):
+                continue
+            conds.append(f"""
+      <condition field="${{{sched_var(r['schedule_id'])}}}" expression={a(state_re[r['schedule_state']])}/>""")
+        tt, v = r["target_type"], r.get("target_value")
+        if tt in ("extension", "queue"):
+            act = f"""<action application="transfer" data={a(f'{v} XML {dom}')}/>"""
+        elif tt == "voicemail":
+            act = f"""<action application="transfer" data={a(f'*99{v} XML {dom}')}/>"""
+        elif tt == "external":
+            act = f"""<action application="set" data="zc_fwd=true"/>
+        <action application="transfer" data={a(f'{v} XML {dom}')}/>"""
+        elif tt == "ivr":
+            act = (f"""<action application="set" data={a(f'zc_ivr_flow={v}')}/>
+        <action application="transfer" data={a(f'zc_ivr XML {dom}')}/>""" if (t["id"], v) in ivr_ready else
+                   f"""<action application="transfer" data={a(f'zc_ivr_unavailable XML {dom}')}/>""")
+        elif tt == "busy":
+            act = """<action application="respond" data="486 Busy Here"/>"""
+        else:  # reject
+            act = """<action application="respond" data="603 Decline"/>"""
+        out.append(f"""
+    <!-- inbound rule {n}: {_note(r['name'])} -->
+    <extension name={a(f'zc_in_rule_{n}')}>{head}{''.join(conds)}
+      <condition>
+        <action application="set" data={a('zc_in_rule=' + str(r['id']))}/>
+        <action application="set" data="zen_route=inbound_rule"/>
+        {act}
+      </condition>
+    </extension>""")
+    out.append(helper_end_xml("zc_inbound"))
+    return "".join(out)
+
+
+def inbound_hook(t):
+    if not inbound_policy_active(t):
+        return ""
+    return f"""
+        <action application="execute_extension" data="zc_inbound XML {t['sip_domain']}"/>"""
+
+
+def sched_var(sid):
+    """Global variable pbx-control keeps per business-hours schedule: open | closed | holiday."""
+    return "zc_sch_" + str(sid).replace("-", "")

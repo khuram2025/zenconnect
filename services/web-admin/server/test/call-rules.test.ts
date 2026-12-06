@@ -72,8 +72,15 @@ suite("call rules, permissions, rates and quotas (030-032)", () => {
     const p = await root.get(`${base()}/profiles`);
     expect(p.status).toBe(200);
     expect(p.body.items.map((x: any) => [x.name, x.is_default]).sort()).toEqual([
-      ["Internal only", false], ["International", false], ["Local and mobile", false], ["National", true], ["Unrestricted", false],
+      ["Internal only", false], ["International", true], ["Local and mobile", false], ["National", false], ["Unrestricted", false],
     ].sort());
+    // the default allows international calls but not premium-rate or high-risk numbers (040)
+    const t0 = async (number: string) => (await root.post(`${base()}/test`, { extension: "1001", number })).body;
+    expect(await t0("00447700900000")).toMatchObject({ allow: true, class: "international", profile_name: "International" });
+    expect(await t0("+8821234567")).toMatchObject({ allow: false, reason: "class_not_allowed", class: "high_risk" });
+    // the rest of these tests use the stricter "National" as the default
+    const nat = p.body.items.find((x: any) => x.name === "National").id;
+    expect((await root.patch(`${base()}/profiles/${nat}`, { is_default: true })).body).toMatchObject({ is_default: true });
     const c = await root.get(`${base()}/classes`);
     expect(c.body.items).toContainEqual(expect.objectContaining({ class: "mobile", prefix: "+9715" }));
     expect(c.body.items).toContainEqual(expect.objectContaining({ class: "high_risk", prefix: "+882" }));

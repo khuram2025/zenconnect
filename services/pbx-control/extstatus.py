@@ -6,6 +6,8 @@ change is kept here and handed to FreeSWITCH as global variables the dial plan r
   zc_xs_<id>   available | away | dnd | out_of_office
   zc_xh_<id>   open | closed (office hours)
   zc_xrg_<id>  ring-group leg: user/<ext>@<domain>, or error/NO_ANSWER when the status takes no ring-group calls
+  zc_sch_<schedule id without dashes>  open | closed | holiday, for inbound call rules (030) that follow
+               a business-hours schedule (the file's "schedules")
 
 (<id> = sip_subscribers.id), and as two FreeSWITCH hashes for other dial-plan rules (ring groups), keyed
 <ext>@<domain> (mod_hash splits its argument on "/", so the key cannot contain one):
@@ -46,7 +48,7 @@ TICK_S = float(ENV("EXT_STATUS_TICK_S", "5"))
 FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemail")
 VOICEMAIL_DIR = ENV("VOICEMAIL_DIR", "/voicemail")
 MAX_ATTACH = 20 * 1024 * 1024
-OUR_GLOBAL = re.compile(r"^zc_x(s|h|rg)_[0-9]+$")
+OUR_GLOBAL = re.compile(r"^(zc_x(s|h|rg)_[0-9]+|zc_sch_[0-9a-f]{32})$")
 HASHES = ("zc_status", "zc_rg")
 
 
@@ -85,6 +87,7 @@ class ExtStatus:
         self.ctl = ctl
         self.mtime = None
         self.doc = {}           # sid -> entry
+        self.schedules = {}     # zc_sch_<id> -> schedule document
         self.generated = 0.0
         self.chat = {}          # user_id -> (status, until, at)
         self.pushed = {}        # variable -> value FreeSWITCH has
@@ -106,6 +109,7 @@ class ExtStatus:
             return
         self.mtime = m
         self.doc = d.get("extensions") or {}
+        self.schedules = {k: v for k, v in (d.get("schedules") or {}).items() if OUR_GLOBAL.match(k) and isinstance(v, dict)}
         self.generated = float(d.get("generated_at") or 0)
         for x in self.doc.values():
             uid, seed = x.get("user_id"), x.get("chat")
@@ -154,6 +158,8 @@ class ExtStatus:
             key = f"{x['extension']}@{x['domain']}"
             out[f"hash:zc_status:{key}"] = st
             out[f"hash:zc_rg:{key}"] = "1" if rg else "0"
+        for k, sch in self.schedules.items():
+            out[k] = ivr.schedule_state(sch, now)
         return out
 
     async def set(self, k, v):

@@ -56,7 +56,7 @@ SIP_IP = ENV("SIP_IP", "127.0.0.1")
 EDGE = f"{SIP_IP}:5060"
 KAM_RPC = ENV("KAMAILIO_RPC_URL", "http://127.0.0.1:8088/RPC")
 TRIGGER_DURABLE = "pbx-provisioner-trunk-did"
-TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*", "zc.*.pbx.group.*")
+TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*", "zc.*.pbx.group.*", "zc.*.pbx.routing.*")
 # IVR flows a DID points at (ivr-studio owns ZC_IVR): published flow, shared schedules, recordings
 IVR_STREAM = "ZC_IVR"
 IVR_DURABLE = "pbx-provisioner-ivr"
@@ -91,10 +91,10 @@ def read_db():
         read_ext_settings(cur, by_sid)
         cur.execute("SELECT id::text, tenant_id::text, name, host, port, transport, auth_mode, username, register, "
                     "inbound_cidrs::text[], codecs, caller_id_mode, caller_id_number, is_default_outbound, "
-                    "outbound_prefix, max_channels, enabled, failover_order, caller_id_name FROM sip_trunks ORDER BY name, id")
+                    "outbound_prefix, max_channels, enabled, failover_order, caller_id_name, allow_outbound FROM sip_trunks ORDER BY name, id")
         cols = ("id", "tenant_id", "name", "host", "port", "transport", "auth_mode", "username", "register",
                 "inbound_cidrs", "codecs", "caller_id_mode", "caller_id_number", "is_default_outbound",
-                "outbound_prefix", "max_channels", "enabled", "failover_order", "caller_id_name")
+                "outbound_prefix", "max_channels", "enabled", "failover_order", "caller_id_name", "allow_outbound")
         trunks = [dict(zip(cols, row)) for row in cur if row[1] in tenants]
         cur.execute("SELECT trunk_id::text, password FROM sip_trunk_secrets")
         secrets_ = dict(cur.fetchall())
@@ -111,12 +111,100 @@ def read_db():
                 tenants[row[0]]["dialing"] = dict(zip(("country_code", "national_prefix", "international_prefix",
                                                        "emergency_numbers", "emergency_trunk_id",
                                                        "emergency_caller_id"), row[1:]))
+        read_call_policy(cur, tenants)
         read_groups(cur, tenants)
     for tr in trunks:
         tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
     for d in dids:
         tenants[d["tenant_id"]].setdefault("dids", []).append(d)
     return tenants, trunks, secrets_, dids
+
+
+def read_call_policy(cur, tenants):
+    """Call rules (030-032, 040) per tenant -> tenant["call_policy"] (render.py, "call rules")."""
+    cp = {tid: {"rules": [], "rewrites": [], "inbound": [], "lists": [], "classes": [], "profiles": {},
+                "ext_profile": {}, "dept_exts": {}, "blocks": [], "settings": {}, "schedules": {}} for tid in tenants}
+    try:
+        cur.execute("SELECT tenant_id::text, reject_anonymous, max_concurrent_external FROM tenant_call_settings")
+    except psycopg.errors.UndefinedTable:
+        cur.connection.rollback()
+        return  # before 030: no call rules
+    for tid, anon, maxc in cur:
+        if tid in cp:
+            cp[tid]["settings"] = {"reject_anonymous": anon, "max_concurrent_external": maxc}
+    cur.execute("SELECT r.tenant_id::text, r.id::text, r.name, r.match_on, r.prefixes, r.lengths, r.from_extensions, "
+                "r.from_department_ids::text[], r.action, r.block_message, coalesce((SELECT json_agg(json_build_object("
+                "'position', x.position, 'trunk_id', x.trunk_id::text, 'strip', x.strip, 'prepend', x.prepend, "
+                "'caller_id', x.caller_id) ORDER BY x.position) FROM outbound_rule_routes x WHERE x.rule_id = r.id), '[]') "
+                "FROM outbound_rules r WHERE r.enabled ORDER BY r.priority, r.name")
+    cols = ("id", "name", "match_on", "prefixes", "lengths", "from_extensions", "from_department_ids", "action",
+            "block_message", "routes")
+    for row in cur:
+        if row[0] in cp:
+            cp[row[0]]["rules"].append(dict(zip(cols, row[1:])))
+    cur.execute("SELECT tenant_id::text, direction, trunk_id::text, pattern, replacement FROM number_rewrite_rules "
+                "WHERE enabled ORDER BY priority, name")
+    for tid, dr, tr, pat, rep_ in cur:
+        if tid in cp:
+            cp[tid]["rewrites"].append({"direction": dr, "trunk_id": tr, "pattern": pat, "replacement": rep_})
+    cur.execute("SELECT tenant_id::text, id::text, name, did_ids::text[], caller_match, caller_patterns, schedule_id::text, "
+                "schedule_state, target_type, target_value FROM inbound_rules WHERE enabled ORDER BY priority, name")
+    icols = ("id", "name", "did_ids", "caller_match", "caller_patterns", "schedule_id", "schedule_state", "target_type", "target_value")
+    for row in cur:
+        if row[0] in cp:
+            cp[row[0]]["inbound"].append(dict(zip(icols, row[1:])))
+    cur.execute("SELECT tenant_id::text, direction, kind, pattern FROM call_number_lists "
+                "WHERE expires_at IS NULL OR expires_at > now() ORDER BY pattern")
+    for tid, dr, kind, pat in cur:
+        if tid in cp:
+            cp[tid]["lists"].append({"direction": dr, "kind": kind, "pattern": pat})
+    cur.execute("SELECT tenant_id::text, prefix, class FROM dial_class_prefixes ORDER BY prefix")
+    for tid, pre, cls in cur:
+        if tid in cp:
+            cp[tid]["classes"].append((pre, cls))
+    cur.execute("SELECT tenant_id::text, id::text, name, allowed_classes, max_call_seconds, max_concurrent, is_default "
+                "FROM call_permission_profiles")
+    for tid, pid, name, cls, mx, mc, dflt in cur:
+        if tid in cp:
+            cp[tid]["profiles"][pid] = {"name": name, "allowed_classes": list(cls or []), "max_call_seconds": mx,
+                                        "max_concurrent": mc}
+            if dflt:
+                cp[tid]["default_profile"] = pid
+    # who is in which department (033); an extension's own profile, else its departments' by priority
+    try:
+        cur.execute("SELECT m.tenant_id::text, m.department_id::text, s.username FROM department_members m "
+                    "JOIN web_users u ON u.id = m.user_id AND u.tenant_id = m.tenant_id "
+                    "JOIN sip_subscribers s ON s.id = u.sip_subscriber_id AND s.tenant_id = m.tenant_id")
+        for tid, dep, ext in cur:
+            if tid in cp:
+                cp[tid]["dept_exts"].setdefault(dep, []).append(ext)
+    except psycopg.errors.UndefinedTable:
+        cur.connection.rollback()
+    cur.execute("SELECT tenant_id::text, department_id::text, profile_id::text FROM department_call_policy "
+                "ORDER BY priority, department_id")
+    for tid, dep, pid in cur:
+        if tid in cp:
+            for ext in cp[tid]["dept_exts"].get(dep, []):
+                cp[tid]["ext_profile"].setdefault(ext, pid)
+    cur.execute("SELECT s.tenant_id::text, s.username, e.profile_id::text FROM extension_call_policy e "
+                "JOIN sip_subscribers s ON s.id = e.subscriber_id")
+    for tid, ext, pid in cur:
+        if tid in cp:
+            cp[tid]["ext_profile"][ext] = pid  # its own profile wins
+    cur.execute("SELECT tenant_id::text, id::text, subject_type, subject_id, classes, reason, message FROM call_policy_blocks "
+                "WHERE lifted_at IS NULL AND (until IS NULL OR until > now()) ORDER BY created_at")
+    for tid, bid, st, sid, cls, reason, msg in cur:
+        if tid in cp:
+            cp[tid]["blocks"].append({"id": bid, "subject_type": st, "subject_id": sid, "classes": list(cls or []),
+                                      "reason": reason, "message": msg})
+    sched = sorted({r["schedule_id"] for c in cp.values() for r in c["inbound"] if r.get("schedule_id")})
+    if sched:
+        cur.execute("SELECT s.tenant_id::text, s.id::text, ivr_schedule_doc(s) FROM ivr_schedules s WHERE s.id::text = ANY(%s)", (sched,))
+        for tid, sid, doc in cur:
+            if tid in cp:
+                cp[tid]["schedules"][sid] = doc
+    for tid, c in cp.items():
+        tenants[tid]["call_policy"] = c
 
 
 def read_groups(cur, tenants):
@@ -327,7 +415,14 @@ def ext_status_doc(tenants):
                 "chat": e.get("chat"),
                 "voicemail_email": mail, "email": e.get("email") if mail else None,
             }
-    return {"generated_at": time.time(), "extensions": exts}
+    # business-hours schedules that inbound rules follow (call rules, 030): pbx-control keeps
+    # zc_sch_<id without dashes> = open | closed | holiday
+    scheds = {}
+    for t in tenants.values():
+        for sid, d in ((t.get("call_policy") or {}).get("schedules") or {}).items():
+            if d:
+                scheds[render.sched_var(sid)] = d
+    return {"generated_at": time.time(), "extensions": exts, "schedules": scheds}
 
 
 def load_features():
@@ -385,7 +480,7 @@ def render_all():
         t.update(features.get(t["sip_domain"], {"ring_groups": [], "time_conditions": []}))
         dom = t["sip_domain"]
         wanted[OUT / "directory" / f"{dom}.xml"] = render.directory_xml(t, pins.get(dom, {}))
-        wanted[OUT / "dialplan" / f"{dom}.xml"] = render.dialplan_xml(t)
+        wanted[OUT / "dialplan" / f"{dom}.xml"] = render.dialplan_xml(t, ivr_ready)
         wanted[OUT / "public" / f"{dom}.xml"] = render.public_xml(t)
     # ADR 0014: carrier calls first in public, then by DID in zen_trunk_in; one gateway per enabled trunk
     wanted[OUT / "public" / "000_zen_carrier.xml"] = render.carrier_public_xml()
@@ -407,9 +502,9 @@ def render_all():
     # for pbx-control: inputs of each extension's status (manual, team chat, office hours)
     doc = ext_status_doc(tenants)
     old = STATE.get("ext_status")
-    if old is None or old != doc["extensions"] or not (OUT / "ext-status.json").exists():
+    if old is None or old != (doc["extensions"], doc["schedules"]) or not (OUT / "ext-status.json").exists():
         write_atomic(OUT / "ext-status.json", json.dumps(doc, indent=1, sort_keys=True, default=str) + "\n")
-        STATE["ext_status"] = doc["extensions"]
+        STATE["ext_status"] = (doc["extensions"], doc["schedules"])
     STATE["edge_rows"] = edge_rows(trunks)
     STATE["gw_info"] = {render.gateway_name(tr): (tr["tenant_id"], tr["id"])
                         for tr in trunks if tr["enabled"] and tr["auth_mode"] == "register" and tr["register"]}
@@ -698,7 +793,8 @@ async def main():
     # Only event subjects: zc.*.pbx.cmd.* (e.g. device_check_sync) must stay out of every stream,
     # or JetStream would answer those requests with a PubAck (ADR 0005 §8).
     # telephony owns ZC_PBX: extension, trunk, DID and dialling-rule events (ADR 0004); never pbx.cmd.*
-    subjects = ["zc.*.pbx.dialing.*", "zc.*.pbx.did.*", "zc.*.pbx.extension.*", "zc.*.pbx.group.*", "zc.*.pbx.trunk.*"]
+    subjects = ["zc.*.pbx.dialing.*", "zc.*.pbx.did.*", "zc.*.pbx.extension.*", "zc.*.pbx.group.*", "zc.*.pbx.routing.*",
+                "zc.*.pbx.trunk.*"]
     try:
         info = await js.stream_info(STREAM)
         if sorted(info.config.subjects or []) != subjects:

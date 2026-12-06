@@ -36,7 +36,7 @@ const TARGET_LABEL: Record<Target, string> = {
   external: "Forward to an outside number", reject: "Reject the call", busy: "Play busy",
 };
 const STATE_LABEL: Record<SchedState, string> = {
-  always: "Any time", open: "When open", closed: "When closed (after hours or holiday)", holiday: "On holidays", not_open: "When not open",
+  always: "Any time", open: "When open", closed: "After hours (not holidays)", holiday: "On holidays", not_open: "After hours or holidays",
 };
 
 export function InboundTab({ tid, opts, isAdmin }: { tid: string; opts: Options | undefined; isAdmin: boolean }) {
