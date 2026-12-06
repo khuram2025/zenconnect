@@ -76,6 +76,25 @@ def db_conninfo():
             f"user={ENV('PGUSER', 'zen_pbx_provisioner')} password={ENV('PGPASSWORD', '')} connect_timeout=5")
 
 
+# trunk model v2 (027): connection kind, SIP options, limits
+TRUNK_V2 = ("kind", "template_id", "auth_username", "sip_domain", "outbound_proxy", "outbound_proxy_port",
+            "register_expiry_s", "tls_verify", "srtp", "dtmf_mode", "t38", "allow_refer", "allow_replaces",
+            "send_diversion", "identity_header", "privacy", "public_address", "allow_inbound", "allow_outbound",
+            "max_inbound", "max_outbound", "max_cps", "max_call_s", "inbound_e164")
+
+
+def warn_unsupported(trunks):
+    """Trunk options the phone system does not have: said once per trunk and option."""
+    seen = STATE.setdefault("warned", set())
+    for tr in trunks:
+        for key, on, what in (("t38", tr.get("t38"), "T.38 fax is not available (fax goes as G.711 audio)"),
+                              ("inband", tr.get("dtmf_mode") == "inband",
+                               "in-band DTMF is not available (sending RFC 2833 instead)")):
+            if on and (tr["id"], key) not in seen:
+                log.warning("trunk %s: %s", tr["id"], what)
+            (seen.add if on else seen.discard)((tr["id"], key))
+
+
 def read_db():
     with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
         cur.execute("SELECT id::text, slug, sip_domain FROM tenants WHERE sip_domain IS NOT NULL ORDER BY sip_domain")
@@ -89,12 +108,13 @@ def read_db():
                 tenants[tid]["extensions"].append(e)
                 by_sid[sid] = e
         read_ext_settings(cur, by_sid)
-        cur.execute("SELECT id::text, tenant_id::text, name, host, port, transport, auth_mode, username, register, "
-                    "inbound_cidrs::text[], codecs, caller_id_mode, caller_id_number, is_default_outbound, "
-                    "outbound_prefix, max_channels, enabled, failover_order, caller_id_name, allow_outbound FROM sip_trunks ORDER BY name, id")
         cols = ("id", "tenant_id", "name", "host", "port", "transport", "auth_mode", "username", "register",
                 "inbound_cidrs", "codecs", "caller_id_mode", "caller_id_number", "is_default_outbound",
-                "outbound_prefix", "max_channels", "enabled", "failover_order", "caller_id_name", "allow_outbound")
+                "outbound_prefix", "max_channels", "enabled", "failover_order", "caller_id_name") + TRUNK_V2
+        cur.execute("SELECT id::text, tenant_id::text, name, host, port, transport, auth_mode, username, register, "
+                    "inbound_cidrs::text[], codecs, caller_id_mode, caller_id_number, is_default_outbound, "
+                    "outbound_prefix, max_channels, enabled, failover_order, caller_id_name, "
+                    + ", ".join(TRUNK_V2) + " FROM sip_trunks ORDER BY name, id")
         trunks = [dict(zip(cols, row)) for row in cur if row[1] in tenants]
         cur.execute("SELECT trunk_id::text, password FROM sip_trunk_secrets")
         secrets_ = dict(cur.fetchall())
@@ -492,13 +512,16 @@ def render_all():
             wanted[path] = render.gateway_xml(tr, trunk_secrets.get(tr["id"]), EDGE)
             gateways[path] = render.gateway_name(tr)
     # for pbx-control (no secrets): trunk choice for call.cmd.dial, tenant of a gateway for status events
+    warn_unsupported(trunks)
     wanted[OUT / "trunks.json"] = json.dumps({tr["id"]: {
         "tenant_id": tr["tenant_id"], "name": tr["name"], "gateway": render.gateway_name(tr), "enabled": tr["enabled"],
         "auth_mode": tr["auth_mode"], "register": tr["register"], "outbound_prefix": tr["outbound_prefix"],
         "is_default_outbound": tr["is_default_outbound"], "caller_id_mode": tr["caller_id_mode"],
         "caller_id_number": tr["caller_id_number"], "max_channels": tr["max_channels"],
-        "failover_order": tr["failover_order"], "transport": tr["transport"], "host": tr["host"]} for tr in trunks},
-        indent=1, sort_keys=True) + "\n"
+        "failover_order": tr["failover_order"], "transport": tr["transport"], "host": tr["host"], "port": tr["port"],
+        **{k: tr[k] for k in ("kind", "sip_domain", "outbound_proxy", "outbound_proxy_port", "tls_verify",
+                              "allow_inbound", "allow_outbound", "max_inbound", "max_outbound", "max_cps")}}
+        for tr in trunks}, indent=1, sort_keys=True) + "\n"
     # for pbx-control: inputs of each extension's status (manual, team chat, office hours)
     doc = ext_status_doc(tenants)
     old = STATE.get("ext_status")
@@ -536,24 +559,42 @@ def edge_rows(trunks):
     """(ip, mask, port, tag) rows of kamailio_trunk_address: ip-mode trunks' inbound_cidrs (any port)
     plus every trunk's resolved host at its SIP port (a registered trunk's carrier sends calls from
     its registrar). Disabled trunks are tagged disabled:<id> so the edge refuses them instead of
-    challenging them like a phone."""
+    challenging them like a phone, trunks that take no incoming calls noinbound:<id>, others
+    <id>[|flags] (edge_tag)."""
     rows = set()
     for tr in trunks:
-        tag = tr["id"] if tr["enabled"] else f"disabled:{tr['id']}"
+        tag = edge_tag(tr)
         for c in tr["inbound_cidrs"] or []:
             net = ipaddress.ip_network(c, strict=False)
             rows.add((str(net.network_address), net.prefixlen, 0, tag))
-        try:
-            infos = socket.getaddrinfo(tr["host"], None, type=socket.SOCK_DGRAM)
-        except OSError as e:
-            log.warning("trunk %s: cannot resolve %s (%s)", tr["id"], tr["host"], e)
-            continue
         # over TCP/TLS the carrier's calls come from any source port (a new connection), so any port
         port = tr["port"] if (tr.get("transport") or "udp") == "udp" else 0
-        for info in infos:
-            ip = info[4][0]
-            rows.add((ip, 128 if ":" in ip else 32, port, tag))
+        hosts = [(tr["host"], port)]
+        if tr.get("outbound_proxy"):  # calls may come back from the carrier's proxy, from any port
+            hosts.append((tr["outbound_proxy"], 0))
+        for host, hport in hosts:
+            try:
+                infos = socket.getaddrinfo(host, None, type=socket.SOCK_DGRAM)
+            except OSError as e:
+                log.warning("trunk %s: cannot resolve %s (%s)", tr["id"], host, e)
+                continue
+            for info in infos:
+                ip = info[4][0]
+                rows.add((ip, 128 if ":" in ip else 32, hport, tag))
     return sorted(rows)
+
+
+def edge_tag(tr):
+    """The edge's tag of a trunk's addresses (kamailio_trunk_address.tag, 64 chars): disabled:<id>,
+    noinbound:<id> (allow_inbound off: OPTIONS answered, calls refused), else <id> with |flags when
+    any: R the carrier may transfer (REFER), N refuse INVITE with Replaces, S calls must offer SRTP."""
+    if not tr["enabled"]:
+        return f"disabled:{tr['id']}"
+    if not tr.get("allow_inbound", True):
+        return f"noinbound:{tr['id']}"
+    flags = ("R" if tr.get("allow_refer") else "") + ("" if tr.get("allow_replaces", True) else "N") \
+        + ("S" if tr.get("srtp") == "required" else "")
+    return f"{tr['id']}|{flags}" if flags else tr["id"]
 
 
 def write_edge(rows):

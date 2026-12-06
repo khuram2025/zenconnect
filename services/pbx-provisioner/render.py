@@ -80,6 +80,12 @@ def dialplan_xml(t, ivr_ready=frozenset()):
         <action application="set" data="continue_on_fail=true"/>
       </condition>
     </extension>
+    <!-- CDR direction (028): calls from carriers come in as inbound, calls out a trunk say outbound -->
+    <extension name="zen_dir" continue="true">
+      <condition field="${{zc_dir}}" expression="^$">
+        <action application="set" data="zc_dir=internal" inline="true"/>
+      </condition>
+    </extension>
 {caller_xml(t)}{emergency_xml(t)}{caller_policy_xml(t)}{groups.features_xml(t)}
     <!-- clock for time conditions; global var zen_fake_hour (HH) overrides it for tests -->
     <extension name="zen_clock" continue="true">
@@ -365,6 +371,33 @@ def gateway_name(tr):
     return f"zt_{tr['id']}"
 
 
+# values of sip_trunks.identity_header -> FreeSWITCH sip_cid_type; dtmf_mode -> dtmf_type
+CID_TYPE = {"pai": "pid", "rpid": "rpid", "none": "none"}
+DTMF_TYPE = {"rfc2833": "rfc2833", "info": "info", "auto": "rfc2833", "inband": "rfc2833"}
+# what every carrier call runs at hangup: fills the CDR's trunk, SIP code, post-dial delay and quality
+CDR_HOOK = "lua zc_cdr.lua"
+
+
+def trunk_opts(tr):
+    """The edge's per-trunk options for what FreeSWITCH sends the carrier (REGISTER and calls), as
+    Contact URI parameters of the gateway (the edge reads and drops them): zt trunk, zh next hop
+    host~port~transport (outbound proxy, or the host when the SIP domain differs), zv verify the
+    carrier's TLS certificate, zs SRTP towards the carrier, zp public address."""
+    transport = tr.get("transport") or "udp"
+    dflt = 5061 if transport == "tls" else 5060
+    o = [f"zt={tr['id']}"]
+    if tr.get("outbound_proxy"):
+        o.append(f"zh={tr['outbound_proxy']}~{tr.get('outbound_proxy_port') or dflt}~{transport}")
+    elif tr.get("sip_domain") and tr["sip_domain"] != tr["host"]:
+        o.append(f"zh={tr['host']}~{tr['port']}~{transport}")
+    if transport == "tls" and tr.get("tls_verify", True):
+        o.append("zv=1")
+    o.append(f"zs={tr.get('srtp') or 'off'}")
+    if tr.get("public_address"):
+        o.append(f"zp={tr['public_address']}")
+    return ";".join(o)
+
+
 def gateway_xml(tr, password, edge):
     """sofia gateway on the internal profile (via the edge `edge` = SIP_IP:5060). Holds the password.
 
@@ -376,27 +409,41 @@ def gateway_xml(tr, password, edge):
     transport = tr.get("transport") or "udp"
     default_port = 5061 if transport == "tls" else 5060
     realm = tr["host"] if tr["port"] == default_port else f"{tr['host']}:{tr['port']}"
+    if tr.get("sip_domain") and tr["sip_domain"] != tr["host"]:
+        realm = tr["sip_domain"]  # Request-URI / From domain; the edge sends it to the host (zh)
     if transport != "udp":
         realm += f";transport={transport}"
     # register-proxy + outbound-proxy: REGISTER and calls go to the edge, the request URI stays the
     # carrier's (the edge relays on to it)
     p = [("realm", realm), ("register-proxy", edge), ("outbound-proxy", edge), ("register", "true" if reg else "false"),
-         ("register-transport", "udp"), ("expire-seconds", "300"), ("retry-seconds", "30"),
-         ("caller-id-in-from", "true"), ("extension-in-contact", "true"), ("context", "public")]
+         ("register-transport", "udp"), ("expire-seconds", str(tr.get("register_expiry_s") or 300)),
+         ("retry-seconds", "30"), ("caller-id-in-from", "true"), ("extension-in-contact", "true"),
+         ("contact-params", trunk_opts(tr)), ("context", "public")]
     if tr["auth_mode"] == "register":
         p += [("username", tr["username"]), ("from-user", tr["username"]), ("password", password or "")]
+        if tr.get("auth_username"):
+            p.append(("auth-username", tr["auth_username"]))
     else:
         # no OPTIONS ping: FreeSWITCH would refuse calls (GATEWAY_DOWN) while a carrier ignores OPTIONS;
         # the status of an ip-mode trunk stays "unknown"
         p += [("username", "zenconnect"), ("password", "unused")]
     params = "\n".join(f"    <param name={a(k)} value={a(v)}/>" for k, v in p)
+    # calls out through this gateway (the carrier leg): codecs in the trunk's order, caller identity
+    # header, DTMF, longest call, and the CDR hook that reports this leg to the calling leg
+    v = [("absolute_codec_string", ",".join(tr["codecs"])),
+         ("sip_cid_type", CID_TYPE.get(tr.get("identity_header") or "pai", "pid")),
+         ("dtmf_type", DTMF_TYPE.get(tr.get("dtmf_mode") or "rfc2833", "rfc2833")),
+         ("api_hangup_hook", CDR_HOOK + " leg"), ("session_in_hangup_hook", "true")]
+    if tr.get("max_call_s"):
+        v.append(("execute_on_answer", f"sched_hangup +{int(tr['max_call_s'])} allotted_timeout"))
+    variables = "\n".join(f"      <variable name={a(k)} value={a(x)} direction=\"outbound\"/>" for k, x in v)
     # <include> on a line of its own: FreeSWITCH's preprocessor skips a gateway that shares its line
     return f"""<include>
   <!-- generated by pbx-provisioner: trunk {escape(tr['name'])} ({tr['id']}) of tenant {tr['tenant_id']} -->
   <gateway name={a(gateway_name(tr))}>
 {params}
     <variables>
-      <variable name="absolute_codec_string" value={a(",".join(tr["codecs"]))} direction="outbound"/>
+{variables}
     </variables>
   </gateway>
 </include>
@@ -464,12 +511,18 @@ def _enabled_trunks(t):
     return [tr for tr in t.get("trunks", []) if tr["enabled"]]
 
 
+def _out_trunks(t):
+    """Trunks that take outgoing calls (allow_outbound, 027)."""
+    return [tr for tr in _enabled_trunks(t) if tr.get("allow_outbound", True)]
+
+
 def emergency_trunks(t):
     """Trunks for emergency calls, in the order tried: the tenant's emergency trunk, the default
     outbound trunk, then every other enabled trunk (failover order first). A trunk that is down
     fails at once (GATEWAY_DOWN) and the next one is tried."""
     d = t.get("dialing") or {}
-    trunks = _enabled_trunks(t)
+    # trunks that take outgoing calls; if none does, any enabled trunk (an emergency call must try)
+    trunks = _out_trunks(t) or _enabled_trunks(t)
     first = [tr for tr in trunks if tr["id"] == d.get("emergency_trunk_id")]
     first += [tr for tr in trunks if tr.get("is_default_outbound") and tr not in first]
     rest = sorted([tr for tr in trunks if tr not in first],
@@ -478,7 +531,8 @@ def emergency_trunks(t):
 
 
 def _leg(tr, dial, cid=None):
-    v = [f"zc_leg_trunk={tr['id']}", "leg_timeout=60"]
+    # zc_a_uuid: the carrier leg's CDR hook reports to the calling leg (zc_cdr.lua)
+    v = [f"zc_leg_trunk={tr['id']}", "zc_a_uuid=${uuid}", "leg_timeout=60"]
     if cid:
         v.append(f"origination_caller_id_number={cid}")
     return f"[{','.join(v)}]sofia/gateway/{gateway_name(tr)}/{dial}"
@@ -497,7 +551,7 @@ def emergency_xml(t):
     <extension name="emergency">
       <condition field="destination_number" expression="^({'|'.join(nums)})$">
         <action application="set" data="zc_emergency=true" inline="true"/>
-        <action application="set" data="zc_trunk_id={first}" inline="true"/>
+        <action application="set" data="zc_trunk_id={first}" inline="true"/>{out_cdr()}
         <action application="set" data="zen_route=emergency"/>
         <action application="set" data="zc_dial=$1"/>
         <action application="set" data="hangup_after_bridge=true"/>
@@ -554,19 +608,34 @@ def dial_forms(d):
     return forms
 
 
-def limit_action(tr, dom=None):
-    if not tr.get("max_channels"):
-        return ""
-    if dom:  # over the limit: the failover trunks (zc_overflow_<id>)
-        return f"""
-        <action application="limit" data="hash zc_trunk {tr['id']} {tr['max_channels']} zc_overflow_{tr['id']} XML {dom}"/>"""
-    # over the limit: NORMAL_TEMPORARY_FAILURE (SIP 503)
+def out_cdr():
+    """Actions of every rule that sends a call out a trunk: CDR direction outbound (a carrier call
+    forwarded out stays inbound) and the CDR hook (zc_cdr.lua)."""
     return f"""
-        <action application="limit" data="hash zc_trunk {tr['id']} {tr['max_channels']} !NORMAL_TEMPORARY_FAILURE"/>"""
+        <action application="set" data="zc_dir=${{cond(${{zc_dir}} == inbound ? inbound : outbound)}}"/>
+        <action application="set" data="api_hangup_hook={CDR_HOOK}"/>
+        <action application="set" data="session_in_hangup_hook=true"/>"""
+
+
+def limit_action(tr, dom):
+    """Limits of a call out through trunk tr: outgoing calls (counted always: pbx.trunk.usage; capped
+    by max_outbound), all calls (max_channels) and new calls per second (max_cps). Over a limit the
+    call goes to zc_tl_<kind>_<id>: an event for pbx-control (trunk_events), then the failover trunks
+    or 503."""
+    i = tr["id"]
+    out = f"""
+        <action application="limit" data="hash zc_trunk_out {i} {tr.get('max_outbound') or -1} zc_tl_limit_hit_{i} XML {dom}"/>"""
+    if tr.get("max_channels"):
+        out += f"""
+        <action application="limit" data="hash zc_trunk {i} {tr['max_channels']} zc_tl_limit_hit_{i} XML {dom}"/>"""
+    if tr.get("max_cps"):
+        out += f"""
+        <action application="limit" data="hash zc_cps {i} {tr['max_cps']}/1 zc_tl_cps_hit_{i} XML {dom}"/>"""
+    return out
 
 
 def failover_trunks(t, primary):
-    return sorted([tr for tr in _enabled_trunks(t) if tr.get("failover_order") is not None and tr["id"] != primary["id"]],
+    return sorted([tr for tr in _out_trunks(t) if tr.get("failover_order") is not None and tr["id"] != primary["id"]],
                   key=lambda tr: (tr["failover_order"], tr["name"]))
 
 
@@ -577,7 +646,7 @@ def outbound_xml(t):
     out = []
     d = t.get("dialing")
     dom = t["sip_domain"]
-    trunks = _enabled_trunks(t)
+    trunks = _out_trunks(t)
     routes = [(tr["outbound_prefix"], tr) for tr in sorted([x for x in trunks if x.get("outbound_prefix")],
                                                            key=lambda x: -len(x["outbound_prefix"]))]
     dflt = next((x for x in trunks if x.get("is_default_outbound")), None)
@@ -588,8 +657,9 @@ def outbound_xml(t):
         for i, (pat, repl) in enumerate(dial_forms(d)):
             out.append(_outbound_ext(t, tr, f"^{prefix}{pat}$", repl, f"outbound_{tag}_{i}"))
     for tr in {id(tr): tr for _, tr in routes}.values():
-        if tr.get("max_channels"):
-            out.append(_overflow_ext(t, tr))
+        out.append(_overflow_ext(t, tr, "limit_hit"))
+        if tr.get("max_cps"):
+            out.append(_overflow_ext(t, tr, "cps_hit"))
     if routes and d and d.get("national_prefix"):
         pre = "|".join(sorted({re.escape(p) for p, _ in routes if p}))
         out.append(f"""
@@ -647,26 +717,44 @@ def _outbound_ext(t, tr, expr, repl, name):
         <action application="set" data="zc_trunk_id={tr['id']}" inline="true"/>
         <action application="set" data="zc_dial={repl}"/>
         <action application="set" data="hangup_after_bridge=true"/>
-        <action application="set" data="fail_on_single_reject={NO_FAILOVER}"/>{policy_hook(t, repl) if outbound_policy_active(t) else ''}{_cid_actions(t, tr)}{cidrw_hook(t)}{limit_action(tr, dom if fo else None)}
+        <action application="set" data="fail_on_single_reject={NO_FAILOVER}"/>{policy_hook(t, repl) if outbound_policy_active(t) else ''}{out_cdr()}{_diversion(tr)}{_cid_actions(t, tr)}{cidrw_hook(t)}{limit_action(tr, dom)}
         <action application="bridge" data="{escape(legs)}"/>
       </condition>
     </extension>"""
 
 
-def _overflow_ext(t, tr):
-    """The trunk is at max_channels: its failover trunks, else 503."""
+def _diversion(tr):
+    """A carrier call that goes out again (DID forwarded to an outside number): Diversion with the
+    number that was called, when the trunk sends Diversion (027)."""
+    if not tr.get("send_diversion", True):
+        return ""
+    host = tr.get("sip_domain") or tr["host"]
+    return f"""
+      </condition>
+      <condition field="${{zc_did}}" expression="^\\+?([0-9]+)$" break="never">
+        <action application="set" data="sip_h_Diversion=&lt;sip:+$1@{host}&gt;;reason=unconditional"/>
+      </condition>
+      <condition>"""
+
+
+def _overflow_ext(t, tr, kind):
+    """The trunk is at a limit (limit_hit: max_outbound/max_channels, cps_hit: max_cps): an event for
+    pbx-control's trunk_events, then the failover trunks, else 503."""
     fo = failover_trunks(t, tr)
+    ev = f"""
+        <action application="event" data="Event-Subclass=zc::trunk,Event-Name=CUSTOM,zc_kind={kind},zc_trunk={tr['id']},zc_direction=outbound"/>"""
     if fo:
         legs = "|".join(_leg(x, "${zc_dial}", x.get("caller_id_number") if x["caller_id_mode"] == "trunk_number" else None) for x in fo)
-        act = f"""
+        act = f"""{ev}
         <action application="set" data="zc_trunk_id={fo[0]['id']}"/>
         <action application="bridge" data="{escape(legs)}"/>"""
     else:
-        act = """
+        act = f"""{ev}
         <action application="respond" data="503"/>"""
+    name = f"zc_tl_{kind}_{tr['id']}"
     return f"""
-    <extension name={a('zc_overflow_' + tr['id'])}>
-      <condition field="destination_number" expression={a('^zc_overflow_' + tr['id'] + '$')}>{act}
+    <extension name={a(name)}>
+      <condition field="destination_number" expression={a('^' + name + '$')}>{act}
       </condition>
     </extension>"""
 
@@ -681,6 +769,9 @@ def carrier_public_xml():
   <extension name="zen_carrier">
     <condition field="${sip_h_X-Zen-Trunk}" expression="^[0-9a-f-]{36}$">
       <action application="set" data="zc_trunk_id=${sip_h_X-Zen-Trunk}"/>
+      <action application="set" data="zc_dir=inbound"/>
+      <action application="set" data="api_hangup_hook=lua zc_cdr.lua"/>
+      <action application="set" data="session_in_hangup_hook=true"/>
       <action application="transfer" data="${destination_number} XML zen_trunk_in"/>
     </condition>
   </extension>
@@ -713,7 +804,7 @@ def caller_norm_xml(tenants):
         if d:
             by_cc.setdefault((d["country_code"], d.get("national_prefix") or "", d.get("international_prefix") or "00"), []).append(t)
     for (cc, np_, ip), ts in sorted(by_cc.items()):
-        trunk_ids = [tr["id"] for t in ts for tr in t.get("trunks", [])]
+        trunk_ids = [tr["id"] for t in ts for tr in t.get("trunks", []) if tr.get("inbound_e164", True)]
         if not trunk_ids:
             continue
         tre = "^(" + "|".join(trunk_ids) + ")$"
@@ -735,6 +826,35 @@ def caller_norm_xml(tenants):
     return "".join(out)
 
 
+def trunk_in_limits(tr):
+    """Per trunk, before the DID lookup: incoming calls (counted always: pbx.trunk.usage; capped by
+    max_inbound), all calls (max_channels); over a limit: an event for pbx-control, then 503. Also the
+    longest call (max_call_s)."""
+    i = tr["id"]
+    # the DID rules transfer the call on: the counts stay with it (limit_ignore_transfer)
+    acts = f"""
+        <action application="set" data="limit_ignore_transfer=true"/>
+        <action application="limit" data="hash zc_trunk_in {i} {tr.get('max_inbound') or -1} zc_tl_in_{i} XML zen_trunk_in"/>"""
+    if tr.get("max_channels"):
+        acts += f"""
+        <action application="limit" data="hash zc_trunk {i} {tr['max_channels']} zc_tl_in_{i} XML zen_trunk_in"/>"""
+    if tr.get("max_call_s"):
+        acts += f"""
+        <action application="set" data="execute_on_answer=sched_hangup +{int(tr['max_call_s'])} allotted_timeout"/>"""
+    return f"""
+    <extension name={a('zc_tl_in_' + i)}>
+      <condition field="destination_number" expression={a('^zc_tl_in_' + i + '$')}>
+        <action application="event" data="Event-Subclass=zc::trunk,Event-Name=CUSTOM,zc_kind=limit_hit,zc_trunk={i},zc_direction=inbound"/>
+        <action application="respond" data="503"/>
+      </condition>
+    </extension>
+    <extension name={a('limit_' + i)} continue="true">
+      <condition field="${{zc_trunk_id}}" expression={a('^' + i + '$')}/>
+      <condition field="destination_number" expression="^(?!zc_tl_)">{acts}
+      </condition>
+    </extension>"""
+
+
 def trunk_in_xml(dids, tenants, trunks, ivr_ready=frozenset()):
     """Context zen_trunk_in: a DID goes to its tenant context at its target, from that tenant's trunks
     only. The DID is looked for in the request URI, then the To user, then the first Diversion.
@@ -747,8 +867,8 @@ def trunk_in_xml(dids, tenants, trunks, ivr_ready=frozenset()):
     parts = {f: [] for f, _ in fields}
     for d in sorted(dids, key=lambda x: x["e164"]):
         t = tenants.get(d["tenant_id"])
-        ok_trunks = [tr for tr in by_tenant.get(d["tenant_id"], [])
-                     if tr["enabled"] and (d.get("trunk_id") is None or tr["id"] == d["trunk_id"])]
+        ok_trunks = [tr for tr in by_tenant.get(d["tenant_id"], []) if tr["enabled"] and tr.get("allow_inbound", True)
+                     and (d.get("trunk_id") is None or tr["id"] == d["trunk_id"])]
         if not t or not ok_trunks:
             continue
         dom = t["sip_domain"]
@@ -794,12 +914,7 @@ def trunk_in_xml(dids, tenants, trunks, ivr_ready=frozenset()):
       <condition field={a(field)} expression={a(did_patterns(d['e164'], t.get('dialing')))}>
         {actions}
     </extension>""")
-    limits = "".join(f"""
-    <extension name={a('limit_' + tr['id'])} continue="true">
-      <condition field="${{zc_trunk_id}}" expression={a('^' + tr['id'] + '$')}>
-        <action application="limit" data="hash zc_trunk {tr['id']} {tr['max_channels']} !NORMAL_TEMPORARY_FAILURE"/>
-      </condition>
-    </extension>""" for tr in trunks if tr["enabled"] and tr.get("max_channels"))
+    limits = "".join(trunk_in_limits(tr) for tr in trunks if tr["enabled"])
     return f"""<include>
   <!-- generated by pbx-provisioner: inbound carrier calls by DID (ADR 0014). Unknown numbers: 404. -->
   <context name="zen_trunk_in">
@@ -1514,22 +1629,34 @@ def rules_xml(t):
         <action application="set" data="effective_caller_id_number={escape(cid)}"/>
       </condition>
       <condition>""" if cid else _cid_actions(t, first))
-                lim = ""
-                if first.get("max_channels"):
-                    over = "zc_rovf_" + str(r["id"]) if len(routes) > 1 else None
-                    lim = f"""
-        <action application="limit" data="hash zc_trunk {first['id']} {first['max_channels']} {over + ' XML ' + dom if over else '!NORMAL_TEMPORARY_FAILURE'}"/>"""
-                    if over:
-                        rest = "|".join(_leg(trunks[x["trunk_id"]], f"${{zc_dial_{k}}}", x.get("caller_id")
-                                             or (trunks[x["trunk_id"]].get("caller_id_number") if trunks[x["trunk_id"]]["caller_id_mode"] == "trunk_number" else None))
-                                        for k, x in enumerate(routes, 1) if k > 1)
-                        out.append(f"""
-    <extension name={a(over)}>
-      <condition field="destination_number" expression={a('^' + over + '$')}>
+                # the first trunk's limits (outgoing calls counted for pbx.trunk.usage, max_outbound,
+                # max_channels, max_cps): over one, an event for trunk_events, then the rule's next routes or 503
+                rest = "|".join(_leg(trunks[x["trunk_id"]], f"${{zc_dial_{k}}}", x.get("caller_id")
+                                     or (trunks[x["trunk_id"]].get("caller_id_number") if trunks[x["trunk_id"]]["caller_id_mode"] == "trunk_number" else None))
+                                for k, x in enumerate(routes, 1) if k > 1)
+
+                def over(kind):
+                    name = f"zc_rtl_{kind}_{r['id']}"
+                    nxt = f"""
         <action application="set" data="zc_trunk_id={routes[1]['trunk_id']}"/>
-        <action application="bridge" data="{escape(rest)}"/>
+        <action application="bridge" data="{escape(rest)}"/>""" if rest else """
+        <action application="respond" data="503"/>"""
+                    out.append(f"""
+    <extension name={a(name)}>
+      <condition field="destination_number" expression={a('^' + name + '$')}>
+        <action application="event" data="Event-Subclass=zc::trunk,Event-Name=CUSTOM,zc_kind={kind},zc_trunk={first['id']},zc_direction=outbound"/>{nxt}
       </condition>
     </extension>""")
+                    return f"{name} XML {dom}"
+                hit = over("limit_hit")
+                lim = f"""
+        <action application="limit" data="hash zc_trunk_out {first['id']} {first.get('max_outbound') or -1} {hit}"/>"""
+                if first.get("max_channels"):
+                    lim += f"""
+        <action application="limit" data="hash zc_trunk {first['id']} {first['max_channels']} {hit}"/>"""
+                if first.get("max_cps"):
+                    lim += f"""
+        <action application="limit" data="hash zc_cps {first['id']} {first['max_cps']}/1 {over('cps_hit')}"/>"""
                 body = nums + f"""
       <condition>
         <action application="set" data={a('zc_rule=' + str(r['id']))}/>
@@ -1540,7 +1667,7 @@ def rules_xml(t):
         <action application="set" data="zc_dial=${{zc_e164}}"/>
         <action application="execute_extension" data="zc_policy XML {dom}"/>
         <action application="set" data="hangup_after_bridge=true"/>
-        <action application="set" data="fail_on_single_reject={NO_FAILOVER}"/>{cid_xml}{cidrw_hook(t)}{lim}
+        <action application="set" data="fail_on_single_reject={NO_FAILOVER}"/>{out_cdr()}{cid_xml}{cidrw_hook(t)}{lim}
         <action application="bridge" data="{escape(legs)}"/>
       </condition>"""
         out.append(f"""

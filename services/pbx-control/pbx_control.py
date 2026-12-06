@@ -44,6 +44,8 @@ No secrets in any payload. GET /healthz, /readyz on 127.0.0.1:HEALTH_PORT.
 """
 import asyncio
 import json
+import socket
+import ssl
 import logging
 import os
 import re
@@ -79,7 +81,7 @@ FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemai
 RECORDINGS_DIR = ENV("RECORDINGS_DIR", "/recordings")
 PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 ESL_EVENTS = ("RELOADXML CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
-              "CHANNEL_HANGUP_COMPLETE CHANNEL_EXECUTE_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency zc::ivr vm::maintenance "
+              "CHANNEL_HANGUP_COMPLETE CHANNEL_EXECUTE_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency zc::ivr vm::maintenance zc::trunk "
               "sofia::gateway_state "
               "sofia::register sofia::unregister sofia::expire")
 REG_EVENTS = ("sofia::register", "sofia::unregister", "sofia::expire")
@@ -111,6 +113,122 @@ JSSIP_ALLOW = "INVITE,ACK,CANCEL,BYE,UPDATE,MESSAGE,OPTIONS,REFER,INFO,NOTIFY"
 # sofia gateway state -> sip_trunk_status.state (ADR 0014)
 GW_STATES = {"REGED": "up", "TRYING": "registering", "REGISTER": "registering", "UNREGED": "down",
              "UNREGISTER": "down", "DOWN": "down", "FAILED": "failed", "FAIL_WAIT": "failed", "EXPIRED": "failed", "NOREG": "unknown"}
+# trunk_events (028): kind -> severity; limit/CPS/failed-call events at most once a minute per trunk and kind
+TRUNK_EVENT_SEVERITY = {"up": "info", "registering": "info", "down": "warning", "register_failed": "error",
+                        "auth_rejected": "error", "options_timeout": "warning", "limit_hit": "warning",
+                        "cps_hit": "warning", "call_failed": "warning"}
+TRUNK_EVENT_QUIET_S = 60
+TRUNK_EVENT_KEEP_DAYS = 90
+TRUNK_USAGE_S = 10
+TRUNK_CHECK_S = 11.5  # trunk_check answers within 12 s
+
+
+class TrunkEvents:
+    """trunk_events rows (028) as zen_pbx_provisioner (PG* environment); one connection, used from a
+    worker thread. Without a database (PGPASSWORD unset) events are only logged."""
+
+    def __init__(self):
+        self.conn = None
+        self.lock = threading.Lock()
+        self.on = bool(ENV("PGPASSWORD"))
+
+    def _conn(self):
+        import psycopg  # only when a database is configured
+        if self.conn is None or self.conn.closed:
+            self.conn = psycopg.connect(
+                f"host={ENV('PGHOST', '127.0.0.1')} port={ENV('PGPORT', '5432')} dbname={ENV('PGDATABASE', 'zenconnect')} "
+                f"user={ENV('PGUSER', 'zen_pbx_provisioner')} password={ENV('PGPASSWORD', '')} connect_timeout=5",
+                autocommit=True)
+        return self.conn
+
+    def _run(self, sql, args):
+        with self.lock:
+            try:
+                with self._conn().cursor() as cur:
+                    cur.execute(sql, args)
+                    return cur.rowcount
+            except Exception:
+                if self.conn is not None:
+                    try:
+                        self.conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.conn = None
+                raise
+
+    def insert(self, tid, trunk_id, kind, detail=None, data=None):
+        if not self.on:
+            return 0
+        # the trunk may be gone (deleted since): no row then (FK)
+        return self._run("INSERT INTO trunk_events (tenant_id, trunk_id, kind, severity, detail, data) "
+                         "SELECT %s, %s, %s, %s, %s, %s::jsonb WHERE EXISTS "
+                         "(SELECT 1 FROM sip_trunks WHERE id = %s AND tenant_id = %s)",
+                         (tid, trunk_id, kind, TRUNK_EVENT_SEVERITY[kind], (detail or None) and detail[:500],
+                          json.dumps(data) if data is not None else None, trunk_id, tid))
+
+    def tidy(self):
+        if not self.on:
+            return 0
+        return self._run(f"DELETE FROM trunk_events WHERE at < now() - interval '{TRUNK_EVENT_KEEP_DAYS} days'", ())
+
+
+def sip_options(host, port, transport, verify, timeout):
+    """One OPTIONS to the carrier (blocking, run in a thread): (rtt_ms, status line) or (None, error)."""
+    branch = "z9hG4bK" + uuid.uuid4().hex[:16]
+    tag, callid = uuid.uuid4().hex[:10], uuid.uuid4().hex
+    proto = {"udp": "UDP", "tcp": "TCP", "tls": "TLS"}[transport]
+    uri = f"sip:{host}:{port}" + (f";transport={transport}" if transport != "udp" else "")
+    def msg(local):
+        return (f"OPTIONS {uri} SIP/2.0\r\nVia: SIP/2.0/{proto} {local};branch={branch};rport\r\n"
+                f"Max-Forwards: 70\r\nFrom: <sip:check@{SIP_IP}>;tag={tag}\r\nTo: <{uri}>\r\n"
+                f"Call-ID: {callid}\r\nCSeq: 1 OPTIONS\r\nUser-Agent: ZenConnect\r\nContent-Length: 0\r\n\r\n").encode()
+    t0 = time.monotonic()
+    try:
+        if transport == "udp":
+            with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM) as so:
+                so.settimeout(timeout)
+                so.connect((host, port))
+                a = so.getsockname()
+                so.send(msg(f"{a[0]}:{a[1]}"))
+                t0 = time.monotonic()
+                data = so.recv(4096)
+        else:
+            raw = socket.create_connection((host, port), timeout=timeout)
+            try:
+                so = raw
+                if transport == "tls":
+                    ctx = ssl.create_default_context()
+                    if not verify:
+                        ctx.check_hostname = False
+                        ctx.verify_mode = ssl.CERT_NONE
+                    so = ctx.wrap_socket(raw, server_hostname=host)
+                so.settimeout(timeout)
+                a = so.getsockname()
+                t0 = time.monotonic()
+                so.sendall(msg(f"{a[0]}:{a[1]}"))
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = so.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            finally:
+                raw.close()
+    except ssl.SSLCertVerificationError as e:
+        return None, f"TLS certificate not accepted: {e.verify_message or e}"[:200]
+    except ssl.SSLError as e:
+        return None, f"TLS connection failed: {e.reason or e}"[:200]
+    except socket.timeout:
+        return None, "no reply to OPTIONS (timeout)"
+    except OSError as e:
+        return None, f"cannot connect: {e.strerror or e}"[:200]
+    rtt = round((time.monotonic() - t0) * 1000)
+    line = data.split(b"\r\n", 1)[0].decode(errors="replace")
+    if not line.startswith("SIP/2.0 "):
+        return None, "not a SIP reply"
+    return rtt, line[8:].strip()[:100]
+
+
 CAUSES = {  # FreeSWITCH hangup cause -> bridge/originate failure code
     "NO_ANSWER": "no_answer", "NO_USER_RESPONSE": "no_answer", "ALLOTTED_TIMEOUT": "timeout",
     "RECOVERY_ON_TIMER_EXPIRE": "timeout", "USER_BUSY": "busy", "CALL_REJECTED": "rejected",
@@ -305,6 +423,9 @@ class Control:
         self.ivr = ivr.Runtime(self)
         self.xs = extstatus.ExtStatus(self)   # extension status globals for call handling (023-025, 036)
         self.registered = {}     # (tid, ext) -> a phone is registered (last state published)
+        self.trunk_events = TrunkEvents()
+        self.trunk_quiet = {}    # (trunk_id, kind, direction) -> time of the last limit/cps/call_failed row
+        self.gw_wait = {}        # gateway name -> [Future(gateway_state event)] (trunk_check register)
 
     # --- tenant directory
     def load_tenants(self):
@@ -373,7 +494,8 @@ class Control:
     def outbound_trunk(self, tid, number):
         """(trunk_id, trunk, number to send) for an external number: outbound_prefix first (stripped),
         else the tenant's default outbound trunk; None if there is none."""
-        mine = {k: v for k, v in self.trunks().items() if v["tenant_id"] == tid and v["enabled"]}
+        mine = {k: v for k, v in self.trunks().items()
+                if v["tenant_id"] == tid and v["enabled"] and v.get("allow_outbound", True)}
         digits = number.lstrip("+")
         for k, v in sorted(mine.items(), key=lambda kv: -len(kv[1].get("outbound_prefix") or "")):
             pre = v.get("outbound_prefix")
@@ -476,7 +598,13 @@ class Control:
             if not fut.done():
                 fut.set_result(name != "CHANNEL_HANGUP_COMPLETE")
         if name == "CUSTOM" and e.get("Event-Subclass") == "sofia::gateway_state":
+            for fut in self.gw_wait.pop(e.get("Gateway") or "", []):
+                if not fut.done():
+                    fut.set_result(e)
             asyncio.create_task(self.on_gateway_state(e))
+            return
+        if name == "CUSTOM" and e.get("Event-Subclass") == "zc::trunk":
+            asyncio.create_task(self.on_trunk_event(e))
             return
         if name == "CUSTOM" and e.get("Event-Subclass") in REG_EVENTS:
             asyncio.create_task(self.on_registration(e))
@@ -675,6 +803,146 @@ class Control:
         await self.publish_domain(tr["tenant_id"], "pbx", "trunk.status",
                                   {"trunk_id": trunk_id, "state": state, "last_error": err}, trunk_id)
         log.info("trunk %s (%s): %s%s", trunk_id, raw, state, f" - {err}" if err else "")
+        kind = {"up": "up", "registering": "registering", "down": "down", "failed": "register_failed"}.get(state)
+        if raw == "NOREG" and state == "down":
+            kind = "options_timeout"
+        if kind == "register_failed" and (e.get("Status") or "") in ("401", "403", "407"):
+            kind = "auth_rejected"
+        if kind:
+            await self.trunk_event(tr["tenant_id"], trunk_id, kind, err,
+                                   {"gateway_state": raw, "sip_code": as_int(e.get("Status")) or None})
+
+    # --- trunk health (028): trunk_events, trunk_check, trunk.usage
+    async def trunk_event(self, tid, trunk_id, kind, detail=None, data=None):
+        if kind in ("limit_hit", "cps_hit", "call_failed"):
+            now = time.monotonic()
+            key = (trunk_id, kind, (data or {}).get("direction"))
+            if now - self.trunk_quiet.get(key, -1e9) < TRUNK_EVENT_QUIET_S:
+                return
+            self.trunk_quiet[key] = now
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, self.trunk_events.insert, tid, trunk_id, kind, detail, data)
+            log.info("trunk event %s %s%s", trunk_id, kind, f" - {detail}" if detail else "")
+        except Exception as ex:  # noqa: BLE001
+            log.error("trunk event %s %s not written: %s", trunk_id, kind, ex)
+
+    async def on_trunk_event(self, e):
+        """zc::trunk from the dialplan (limit_hit, cps_hit) or zc_cdr.lua (call_failed)."""
+        kind, trunk_id = e.get("zc_kind") or "", e.get("zc_trunk") or ""
+        tr = self.trunks().get(trunk_id)
+        if kind not in ("limit_hit", "cps_hit", "call_failed") or not tr:
+            return
+        way = "incoming" if e.get("zc_direction") == "inbound" else "outgoing"
+        if kind == "limit_hit":
+            caps = ", ".join(f"{k} {tr[k]}" for k in ("max_channels", "max_inbound" if way == "incoming" else "max_outbound")
+                             if tr.get(k))
+            detail = f"{way} call refused: the trunk is at its channel limit ({caps})"
+        elif kind == "cps_hit":
+            detail = f"outgoing call refused: more than {tr.get('max_cps')} new calls per second"
+        else:
+            detail = f"outgoing call failed: {e.get('zc_sip_code') or '?'} ({e.get('zc_cause') or 'no cause'})"
+        data = {"direction": e.get("zc_direction") or None}
+        if kind == "call_failed":
+            data.update(sip_code=as_int(e.get("zc_sip_code")) or None, cause=e.get("zc_cause") or None)
+        await self.trunk_event(tr["tenant_id"], trunk_id, kind, detail, data)
+
+    async def trunk_tidy_loop(self):
+        await asyncio.sleep(60)
+        while True:
+            try:
+                n = await asyncio.get_running_loop().run_in_executor(None, self.trunk_events.tidy)
+                if n:
+                    log.info("removed %d trunk events older than %d days", n, TRUNK_EVENT_KEEP_DAYS)
+            except Exception as ex:  # noqa: BLE001
+                log.error("trunk event housekeeping failed: %s", ex)
+            await asyncio.sleep(86400)
+
+    async def trunk_usage_loop(self):
+        """zc.<tid>.pbx.trunk.usage every 10 s: calls in and out per trunk (the dialplan's limit counters)."""
+        while True:
+            await asyncio.sleep(TRUNK_USAGE_S)
+            if not STATE["esl"]:
+                continue
+            try:
+                per = {}
+                for trunk_id, tr in sorted(self.trunks().items()):
+                    if not tr.get("enabled") or not UUID_RE.match(trunk_id):
+                        continue
+                    n_in = as_int(await self.esl.api(f"limit_usage hash zc_trunk_in {trunk_id}"))
+                    n_out = as_int(await self.esl.api(f"limit_usage hash zc_trunk_out {trunk_id}"))
+                    per.setdefault(tr["tenant_id"], []).append({"trunk_id": trunk_id, "in": n_in, "out": n_out})
+                for tid, rows in per.items():
+                    await self.publish_core(tid, "pbx", "trunk.usage", {"trunks": rows}, "trunks")
+            except Exception as ex:  # noqa: BLE001
+                log.warning("trunk usage failed: %s", ex)
+
+    async def trunk_check(self, tid, req):
+        trunk_id = str(req.get("trunk_id") or "")
+        if not UUID_RE.match(trunk_id):
+            return {"ok": False, "code": "invalid", "message": "trunk_id must be a lower-case UUID"}
+        tr = self.trunks().get(trunk_id)
+        if not tr or tr.get("tenant_id") != tid:
+            return {"ok": False, "code": "not_found", "message": "no such trunk"}
+        try:
+            return await asyncio.wait_for(self._trunk_check(trunk_id, tr), TRUNK_CHECK_S)
+        except asyncio.TimeoutError:
+            return {"ok": False, "dns": {"ok": False, "addresses": [], "error": "check timed out"},
+                    "options_rtt_ms": None, "register": None, "message": "the check did not finish in time"}
+
+    async def _trunk_check(self, trunk_id, tr):
+        loop = asyncio.get_running_loop()
+        transport = tr.get("transport") or "udp"
+        host = tr.get("outbound_proxy") or tr["host"]
+        port = (tr.get("outbound_proxy_port") if tr.get("outbound_proxy") else tr.get("port")) \
+            or (5061 if transport == "tls" else 5060)
+        reg = tr.get("auth_mode") == "register" and tr.get("register") and tr.get("enabled")
+        reg_task = asyncio.create_task(self._register_check(tr["gateway"])) if reg else None
+        dns = {"ok": False, "addresses": []}
+        try:
+            infos = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), 3)
+            dns["addresses"] = list(dict.fromkeys(i[4][0] for i in infos))
+            dns["ok"] = bool(dns["addresses"])
+        except asyncio.TimeoutError:
+            dns["error"] = f"cannot resolve {host} (timeout)"
+        except OSError as e:
+            dns["error"] = f"cannot resolve {host}: {e.strerror or e}"[:200]
+        rtt, opt = None, None
+        if dns["ok"]:
+            # TLS: the certificate is checked against the host name when the trunk verifies TLS
+            target = host if transport == "tls" else dns["addresses"][0]
+            rtt, opt = await loop.run_in_executor(None, sip_options, target, int(port), transport,
+                                                  bool(tr.get("tls_verify", True)), 4.0)
+        register = await reg_task if reg_task else None
+        parts = [dns.get("error")] if not dns["ok"] else []
+        if dns["ok"]:
+            parts.append(f"OPTIONS answered in {rtt} ms ({opt})" if rtt is not None else f"OPTIONS: {opt}")
+        if register is not None:
+            parts.append("registered" if register["ok"] else f"registration failed: {register['reason']}")
+        ok = dns["ok"] and (register["ok"] if register is not None else rtt is not None)
+        return {"ok": ok, "dns": dns, "options_rtt_ms": rtt, "register": register, "message": "; ".join(parts)[:300]}
+
+    async def _register_check(self, gw):
+        """Register the trunk's gateway now and wait for the outcome (REGED or a failure), up to 8 s."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 8
+        out = await self.esl.api(f"sofia profile internal register {gw}")
+        if "Invalid gateway" in out or out.startswith("-ERR"):
+            return {"ok": False, "code": None, "reason": "the trunk's gateway is not loaded"}
+        while loop.time() < deadline:
+            fut = loop.create_future()
+            self.gw_wait.setdefault(gw, []).append(fut)
+            try:
+                e = await asyncio.wait_for(fut, max(0.1, deadline - loop.time()))
+            except asyncio.TimeoutError:
+                break
+            raw = e.get("State") or ""
+            code = as_int(e.get("Status")) or None
+            if raw == "REGED":
+                return {"ok": True, "code": code or 200, "reason": "registered"}
+            if raw in ("FAILED", "FAIL_WAIT", "UNREGED", "EXPIRED", "DOWN"):
+                return {"ok": False, "code": code,
+                        "reason": self.gateway_error(e, "failed") or (e.get("Phrase") or raw.lower())}
+        return {"ok": False, "code": None, "reason": "no answer to REGISTER (timeout)"}
 
     # --- phone registrations (presence)
     def tenant_of_domain(self, dom):
@@ -1374,6 +1642,10 @@ class Control:
                 used = await self.esl.api(f"limit_usage hash zc_trunk {trunk_id}")
                 if as_int(used) >= trunk["max_channels"]:
                     return {"ok": False, "code": "capacity", "message": "the trunk's channel limit is reached"}
+            if trunk.get("max_outbound"):
+                used = await self.esl.api(f"limit_usage hash zc_trunk_out {trunk_id}")
+                if as_int(used) >= trunk["max_outbound"]:
+                    return {"ok": False, "code": "capacity", "message": "the trunk's outgoing call limit is reached"}
         if sum(1 for d in self.dials.values() if d["tid"] == tid) >= DIAL_MAX_PER_TENANT:
             return {"ok": False, "code": "capacity", "message": f"outbound concurrency cap ({DIAL_MAX_PER_TENANT}) reached"}
         ring = max(5, min(as_int(req.get("ring_timeout_seconds")) or 30, 120))
@@ -1387,7 +1659,9 @@ class Control:
         if trunk is None:
             dest = f"sofia/internal/{to}@{LAB_TRUNK_TARGET}"
         else:
-            vars_ += f",zc_trunk_id={trunk_id}"
+            # counted with the dialplan's outgoing calls (trunk.usage); CDR direction + trunk (zc_cdr.lua)
+            vars_ += (f",zc_trunk_id={trunk_id},zc_leg_trunk={trunk_id},zc_dir=outbound,"
+                      f"execute_on_originate='limit hash zc_trunk_out {trunk_id} -1'")
             dest = f"sofia/gateway/{trunk['gateway']}/{send}"
         job = await self.esl.bgapi(f"originate {{{vars_}}}{dest} &park()")
         asyncio.create_task(self.dial_job(call_id, job))
@@ -1689,6 +1963,8 @@ class Control:
                 reply = await self.vm_update(tid, req)
             elif (area, action) == ("pbx", "registrations"):
                 reply = await self.registrations(tid, req)
+            elif (area, action) == ("pbx", "trunk_check"):
+                reply = await self.trunk_check(tid, req)
             else:
                 reply = {"ok": False, "code": "invalid", "message": f"unknown command {action}"}
         except _Reply as r:
@@ -1763,7 +2039,7 @@ async def main():
     ctl = Control(nc, js)
     ctl.load_tenants()
     for subj in ("zc.*.call.cmd.*", "zc.*.pbx.cmd.device_check_sync", "zc.*.pbx.cmd.vm_list", "zc.*.pbx.cmd.vm_update",
-                 "zc.*.pbx.cmd.registrations"):
+                 "zc.*.pbx.cmd.registrations", "zc.*.pbx.cmd.trunk_check"):
         await nc.subscribe(subj, queue="pbx-control", cb=ctl.on_command)
     for action in ("set_state", "answer", "hold", "resume", "hangup", "transfer"):
         await nc.subscribe(f"zc.*.pbx.cmd.{action}", queue="pbx-control", cb=ctl.on_desktop)
@@ -1778,6 +2054,8 @@ async def main():
     await nc.subscribe("zc.*.collab.presence.changed", cb=on_presence)
     asyncio.create_task(ctl.xs.run(STATE))
     log.info("serving call.cmd.*, pbx.cmd.device_check_sync, pbx.cmd.vm_list|vm_update and pbx.cmd.registrations; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
+    asyncio.create_task(ctl.trunk_usage_loop())
+    asyncio.create_task(ctl.trunk_tidy_loop())
     await ctl.esl.run()
 
 

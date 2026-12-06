@@ -465,8 +465,8 @@ check_transport() {
   local tt tl
   tt=$(app_tx "$TA" "INSERT INTO sip_trunks (tenant_id, name, host, port, transport, auth_mode, username, register, caller_id_mode)
         VALUES ('$TA', 'e1-tcp', '$IP', 5098, 'tcp', 'register', 'e1tcp', true, 'extension') RETURNING id")
-  tl=$(app_tx "$TA" "INSERT INTO sip_trunks (tenant_id, name, host, port, transport, auth_mode, username, register, caller_id_mode)
-        VALUES ('$TA', 'e1-tls', '$IP', 5093, 'tls', 'register', 'e1tls', true, 'extension') RETURNING id")
+  tl=$(app_tx "$TA" "INSERT INTO sip_trunks (tenant_id, name, host, port, transport, auth_mode, username, register, caller_id_mode, tls_verify)
+        VALUES ('$TA', 'e1-tls', '$IP', 5093, 'tls', 'register', 'e1tls', true, 'extension', false) RETURNING id")
   app_tx "$TA" "SELECT set_trunk_secret('$tt', '$PASS1', NULL)" >/dev/null; app_tx "$TA" "SELECT set_trunk_secret('$tl', '$PASS1', NULL)" >/dev/null
   tls_cert
   sudo timeout 120 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/carrier_registrar.xml" -t t1 -i "$IP" -p 5098 \
