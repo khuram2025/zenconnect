@@ -363,6 +363,8 @@ services:
       # company when the database holds more than one (services/web-admin/README.md)
       ZC_DEPLOYMENT: ${ZC_DEPLOYMENT:-appliance}
       ZC_SITE_COMPANY: ${ZC_SITE_COMPANY:-}
+      # meetings: LIVEKIT_API_KEY/SECRET come from secrets/web-admin.env; browsers use wss://<host>/lk
+      LIVEKIT_URL: http://livekit:7880
     ports:
       # only the console's TLS proxy (webphone nginx, host network) talks to it
       - "127.0.0.1:8090:8090"
@@ -607,6 +609,38 @@ services:
         condition: service_healthy
       nats:
         condition: service_healthy
+
+  # Meetings SFU (LiveKit, Apache-2.0). Browsers reach signalling through the console proxy
+  # (wss://SIP_IP:9443/lk -> 127.0.0.1:7880) and send media to SIP_IP:7882/udp (TCP 7881 fallback).
+  # web-admin mints join tokens and calls the room API at http://livekit:7880; LiveKit posts room
+  # webhooks back to web-admin. API key "zenconnect" + secret come from web-admin-keys.sh (git-ignored).
+  livekit:
+    image: livekit/livekit-server:v1.13.11
+    restart: unless-stopped
+    env_file:
+      - path: ./secrets/livekit.env
+        required: false
+    environment:
+      LIVEKIT_CONFIG: |
+        port: 7880
+        log_level: warn
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          use_external_ip: false
+          node_ip: ${SIP_IP:?SIP_IP must be set in .env}
+        room:
+          empty_timeout: 300
+          departure_timeout: 30
+        webhook:
+          api_key: zenconnect
+          urls:
+            - http://web-admin:8090/api/v1/meetings/livekit/webhook
+    ports:
+      - "127.0.0.1:7880:7880"
+      - "${SIP_IP}:7881:7881"
+      - "${SIP_IP}:7882:7882/udp"
+    mem_limit: 512m
 
   # Dev web phone (JsSIP) over HTTPS on 8080 (open in ufw), using the edge's dev certificate.
   webphone:

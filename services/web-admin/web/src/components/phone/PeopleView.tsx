@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
   ArrowDownAZ, BookUser, Copy, History, LayoutGrid, List, Mail, MessageCircle, MoreHorizontal, PhoneCall, Plus, Search,
-  SlidersHorizontal, Star, UserRound, Users, X,
+  SlidersHorizontal, Star, UserRound, Users, Video, CalendarPlus, X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -24,6 +24,8 @@ import { PresenceDot, presenceText, AVAILABILITY_LABEL } from "@/components/coll
 import { useOpenChat, useToggleFavorite } from "@/components/collab/actions";
 import { STATUS_LABEL, useCallsWith, useFavorites, usePhonePrefs, type Favorite, type PhonePrefs } from "@/lib/call-history";
 import { CallIcon } from "./CallHistoryView";
+import { useMeetNow } from "@/lib/meetings";
+import { ScheduleDialog } from "@/components/meet/MeetView";
 
 /** One colleague or line, from collab's directory (presence, department) or web-admin's (basic). */
 export interface PersonRow {
@@ -126,6 +128,10 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
   const presenceOf = usePresenceOf();
   const toggleCollabFav = useToggleFavorite();
   const { open: openChat } = useOpenChat();
+  const meetNow = useMeetNow(tid);
+  const [scheduleWith, setScheduleWith] = useState<PersonRow | null>(null);
+  // Video: a video meeting that rings them (colleagues with an account; phone-only lines can't join video).
+  const videoCall = (p: PersonRow) => p.user_id && void meetNow({ userIds: [p.user_id], title: `Video call with ${p.name}` });
 
   const toggleFav = (p: PersonRow) => {
     if (p.user_id && c?.enabled) {
@@ -189,7 +195,8 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
   const card = (p: PersonRow) => (
     <li key={p.key} className="list-none"><PersonCard p={p} presence={presenceOf(p)} view={view} ready={ready} chat={!!(c?.enabled && p.user_id)}
       onOpen={() => setOpen(p)} onCall={() => p.extension && onCall(p.extension, p.name)} onChat={() => p.user_id && void openChat(p.user_id)}
-      onFav={() => toggleFav(p)} onHistory={() => p.extension && onHistory(p.extension)} /></li>
+      onFav={() => toggleFav(p)} onHistory={() => p.extension && onHistory(p.extension)}
+      onVideo={p.user_id ? () => videoCall(p) : undefined} onSchedule={p.user_id ? () => setScheduleWith(p) : undefined} /></li>
   );
 
   return (
@@ -307,7 +314,11 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
 
       <PersonDialog tid={tid} p={open} presence={open ? presenceOf(open) : null} ready={ready} onOpenChange={(v) => !v && setOpen(null)}
         onCall={onCall} onChat={(id) => void openChat(id)} onFav={() => { if (open) { toggleFav(open); setOpen({ ...open, favorite: !open.favorite }); } }}
-        onHistory={(n) => { setOpen(null); onHistory(n); }} chat={!!(c?.enabled && open?.user_id)} />
+        onHistory={(n) => { setOpen(null); onHistory(n); }} chat={!!(c?.enabled && open?.user_id)}
+        onVideo={open?.user_id ? () => videoCall(open) : undefined} onSchedule={open?.user_id ? () => { setScheduleWith(open); setOpen(null); } : undefined} />
+      {scheduleWith?.user_id && (
+        <ScheduleDialog tid={tid} meeting={null} onClose={() => setScheduleWith(null)} preset={[{ user_id: scheduleWith.user_id, name: scheduleWith.name, role: "attendee" }]} />
+      )}
       <SpeedDialDialog open={addSpeed} onOpenChange={setAddSpeed} onSave={(n, l) => { void fav.set("number", n, true, l); setAddSpeed(false); toast.success("Speed dial added"); }} />
     </div>
   );
@@ -351,9 +362,10 @@ function OnCallFor({ since }: { since: string }) {
   return <span className="tabular">{duration(Math.max(0, Math.floor((now - Date.parse(since)) / 1000)))}</span>;
 }
 
-function PersonCard({ p, presence, view, ready, chat, onOpen, onCall, onChat, onFav, onHistory }: {
+function PersonCard({ p, presence, view, ready, chat, onOpen, onCall, onChat, onFav, onHistory, onVideo, onSchedule }: {
   p: PersonRow; presence: Presence | null; view: "grid" | "list"; ready: boolean; chat: boolean;
   onOpen: () => void; onCall: () => void; onChat: () => void; onFav: () => void; onHistory: () => void;
+  onVideo?: () => void; onSchedule?: () => void;
 }) {
   const a = presence?.availability ?? "offline";
   const busy = presence?.activity === "on_call" || presence?.activity === "on_hold";
@@ -366,6 +378,8 @@ function PersonCard({ p, presence, view, ready, chat, onOpen, onCall, onChat, on
       </MenuTrigger>
       <MenuContent>
         <MenuItem icon={<UserRound className="h-4 w-4" />} onSelect={onOpen}>Open profile</MenuItem>
+        {onVideo && <MenuItem icon={<Video className="h-4 w-4" />} onSelect={onVideo}>Meet now</MenuItem>}
+        {onSchedule && <MenuItem icon={<CalendarPlus className="h-4 w-4" />} onSelect={onSchedule}>Schedule a meeting</MenuItem>}
         {p.extension && <MenuItem icon={<History className="h-4 w-4" />} onSelect={onHistory}>Calls with {p.name.split(" ")[0]}</MenuItem>}
         {p.extension && <MenuItem icon={<Copy className="h-4 w-4" />} onSelect={() => { void navigator.clipboard?.writeText(p.extension!); toast.success("Extension copied"); }}>Copy extension</MenuItem>}
         {p.email && <MenuItem icon={<Mail className="h-4 w-4" />} onSelect={() => { window.location.href = `mailto:${p.email}`; }}>Send e-mail</MenuItem>}
@@ -384,6 +398,13 @@ function PersonCard({ p, presence, view, ready, chat, onOpen, onCall, onChat, on
           </button>
         </span>
       </Tip>
+      {onVideo && (
+        <Tip label="Video call">
+          <button type="button" onClick={onVideo} aria-label={`Video call ${p.name}`} data-testid="person-video" className="flex h-8 w-8 items-center justify-center rounded-full bg-sky-500/10 text-sky-600 transition hover:bg-sky-500 hover:text-white dark:text-sky-400">
+            <Video className="h-4 w-4" />
+          </button>
+        </Tip>
+      )}
       {chat && (
         <Tip label="Chat">
           <button type="button" onClick={onChat} aria-label={`Chat with ${p.name}`} className="flex h-8 w-8 items-center justify-center rounded-full bg-primary/10 text-primary transition hover:bg-primary hover:text-white">
@@ -478,9 +499,10 @@ function SpeedDialDialog({ open, onOpenChange, onSave, initial }: { open: boolea
 
 export { SpeedDialDialog };
 
-function PersonDialog({ tid, p, presence, ready, chat, onOpenChange, onCall, onChat, onFav, onHistory }: {
+function PersonDialog({ tid, p, presence, ready, chat, onOpenChange, onCall, onChat, onFav, onHistory, onVideo, onSchedule }: {
   tid: string; p: PersonRow | null; presence: Presence | null; ready: boolean; chat: boolean;
   onOpenChange: (v: boolean) => void; onCall: (n: string, name?: string) => void; onChat: (id: string) => void; onFav: () => void; onHistory: (n: string) => void;
+  onVideo?: () => void; onSchedule?: () => void;
 }) {
   const calls = useCallsWith(tid, p?.extension, 6);
   if (!p) return null;
@@ -497,7 +519,9 @@ function PersonDialog({ tid, p, presence, ready, chat, onOpenChange, onCall, onC
         {presence?.last_seen_at && a === "offline" && <div className="mt-1 text-[12px] text-muted-fg">Last seen {relative(presence.last_seen_at)}</div>}
         <div className="mt-4 flex gap-2">
           <Button variant="success" disabled={!ready || !p.extension} onClick={() => p.extension && onCall(p.extension, p.name)}><PhoneCall className="h-4 w-4" />Call {p.extension}</Button>
+          {onVideo && <Button variant="secondary" onClick={onVideo} data-testid="person-dialog-video"><Video className="h-4 w-4" />Video</Button>}
           {chat && <Button variant="secondary" onClick={() => p.user_id && onChat(p.user_id)}><MessageCircle className="h-4 w-4" />Chat</Button>}
+          {onSchedule && <Button variant="secondary" onClick={onSchedule} aria-label={`Schedule a meeting with ${p.name}`}><CalendarPlus className="h-4 w-4" /></Button>}
           <Button variant="secondary" onClick={onFav} aria-pressed={p.favorite}><Star className={cn("h-4 w-4", p.favorite && "fill-amber-400 text-amber-400")} />{p.favorite ? "Favourite" : "Add to favourites"}</Button>
         </div>
       </div>

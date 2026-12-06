@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
   AlertCircle, ArrowDownLeft, ArrowUpRight, Clock, Grid3x3, Headset, History, Lock, Mail, MailOpen, Mic, Phone, PhoneCall, PhoneMissed, RefreshCw,
-  Settings2, Star, Trash2, Users, Voicemail, Volume2,
+  Settings2, Star, Trash2, Users, Video, Voicemail, Volume2,
 } from "lucide-react";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -20,6 +20,7 @@ import { Dialer, InCall } from "@/components/phone/parts";
 import { LinkExtension } from "@/components/phone/LinkExtension";
 import { PeopleView, SpeedDialDialog } from "@/components/phone/PeopleView";
 import { CallHistoryView } from "@/components/phone/CallHistoryView";
+import { MeetView } from "@/components/meet/MeetView";
 import { useMe, useTenantId } from "@/lib/session";
 import { audioPrefs, canPickOutput, isTestDevice, listAudioDevices, micConstraints, micProblem, routeOutput, setAudioPrefs, type DeviceList } from "@/lib/audio";
 import type { Softphone } from "@/lib/softphone";
@@ -42,8 +43,8 @@ export interface AgentProfile {
   queues_unavailable?: boolean;
 }
 
-type Tab = "people" | "calls" | "voicemail" | "settings";
-const TABS: Tab[] = ["people", "calls", "voicemail", "settings"];
+type Tab = "people" | "calls" | "meet" | "voicemail" | "settings";
+const TABS: Tab[] = ["people", "calls", "meet", "voicemail", "settings"];
 
 /** A short, honest sentence for a failed request, with the access-denied case named. */
 function problemText(e: unknown): { title: string; text: string; denied: boolean } {
@@ -115,6 +116,7 @@ export function PhonePage() {
   const tabs: Array<{ id: Tab; label: string; icon: typeof Phone; badge?: number }> = [
     { id: "people", label: "People", icon: Users },
     { id: "calls", label: "Calls", icon: History, badge: summary.data?.missed_new },
+    { id: "meet", label: "Meet", icon: Video },
     { id: "voicemail", label: "Voicemail", icon: Voicemail, badge: vm.data?.new },
     { id: "settings", label: "Settings", icon: Settings2 },
   ];
@@ -196,6 +198,7 @@ export function PhonePage() {
           <div id={`phone-panel-${tab}`} role="tabpanel" aria-labelledby={`phone-tab-${tab}`} className="p-4">
             {tab === "people" && <PeopleView tid={tid} ready={ready} onCall={call} onHistory={onHistory} />}
             {tab === "calls" && <CallHistoryView tid={tid} ready={ready} onCall={call} focusNumber={focusNumber} onFocusConsumed={consumeFocus} />}
+            {tab === "meet" && <MeetView tid={tid} />}
             {tab === "voicemail" && <VoicemailPanel tid={tid} sp={sp} hasExtension={hasExt} q={vm} />}
             {tab === "settings" && <SettingsPanel tid={tid} sp={sp} />}
           </div>
