@@ -37,6 +37,9 @@ Streams never capture command subjects (ZC_CALL = zc.*.call.*), so the reply alw
 
 Queue entry: tenant numbers 8000-8099 answer, hold on music and fire CUSTOM zc::queue; pbx-control
 requests zc.<tid>.queue.cmd.enqueue {call_id, queue_number, caller_number, caller_name} (2 s).
+IVR: a DID with target ivr parks the call in zc_ivr (CUSTOM zc::ivr); ivr.py runs the published flow
+(zc.<tid>.ivr.call.started | node | ended). call.cmd.transfer {type: ivr, value: "<flow_id>[:<node_id>]"}
+(the ACD's on_timeout) runs a flow again from that node.
 No secrets in any payload. GET /healthz, /readyz on 127.0.0.1:HEALTH_PORT.
 """
 import asyncio
@@ -57,6 +60,8 @@ import nats
 from nats.js.api import StorageType, StreamConfig
 from nats.js.errors import NotFoundError
 
+import ivr
+
 log = logging.getLogger("pbx-control")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 ENV = os.environ.get
@@ -73,7 +78,8 @@ FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemai
 RECORDINGS_DIR = ENV("RECORDINGS_DIR", "/recordings")
 PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 ESL_EVENTS = ("CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
-              "CHANNEL_HANGUP_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency sofia::gateway_state "
+              "CHANNEL_HANGUP_COMPLETE CHANNEL_EXECUTE_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency zc::ivr "
+              "sofia::gateway_state "
               "sofia::register sofia::unregister sofia::expire")
 REG_EVENTS = ("sofia::register", "sofia::unregister", "sofia::expire")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -294,6 +300,8 @@ class Control:
         self.dial_replies = {}   # envelope id -> first reply (idempotent retries)
         self.held = {}           # call_id -> True while on hold (call.held / call.resumed once per change)
         self.bridged_to = {}     # A-leg call_id -> leg it is bridged to
+        self.exec_wait = {}      # sendmsg event-uuid -> Future(CHANNEL_EXECUTE_COMPLETE event)
+        self.ivr = ivr.Runtime(self)
         self.registered = {}     # (tid, ext) -> a phone is registered (last state published)
 
     # --- tenant directory
@@ -438,6 +446,16 @@ class Control:
     async def on_event(self, e):
         name = e.get("Event-Name")
         u = e.get("Unique-ID")
+        if name == "CHANNEL_EXECUTE_COMPLETE":
+            fut = self.exec_wait.pop(e.get("Application-UUID"), None)
+            if fut and not fut.done():
+                fut.set_result(e)
+            return
+        if name == "CUSTOM" and e.get("Event-Subclass") == "zc::ivr":
+            self.ivr.start(e)
+            return
+        if name == "CHANNEL_HANGUP_COMPLETE":
+            self.ivr.hangup(u)
         if name in ("CHANNEL_HOLD", "CHANNEL_UNHOLD"):
             asyncio.create_task(self.on_hold(e, name == "CHANNEL_HOLD"))
             return
@@ -473,6 +491,7 @@ class Control:
             a_id, b_id = e.get("Bridge-A-Unique-ID"), e.get("Bridge-B-Unique-ID")
             if a_id in self.calls:
                 self.bridged_to[a_id] = b_id
+            self.ivr.bridged(a_id)
             for leg in (e.get("Bridge-A-Unique-ID"), e.get("Bridge-B-Unique-ID")):
                 call = self.calls.get(leg)
                 if call:
@@ -760,20 +779,10 @@ class Control:
         req.update(self.enqueue_opts.pop(call_id, {}))
         if req.get("queue_name") or not req.get("queue_number"):  # the ACD takes exactly one queue key
             req.pop("queue_number", None)
-        envelope = {"specversion": "1.0", "id": uuid7(), "type": "zc.queue.cmd.enqueue", "source": SOURCE,
-                    "time": now_iso(), "tenantid": tid, "correlationid": call_id, "subject": f"call/{call_id}",
-                    "datacontenttype": "application/json", "dataschema": "zc.queue.cmd.enqueue/v1", "data": req}
-        try:
-            msg = await self.nc.request(f"zc.{tid}.queue.cmd.enqueue", json.dumps(envelope).encode(),
-                                        timeout=ENQUEUE_TIMEOUT)
-            rep = json.loads(msg.data)
-        except Exception:  # noqa: BLE001  (timeout, no responders, bad JSON)
-            rep = None
+        rep = await self.request_enqueue(tid, call_id, req)
         try:
             if rep and rep.get("ok"):
-                for key, var in (("contact_id", "zc_contact_id"), ("queue_id", "zc_queue_id")):
-                    if rep.get(key) and TOKEN_RE.match(str(rep[key])):
-                        await self.esl.api(f"uuid_setvar {call_id} {var} {rep[key]}")
+                await self.set_queue_vars(call_id, rep)
                 log.info("queued %s in %s", call_id, req.get("queue_number") or req.get("queue_name") or req.get("queue_id"))
                 return
             fallback = (rep or {}).get("fallback")
@@ -785,6 +794,87 @@ class Control:
                 log.info("no ACD for %s (%s): queue unavailable", call_id, "no reply" if rep is None else "refused")
         except Exception as ex:  # noqa: BLE001
             log.error("queue handling failed: %s", ex)
+
+    async def request_enqueue(self, tid, call_id, req):
+        """zc.<tid>.queue.cmd.enqueue (ADR 0005): the ACD's reply, or None (timeout, no ACD, bad JSON)."""
+        envelope = {"specversion": "1.0", "id": uuid7(), "type": "zc.queue.cmd.enqueue", "source": SOURCE,
+                    "time": now_iso(), "tenantid": tid, "correlationid": call_id, "subject": f"call/{call_id}",
+                    "datacontenttype": "application/json", "dataschema": "zc.queue.cmd.enqueue/v1", "data": req}
+        try:
+            msg = await self.nc.request(f"zc.{tid}.queue.cmd.enqueue", json.dumps(envelope).encode(),
+                                        timeout=ENQUEUE_TIMEOUT)
+            return json.loads(msg.data)
+        except Exception:  # noqa: BLE001  (timeout, no responders, bad JSON)
+            return None
+
+    async def set_queue_vars(self, call_id, rep):
+        for key, var in (("contact_id", "zc_contact_id"), ("queue_id", "zc_queue_id")):
+            if rep.get(key) and TOKEN_RE.match(str(rep[key])):
+                await self.esl.api(f"uuid_setvar {call_id} {var} {rep[key]}")
+
+    # --- IVR runtime support (ivr.py)
+    async def execute(self, u, app, arg=""):
+        """Run one dial-plan application on a parked call (sendmsg) and wait for it to finish:
+        the CHANNEL_EXECUTE_COMPLETE event, or None if FreeSWITCH refused (the call is gone)."""
+        eid = str(uuid.uuid4())
+        fut = asyncio.get_running_loop().create_future()
+        self.exec_wait[eid] = fut
+        arg = str(arg).replace("\r", " ").replace("\n", " ")
+        try:
+            h, _ = await self.esl.command(f"sendmsg {u}\ncall-command: execute\nexecute-app-name: {app}\n"
+                                          f"execute-app-arg: {arg}\nevent-uuid: {eid}")
+            if not h.get("Reply-Text", "").startswith("+OK"):
+                return None
+            return await fut
+        finally:
+            self.exec_wait.pop(eid, None)
+
+    async def render_tts(self, engine, voice, text, path):
+        """Record what the TTS engine says into path (WAV): a null channel parked for it records its own
+        output (RECORD_WRITE_ONLY) while `speak` runs. True when it finished."""
+        leg = str(uuid.uuid4())
+        out = await self.esl.api(f"originate {{origination_uuid={leg},RECORD_WRITE_ONLY=true,"
+                                 f"zc_tts=true}}null/zc_tts &park()")
+        if not out.startswith("+OK"):
+            log.error("say render: cannot start a null channel (%s)", out[:80])
+            return False
+        try:
+            if await self.execute(leg, "record_session", path) is None:
+                return False
+            done = await self.execute(leg, "speak", f"{engine}|{voice}|{text}")
+            await self.execute(leg, "stop_record_session", path)
+            return done is not None
+        finally:
+            await self.esl.api(f"uuid_kill {leg}")
+
+    def is_user(self, dom, ext):
+        try:
+            return f'<user id="{ext}">' in (DIRECTORY / f"{dom}.xml").read_text()
+        except OSError:
+            return False
+
+    def is_number(self, dom, ext):
+        """A dial-plan number of the tenant that is not a phone (ring group, queue...)."""
+        try:
+            return f'expression="^{ext}$"' in (DIRECTORY.parent / "dialplan" / f"{dom}.xml").read_text()
+        except OSError:
+            return False
+
+    def own_ips(self):
+        return {SIP_IP, "127.0.0.1", "::1"} | {x for x in ENV("PUBLIC_IPS", "").split(",") if x}
+
+    async def publish_event(self, tid, kind, data, correlation, stream):
+        """CloudEvent zc.<tid>.<kind> (type zc.<kind>) into JetStream; plain NATS if no stream captures it."""
+        eid = uuid7()
+        env = {"specversion": "1.0", "id": eid, "type": f"zc.{kind}", "source": SOURCE, "time": now_iso(),
+               "tenantid": tid, "correlationid": correlation, "subject": f"call/{correlation}",
+               "datacontenttype": "application/json", "dataschema": f"zc.{kind}/v1", "data": data}
+        body = json.dumps(env, separators=(",", ":")).encode()
+        try:
+            await self.js.publish(f"zc.{tid}.{kind}", body, stream=stream, headers={"Nats-Msg-Id": eid}, timeout=2)
+        except Exception as ex:  # noqa: BLE001  (no stream yet: ivr-studio owns ZC_IVR)
+            log.warning("%s not stored in %s (%s); published without JetStream", kind, stream, type(ex).__name__)
+            await self.nc.publish(f"zc.{tid}.{kind}", body)
 
     # --- commands
     async def check_call(self, tid, call_id):
@@ -831,7 +921,13 @@ class Control:
             await self.cancel_agent_legs(call_id)
             return await self.ai_agent(tid, call_id, target)
         elif t == "ivr":
-            return {"ok": False, "code": "invalid", "message": "ivr targets are not available until the IVR runtime lands"}
+            # "<flow_id>" or "<flow_id>:<node_id>" (ADR 0005 on_timeout): run the flow again from that node
+            flow_id, _, node = v.partition(":")
+            if not ivr.UUID_RE.match(flow_id) or (node and not ivr.NODE_RE.match(node)):
+                return {"ok": False, "code": "invalid", "message": "ivr value must be <flow_id>[:<node_id>]"}
+            await self.esl.api(f"uuid_setvar {call_id} zc_ivr_flow {flow_id}")
+            await self.esl.api(f"uuid_setvar {call_id} zc_ivr_node {node}".rstrip())  # no node: unset
+            out = await self.esl.api(f"uuid_transfer {call_id} zc_ivr XML {dom}")
         else:
             return {"ok": False, "code": "invalid", "message": "unsupported target"}
         await self.cancel_agent_legs(call_id)

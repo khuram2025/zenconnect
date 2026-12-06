@@ -3,6 +3,7 @@ FROM alpine:3.22
 
 RUN apk add --no-cache \
       freeswitch freeswitch-sample-config freeswitch-sounds-en-us-callie-8000 freeswitch-sounds-music-8000 freeswitch-pgsql \
+      freeswitch-flite \
       tini
 
 COPY conf/ /tmp/zen-conf/
@@ -57,6 +58,9 @@ RUN cd /etc/freeswitch \
  && sed -i -E 's#(<load module="mod_cdr_csv"/>)#\1\n    <load module="mod_cdr_pg_csv"/>#' autoload_configs/modules.conf.xml \
  && grep -q '^ *<load module="mod_xml_cdr"/>' autoload_configs/modules.conf.xml \
  && grep -q '<load module="mod_cdr_pg_csv"/>' autoload_configs/modules.conf.xml \
+ # IVR `say` prompts (English): flite text-to-speech
+ && sed -i -E 's#<!-- *(<load module="mod_flite"/>) *-->#\1#' autoload_configs/modules.conf.xml \
+ && grep -q '^ *<load module="mod_flite"/>' autoload_configs/modules.conf.xml \
  # Event socket only on loopback.
  && sed -i -E 's|<param name="listen-ip" value="[^"]*"/>|<param name="listen-ip" value="127.0.0.1"/>|' autoload_configs/event_socket.conf.xml \
  && grep -q 'internal_sip_port=5070' vars.xml \
