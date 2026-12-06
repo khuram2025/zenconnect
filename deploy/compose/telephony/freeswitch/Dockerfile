@@ -24,6 +24,10 @@ RUN cd /etc/freeswitch \
  # Internal profile listens on 5070 (not opened in ufw); Kamailio owns 5060/5061/8443.
  && sed -i -E 's|data="internal_sip_port=[0-9]+"|data="internal_sip_port=5070"|' vars.xml \
  && sed -i -E 's|stun:stun.freeswitch.org|$${local_ip_v4}|g' vars.xml \
+ # A re-INVITE that adds or removes a stream (audio call -> video in the browser phone) re-INVITEs the
+ # bridged leg too; without it the other side never gets the video (channel variables fall back to globals).
+ && sed -i -E 's|(<X-PRE-PROCESS cmd="set" data="internal_sip_port=5070"/>)|\1\n  <X-PRE-PROCESS cmd="set" data="rtp_pass_codecs_on_stream_change=true"/>|' vars.xml \
+ && grep -q 'rtp_pass_codecs_on_stream_change=true' vars.xml \
  # Trust only the edge (ACL zen_edge, filled in at start): its calls and REGISTERs skip auth here,
  # because the edge already authenticated them against PostgreSQL. Everyone else must auth,
  # and no directory user has a SIP password, so they cannot.
