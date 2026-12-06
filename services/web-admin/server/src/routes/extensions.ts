@@ -27,7 +27,7 @@ const EditExt = z.object({
 const COLS = `s.id::text, s.username AS extension, s.domain, s.display_name, s.record_calls, s.created_at,
               u.id AS user_id, u.display_name AS user_name, u.email AS user_email`;
 
-async function domainOf(c: Tx, tid: string): Promise<string> {
+export async function domainOf(c: Tx, tid: string): Promise<string> {
   const r = await c.query("SELECT sip_domain FROM tenants WHERE id = $1", [tid]);
   const d = r.rows[0]?.sip_domain;
   if (!d) throw notFound("Tenant SIP domain");
@@ -46,7 +46,7 @@ function customSip(p: string | undefined): string | null {
  * HA1 hashes only (ADR 0002): the plain SIP password is never stored. A generated one is returned once;
  * a custom one the admin typed is not echoed back.
  */
-function credentials(ext: string, domain: string, custom: string | null = null) {
+export function credentials(ext: string, domain: string, custom: string | null = null) {
   const password = custom ?? generatePassword(20);
   return { password, ha1: md5(`${ext}:${domain}:${password}`), ha1b: md5(`${ext}@${domain}:${domain}:${password}`) };
 }
@@ -73,6 +73,8 @@ export async function extensionRoutes(api: FastifyInstance, ctx: Ctx) {
     const custom = customSip(b.sip_password);
     const out = await ctx.db.tenant(tid, async (c) => {
       const domain = await domainOf(c, tid);
+      const used = await c.query("SELECT 'Ring group' AS kind, name FROM ring_groups WHERE number = $1 UNION ALL SELECT 'Paging group', name FROM paging_groups WHERE number = $1", [b.extension]);
+      if (used.rows[0]) throw badRequest(`${used.rows[0].kind} \u201c${used.rows[0].name}\u201d already uses ${b.extension}`, [{ field: "extension", message: "Number in use" }]);
       const cr = credentials(b.extension, domain, custom);
       const r = await c.query(
         `INSERT INTO sip_subscribers (tenant_id, username, domain, ha1, ha1b, display_name, record_calls)

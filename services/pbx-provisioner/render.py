@@ -10,6 +10,8 @@ No SIP passwords or HA1 hashes are rendered: the edge authenticates against Post
 import re
 from xml.sax.saxutils import escape, quoteattr
 
+import groups
+
 EXT_RE = r"[0-9]{3,6}"
 
 
@@ -24,7 +26,7 @@ def directory_xml(t, pins):
         u = e["ext"]
         users.append(f"""        <user id={a(u)}>
           <params>
-            <param name="vm-password" value={a(pins.get(u, ''))}/>
+            <param name="vm-password" value={a((e.get('settings') or {}).get('vm_pin') or pins.get(u, ''))}/>
           </params>
           <variables>
             <variable name="effective_caller_id_name" value={a(e.get('name') or u)}/>
@@ -59,7 +61,10 @@ def dialplan_xml(t):
     dom, tid = t["sip_domain"], t["id"]
     exts = [e["ext"] for e in t["extensions"]]
     present = set(exts)
-    recorded = {e["ext"] for e in t["extensions"] if e.get("record_calls")}
+    # extensions with call-handling settings (023) are rendered by ext_handling_xml; the rest keep
+    # the classic rule: ring 30 s, then voicemail
+    handled = {e["ext"]: e for e in t["extensions"] if e.get("settings") is not None and e.get("sid") is not None}
+    recorded = {e["ext"] for e in t["extensions"] if e.get("record_calls") and e["ext"] not in handled}
     lot = f"zen_{dom}"
     rec_path = f"$${{recordings_dir}}/{dom}/${{strftime(%Y%m%d)}}/${{uuid}}.wav"
     parts = []
@@ -75,7 +80,7 @@ def dialplan_xml(t):
         <action application="set" data="continue_on_fail=true"/>
       </condition>
     </extension>
-{caller_xml(t)}{emergency_xml(t)}
+{caller_xml(t)}{emergency_xml(t)}{caller_policy_xml(t)}{groups.features_xml(t)}
     <!-- clock for time conditions; global var zen_fake_hour (HH) overrides it for tests -->
     <extension name="zen_clock" continue="true">
       <condition field="${{zen_fake_hour}}" expression="^([0-9]{{2}})$">
@@ -190,6 +195,36 @@ def dialplan_xml(t):
       </condition>
     </extension>
 
+    <!-- IVR runtime: pbx-control runs the flow zc_ivr_flow (from zc_ivr_node, if set) on the parked call -->
+    <extension name="zc_ivr">
+      <condition field="destination_number" expression="^zc_ivr$">
+        <action application="set" data="zen_route=ivr"/>
+        <action application="set" data="hangup_after_bridge=true"/>
+        <action application="event" data="Event-Subclass=zc::ivr,Event-Name=CUSTOM,zc_action=run"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
+    <!-- an IVR route node queued the call (pbx-control already has the ACD's answer): hold music -->
+    <extension name="zc_ivr_queued">
+      <condition field="destination_number" expression="^zc_ivr_queued$">
+        <action application="answer"/>
+        <action application="set" data="zen_route=queue_ivr"/>
+        <action application="set" data="hangup_after_bridge=true"/>
+        <action application="playback" data="local_stream://moh"/>
+      </condition>
+    </extension>
+
+    <!-- the flow is not published (any more): short message, then 480 / hang up -->
+    <extension name="zc_ivr_unavailable">
+      <condition field="destination_number" expression="^zc_ivr_unavailable$">
+        <action application="set" data="zen_route=ivr_unavailable"/>
+        <action application="pre_answer"/>
+        <action application="playback" data="voicemail/vm-not_available.wav"/>
+        <action application="hangup" data="SUBSCRIBER_ABSENT"/>
+      </condition>
+    </extension>
+
     <!-- 9300: answered and held in silence until pbx-control does something with it (tests, AI routing) -->
     <extension name="zc_hold">
       <condition field="destination_number" expression="^9300$">
@@ -212,7 +247,9 @@ def dialplan_xml(t):
         if not members:
             continue
         sep = "," if g["strategy"] == "simultaneous" else "|"
-        legs = sep.join(f"[leg_timeout={int(g['ring_seconds'])}]user/{m}@{dom}" for m in members)
+        # a member whose status says "no ring-group calls" is left out at call time (zc_xrg_<id>, set by pbx-control)
+        legs = sep.join(f"[leg_timeout={int(g['ring_seconds'])}]" + (f"${{zc_xrg_{handled[m]['sid']}}}" if m in handled else f"user/{m}@{dom}")
+                        for m in members)
         parts.append(f"""
     <extension name={a('ring_group_' + g['number'])}>
       <!-- {escape(g['name'])}: {g['strategy']} -->
@@ -239,6 +276,11 @@ def dialplan_xml(t):
       </condition>
     </extension>""")
 
+    # departments, ring groups and paging groups (migrations 033/034, groups.py)
+    parts.append(groups.groups_xml(t))
+    parts.append(groups.pickup_legs_xml(t))
+    pk = "${zc_pk}" if groups.has_pickup(t) else ""
+
     def local_ext(name, numbers, record):
         rec = (f"""
         <action application="set" data="zen_recording={rec_path}"/>
@@ -251,7 +293,7 @@ def dialplan_xml(t):
         <action application="export" data="dialed_extension=$1"/>
         <action application="bind_meta_app" data="4 b s execute_extension::zen_att_xfer XML {dom}"/>
         <action application="set" data="call_timeout=30"/>{rec}
-        <action application="bridge" data="user/$1@{dom}"/>
+        <action application="bridge" data="user/$1@{dom}{pk}"/>
         <action application="answer"/>
         <action application="sleep" data="500"/>
         <action application="voicemail" data="default {dom} $1"/>
@@ -260,10 +302,15 @@ def dialplan_xml(t):
 
     if recorded:
         parts.append(local_ext("local_extension_recorded", sorted(recorded), True))
-    plain = [x for x in exts if x not in recorded]
+    plain = [x for x in exts if x not in recorded and x not in handled]
     if plain:
         parts.append(local_ext("local_extension", plain, False))
+    if handled:
+        parts.append(ext_cause_xml(dom))
+        for e in sorted(handled.values(), key=lambda x: x["ext"]):
+            parts.append(ext_handling_xml(t, e, present, rec_path))
 
+    parts.append(out_block_xml(t))
     parts.extend(outbound_xml(t))
 
     parts.append("""
@@ -276,7 +323,7 @@ def dialplan_xml(t):
   <!-- generated by pbx-provisioner for tenant {escape(t['slug'])} ({tid}) -->
   <context name={a(dom)}>
 {''.join(parts)}
-  </context>
+  </context>{ring_group_defaults(t)}
 </include>
 """
 
@@ -307,6 +354,7 @@ EMERGENCY_FALLBACK = ["112", "911"]
 # (486 busy, 404, 403/603, 484, 410); 5xx, 408, 480, a down gateway or a timeout are
 NO_FAILOVER = "USER_BUSY,UNALLOCATED_NUMBER,CALL_REJECTED,INVALID_NUMBER_FORMAT,NUMBER_CHANGED"
 NO_ROUTE_SOUND = "ivr/ivr-call_cannot_be_completed_as_dialed.wav"
+IVR_UNAVAILABLE_SOUND = "voicemail/vm-not_available.wav"
 
 
 def gateway_name(tr):
@@ -389,6 +437,15 @@ def caller_xml(t):
         <action application="set" data="zc_caller_ext=$1" inline="true"/>
       </condition>
     </extension>"""]
+    no_cw = sorted(e["ext"] for e in t["extensions"] if (e.get("settings") or {}).get("call_waiting") is False)
+    if no_cw:
+        out.append(f"""
+    <!-- extensions without call waiting: their own calls make them busy (zc_busy count) -->
+    <extension name="zen_caller_busy" continue="true">
+      <condition field="${{zc_caller_ext}}" expression="^({'|'.join(no_cw)})$">
+        <action application="limit" data="hash zc_busy {t['sip_domain']}_$1 -1"/>
+      </condition>
+    </extension>""")
     for ext, num in sorted(ext_caller_dids(t).items()):
         out.append(f"""
     <extension name={a('zen_caller_did_' + ext)} continue="true">
@@ -674,9 +731,11 @@ def caller_norm_xml(tenants):
     return "".join(out)
 
 
-def trunk_in_xml(dids, tenants, trunks):
+def trunk_in_xml(dids, tenants, trunks, ivr_ready=frozenset()):
     """Context zen_trunk_in: a DID goes to its tenant context at its target, from that tenant's trunks
-    only. The DID is looked for in the request URI, then the To user, then the first Diversion."""
+    only. The DID is looked for in the request URI, then the To user, then the first Diversion.
+    ivr_ready: {(tenant_id, flow_id)} with a published flow written for the IVR runtime; a DID whose flow
+    is not published answers with early media "not available" and 480."""
     by_tenant = {}
     for tr in trunks:
         by_tenant.setdefault(tr["tenant_id"], []).append(tr)
@@ -698,8 +757,17 @@ def trunk_in_xml(dids, tenants, trunks):
         else:
             v = d["target_value"]
             target = {"extension": v, "queue": v, "voicemail": f"*99{v}"}.get(d["target_type"])
-            route = (f"""<action application="transfer" data={a(f"{target} XML {dom}")}/>""" if target else
-                     """<action application="respond" data="503"/>""")  # ivr: until the IVR runtime handles DIDs
+            if target:
+                route = f"""<action application="transfer" data={a(f"{target} XML {dom}")}/>"""
+            elif d["target_type"] == "ivr" and (t["id"], v) in ivr_ready:
+                # the IVR runtime (pbx-control) runs the published flow on the parked call
+                route = f"""<action application="set" data={a(f"zc_ivr_flow={v}")}/>
+        <action application="transfer" data={a(f"zc_ivr XML {dom}")}/>"""
+            else:  # ivr without a published flow: a short message, then 480 (the edge turns any 503 into a 500)
+                route = f"""<action application="set" data="zen_route=ivr_unavailable"/>
+        <action application="pre_answer"/>
+        <action application="playback" data={a(IVR_UNAVAILABLE_SOUND)}/>
+        <action application="hangup" data="SUBSCRIBER_ABSENT"/>"""
             # the answering phone sees which number was called: P-Called-Party-ID / X-Zen-DID, and
             # "<caller> (<DID label>)" as the name when the caller sends none
             actions = f"""<action application="set" data="zc_did={d['e164']}"/>
@@ -746,3 +814,267 @@ def trunk_in_xml(dids, tenants, trunks):
   </context>
 </include>
 """
+
+
+# ----------------------------------------------------------------------------- call handling (023-025)
+# services/web-admin/docs/user-settings.md. The dial plan is rendered from the settings; what changes
+# without a settings change is read at call time from FreeSWITCH global variables kept by pbx-control:
+#   zc_xs_<id>  status: available | away | dnd | out_of_office (manual, team chat, office hours)
+#   zc_xh_<id>  office hours: open | closed
+#   zc_xrg_<id> ring-group leg: user/<ext>@<domain>, or error/NO_ANSWER when the status takes no ring-group calls
+# (<id> = sip_subscribers.id). Unset (pbx-control not running yet) = available, in hours.
+STATUSES = ("available", "away", "dnd", "out_of_office")
+CASES = ("no_answer", "busy", "offline")
+GREETINGS_DIR = "/etc/freeswitch/zen/vm-greetings"   # pbx-provisioner writes <id>/<kind>.wav
+EXT_OFFLINE = "USER_NOT_REGISTERED|SUBSCRIBER_ABSENT|NO_ROUTE_DESTINATION|UNALLOCATED_NUMBER|DESTINATION_OUT_OF_ORDER|NETWORK_OUT_OF_ORDER|RECOVERY_ON_TIMER_EXPIRE"
+EXT_BUSY = "USER_BUSY|CALL_REJECTED"
+MAX_FORWARD_HOPS = 5
+QUEUE_RE = re.compile(r"^80[0-9]{2}$")
+IVR_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+E164_RE = re.compile(r"^\+[1-9][0-9]{2,14}$")
+
+
+def default_forwarding():
+    """web-admin's defaultForwarding(): ring when available or away; every case to voicemail."""
+    vm = {"type": "voicemail"}
+    return {st: {"ring": st in ("available", "away"), "no_answer": vm, "busy": vm, "offline": vm,
+                 "log_out_queues": st != "available", "ring_groups": st == "available"} for st in STATUSES}
+
+
+def merge_forwarding(stored):
+    base = default_forwarding()
+    for st in STATUSES:
+        if isinstance((stored or {}).get(st), dict):
+            base[st] = {**base[st], **stored[st]}
+    return base
+
+
+def destination(rule, case, internal):
+    """The Dest for a status rule, case and caller (web-admin preview(): no ring -> no_answer)."""
+    d = rule.get(case) if rule.get("ring") else rule.get("no_answer")
+    d = d if isinstance(d, dict) else {"type": "voicemail"}
+    if internal and isinstance(d.get("internal"), dict):
+        d = d["internal"]
+    return {k: v for k, v in d.items() if k != "internal"}
+
+
+def greeting_kind(e, status, case):
+    have = e.get("greetings") or set()
+    for k in (("busy",) if case == "busy" else ()) + (status, "default"):
+        if k in have:
+            return k
+    return None
+
+
+def dest_actions(t, e, d, status, case, present):
+    """FreeSWITCH actions for one destination of extension e."""
+    dom, ext, s = t["sip_domain"], e["ext"], e["settings"]
+    typ, val = d.get("type"), str(d.get("value") or "")
+    hop = """
+        <action application="set" data="zc_fwd_hops=${zc_fwd_hops}x"/>"""
+    if typ == "busy":
+        return """
+        <action application="set" data="zen_route=busy"/>
+        <action application="hangup" data="USER_BUSY"/>"""
+    if typ == "extension" and EXT_RE_C.match(val) and val in present and val != ext:
+        return f"""
+        <action application="set" data="zen_route=forward_extension"/>{hop}
+        <action application="transfer" data={a(f"{val} XML {dom}")}/>"""
+    if typ in ("mobile", "external"):
+        num = e.get("mobile") if typ == "mobile" else val
+        if num and E164_RE.match(num):
+            return f"""
+        <action application="set" data="zen_route=forward_{typ}"/>
+        <action application="set" data="zc_fwd={ext}"/>{hop}
+        <action application="transfer" data={a(f"{num} XML {dom}")}/>"""
+    if typ == "queue" and QUEUE_RE.match(val):
+        return f"""
+        <action application="set" data="zen_route=forward_queue"/>
+        <action application="transfer" data={a(f"{val} XML {dom}")}/>"""
+    if typ == "ivr" and IVR_ID_RE.match(val):
+        return f"""
+        <action application="set" data="zen_route=forward_ivr"/>
+        <action application="set" data="zc_ivr_flow={val}"/>
+        <action application="set" data="zc_ivr_node="/>
+        <action application="transfer" data={a(f"zc_ivr XML {dom}")}/>"""
+    # voicemail (also the fallback for a destination that no longer works)
+    box = val if typ == "voicemail" and EXT_RE_C.match(val) and val in present else ext
+    if box == ext and s.get("voicemail_enabled") is False:
+        return """
+        <action application="set" data="zen_route=voicemail_off"/>
+        <action application="hangup" data="USER_BUSY"/>"""
+    greet = greeting_kind(e, status, case) if box == ext else None
+    g = f"""
+        <action application="set" data="voicemail_greeting_path={GREETINGS_DIR}/{e['sid']}/{greet}.wav"/>""" if greet else ""
+    return f"""
+        <action application="set" data="zen_route=voicemail"/>{g}
+        <action application="answer"/>
+        <action application="sleep" data="500"/>
+        <action application="voicemail" data={a(f"default {dom} {box}")}/>"""
+
+
+def ext_cause_xml(dom):
+    """After an extension's ring: which case applies (busy, offline, no answer), then its destination."""
+    return f"""
+    <extension name="zx_cause">
+      <condition field="destination_number" expression="^zx_cause$"/>
+      <condition field="${{zc_xsid}}" expression="^[0-9]+$"/>
+      <condition field="${{originate_disposition}}" expression="^({EXT_BUSY})$" break="on-true">
+        <action application="set" data="zc_xcase=busy"/>
+        <action application="transfer" data="zxd_${{zc_xsid}} XML {dom}"/>
+      </condition>
+      <condition field="${{originate_disposition}}" expression="^({EXT_OFFLINE})$" break="on-true">
+        <action application="set" data="zc_xcase=offline"/>
+        <action application="transfer" data="zxd_${{zc_xsid}} XML {dom}"/>
+      </condition>
+      <condition>
+        <action application="set" data="zc_xcase=no_answer"/>
+        <action application="transfer" data="zxd_${{zc_xsid}} XML {dom}"/>
+      </condition>
+    </extension>"""
+
+
+def ext_handling_xml(t, e, present, rec_path):
+    dom, ext, sid, s = t["sip_domain"], e["ext"], e["sid"], e["settings"]
+    fwd = merge_forwarding(s.get("forwarding"))
+    ring_s = int(s.get("ring_seconds") or 30)
+    no_ring = [st for st in STATUSES if not fwd[st].get("ring")]
+    rec = (f"""
+        <action application="set" data="zen_recording={rec_path}"/>
+        <action application="record_session" data="${{zen_recording}}"/>""" if e.get("record_calls") else "")
+    busy_key = f"{dom}_{ext}"
+    out = [f"""
+    <!-- {ext}: call handling from its settings (version {s.get('version', 1)}); status read at call time -->
+    <extension name={a('zx_' + ext)}>
+      <condition field="destination_number" expression="^{ext}$"/>
+      <condition field="${{zc_fwd_hops}}" expression="^x{{{MAX_FORWARD_HOPS},}}$" break="on-true">
+        <action application="log" data="WARNING forwarding loop at {ext}@{dom}, call refused"/>
+        <action application="hangup" data="EXCHANGE_ROUTING_ERROR"/>
+      </condition>
+      <condition>
+        <action application="hash" data="insert/{dom}-last_dial_ext/{ext}/${{uuid}}"/>
+        <action application="set" data="dialed_extension={ext}"/>
+        <action application="export" data="dialed_extension={ext}"/>
+        <action application="bind_meta_app" data="4 b s execute_extension::zen_att_xfer XML {dom}"/>
+        <action application="set" data="zc_xsid={sid}" inline="true"/>
+        <action application="set" data="zc_xstatus=${{zc_xs_{sid}}}" inline="true"/>
+      </condition>
+      <condition field="${{zc_xstatus}}" expression="^({'|'.join(STATUSES)})$" break="never">
+        <anti-action application="set" data="zc_xstatus=available" inline="true"/>
+      </condition>
+      <condition field="${{zc_caller_ext}}" expression="^.+$" break="never">
+        <action application="set" data="zc_xwho=int" inline="true"/>
+        <anti-action application="set" data="zc_xwho=ext" inline="true"/>
+      </condition>"""]
+    if no_ring:
+        out.append(f"""
+      <condition field="${{zc_xstatus}}" expression="^({'|'.join(no_ring)})$" break="on-true">
+        <action application="set" data="zc_xcase=no_answer"/>
+        <action application="transfer" data="zxd_{sid} XML {dom}"/>
+      </condition>""")
+    pk = "${zc_pk}" if groups.has_pickup(t) else ""  # department pickup (*8) leg, groups.py
+    if s.get("call_waiting") is False:
+        out.append(f"""
+      <condition field="${{limit_usage(hash zc_busy {busy_key})}}" expression="^[1-9]" break="on-true">
+        <action application="set" data="zc_xcase=busy"/>
+        <action application="transfer" data="zxd_{sid} XML {dom}"/>
+      </condition>""")
+        bridge = f"limit_execute\" data=\"hash zc_busy {busy_key} -1 bridge user/{ext}@{dom}{pk}"
+    else:
+        bridge = f"bridge\" data=\"user/{ext}@{dom}{pk}"
+    out.append(f"""
+      <condition>
+        <action application="set" data="call_timeout={ring_s}"/>{rec}
+        <action application="{bridge}"/>
+        <action application="transfer" data="zx_cause XML {dom}"/>
+      </condition>
+    </extension>""")
+    # destinations by status, case and caller (first match; identical actions share one rule)
+    by_act = {}
+    for st in STATUSES:
+        for case in CASES:
+            for who in ("int", "ext"):
+                act = dest_actions(t, e, destination(fwd[st], case, who == "int"), st, case, present)
+                by_act.setdefault(act, []).append(f"{st}/{case}/{who}")
+    conds = []
+    default = dest_actions(t, e, {"type": "voicemail"}, "available", "no_answer", present)
+    for act, keys in by_act.items():
+        conds.append(f"""
+      <condition field="${{zc_xstatus}}/${{zc_xcase}}/${{zc_xwho}}" expression="^({'|'.join(keys)})$" break="on-true">{act}
+      </condition>""")
+    out.append(f"""
+    <extension name={a('zxd_' + str(sid))}>
+      <condition field="destination_number" expression="^zxd_{sid}$"/>
+      <condition field="${{zc_xsid}}" expression="^{sid}$"/>{''.join(conds)}
+      <condition>{default}
+      </condition>
+    </extension>""")
+    return "".join(out)
+
+
+def caller_policy_xml(t):
+    """Outgoing restrictions of the calling extension (not for calls it forwards): external_calls off,
+    or block_outbound_after_hours while its office hours say closed (zc_xh_<id>, pbx-control)."""
+    out = []
+    for e in sorted(t["extensions"], key=lambda x: x["ext"]):
+        s = e.get("settings")
+        if s is None or e.get("sid") is None:
+            continue
+        if s.get("external_calls") is False:
+            out.append(f"""
+    <extension name={a('zx_out_' + e['ext'])} continue="true">
+      <condition field="${{zc_fwd}}" expression="^$"/>
+      <condition field="${{zc_caller_ext}}" expression="^{e['ext']}$">
+        <action application="set" data="zc_out_block=external_calls" inline="true"/>
+      </condition>
+    </extension>""")
+        elif s.get("block_outbound_after_hours") and s.get("hours_mode") in ("company", "own"):
+            out.append(f"""
+    <extension name={a('zx_out_' + e['ext'])} continue="true">
+      <condition field="${{zc_fwd}}" expression="^$"/>
+      <condition field="${{zc_caller_ext}}" expression="^{e['ext']}$"/>
+      <condition field="${{zc_xh_{e['sid']}}}" expression="^closed$">
+        <action application="set" data="zc_out_block=after_hours" inline="true"/>
+      </condition>
+    </extension>""")
+    return "".join(out)
+
+
+def out_block_xml(t):
+    """Before the outbound routes: a caller limited to internal calls cannot dial out, except the
+    company's own numbers (emergency numbers are matched earlier and never blocked)."""
+    if not any((e.get("settings") or {}).get("external_calls") is False
+               or (e.get("settings") or {}).get("block_outbound_after_hours") for e in t["extensions"]):
+        return ""
+    own = []
+    for d in t.get("dids", []):
+        digits = d["e164"].lstrip("+")
+        own += [re.escape(d["e164"]), digits, "00" + digits]
+        cc = (t.get("dialing") or {}).get("country_code")
+        np_ = (t.get("dialing") or {}).get("national_prefix")
+        if cc and np_ and digits.startswith(cc):
+            own.append(np_ + digits[len(cc):])
+    allow = f"""
+      <condition field="destination_number" expression={a('^(' + '|'.join(sorted(set(own))) + ')$')} break="on-true"/>""" if own else ""
+    return f"""
+    <!-- outgoing restrictions per extension (external_calls off, after-hours block) -->
+    <extension name="zx_out_block">
+      <condition field="${{zc_out_block}}" expression="^(external_calls|after_hours)$"/>{allow}
+      <condition>
+        <action application="log" data="NOTICE ${{zc_caller_ext}} may not call ${{destination_number}} (${{zc_out_block}})"/>
+        <action application="set" data="zen_route=outbound_blocked"/>
+        <action application="respond" data="403 Outside calls not allowed"/>
+      </condition>
+    </extension>"""
+
+
+def ring_group_defaults(t):
+    """Ring-group legs of handled extensions ring until pbx-control has set zc_xrg_<id> (it sets them
+    again after every reloadxml)."""
+    sids = [(e["sid"], e["ext"]) for e in t["extensions"] if e.get("settings") is not None and e.get("sid") is not None
+            and any(e["ext"] in g["members"] for g in t.get("ring_groups", []))]
+    return "".join(f"""
+  <X-PRE-PROCESS cmd="set" data="zc_xrg_{sid}=user/{ext}@{t['sip_domain']}"/>""" for sid, ext in sorted(sids))
+
+
+EXT_RE_C = re.compile(rf"^{EXT_RE}$")

@@ -1,29 +1,29 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  AlertCircle, BookUser, Headset, MessageCircle, Lock, Mail, MailOpen, Mic, Phone, PhoneCall, RefreshCw, Search, Settings2, Trash2, Voicemail, Volume2,
+  AlertCircle, ArrowDownLeft, ArrowUpRight, Clock, Grid3x3, Headset, History, Lock, Mail, MailOpen, Mic, Phone, PhoneCall, PhoneMissed, RefreshCw,
+  Settings2, Star, Trash2, Users, Voicemail, Volume2,
 } from "lucide-react";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
-import { Avatar, EmptyState, PageHeader, Skeleton } from "@/components/ui/misc";
+import { EmptyState, Skeleton } from "@/components/ui/misc";
 import { cn } from "@/lib/cn";
 import { ApiError, api, del, errorText, post } from "@/lib/api";
-import { duration, phone as fmtPhone, relative } from "@/lib/format";
+import { duration, phone as fmtPhone, relative, shortDuration } from "@/lib/format";
 import { usePhone } from "@/lib/phone";
 import { useNow } from "@/lib/live";
-import { InCall } from "@/components/phone/parts";
+import { Dialer, InCall } from "@/components/phone/parts";
 import { LinkExtension } from "@/components/phone/LinkExtension";
+import { PeopleView, SpeedDialDialog } from "@/components/phone/PeopleView";
+import { CallHistoryView } from "@/components/phone/CallHistoryView";
 import { useMe, useTenantId } from "@/lib/session";
 import { audioPrefs, canPickOutput, isTestDevice, listAudioDevices, micConstraints, micProblem, routeOutput, setAudioPrefs, type DeviceList } from "@/lib/audio";
 import type { Softphone } from "@/lib/softphone";
-import { linePresence, useCollab, useExtensionState, usePresence, useRegistrationsKnown } from "@/lib/collab";
-import { PresenceAvatar, presenceText } from "@/components/collab/presence";
-import { useOpenChat } from "@/components/collab/actions";
+import { useCallSummary, useFavorites, usePhonePrefs, useRefreshOnCallEnd, type CallType } from "@/lib/call-history";
 
 // ---------------------------------------------------------------------------------------------
 // API shapes (routes/phone.ts)
@@ -42,7 +42,8 @@ export interface AgentProfile {
   queues_unavailable?: boolean;
 }
 
-type Tab = "directory" | "voicemail" | "settings";
+type Tab = "people" | "calls" | "voicemail" | "settings";
+const TABS: Tab[] = ["people", "calls", "voicemail", "settings"];
 
 /** A short, honest sentence for a failed request, with the access-denied case named. */
 function problemText(e: unknown): { title: string; text: string; denied: boolean } {
@@ -82,13 +83,17 @@ export function PhonePage() {
   const tid = useTenantId();
   const { data: me } = useMe();
   const { phone: sp, reason } = usePhone();
-  // ?tab=voicemail|settings opens that section (the microphone-problem toast links to settings).
+  const hasExt = !!me?.user.extension;
+  // ?tab=people|calls|voicemail|settings opens that section (the microphone-problem toast links to settings;
+  // ?tab=directory from older links opens People).
   const [params, setParams] = useSearchParams();
   const asked = params.get("tab");
-  const [tab, setTabState] = useState<Tab>(asked === "voicemail" || asked === "settings" ? asked : "directory");
+  const askedTab = (asked === "directory" ? "people" : asked) as Tab | null;
+  const [tab, setTabState] = useState<Tab>(askedTab && TABS.includes(askedTab) ? askedTab : "people");
+  const [focusNumber, setFocusNumber] = useState<string | null>(null);
   useEffect(() => {
-    if (asked === "voicemail" || asked === "settings" || asked === "directory") setTabState(asked);
-  }, [asked]);
+    if (askedTab && TABS.includes(askedTab)) setTabState(askedTab);
+  }, [askedTab]);
   const setTab = (t: Tab) => {
     setTabState(t);
     if (asked) setParams({}, { replace: true });
@@ -96,60 +101,79 @@ export function PhonePage() {
   const vm = useQuery({
     queryKey: ["voicemail", tid],
     queryFn: () => api<{ extension: string; new: number; total: number; items: VoicemailMessage[] }>(`/tenants/${tid}/me/voicemail`),
-    enabled: !!me?.user.extension,
+    enabled: hasExt,
     retry: false,
     refetchInterval: 30_000,
   });
+  const summary = useCallSummary(tid, hasExt);
+  useRefreshOnCallEnd(tid, sp, me?.user.extension);
+  const call = useCall(sp);
+  const ready = !!sp && sp.enabled && sp.status === "ready" && !sp.call;
+  const onHistory = useCallback((n: string) => { setFocusNumber(n); setTab("calls"); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const consumeFocus = useCallback(() => setFocusNumber(null), []);
 
   const tabs: Array<{ id: Tab; label: string; icon: typeof Phone; badge?: number }> = [
-    { id: "directory", label: "Directory", icon: BookUser },
+    { id: "people", label: "People", icon: Users },
+    { id: "calls", label: "Calls", icon: History, badge: summary.data?.missed_new },
     { id: "voicemail", label: "Voicemail", icon: Voicemail, badge: vm.data?.new },
     { id: "settings", label: "Settings", icon: Settings2 },
   ];
 
-  const status = !me?.user.extension
+  const status = !hasExt
     ? "No extension linked to your account"
     : reason === "no_tenant"
       ? "The phone works in your own company only"
       : !sp?.enabled
         ? "Browser phone is off"
         : sp.status === "ready"
-          ? `Ready on extension ${sp.extension ?? me.user.extension}`
+          ? `Ready on extension ${sp.extension ?? me!.user.extension}`
           : sp.status === "connecting"
             ? "Connecting…"
             : (sp.error ?? "Not connected");
+  const t = summary.data?.today;
 
   return (
-    <div className="mx-auto max-w-6xl px-6 py-8">
-      <PageHeader
-        title="Phone"
-        description="Call colleagues, listen to your voicemail and set up your audio."
-        actions={
-          <Badge tone={sp?.status === "ready" ? "success" : "warning"} data-testid="phone-status">
-            <Phone className="h-3 w-3" />
-            {status}
-          </Badge>
-        }
-      />
+    <div className="mx-auto max-w-[1400px] px-6 py-8">
+      {/* Hero: who I am on the phone, and today at a glance */}
+      <div className="mb-5 overflow-hidden rounded-2xl border border-border bg-gradient-to-br from-primary/10 via-card to-card p-5 shadow-card">
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-primary text-primary-fg shadow-sm"><Phone className="h-6 w-6" /></div>
+          <div className="min-w-0 flex-1">
+            <h1 className="text-[22px] font-semibold tracking-tight">Phone</h1>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[13px] text-muted-fg">
+              <Badge tone={sp?.status === "ready" ? "success" : "warning"} data-testid="phone-status"><Phone className="h-3 w-3" />{status}</Badge>
+              {hasExt && <span>Extension <span className="font-mono font-medium text-fg">{me!.user.extension}</span></span>}
+            </div>
+          </div>
+          {hasExt && (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" data-testid="phone-today">
+              <HeroStat icon={<History className="h-4 w-4" />} label="Calls today" value={t?.total ?? (summary.isError ? "—" : undefined)} tone="primary" />
+              <HeroStat icon={<PhoneMissed className="h-4 w-4" />} label="Missed" value={t?.missed ?? (summary.isError ? "—" : undefined)} tone="danger" onClick={() => setTab("calls")} hot={!!summary.data?.missed_new} />
+              <HeroStat icon={<Clock className="h-4 w-4" />} label="Talk time" value={t ? shortDuration(t.talk_seconds) : summary.isError ? "—" : undefined} tone="success" />
+              <HeroStat icon={<Voicemail className="h-4 w-4" />} label="New voicemail" value={vm.data?.new ?? (vm.isError ? "—" : undefined)} tone="info" onClick={() => setTab("voicemail")} hot={!!vm.data?.new} />
+            </div>
+          )}
+        </div>
+      </div>
       {reason && (
         <Card className="mb-5" data-testid="phone-setup">
           <LinkExtension tid={tid} />
         </Card>
       )}
-      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
-        <Card>
-          <div role="tablist" aria-label="Phone sections" className="flex gap-1 border-b border-border px-3 pt-3">
-            {tabs.map((t, i) => (
+      <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_320px]">
+        <Card className="min-w-0">
+          <div role="tablist" aria-label="Phone sections" className="flex gap-1 overflow-x-auto border-b border-border px-3 pt-3">
+            {tabs.map((tb, i) => (
               <button
-                key={t.id}
-                id={`phone-tab-${t.id}`}
+                key={tb.id}
+                id={`phone-tab-${tb.id}`}
                 role="tab"
                 type="button"
-                aria-selected={tab === t.id}
-                aria-controls={`phone-panel-${t.id}`}
-                tabIndex={tab === t.id ? 0 : -1}
-                data-testid={`phone-tab-${t.id}`}
-                onClick={() => setTab(t.id)}
+                aria-selected={tab === tb.id}
+                aria-controls={`phone-panel-${tb.id}`}
+                tabIndex={tab === tb.id ? 0 : -1}
+                data-testid={`phone-tab-${tb.id}`}
+                onClick={() => setTab(tb.id)}
                 onKeyDown={(e) => {
                   const d = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
                   if (!d) return;
@@ -160,23 +184,26 @@ export function PhonePage() {
                 }}
                 className={cn(
                   "-mb-px inline-flex items-center gap-2 rounded-t-lg border-b-2 px-3 py-2 text-[13.5px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  tab === t.id ? "border-primary text-fg" : "border-transparent text-muted-fg hover:text-fg",
+                  tab === tb.id ? "border-primary text-fg" : "border-transparent text-muted-fg hover:text-fg",
                 )}
               >
-                <t.icon className="h-4 w-4" />
-                {t.label}
-                {!!t.badge && <span className="rounded-full bg-danger px-1.5 text-[11px] font-semibold text-white" aria-label={`${t.badge} new`}>{t.badge}</span>}
+                <tb.icon className="h-4 w-4" />
+                {tb.label}
+                {!!tb.badge && <span className="rounded-full bg-danger px-1.5 text-[11px] font-semibold text-white" aria-label={`${tb.badge} new`}>{tb.badge}</span>}
               </button>
             ))}
           </div>
           <div id={`phone-panel-${tab}`} role="tabpanel" aria-labelledby={`phone-tab-${tab}`} className="p-4">
-            {tab === "directory" && <DirectoryPanel tid={tid} sp={sp} />}
-            {tab === "voicemail" && <VoicemailPanel tid={tid} sp={sp} hasExtension={!!me?.user.extension} q={vm} />}
-            {tab === "settings" && <SettingsPanel sp={sp} />}
+            {tab === "people" && <PeopleView tid={tid} ready={ready} onCall={call} onHistory={onHistory} />}
+            {tab === "calls" && <CallHistoryView tid={tid} ready={ready} onCall={call} focusNumber={focusNumber} onFocusConsumed={consumeFocus} />}
+            {tab === "voicemail" && <VoicemailPanel tid={tid} sp={sp} hasExtension={hasExt} q={vm} />}
+            {tab === "settings" && <SettingsPanel tid={tid} sp={sp} />}
           </div>
         </Card>
         <div className="space-y-5">
           {sp?.call && <CurrentCall sp={sp} />}
+          {sp && hasExt && !sp.call && <DialerCard tid={tid} sp={sp} />}
+          {hasExt && <QuickDial tid={tid} ready={ready} onCall={call} onPeople={() => setTab("people")} />}
           <CallCenterCard tid={tid} />
         </div>
       </div>
@@ -184,7 +211,22 @@ export function PhonePage() {
   );
 }
 
-/** The call in progress, so a call placed from the directory or voicemail stays in view here. */
+function HeroStat({ icon, label, value, tone, onClick, hot }: { icon: React.ReactNode; label: string; value: React.ReactNode; tone: "primary" | "danger" | "success" | "info"; onClick?: () => void; hot?: boolean }) {
+  const cls = { primary: "bg-primary/10 text-primary", danger: "bg-danger/10 text-danger", success: "bg-success/10 text-success", info: "bg-info/10 text-info" }[tone];
+  const body = (
+    <>
+      <span className={cn("flex h-8 w-8 items-center justify-center rounded-lg", cls)}>{icon}</span>
+      <span className="min-w-0 text-left">
+        <span className={cn("block text-[18px] font-semibold leading-tight tabular", hot && "text-danger")}>{value ?? <Skeleton className="h-5 w-8" />}</span>
+        <span className="block truncate text-[11.5px] text-muted-fg">{label}</span>
+      </span>
+    </>
+  );
+  const base = "flex min-w-[130px] items-center gap-2.5 rounded-xl border border-border bg-card/80 px-3 py-2 backdrop-blur";
+  return onClick ? <button type="button" onClick={onClick} className={cn(base, "transition hover:border-primary/40 hover:shadow-card")}>{body}</button> : <div className={base}>{body}</div>;
+}
+
+/** The call in progress, so a call placed from People or Calls stays in view here. */
 function CurrentCall({ sp }: { sp: Softphone }) {
   const now = useNow();
   return (
@@ -195,124 +237,78 @@ function CurrentCall({ sp }: { sp: Softphone }) {
   );
 }
 
-// ---------------------------------------------------------------------------------------------
-// Directory
-// ---------------------------------------------------------------------------------------------
-
-function DirectoryPanel({ tid, sp }: { tid: string; sp: Softphone | null }) {
-  const [q, setQ] = useState("");
-  const [term, setTerm] = useState("");
-  useEffect(() => {
-    const t = setTimeout(() => setTerm(q.trim()), 200);
-    return () => clearTimeout(t);
-  }, [q]);
-  const d = useQuery({
-    queryKey: ["directory", tid, term],
-    queryFn: () => api<{ items: DirectoryEntry[]; truncated: boolean }>(`/tenants/${tid}/directory${term ? `?q=${encodeURIComponent(term)}` : ""}`),
-    placeholderData: (prev) => prev,
-    retry: false,
-  });
-  const call = useCall(sp);
-  const people = (d.data?.items ?? []).filter((x) => !x.is_me);
-  const ready = !!sp && sp.enabled && sp.status === "ready" && !sp.call;
-  // Results are current only when they answer what is typed now (not the debounced or previous search).
-  const current = term === q.trim() && !d.isPlaceholderData && !d.isFetching && d.isSuccess;
-  // Enter before the results for the typed query arrive waits for them, so it never calls the
-  // first match of an older search. No match: nothing is called.
-  const [pending, setPending] = useState<string | null>(null);
-  const callFirst = () => {
-    if (people[0]) call(people[0].extension, people[0].name);
-  };
-  useEffect(() => {
-    if (pending === null) return;
-    if (d.isError) return setPending(null);
-    if (!current || term !== pending) return;
-    setPending(null);
-    callFirst();
-  }, [pending, current, term, d.isError]); // eslint-disable-line react-hooks/exhaustive-deps
-
+function DialerCard({ tid, sp }: { tid: string; sp: Softphone }) {
   return (
-    <div className="space-y-3">
-      <label htmlFor="dir-search" className="sr-only">Search the directory</label>
-      <div className="relative">
-        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-fg" />
-        <Input
-          id="dir-search"
-          type="search"
-          autoComplete="off"
-          value={q}
-          onChange={(e) => { setQ(e.target.value); setPending(null); }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              if (current) callFirst();
-              else {
-                setPending(q.trim());
-                setTerm(q.trim()); // skip the debounce
-              }
-            }
-            if (e.key === "ArrowDown") {
-              e.preventDefault();
-              (document.querySelector("[data-dir-call]") as HTMLElement | null)?.focus();
-            }
-          }}
-          placeholder="Name or extension (Enter calls the first match)"
-          className="h-10 pl-9"
-          data-testid="dir-search"
-        />
-      </div>
-      {!ready && sp?.call == null && (
-        <p className="text-[12.5px] text-muted-fg">Calling needs the phone to be connected. See the status at the top.</p>
-      )}
-      {d.isPending ? (
-        <div className="space-y-2" aria-busy="true" aria-label="Loading the directory">
-          {[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-12" />)}
-        </div>
-      ) : d.isError ? (
-        <ErrorBox e={d.error} onRetry={() => d.refetch()} />
-      ) : people.length === 0 ? (
-        <EmptyState icon={<BookUser className="h-5 w-5" />} title={term ? "No one matches" : "No colleagues yet"} description={term ? `Nothing for "${term}". Try a name or extension.` : "Extensions your admin adds show up here."} />
-      ) : (
-        <ul className="divide-y divide-border rounded-lg border border-border" aria-label="Directory" onKeyDown={(e) => rowKeys(e, "[data-dir-call]")} data-testid="dir-list">
-          {people.map((p) => (
-            <DirectoryRow key={p.extension} p={p} ready={ready} onCall={() => call(p.extension, p.name)} />
-          ))}
-        </ul>
-      )}
-      {d.data?.truncated && <p className="text-[12px] text-muted-fg">Showing the first {d.data.items.length}. Type more to narrow it down.</p>}
-    </div>
+    <Card data-testid="phone-dialer">
+      <CardHeader title={<span className="inline-flex items-center gap-2"><Grid3x3 className="h-4 w-4" />Keypad</span>} />
+      <CardBody><Dialer tid={tid} sp={sp} compact /></CardBody>
+    </Card>
   );
 }
 
-/** One colleague: live presence (or line state for extensions without a user), chat and call. */
-function DirectoryRow({ p, ready, onCall }: { p: DirectoryEntry; ready: boolean; onCall: () => void }) {
-  const c = useCollab();
-  const live = usePresence(c?.enabled ? p.user_id : null);
-  const line = useExtensionState(c?.enabled ? p.extension : null);
-  const { open, busy } = useOpenChat();
-  const regKnown = useRegistrationsKnown();
-  const lineText = c?.enabled && !p.user_id ? linePresence(p.extension, line, regKnown).label : line?.state === "on_call" ? "On a call" : line?.state === "ringing" ? "Ringing" : line?.state === "on_hold" ? "On hold" : null;
-  const status = live ? presenceText(live) : lineText;
+/** Favourite lines and speed dials, one tap to call. */
+function QuickDial({ tid, ready, onCall, onPeople }: { tid: string; ready: boolean; onCall: (n: string, name?: string) => void; onPeople: () => void }) {
+  const fav = useFavorites(tid);
+  const [add, setAdd] = useState(false);
   return (
-    <li className="flex items-center gap-3 px-3 py-2.5">
-      {c?.enabled && p.user_id ? <PresenceAvatar userId={p.user_id} name={p.name} size={32} presence={live} /> : <Avatar name={p.name} size={32} />}
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-[13.5px] font-medium">{p.name}</div>
-        <div className="truncate text-[12px] text-muted-fg">
-          <span className="font-mono">{p.extension}</span>
-          {p.label && <> · {p.label}</>}
-          {status && <> · <span className={cn(line && line.state !== "idle" && "text-rose-600 dark:text-rose-400")}>{status}</span></>}
-        </div>
-      </div>
-      {c?.enabled && p.user_id && (
-        <Button size="sm" variant="ghost" loading={busy} aria-label={`Chat with ${p.name}`} onClick={() => void open(p.user_id!)}>
-          <MessageCircle className="h-3.5 w-3.5" />Chat
-        </Button>
-      )}
-      <Button size="sm" variant="secondary" data-dir-call="" aria-label={`Call ${p.name}, extension ${p.extension}`} disabled={!ready} onClick={onCall}>
-        <PhoneCall className="h-3.5 w-3.5" />Call
-      </Button>
-    </li>
+    <Card data-testid="quick-dial">
+      <CardHeader title={<span className="inline-flex items-center gap-2"><Star className="h-4 w-4 text-amber-500" />Speed dial</span>}
+        action={<Button size="sm" variant="ghost" onClick={() => setAdd(true)}>Add</Button>} />
+      <CardBody className="pt-0">
+        {fav.items.length === 0 ? (
+          <p className="text-[12.5px] text-muted-fg">Star a colleague in <button type="button" className="font-medium text-primary hover:underline" onClick={onPeople}>People</button> or add an outside number to call it in one tap.</p>
+        ) : (
+          <ul className="space-y-1">
+            {fav.items.map((f) => (
+              <li key={`${f.kind}:${f.value}`} className="flex items-center gap-2 rounded-lg px-1.5 py-1 hover:bg-muted/60">
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[13px] font-medium">{f.label ?? f.name ?? fmtPhone(f.value)}</span>
+                  <span className="block font-mono text-[11.5px] text-muted-fg">{f.kind === "extension" ? `Ext ${f.value}` : fmtPhone(f.value)}</span>
+                </span>
+                <button type="button" disabled={!ready} onClick={() => onCall(f.value, f.label ?? f.name ?? undefined)} aria-label={`Call ${f.label ?? f.name ?? f.value}`}
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-success/10 text-success hover:bg-success hover:text-white disabled:opacity-40"><PhoneCall className="h-4 w-4" /></button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </CardBody>
+      <SpeedDialDialog open={add} onOpenChange={setAdd} onSave={(n, l) => { void fav.set("number", n, true, l); setAdd(false); toast.success("Speed dial added"); }} />
+    </Card>
+  );
+}
+
+/** Choices for the People and Calls views, kept on the server so every device shows the same. */
+function ViewSettings({ tid }: { tid: string }) {
+  const { prefs, save } = usePhonePrefs(tid);
+  const p = prefs.people ?? {};
+  const c = prefs.calls ?? {};
+  const row = (label: string, hint: string, control: React.ReactNode, id: string) => (
+    <div className="flex items-center justify-between gap-4">
+      <div><label htmlFor={id} className="text-[13.5px] font-medium">{label}</label><p className="text-[12.5px] text-muted-fg">{hint}</p></div>
+      {control}
+    </div>
+  );
+  const sel = "h-9 rounded-lg border border-input bg-card px-2 text-[13px]";
+  return (
+    <div className="space-y-4" data-testid="view-settings">
+      <h3 className="flex items-center gap-2 text-[13px] font-semibold uppercase tracking-wide text-muted-fg"><Users className="h-4 w-4" />People</h3>
+      {row("Layout", "Cards show more; the list fits more people.", (
+        <select id="pv-layout" className={sel} value={p.view ?? "grid"} onChange={(e) => void save({ people: { view: e.target.value as "grid" | "list" } })}>
+          <option value="grid">Cards</option><option value="list">List</option>
+        </select>), "pv-layout")}
+      {row("Sort by", "Status puts available colleagues first.", (
+        <select id="pv-sort" className={sel} value={p.sort ?? "status"} onChange={(e) => void save({ people: { sort: e.target.value as "name" | "extension" | "status" } })}>
+          <option value="status">Status</option><option value="name">Name</option><option value="extension">Extension</option>
+        </select>), "pv-sort")}
+      {row("Show offline people", "Off hides colleagues who are signed out (search still finds them).", <Switch id="pv-offline" checked={p.show_offline ?? true} onCheckedChange={(v) => void save({ people: { show_offline: v } })} />, "pv-offline")}
+      {row("Show phones without a user", "Reception, meeting room and lobby phones.", <Switch id="pv-lines" checked={p.show_phone_only ?? true} onCheckedChange={(v) => void save({ people: { show_phone_only: v } })} />, "pv-lines")}
+      <h3 className="flex items-center gap-2 pt-2 text-[13px] font-semibold uppercase tracking-wide text-muted-fg"><History className="h-4 w-4" />Calls</h3>
+      {row("Open Calls on", "The list you see first.", (
+        <select id="cv-default" className={sel} value={c.default_type ?? "all"} onChange={(e) => void save({ calls: { default_type: e.target.value as CallType } })}>
+          <option value="all">All calls</option><option value="missed">Missed</option><option value="incoming">Incoming</option><option value="outgoing">Outgoing</option>
+        </select>), "cv-default")}
+      <p className="flex items-center gap-1.5 text-[12px] text-muted-fg"><ArrowDownLeft className="h-3.5 w-3.5 text-emerald-500" />incoming <ArrowUpRight className="ml-2 h-3.5 w-3.5 text-sky-500" />outgoing <PhoneMissed className="ml-2 h-3.5 w-3.5 text-danger" />missed. History covers every phone on your extension (desk phone, apps, this browser).</p>
+    </div>
   );
 }
 
@@ -359,7 +355,7 @@ function VoicemailPanel({ tid, sp, hasExtension, q }: {
     return <EmptyState icon={<Voicemail className="h-5 w-5" />} title="No mailbox" description="Your account has no extension, so it has no voicemail. Link one above to get a mailbox." />;
   }
   if (q.isPending) {
-    return <div className="space-y-2" aria-busy="true" aria-label="Loading voicemail">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-14" />)}</div>;
+    return <div className="space-y-2" role="status" aria-busy="true" aria-label="Loading voicemail">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-14" />)}</div>;
   }
   if (q.isError) return <ErrorBox e={q.error} onRetry={() => q.refetch()} />;
   const items = q.data?.items ?? [];
@@ -436,7 +432,7 @@ function VoicemailPanel({ tid, sp, hasExtension, q }: {
 // Settings: audio devices, microphone test, browser phone on/off
 // ---------------------------------------------------------------------------------------------
 
-function SettingsPanel({ sp }: { sp: Softphone | null }) {
+function SettingsPanel({ tid, sp }: { tid: string; sp: Softphone | null }) {
   const [devices, setDevices] = useState<DeviceList | null>(null);
   const [prefs, setPrefs] = useState(audioPrefs);
   const [test, setTest] = useState<{ level: number; label: string; fake: boolean } | null>(null);
@@ -588,6 +584,8 @@ function SettingsPanel({ sp }: { sp: Softphone | null }) {
         )}
         <Button size="sm" variant="secondary" onClick={testSpeaker}><Volume2 className="h-3.5 w-3.5" />Play test sound</Button>
       </div>
+
+      <div className="border-t border-border pt-5"><ViewSettings tid={tid} /></div>
 
       <div className="rounded-lg bg-muted/60 p-3 text-[12.5px] text-muted-fg">
         Password and profile: <Link to="/account" className="font-medium text-primary hover:underline">Account</Link>.

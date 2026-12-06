@@ -216,3 +216,18 @@ describe("CollabLink", () => {
     missing.stop();
   });
 });
+
+describe("lineText (phone-only extensions)", () => {
+  const blf = (state: "idle" | "ringing" | "on_call" | "on_hold", registered?: boolean | null) => ({ extension: "1100", state, user_id: null, since: null, registered });
+  it("shows calls first, then whether a phone is signed in", async () => {
+    const { lineText } = await import("../../src/core/collab");
+    expect(lineText(blf("ringing", true), true)).toBe("Ringing");
+    expect(lineText(blf("on_call"), false)).toBe("On a call");
+    expect(lineText(blf("on_hold"), false)).toBe("On hold");
+    expect(lineText(blf("idle", true), true)).toBe("Phone online");
+    expect(lineText(blf("idle", false), false)).toBe("Phone offline");
+    expect(lineText(blf("idle"), true)).toBe("Phone offline");
+    expect(lineText(null, true)).toBe("Phone offline");
+    expect(lineText(blf("idle"), false)).toBe("Free");
+  });
+});

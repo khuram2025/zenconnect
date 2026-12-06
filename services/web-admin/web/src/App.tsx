@@ -9,13 +9,17 @@ import { AccountPage } from "@/pages/AccountPage";
 import { OverviewPage } from "@/pages/admin/OverviewPage";
 import { ExtensionsPage } from "@/pages/admin/ExtensionsPage";
 import { UsersPage } from "@/pages/admin/UsersPage";
+import { UserEditorPage } from "@/pages/admin/UserEditorPage";
 import { NotFoundPage } from "@/pages/NotFoundPage";
 import { SetupPage } from "@/pages/SetupPage";
 
 // Pages load on first visit, so the sign-in and first screen stay small.
 const named = <K extends string>(load: () => Promise<Record<K, ComponentType>>, name: K) => lazy(() => load().then((m) => ({ default: m[name] })));
+const DepartmentsPage = named(() => import("@/pages/admin/DepartmentsPage"), "DepartmentsPage");
+const DepartmentPage = named(() => import("@/pages/admin/DepartmentsPage"), "DepartmentPage");
 const QueuesPage = named(() => import("@/pages/admin/QueuesPage"), "QueuesPage");
 const IvrPage = named(() => import("@/pages/admin/IvrPage"), "IvrPage");
+const IvrEditorPage = named(() => import("@/pages/admin/IvrEditorPage"), "IvrEditorPage");
 const ReceptionistPage = named(() => import("@/pages/admin/ReceptionistPage"), "ReceptionistPage");
 const BusinessHoursPage = named(() => import("@/pages/admin/BusinessHoursPage"), "BusinessHoursPage");
 const IntegrationsPage = named(() => import("@/pages/admin/IntegrationsPage"), "IntegrationsPage");
@@ -23,6 +27,7 @@ const ReportsPage = named(() => import("@/pages/live/ReportsPage"), "ReportsPage
 const InboxPage = named(() => import("@/pages/live/InboxPage"), "InboxPage");
 const CampaignsPage = named(() => import("@/pages/live/CampaignsPage"), "CampaignsPage");
 const TrunksPage = named(() => import("@/pages/admin/TrunksPage"), "TrunksPage");
+const CallRulesPage = named(() => import("@/pages/admin/CallRulesPage"), "CallRulesPage");
 const ChannelsPage = named(() => import("@/pages/admin/ChannelsPage"), "ChannelsPage");
 const DevicesPage = named(() => import("@/pages/admin/DevicesPage"), "DevicesPage");
 const CallsPage = named(() => import("@/pages/admin/CallsPage"), "CallsPage");
@@ -50,9 +55,14 @@ function companyPages() {
     <Route key="overview" path="overview" element={<OverviewPage />} />,
     <Route key="extensions" path="extensions" element={<ExtensionsPage />} />,
     <Route key="lines" path="lines" element={<TrunksPage />} />,
+    <Route key="call-rules" path="call-rules" element={<CallRulesPage />} />,
     <Route key="users" path="users" element={<UsersPage />} />,
+    <Route key="users/:userId" path="users/:userId" element={<UserEditorPage />} />,
+    <Route key="departments" path="departments" element={<DepartmentsPage />} />,
+    <Route key="departments/:deptId" path="departments/:deptId" element={<DepartmentPage />} />,
     <Route key="queues" path="queues" element={<QueuesPage />} />,
     <Route key="ivr" path="ivr" element={<IvrPage />} />,
+    <Route key="ivr/:flowId" path="ivr/:flowId" element={<IvrEditorPage />} />,
     <Route key="receptionist" path="receptionist" element={<ReceptionistPage />} />,
     <Route key="hours" path="hours" element={<BusinessHoursPage />} />,
     <Route key="integrations" path="integrations" element={<IntegrationsPage />} />,

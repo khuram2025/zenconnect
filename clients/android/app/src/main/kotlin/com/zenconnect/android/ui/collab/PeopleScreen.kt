@@ -26,9 +26,19 @@ import com.zenconnect.android.graph
 import com.zenconnect.android.ui.ContactsScreen
 import com.zenconnect.android.ui.Green
 import com.zenconnect.core.collab.Availability
+import com.zenconnect.core.collab.DirectoryEntry
+import com.zenconnect.core.collab.ExtensionState
 import com.zenconnect.core.collab.Person
+import com.zenconnect.core.collab.lineAvailability
+import com.zenconnect.core.collab.lineText
 import com.zenconnect.core.collab.StreamState
 import kotlinx.coroutines.launch
+
+/** One Team row: a colleague (person, with their extension if any) or an extension nobody signs in with. */
+private data class TeamRow(val key: String, val person: Person?, val entry: DirectoryEntry?) {
+    val name: String get() = person?.name ?: entry?.name ?: ""
+    val extension: String? get() = entry?.extension ?: person?.extension
+}
 
 /**
  * The Team tab: colleagues with live presence (favourites first, then who's free), search, a
@@ -57,11 +67,16 @@ private fun PeopleList(onOpenChat: (String) -> Unit, onDial: (String) -> Unit) {
     val presence by st.presence.collectAsState()
     val loaded by st.loaded.collectAsState()
     val stream by st.stream.collectAsState()
+    val directory by st.directory.collectAsState()
+    val lines by st.extensions.collectAsState()
+    val regKnown by st.registrationsKnown.collectAsState()
+    val myId = st.me.collectAsState().value?.user?.userId
     val scope = rememberCoroutineScope()
     val now = rememberNow()
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(PeopleFilter.ALL) }
     var profile by remember { mutableStateOf<Person?>(null) }
+    var phoneCard by remember { mutableStateOf<DirectoryEntry?>(null) }
     var refreshing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val snack = remember { SnackbarHostState() }
@@ -76,20 +91,30 @@ private fun PeopleList(onOpenChat: (String) -> Unit, onDial: (String) -> Unit) {
     }
 
     fun presenceOf(p: Person) = presence[p.userId] ?: p.presence
+    fun lineOf(e: DirectoryEntry): ExtensionState? = e.extension?.let { lines[it] } ?: e.line
+    // The directory (every extension, and people without one) when the server has it, else people only.
+    val rowsAll: List<TeamRow> = directory?.filterNot { it.isMe }?.map { e ->
+        val p = e.userId?.let { id ->
+            people[id] ?: Person(userId = id, displayName = e.name, email = e.email ?: "", extension = e.extension, title = e.title, department = e.department, favorite = e.favorite, presence = e.presence)
+        }
+        TeamRow(e.key, p?.let { if (it.extension == null && e.extension != null) it.copy(extension = e.extension) else it }, e)
+    } ?: people.values.filter { it.userId != myId }.map { TeamRow("u_" + it.userId, it, null) }
+    fun availabilityOf(r: TeamRow): String? = r.person?.let { presenceOf(it)?.availability } ?: r.entry?.let { lineAvailability(lineOf(it), regKnown) }
     val q = query.trim().lowercase()
-    val all = people.values.filter { p ->
-        q.isEmpty() || p.name.lowercase().contains(q) || p.email.lowercase().contains(q) || (p.extension?.startsWith(q) == true) ||
-            (p.title?.lowercase()?.contains(q) == true) || (p.department?.lowercase()?.contains(q) == true)
-    }.filter { p ->
+    val all = rowsAll.filter { r ->
+        val p = r.person
+        q.isEmpty() || r.name.lowercase().contains(q) || (r.extension?.startsWith(q) == true) || (r.entry?.label?.lowercase()?.contains(q) == true) ||
+            (p != null && (p.email.lowercase().contains(q) || p.title?.lowercase()?.contains(q) == true || p.department?.lowercase()?.contains(q) == true))
+    }.filter { r ->
         when (filter) {
             PeopleFilter.ALL -> true
-            PeopleFilter.AVAILABLE -> presenceOf(p)?.availability == Availability.AVAILABLE
-            PeopleFilter.FAVOURITES -> p.favorite
+            PeopleFilter.AVAILABLE -> availabilityOf(r) == Availability.AVAILABLE
+            PeopleFilter.FAVOURITES -> r.person?.favorite == true
         }
-    }.sortedWith(compareBy<Person> { Availability.rank(presenceOf(it)?.availability) }.thenBy { it.name.lowercase() })
-    val favourites = all.filter { it.favorite }
-    val others = if (filter == PeopleFilter.FAVOURITES) emptyList() else all.filterNot { it.favorite }
-    val freeCount = people.values.count { presenceOf(it)?.availability == Availability.AVAILABLE }
+    }.sortedWith(compareBy<TeamRow> { Availability.rank(availabilityOf(it)) }.thenBy { it.name.lowercase() })
+    val favourites = all.filter { it.person?.favorite == true }
+    val others = if (filter == PeopleFilter.FAVOURITES) emptyList() else all.filterNot { it.person?.favorite == true }
+    val freeCount = rowsAll.count { availabilityOf(it) == Availability.AVAILABLE }
 
     fun chat(p: Person) {
         scope.launch {
@@ -129,19 +154,28 @@ private fun PeopleList(onOpenChat: (String) -> Unit, onDial: (String) -> Unit) {
             }
             PullToRefreshBox(isRefreshing = refreshing, onRefresh = { scope.launch { refreshing = true; st.refresh()?.let { snack.showSnackbar(it) }; refreshing = false } }, modifier = Modifier.fillMaxSize()) {
                 LazyColumn(Modifier.fillMaxSize().testTag("people_list")) {
+                    @Composable
+                    fun TeamItem(r: TeamRow) {
+                        val p = r.person
+                        if (p != null) {
+                            PersonRow(p, presenceOf(p), now, onClick = { profile = p }, onChat = { chat(p) }, onCall = { call(it) }, onFavorite = { scope.launch { st.setFavorite(p.userId, !p.favorite) } })
+                        } else if (r.entry != null) {
+                            PhoneOnlyRow(r.entry, lineOf(r.entry), regKnown, onClick = { phoneCard = r.entry }, onCall = { call(it) })
+                        }
+                    }
                     if (favourites.isNotEmpty()) {
                         item(key = "h_fav") { Header("Favourites") }
-                        items(favourites, key = { "f_" + it.userId }) { p -> PersonRow(p, presenceOf(p), now, onClick = { profile = p }, onChat = { chat(p) }, onCall = { call(it) }, onFavorite = { scope.launch { st.setFavorite(p.userId, !p.favorite) } }) }
+                        items(favourites, key = { "f_" + it.key }) { TeamItem(it) }
                     }
                     if (others.isNotEmpty()) {
                         item(key = "h_all") { Header(if (favourites.isEmpty()) "Everyone" else "Everyone else") }
-                        items(others, key = { "p_" + it.userId }) { p -> PersonRow(p, presenceOf(p), now, onClick = { profile = p }, onChat = { chat(p) }, onCall = { call(it) }, onFavorite = { scope.launch { st.setFavorite(p.userId, !p.favorite) } }) }
+                        items(others, key = { "p_" + it.key }) { TeamItem(it) }
                     }
                     if (favourites.isEmpty() && others.isEmpty()) {
                         item(key = "empty") {
                             Text(
                                 when {
-                                    people.isEmpty() -> "No colleagues yet. People your admin adds appear here."
+                                    rowsAll.isEmpty() -> "No colleagues yet. People and extensions your admin adds appear here."
                                     filter == PeopleFilter.FAVOURITES && q.isEmpty() -> "Star colleagues you work with most to keep them here."
                                     else -> "No one matches"
                                 },
@@ -156,6 +190,44 @@ private fun PeopleList(onOpenChat: (String) -> Unit, onDial: (String) -> Unit) {
         SnackbarHost(snack, Modifier.align(Alignment.BottomCenter))
     }
     profile?.let { p -> PersonSheet(p, onDismiss = { profile = null }, onChat = { chat(it) }, onCall = { call(it) }) }
+    phoneCard?.let { e ->
+        val ext = e.extension ?: ""
+        AlertDialog(
+            onDismissRequest = { phoneCard = null },
+            title = { Text(e.name) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Extension $ext · ${lineText(lineOf(e), regKnown)}", modifier = Modifier.testTag("phone_card_state"))
+                    Text("No one signs in with this extension, so it can be called but not chatted with.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            },
+            confirmButton = { TextButton(onClick = { phoneCard = null; call(ext) }, modifier = Modifier.testTag("phone_card_call")) { Text("Call $ext") } },
+            dismissButton = { TextButton(onClick = { phoneCard = null }) { Text("Close") } },
+        )
+    }
+}
+
+/** An extension nobody signs in with (a reception desk phone): its line state and a call button, no chat. */
+@Composable
+private fun PhoneOnlyRow(e: DirectoryEntry, line: ExtensionState?, regKnown: Boolean, onClick: () -> Unit, onCall: (String) -> Unit) {
+    val ext = e.extension ?: return
+    Row(
+        Modifier.fillMaxWidth().combinedClickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp).testTag("person_$ext"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(e.name, "x_$ext", availability = lineAvailability(line, regKnown))
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(e.name, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                Surface(shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.padding(start = 6.dp)) {
+                    Text("Phone only", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp))
+                }
+            }
+            Text("${lineText(line, regKnown)} · $ext", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("presence_$ext"))
+        }
+        IconButton(onClick = { onCall(ext) }, modifier = Modifier.testTag("call_person_$ext")) { Icon(Icons.Filled.Call, "Call ${e.name}", tint = Green) }
+    }
 }
 
 @Composable

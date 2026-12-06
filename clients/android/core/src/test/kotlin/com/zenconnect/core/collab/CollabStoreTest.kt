@@ -99,7 +99,11 @@ class CollabStoreTest {
                         "presence":{"user_id":"$me","availability":"dnd","label":"Do not disturb","status":"dnd","clients":["android"]}}""")
                     path == "$base/me/activity" -> MockResponse().setResponseCode(204)
                     path.startsWith("$base/people") -> ok("""{"items":[${person(bob, "Bob", "1002", fav = true)},${person(cara, "Cara", "1003", avail = "offline")}]}""")
-                    path == "$base/presence" -> ok("""{"items":[],"extensions":[{"extension":"1002","state":"on_call","user_id":"$bob"},{"extension":"1009","state":"idle"}]}""")
+                    path == "$base/presence" -> ok("""{"items":[],"extensions":[{"extension":"1002","state":"on_call","user_id":"$bob"},{"extension":"1009","state":"idle"},
+                        {"extension":"1100","state":"idle","user_id":null,"registered":true}],"registrations_known":true}""")
+                    path.startsWith("$base/directory") -> ok("""{"items":[{"user_id":"$me","extension":"1001","name":"Alice","is_me":true},
+                        {"user_id":"$bob","extension":"1002","name":"Bob","favorite":true},{"user_id":null,"extension":"1100","name":"Reception","line":{"extension":"1100","state":"idle","registered":true}}],
+                        "truncated":false,"registrations_known":true}""")
                     path.startsWith("$base/favorites/") -> MockResponse().setResponseCode(204)
                     path.startsWith("$base/conversations?") -> ok("""{"items":[$conv1]}""")
                     path == "$base/conversations" && request.method == "POST" -> ok(conv1, 200)
@@ -153,6 +157,13 @@ class CollabStoreTest {
         assertTrue(s.people.value[bob]!!.favorite)
         assertEquals("on_call", s.extensions.value["1002"]?.state)
         assertNull("idle extensions are not kept", s.extensions.value["1009"])
+        // The Team directory: phone-only extensions too, and phone registration.
+        assertEquals(listOf("u_$me", "u_$bob", "x_1100"), s.directory.value?.map { it.key })
+        assertTrue(s.registrationsKnown.value)
+        assertEquals(true, s.extensions.value["1100"]?.registered)
+        assertEquals("Phone online", lineText(s.extensions.value["1100"], true))
+        assertEquals("Phone offline", lineText(null, true))
+        assertEquals("available", lineAvailability(s.extensions.value["1100"], true))
         assertEquals(1, s.unreadTotal.value)
         assertEquals("hello @Alice", s.previewOf(s.conversations.value[c1]!!))
         assertEquals("Bob", s.titleOf(s.conversations.value[c1]!!))
@@ -174,6 +185,12 @@ class CollabStoreTest {
         waitFor("fav") { s.people.value[cara]?.favorite == true }
         frames.add("""{"type":"extension.changed","data":{"extension":"1002","state":"idle","user_id":"$bob"}}""")
         waitFor("bob idle") { s.extensions.value["1002"] == null }
+        frames.add("""{"type":"extension.changed","data":{"extension":"1100","state":"ringing","user_id":null,"registered":true}}""")
+        waitFor("reception ringing") { s.extensions.value["1100"]?.state == "ringing" }
+        assertEquals("Ringing", lineText(s.extensions.value["1100"], true))
+        frames.add("""{"type":"extension.changed","data":{"extension":"1100","state":"idle","user_id":null,"registered":false}}""")
+        waitFor("reception phone off") { s.extensions.value["1100"]?.registered == false }
+        assertEquals("offline", lineAvailability(s.extensions.value["1100"], true))
         s.stop()
     }
 

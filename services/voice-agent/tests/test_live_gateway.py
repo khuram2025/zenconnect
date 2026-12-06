@@ -1,7 +1,7 @@
 """Optional: a simulated call against a running services/ai-gateway (its offline mock provider).
 
     cd services/ai-gateway && go run ./cmd/devtoken -init dev-keys
-    AUTH_JWKS_FILE=dev-keys/jwks.json go run ./cmd/ai-gateway &
+    AUTH_JWKS_FILE=dev-keys/jwks.json AI_GATEWAY_ENABLE_MOCK_PROVIDER=1 go run ./cmd/ai-gateway &
     AI_GATEWAY_TEST_URL=http://127.0.0.1:8091 SERVICE_SIGNING_KEY_FILE=../ai-gateway/dev-keys/private.key \\
       python -m pytest tests/test_live_gateway.py
 """

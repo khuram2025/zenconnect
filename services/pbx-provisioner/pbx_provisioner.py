@@ -12,6 +12,7 @@
 * Full resync every RESYNC_S seconds as a safety net. GET /healthz, /readyz on 127.0.0.1:HEALTH_PORT.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -29,9 +30,10 @@ from pathlib import Path
 
 import nats
 import psycopg
-from nats.js.api import AckPolicy, ConsumerConfig, StorageType, StreamConfig
+from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType, StreamConfig
 from nats.js.errors import NotFoundError
 
+import groups
 import render
 
 log = logging.getLogger("pbx-provisioner")
@@ -54,7 +56,13 @@ SIP_IP = ENV("SIP_IP", "127.0.0.1")
 EDGE = f"{SIP_IP}:5060"
 KAM_RPC = ENV("KAMAILIO_RPC_URL", "http://127.0.0.1:8088/RPC")
 TRIGGER_DURABLE = "pbx-provisioner-trunk-did"
-TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*")
+TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*", "zc.*.pbx.group.*")
+# IVR flows a DID points at (ivr-studio owns ZC_IVR): published flow, shared schedules, recordings
+IVR_STREAM = "ZC_IVR"
+IVR_DURABLE = "pbx-provisioner-ivr"
+IVR_FILTERS = ("zc.*.ivr.flow.*", "zc.*.ivr.schedule.*", "zc.*.ivr.prompt.*")
+PROMPT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+PROMPT_LANG_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(rf"^{render.EXT_RE}$")
 
@@ -72,11 +80,15 @@ def read_db():
     with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
         cur.execute("SELECT id::text, slug, sip_domain FROM tenants WHERE sip_domain IS NOT NULL ORDER BY sip_domain")
         tenants = {tid: {"id": tid, "slug": slug, "sip_domain": dom, "extensions": []} for tid, slug, dom in cur}
-        cur.execute("SELECT tenant_id::text, username, coalesce(display_name, ''), record_calls "
+        cur.execute("SELECT tenant_id::text, username, coalesce(display_name, ''), record_calls, id "
                     "FROM sip_subscribers ORDER BY username")
-        for tid, user, name, rec in cur:
+        by_sid = {}
+        for tid, user, name, rec, sid in cur:
             if tid in tenants:
-                tenants[tid]["extensions"].append({"ext": user, "name": name, "record_calls": rec})
+                e = {"ext": user, "name": name, "record_calls": rec, "sid": sid, "settings": None}
+                tenants[tid]["extensions"].append(e)
+                by_sid[sid] = e
+        read_ext_settings(cur, by_sid)
         cur.execute("SELECT id::text, tenant_id::text, name, host, port, transport, auth_mode, username, register, "
                     "inbound_cidrs::text[], codecs, caller_id_mode, caller_id_number, is_default_outbound, "
                     "outbound_prefix, max_channels, enabled, failover_order, caller_id_name FROM sip_trunks ORDER BY name, id")
@@ -99,11 +111,223 @@ def read_db():
                 tenants[row[0]]["dialing"] = dict(zip(("country_code", "national_prefix", "international_prefix",
                                                        "emergency_numbers", "emergency_trunk_id",
                                                        "emergency_caller_id"), row[1:]))
+        read_groups(cur, tenants)
     for tr in trunks:
         tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
     for d in dids:
         tenants[d["tenant_id"]].setdefault("dids", []).append(d)
     return tenants, trunks, secrets_, dids
+
+
+def read_groups(cur, tenants):
+    """Departments, ring groups and paging groups (033/034) -> groups.resolve() per tenant. Members of
+    a department that records calls are recorded like extensions with record_calls."""
+    import datetime as dt
+    cur.execute("SELECT id::text, tenant_id::text, timezone, weekly, holidays, override FROM ivr_schedules")
+    schedules = {r[0]: {"tenant_id": r[1], "timezone": r[2], "weekly": r[3], "holidays": r[4], "override": r[5]} for r in cur}
+    cur.execute("SELECT id::text, tenant_id::text, name, parent_id::text, hours_mode, schedule_id::text, operator_extension, "
+                "closed_dest, holiday_dest, pickup_enabled, record_calls FROM departments")
+    dcols = ("id", "tenant_id", "name", "parent_id", "hours_mode", "schedule_id", "operator_extension", "closed_dest",
+             "holiday_dest", "pickup_enabled", "record_calls")
+    depts = [dict(zip(dcols, r)) for r in cur]
+    cur.execute("SELECT tenant_id::text, department_id::text, extension FROM department_extensions")
+    dmembers = list(cur.fetchall())
+    cur.execute("SELECT id::text, tenant_id::text, department_id::text, name, number, strategy, ring_seconds, rounds, "
+                "caller_id_prefix, ringback, hours_mode, schedule_id::text, no_answer_dest, closed_dest, holiday_dest, enabled "
+                "FROM ring_groups")
+    gcols = ("id", "tenant_id", "department_id", "name", "number", "strategy", "ring_seconds", "rounds", "caller_id_prefix",
+             "ringback", "hours_mode", "schedule_id", "no_answer_dest", "closed_dest", "holiday_dest", "enabled")
+    rgs = [dict(zip(gcols, r)) for r in cur]
+    cur.execute("SELECT m.ring_group_id::text, s.username, m.external_number FROM ring_group_members m "
+                "LEFT JOIN sip_subscribers s ON s.id = m.subscriber_id ORDER BY m.ring_group_id, m.position")
+    rg_members = {}
+    for gid, ext, num in cur:
+        rg_members.setdefault(gid, []).append({"ext": ext} if ext else {"external": num})
+    cur.execute("SELECT id::text, tenant_id::text, department_id::text, name, number, mode, allowed_callers, max_seconds, enabled "
+                "FROM paging_groups")
+    pcols = ("id", "tenant_id", "department_id", "name", "number", "mode", "allowed_callers", "max_seconds", "enabled")
+    pgs = [dict(zip(pcols, r)) for r in cur]
+    cur.execute("SELECT m.paging_group_id::text, s.username FROM paging_group_members m JOIN sip_subscribers s ON s.id = m.subscriber_id")
+    pg_members = {}
+    for pid, ext in cur:
+        pg_members.setdefault(pid, []).append(ext)
+    now = dt.datetime.now(dt.timezone.utc)
+    for tid, t in tenants.items():
+        groups.resolve(t, {d["id"]: d for d in depts if d["tenant_id"] == tid},
+                       [(d, e) for (ti, d, e) in dmembers if ti == tid],
+                       [g for g in rgs if g["tenant_id"] == tid], rg_members,
+                       [p for p in pgs if p["tenant_id"] == tid], pg_members,
+                       {k: v for k, v in schedules.items() if v["tenant_id"] == tid}, now)
+        rec = {e for d in t["departments"] if d["record_calls"] for e in d["members"]}
+        for e in t["extensions"]:
+            if e["ext"] in rec:
+                e["record_calls"] = True
+
+
+def read_ivr(dids):
+    """Published flows of DIDs with target ivr -> files for the IVR runtime (pbx-control):
+    ivr/<flow_id>.json = ivr_published_flow() (shared schedules inlined), and the recordings it uses at
+    ivr/prompts/<tid>/<lang>/<name>.wav, rewritten only when their sha256 changes. Returns the set of
+    (tenant_id, flow_id) that are ready; a DID of another tenant than its flow is never ready."""
+    want = {(d["tenant_id"], d["target_value"]) for d in dids
+            if d["target_type"] == "ivr" and d["enabled"] and UUID_RE.match(str(d["target_value"] or ""))}
+    ready, files, prompts = set(), {}, set()
+    if not want:
+        return ready, files, prompts
+    with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+        for tid, fid in sorted(want):
+            cur.execute("SELECT ivr_published_flow(%s::uuid)", (fid,))
+            row = cur.fetchone()
+            doc = row[0] if row else None
+            if not isinstance(doc, dict) or doc.get("tenant_id") != tid or not isinstance(doc.get("definition"), dict):
+                continue
+            ready.add((tid, fid))
+            files[OUT / "ivr" / f"{fid}.json"] = json.dumps(doc, indent=1, sort_keys=True) + "\n"
+            for p in doc.get("prompts") or []:
+                name, lang, sha = str(p.get("name", "")), str(p.get("language", "")), str(p.get("sha256", ""))
+                if not PROMPT_NAME_RE.match(name) or not PROMPT_LANG_RE.match(lang):
+                    continue
+                path = OUT / "ivr" / "prompts" / tid / lang / f"{name}.wav"
+                prompts.add(path)
+                try:
+                    if hashlib.sha256(path.read_bytes()).hexdigest() == sha:
+                        continue
+                except OSError:
+                    pass
+                cur.execute("SELECT audio FROM ivr_prompts WHERE tenant_id = %s AND name = %s AND language = %s",
+                            (tid, name, lang))
+                r = cur.fetchone()
+                if r:
+                    write_atomic_bytes(path, bytes(r[0]))
+                    log.info("IVR recording %s/%s/%s written", tid, lang, name)
+    return ready, files, prompts
+
+
+def write_atomic_bytes(path, data, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def sync_ivr(dids):
+    """Write the IVR runtime files, drop the ones no DID needs. Not part of the FreeSWITCH config:
+    pbx-control reads them per call, so they never need a reloadxml."""
+    ready, files, prompts = read_ivr(dids)
+    for path, text in files.items():
+        if not path.exists() or path.read_text() != text:
+            write_atomic(path, text)
+            log.info("IVR flow %s written", path.stem)
+    root = OUT / "ivr"
+    root.mkdir(parents=True, exist_ok=True)
+    for old in root.glob("*.json"):
+        if old not in files:
+            old.unlink()
+            log.info("IVR flow %s removed (unpublished or no DID)", old.stem)
+    for old in (root / "prompts").glob("*/*/*.wav"):
+        if old not in prompts:
+            old.unlink()
+    return ready
+
+
+def read_ext_settings(cur, by_sid):
+    """Call handling (023-025) per extension: the settings row as stored (to_jsonb keeps this working
+    across schema versions), the linked user's mobile/e-mail/team-chat status, greeting kinds, and the
+    company schedule its office hours follow."""
+    cur.execute("SELECT subscriber_id, to_jsonb(e) FROM extension_settings e")
+    for sid, row in cur:
+        if sid in by_sid:
+            by_sid[sid]["settings"] = row
+    cur.execute("SELECT sip_subscriber_id, id::text, mobile, email FROM web_users WHERE sip_subscriber_id IS NOT NULL")
+    for sid, uid, mobile, email in cur:
+        if sid in by_sid:
+            by_sid[sid].update(user_id=uid, mobile=mobile, email=email)
+    try:
+        cur.execute("SELECT user_id::text, status, status_until FROM collab_profiles")
+        chat = {uid: (st, until.isoformat() if until else None) for uid, st, until in cur}
+    except psycopg.errors.InsufficientPrivilege:
+        cur.connection.rollback()
+        chat = {}
+        log.warning("no read access to collab_profiles (migration 036); team-chat status comes from events only")
+    for e in by_sid.values():
+        if e.get("user_id") in chat:
+            e["chat"] = chat[e["user_id"]]
+    cur.execute("SELECT subscriber_id, kind, sha256 FROM voicemail_greetings")
+    for sid, kind, sha in cur:
+        if sid in by_sid:
+            by_sid[sid].setdefault("greeting_sha", {})[kind] = sha
+            by_sid[sid].setdefault("greetings", set()).add(kind)
+    sched_ids = {str(e["settings"].get("schedule_id")) for e in by_sid.values()
+                 if e.get("settings") and e["settings"].get("hours_mode") == "company" and e["settings"].get("schedule_id")}
+    docs = {}
+    if sched_ids:
+        cur.execute("SELECT s.id::text, ivr_schedule_doc(s) FROM ivr_schedules s WHERE s.id::text = ANY(%s)", (sorted(sched_ids),))
+        docs = dict(cur.fetchall())
+    for e in by_sid.values():
+        st = e.get("settings")
+        if st and st.get("hours_mode") == "company":
+            e["schedule"] = docs.get(str(st.get("schedule_id")))
+
+
+def sync_greetings(tenants):
+    """Recorded voicemail greetings (024) -> /zen-generated/vm-greetings/<id>/<kind>.wav, written only
+    when the stored sha256 differs from the file; files of removed greetings are deleted."""
+    root = OUT / "vm-greetings"
+    want = {}
+    for t in tenants.values():
+        for e in t["extensions"]:
+            for kind, sha in (e.get("greeting_sha") or {}).items():
+                want[(e["sid"], kind)] = sha
+    todo = []
+    for (sid, kind), sha in want.items():
+        f = root / str(sid) / f"{kind}.wav"
+        if not f.exists() or hashlib.sha256(f.read_bytes()).hexdigest() != sha:
+            todo.append((sid, kind, sha))
+    if todo:
+        with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+            for sid, kind, sha in todo:
+                cur.execute("SELECT audio FROM voicemail_greetings WHERE subscriber_id = %s AND kind = %s", (sid, kind))
+                row = cur.fetchone()
+                if row and hashlib.sha256(bytes(row[0])).hexdigest() == sha:
+                    write_atomic_bytes(root / str(sid) / f"{kind}.wav", bytes(row[0]))
+                    log.info("voicemail greeting %s/%s written", sid, kind)
+    if root.exists():
+        for d in root.iterdir():
+            for f in d.glob("*.wav"):
+                if (int(d.name) if d.name.isdigit() else None, f.stem) not in want:
+                    f.unlink()
+                    log.info("voicemail greeting %s/%s removed", d.name, f.stem)
+            if d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+
+
+def ext_status_doc(tenants):
+    """What pbx-control needs to keep each handled extension's status in FreeSWITCH (no secrets: no
+    PIN). E-mail only for extensions that send voicemail by e-mail."""
+    exts = {}
+    for t in tenants.values():
+        for e in t["extensions"]:
+            s = e.get("settings")
+            if s is None:
+                continue
+            fwd = render.merge_forwarding(s.get("forwarding"))
+            hours = None
+            if s.get("hours_mode") == "company":
+                hours = e.get("schedule")  # None: schedule gone -> always in hours
+            elif s.get("hours_mode") == "own":
+                hours = {"timezone": s.get("own_timezone") or "UTC", "weekly": s.get("own_hours") or []}
+            mail = s.get("voicemail_email") if s.get("voicemail_email") in ("notify", "attach", "attach_delete") else None
+            exts[str(e["sid"])] = {
+                "tenant_id": t["id"], "domain": t["sip_domain"], "extension": e["ext"], "user_id": e.get("user_id"),
+                "manual_status": s.get("manual_status") or "auto", "status_until": s.get("status_until"),
+                "hours": hours, "after_hours_status": s.get("after_hours_status") or "out_of_office",
+                "ring_groups": {st: bool(fwd[st].get("ring_groups")) for st in render.STATUSES},
+                "chat": e.get("chat"),
+                "voicemail_email": mail, "email": e.get("email") if mail else None,
+            }
+    return {"generated_at": time.time(), "extensions": exts}
 
 
 def load_features():
@@ -144,8 +368,18 @@ def ensure_pins(tenants):
 def render_all():
     """Read DB, render every tenant. Returns True if any file changed."""
     tenants, trunks, trunk_secrets, dids = read_db()
+    try:
+        ivr_ready = sync_ivr(dids)
+        STATE["ivr_ready"] = ivr_ready
+    except Exception as e:  # noqa: BLE001  (keep the last known state; the DIDs still route)
+        log.error("IVR flow sync failed: %s", e)
+        ivr_ready = STATE.get("ivr_ready", set())
     features = load_features()
     pins = ensure_pins(tenants)
+    try:
+        sync_greetings(tenants)
+    except Exception as e:  # noqa: BLE001  (greetings are optional: the default prompt plays)
+        log.error("voicemail greeting sync failed: %s", e)
     wanted = {}
     for t in tenants.values():
         t.update(features.get(t["sip_domain"], {"ring_groups": [], "time_conditions": []}))
@@ -155,7 +389,7 @@ def render_all():
         wanted[OUT / "public" / f"{dom}.xml"] = render.public_xml(t)
     # ADR 0014: carrier calls first in public, then by DID in zen_trunk_in; one gateway per enabled trunk
     wanted[OUT / "public" / "000_zen_carrier.xml"] = render.carrier_public_xml()
-    wanted[OUT / "dialplan" / "000_zen_trunk_in.xml"] = render.trunk_in_xml(dids, tenants, trunks)
+    wanted[OUT / "dialplan" / "000_zen_trunk_in.xml"] = render.trunk_in_xml(dids, tenants, trunks, ivr_ready)
     gateways = {}
     for tr in trunks:
         if tr["enabled"]:
@@ -170,6 +404,12 @@ def render_all():
         "caller_id_number": tr["caller_id_number"], "max_channels": tr["max_channels"],
         "failover_order": tr["failover_order"], "transport": tr["transport"], "host": tr["host"]} for tr in trunks},
         indent=1, sort_keys=True) + "\n"
+    # for pbx-control: inputs of each extension's status (manual, team chat, office hours)
+    doc = ext_status_doc(tenants)
+    old = STATE.get("ext_status")
+    if old is None or old != doc["extensions"] or not (OUT / "ext-status.json").exists():
+        write_atomic(OUT / "ext-status.json", json.dumps(doc, indent=1, sort_keys=True, default=str) + "\n")
+        STATE["ext_status"] = doc["extensions"]
     STATE["edge_rows"] = edge_rows(trunks)
     STATE["gw_info"] = {render.gateway_name(tr): (tr["tenant_id"], tr["id"])
                         for tr in trunks if tr["enabled"] and tr["auth_mode"] == "register" and tr["register"]}
@@ -358,6 +598,21 @@ def validate(msg):
     return ev, None
 
 
+async def on_ivr(m):
+    """ivr-studio events (flow published/deleted, shared schedule or recording changed) -> resync."""
+    parts = m.subject.split(".")
+    try:
+        ev = json.loads(m.data)
+    except ValueError:
+        ev = None
+    await m.ack()
+    if (ev and len(parts) == 5 and parts[2] == "ivr" and ev.get("tenantid") == parts[1] and UUID_RE.match(parts[1])
+            and parts[3] in ("flow", "schedule", "prompt")):
+        log.info("event zc.%s.ivr.%s.%s", parts[1], parts[3], parts[4])
+        return "resync"
+    return None
+
+
 async def on_trunk_did(m):
     """trunk/DID/dialling configuration events -> resync (ack now: the periodic resync covers a failed apply);
     trunk.status (pbx-control) -> sip_trunk_status row. Returns "resync", "status" or None."""
@@ -443,7 +698,7 @@ async def main():
     # Only event subjects: zc.*.pbx.cmd.* (e.g. device_check_sync) must stay out of every stream,
     # or JetStream would answer those requests with a PubAck (ADR 0005 §8).
     # telephony owns ZC_PBX: extension, trunk, DID and dialling-rule events (ADR 0004); never pbx.cmd.*
-    subjects = ["zc.*.pbx.dialing.*", "zc.*.pbx.did.*", "zc.*.pbx.extension.*", "zc.*.pbx.trunk.*"]
+    subjects = ["zc.*.pbx.dialing.*", "zc.*.pbx.did.*", "zc.*.pbx.extension.*", "zc.*.pbx.group.*", "zc.*.pbx.trunk.*"]
     try:
         info = await js.stream_info(STREAM)
         if sorted(info.config.subjects or []) != subjects:
@@ -462,6 +717,15 @@ async def main():
         trig.append(await js.pull_subscribe(f, durable=f"{TRIGGER_DURABLE}-{i}", stream=STREAM,
                                             config=ConsumerConfig(ack_policy=AckPolicy.EXPLICIT, ack_wait=30, max_deliver=10)))
     log.info("consuming %s (trunks, DIDs, trunk status)", ", ".join(TRIGGER_FILTERS))
+    ivr_subs = []
+
+    async def subscribe_ivr():
+        # ZC_IVR belongs to ivr-studio: wait for it (the periodic resync covers the gap)
+        for i, f in enumerate(IVR_FILTERS):
+            ivr_subs.append(await js.pull_subscribe(f, durable=f"{IVR_DURABLE}-{i}", stream=IVR_STREAM,
+                                                    config=ConsumerConfig(ack_policy=AckPolicy.EXPLICIT, ack_wait=30, max_deliver=5,
+                                                                          deliver_policy=DeliverPolicy.NEW)))
+        log.info("consuming %s", ", ".join(IVR_FILTERS))
 
     while True:  # initial full render (FreeSWITCH may still be starting)
         try:
@@ -474,6 +738,14 @@ async def main():
     # SIGHUP (sent by deploy/compose/provision.py after seeding) forces an immediate resync.
     force = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, force.set)
+
+    ivr_try = {"at": 0.0}
+
+    def now_ivr_retry():
+        if time.monotonic() - ivr_try["at"] < 60:
+            return False
+        ivr_try["at"] = time.monotonic()
+        return True
 
     pending, deleted = [], []
     first = last = 0.0
@@ -491,6 +763,23 @@ async def main():
             log.warning("fetch failed (%s); retrying", type(e).__name__)
             await asyncio.sleep(1)
             msgs = []
+        if not ivr_subs and now_ivr_retry():
+            try:
+                await subscribe_ivr()
+            except Exception as e:  # noqa: BLE001
+                ivr_subs.clear()
+                log.info("IVR events not available yet (%s)", type(e).__name__)
+        for isub in ivr_subs:
+            try:
+                imsgs = await asyncio.wait_for(isub.fetch(20, timeout=0.05), 5)
+            except (asyncio.TimeoutError, nats.errors.TimeoutError):
+                imsgs = []
+            except Exception as e:  # noqa: BLE001
+                log.warning("IVR fetch failed (%s)", type(e).__name__)
+                imsgs = []
+            for m in imsgs:
+                if await on_ivr(m) == "resync":
+                    force.set()
         for tsub in trig:
             try:
                 tmsgs = await asyncio.wait_for(tsub.fetch(20, timeout=0.05), 5)

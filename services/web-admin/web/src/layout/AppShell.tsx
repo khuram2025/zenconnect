@@ -2,7 +2,8 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 import {
   Activity, ArrowLeft, Building2, Cable, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
-  Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings,
+  Scale, Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings,
+  Network,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Logo } from "@/components/Logo";
@@ -35,15 +36,17 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: tenantPath(tid, `campaigns`), label: "Campaigns", icon: Megaphone, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G M" },
       { to: tenantPath(tid, `reports`), label: "Reports", icon: BarChart3, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G R" },
       { to: tenantPath(tid, `overview`), label: "Overview", icon: LayoutDashboard, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G O" },
-      { to: tenantPath(tid, `lines`), label: "Phone lines", icon: Cable, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G L" },
+      { to: tenantPath(tid, `lines`), label: "Voice & chat", icon: Cable, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G L" },
+      { to: tenantPath(tid, `call-rules`), label: "Call rules and costs", icon: Scale, roles: ["tenant_admin", "supervisor"], group: "Administration" },
       { to: tenantPath(tid, `extensions`), label: "Extensions", icon: Phone, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G E" },
       { to: tenantPath(tid, `users`), label: "Users", icon: Users, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G U" },
+      { to: tenantPath(tid, `departments`), label: "Departments and groups", icon: Network, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G G" },
       { to: tenantPath(tid, `queues`), label: "Queues", icon: ListOrdered, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G Q" },
       { to: tenantPath(tid, `receptionist`), label: "Digital receptionist", icon: Bot, roles: ["tenant_admin", "developer"], group: "Administration", shortcut: "G D" },
       { to: tenantPath(tid, `hours`), label: "Business hours", icon: CalendarClock, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G B" },
-      { to: tenantPath(tid, `ivr`), label: "IVR builder", icon: Workflow, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G I" },
+      { to: tenantPath(tid, `ivr`), label: "IVRs", icon: Workflow, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G I" },
       { to: tenantPath(tid, `phones`), label: "Desk phones", icon: Smartphone, roles: ["tenant_admin", "supervisor"], group: "Administration" },
-      { to: tenantPath(tid, `channels`), label: "Chat, WhatsApp, email", icon: MessagesSquare, roles: ["tenant_admin", "supervisor"], group: "Administration" },
+      { to: tenantPath(tid, `channels`), label: "Messaging channels", icon: MessagesSquare, roles: ["tenant_admin", "supervisor"], group: "Administration" },
       { to: tenantPath(tid, `integrations`), label: "Integrations", icon: Plug, roles: ["tenant_admin", "supervisor"], group: "Administration" },
       { to: tenantPath(tid, `ai`), label: "AI models and keys", icon: Sparkles, roles: ["tenant_admin"], group: "Administration" },
       { to: tenantPath(tid, `calls`), label: "Call history", icon: PhoneCall, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G C" },

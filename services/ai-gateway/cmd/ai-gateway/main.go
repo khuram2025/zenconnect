@@ -50,6 +50,12 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	provs, missing := providers.Build(cfg.Providers, os.Getenv)
+	// The mock answers with fake text. On an installation without keys that must surface as
+	// 503 providers_unavailable (callers then use their fallback), so it is opt-in.
+	enableMock := os.Getenv("AI_GATEWAY_ENABLE_MOCK_PROVIDER") == "1"
+	if !enableMock {
+		providers.DropMocks(cfg.Providers, provs, missing)
+	}
 	names := make([]string, 0, len(missing))
 	for n := range missing {
 		names = append(names, n)
@@ -133,7 +139,7 @@ func run(log *slog.Logger) error {
 		svc = &settings.Service{
 			Store: store, Keys: keys, Catalog: cat, Events: pub, Log: log,
 			AllowPrivateTenantURLs: os.Getenv("AI_GATEWAY_ALLOW_PRIVATE_URLS") == "1",
-			EnableMock:             os.Getenv("AI_GATEWAY_ENABLE_MOCK_PROVIDER") == "1",
+			EnableMock:             enableMock,
 		}
 	} else {
 		log.Warn("DATABASE_URL not set: AI settings from the console are off; the policy file decides routing")

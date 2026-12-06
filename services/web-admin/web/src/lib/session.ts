@@ -55,6 +55,7 @@ export const RESERVED_SLUGS = new Set([
 export const COMPANY_SECTIONS = [
   "overview", "extensions", "lines", "users", "queues", "ivr", "receptionist", "hours", "integrations", "ai",
   "phones", "calls", "audit", "wallboard", "reports", "inbox", "campaigns", "channels", "agent", "team", "phone",
+  "call-rules", "departments",
 ] as const;
 for (const s of COMPANY_SECTIONS) RESERVED_SLUGS.add(s);
 

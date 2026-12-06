@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
@@ -35,6 +35,19 @@ export function ReceptionistPage() {
   const tid = useTenantId();
   const [tab, setTab] = useState<"receptionists" | "recordings">("receptionists");
   const [open, setOpen] = useState<{ flow?: IvrFlowRecord } | null>(null);
+  // Deep links from the IVR list: ?flow=<id> opens one, ?new=1 starts a new one.
+  const [params, setParams] = useSearchParams();
+  const linked = params.get("flow");
+  const linkedFlow = useQuery({ queryKey: ["ivr", tid, "flow", linked], enabled: !!linked, queryFn: () => ivr<IvrFlowRecord>(tid, `flows/${linked}`) });
+  useEffect(() => {
+    if (params.get("new")) {
+      setOpen({});
+      setParams({}, { replace: true });
+    } else if (linked && linkedFlow.data) {
+      setOpen({ flow: linkedFlow.data });
+      setParams({}, { replace: true });
+    }
+  }, [params, linked, linkedFlow.data, setParams]);
 
   if (open) return <ReceptionistChat key={open.flow?.id ?? "new"} tid={tid} flow={open.flow} onBack={() => setOpen(null)} />;
   return (
@@ -77,7 +90,7 @@ function ReceptionistList({ tid, onOpen, onNew }: { tid: string; onOpen: (f: Ivr
         <EmptyState
           icon={<Bot />}
           title="No receptionist yet"
-          description={`Start a chat and say what callers should hear, for example: "We're Acme Trading. Press 1 for sales, 2 for support. We're open Sunday to Thursday 9 to 6."${others ? ` Flows built on the canvas (${others}) stay in the IVR builder.` : ""}`}
+          description={`Start a chat and say what callers should hear, for example: "We're Acme Trading. Press 1 for sales, 2 for support. We're open Sunday to Thursday 9 to 6."${others ? ` Flows built on the canvas (${others}) are listed on the IVRs page.` : ""}`}
           action={<Button onClick={onNew}><Sparkles className="h-4 w-4" />Set one up by chat</Button>}
         />
       </Card>
@@ -103,7 +116,7 @@ function ReceptionistList({ tid, onOpen, onNew }: { tid: string; onOpen: (f: Ivr
                         <MenuItem
                           danger
                           icon={<Trash2 />}
-                          onSelect={() => (blocked ? toast.error(`${nums.map((d) => d.e164).join(", ")} still ring${nums.length === 1 ? "s" : ""} this receptionist. Point ${nums.length === 1 ? "it" : "them"} elsewhere on Phone lines first.`) : setDeleting(f))}
+                          onSelect={() => (blocked ? toast.error(`${nums.map((d) => d.e164).join(", ")} still ring${nums.length === 1 ? "s" : ""} this receptionist. Point ${nums.length === 1 ? "it" : "them"} elsewhere on Voice & chat first.`) : setDeleting(f))}
                         >
                           Delete
                         </MenuItem>
@@ -512,7 +525,7 @@ function NumbersCard({ tid, spec, flowId, live, canAssign, dids }: { tid: string
               <div className="min-w-0">
                 <div className="font-mono text-[13px]">{n}</div>
                 <div className="text-[12px] text-muted-fg">
-                  {!d ? <>Not on <Link className="underline" to={tenantPath(tid, "lines")}>Phone lines</Link> yet; add it there first.</> : here ? (live ? "Rings this receptionist" : "Will ring it once published") : `Rings ${d.target_type === "ivr" ? "another IVR" : `${d.target_type} ${d.target_value}`} now`}
+                  {!d ? <>Not on <Link className="underline" to={tenantPath(tid, "lines")}>Voice &amp; chat</Link> yet; add it there first.</> : here ? (live ? "Rings this receptionist" : "Will ring it once published") : `Rings ${d.target_type === "ivr" ? "another IVR" : `${d.target_type} ${d.target_value}`} now`}
                 </div>
               </div>
               {here ? (

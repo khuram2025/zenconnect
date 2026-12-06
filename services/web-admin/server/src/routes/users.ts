@@ -9,13 +9,34 @@ import { parse, z } from "../lib/validate.js";
 
 type P = { Params: { tid: string; id: string } };
 
-const roles = z.array(z.enum(TENANT_ROLES as [Role, ...Role[]])).min(1, "Pick at least one role").max(4);
+const name = z.string().trim().min(1).max(60).nullable().optional();
+function validZone(tz: string): boolean {
+  if (!/^[A-Za-z_]+(\/[A-Za-z0-9_+-]+)*$/.test(tz)) return false;
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+/** Profile fields shared by create and edit; null clears a field. */
+export const Profile = {
+  first_name: name,
+  last_name: name,
+  mobile: z.string().trim().regex(/^\+[1-9][0-9]{6,14}$/, "International format, e.g. +966501234567").nullable().optional(),
+  language: z.string().trim().regex(/^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/, "A language code such as en or ar").nullable().optional(),
+  time_zone: z.string().trim().max(64).refine(validZone, "Unknown time zone").nullable().optional(),
+};
+const PROFILE_KEYS = ["first_name", "last_name", "mobile", "language", "time_zone"] as const;
+
+export const roles = z.array(z.enum(TENANT_ROLES as [Role, ...Role[]])).min(1, "Pick at least one role").max(4);
 const NewUser = z.object({
   email: z.email().max(254).transform((s) => s.toLowerCase()),
   display_name: z.string().trim().min(1).max(120),
   roles,
   sip_subscriber_id: z.string().regex(/^\d+$/).nullable().optional(),
   password: z.string().optional(),
+  ...Profile,
 });
 const ResetPassword = z.object({ password: z.string().max(256).optional() });
 const EditUser = z.object({
@@ -23,6 +44,7 @@ const EditUser = z.object({
   roles: roles.optional(),
   sip_subscriber_id: z.string().regex(/^\d+$/).nullable().optional(),
   disabled: z.boolean().optional(),
+  ...Profile,
 });
 
 /** The extension must exist in this tenant (RLS hides other tenants' rows). */
@@ -33,7 +55,8 @@ async function checkExtension(c: Tx, id: string | null | undefined) {
 }
 
 const COLS = `u.id, u.email, u.display_name, u.roles, u.disabled, u.last_login_at, u.created_at,
-              u.sip_subscriber_id::text, s.username AS extension`;
+              u.sip_subscriber_id::text, s.username AS extension,
+              u.first_name, u.last_name, u.mobile, u.language, u.time_zone`;
 
 export async function userRoutes(api: FastifyInstance, ctx: Ctx) {
   api.get<P>("/tenants/:tid/users", async (req) => {
@@ -43,6 +66,17 @@ export async function userRoutes(api: FastifyInstance, ctx: Ctx) {
       c.query(`SELECT ${COLS} FROM web_users u LEFT JOIN sip_subscribers s ON s.id = u.sip_subscriber_id ORDER BY u.display_name`),
     );
     return { items: r.rows, next_cursor: null };
+  });
+
+  api.get<P>("/tenants/:tid/users/:id", async (req) => {
+    const { tid, id } = req.params;
+    await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor"]);
+    if (!isUuid(id)) throw notFound("User");
+    const r = await ctx.db.tenant(tid, (c) =>
+      c.query(`SELECT ${COLS} FROM web_users u LEFT JOIN sip_subscribers s ON s.id = u.sip_subscriber_id WHERE u.id = $1`, [id]),
+    );
+    if (!r.rows[0]) throw notFound("User");
+    return r.rows[0];
   });
 
   api.post<P>("/tenants/:tid/users", async (req, reply) => {
@@ -56,9 +90,11 @@ export async function userRoutes(api: FastifyInstance, ctx: Ctx) {
     const row = await ctx.db.tenant(tid, async (c) => {
       await checkExtension(c, b.sip_subscriber_id);
       const r = await c.query(
-        `INSERT INTO web_users (tenant_id, email, display_name, password_hash, roles, sip_subscriber_id)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-        [tid, b.email, b.display_name, h, b.roles, b.sip_subscriber_id ?? null],
+        `INSERT INTO web_users (tenant_id, email, display_name, password_hash, roles, sip_subscriber_id,
+                                first_name, last_name, mobile, language, time_zone)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+        [tid, b.email, b.display_name, h, b.roles, b.sip_subscriber_id ?? null,
+         b.first_name ?? null, b.last_name ?? null, b.mobile ?? null, b.language ?? null, b.time_zone ?? null],
       );
       const id = r.rows[0].id;
       await audit(c, tid, principal.id, "admin.user_created", `web_user/${id}`, { email: b.email, roles: b.roles });
@@ -90,6 +126,14 @@ export async function userRoutes(api: FastifyInstance, ctx: Ctx) {
         [id, b.display_name ?? null, b.roles ?? null, b.sip_subscriber_id !== undefined, b.sip_subscriber_id ?? null, b.disabled ?? null],
       );
       if (!r.rows[0]) throw notFound("User");
+      // Profile fields: only the keys sent change; null clears one.
+      const sent = PROFILE_KEYS.filter((k) => b[k] !== undefined);
+      if (sent.length) {
+        await c.query(
+          `UPDATE web_users SET ${sent.map((k, i) => `${k} = $${i + 2}`).join(", ")} WHERE id = $1`,
+          [id, ...sent.map((k) => b[k] ?? null)],
+        );
+      }
       await audit(c, tid, principal.id, "admin.user_updated", `web_user/${id}`, b);
       const full = await c.query(`SELECT ${COLS} FROM web_users u LEFT JOIN sip_subscribers s ON s.id = u.sip_subscriber_id WHERE u.id = $1`, [id]);
       return full.rows[0];

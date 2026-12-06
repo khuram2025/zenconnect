@@ -43,6 +43,8 @@ data class Presence(
     @SerialName("agent_reason") val agentReason: String? = null,
     val clients: List<String> = emptyList(),
     @SerialName("on_call_since") val onCallSince: String? = null,
+    /** A phone is registered on the person's extension; with no app open this reads "Available on phone". */
+    @SerialName("phone_online") val phoneOnline: Boolean? = null,
     val since: String? = null,
     @SerialName("last_seen_at") val lastSeenAt: String? = null,
 )
@@ -54,7 +56,57 @@ data class ExtensionState(
     val state: String = "idle",
     @SerialName("user_id") val userId: String? = null,
     val since: String? = null,
+    /** A phone is signed in on the extension; null while the phone system has not said. */
+    val registered: Boolean? = null,
 )
+
+/** One line of the Team directory (GET directory): an extension, with its person if any, or a person without one. */
+@Serializable
+data class DirectoryEntry(
+    @SerialName("user_id") val userId: String? = null,
+    val extension: String? = null,
+    val name: String = "",
+    val label: String? = null,
+    val email: String? = null,
+    val title: String? = null,
+    val department: String? = null,
+    val favorite: Boolean = false,
+    @SerialName("is_me") val isMe: Boolean = false,
+    val presence: Presence? = null,
+    val line: ExtensionState? = null,
+) {
+    /** Stable key: the person, else the extension. */
+    val key: String get() = userId?.let { "u_$it" } ?: "x_$extension"
+}
+
+@Serializable
+data class DirectoryPage(
+    val items: List<DirectoryEntry> = emptyList(),
+    val truncated: Boolean = false,
+    @SerialName("registrations_known") val registrationsKnown: Boolean = false,
+)
+
+/**
+ * Text for an extension nobody signs in with: its call, else whether a phone is signed in on it.
+ * [known]: the server knows every registered phone, so a missing state means none.
+ */
+fun lineText(line: ExtensionState?, known: Boolean): String = when (line?.state) {
+    "ringing" -> "Ringing"
+    "on_hold" -> "On hold"
+    "on_call" -> "On a call"
+    else -> when (line?.registered ?: if (known) false else null) {
+        true -> "Phone online"
+        false -> "Phone offline"
+        null -> "Phone"
+    }
+}
+
+/** The dot for an extension nobody signs in with. */
+fun lineAvailability(line: ExtensionState?, known: Boolean): String = when (line?.state) {
+    "on_call", "on_hold" -> Availability.BUSY
+    "ringing" -> Availability.AVAILABLE
+    else -> if ((line?.registered ?: if (known) false else null) == true) Availability.AVAILABLE else Availability.OFFLINE
+}
 
 @Serializable
 data class Person(
@@ -91,7 +143,11 @@ data class CollabMe(
 )
 
 @Serializable
-data class PresenceList(val items: List<Presence> = emptyList(), val extensions: List<ExtensionState> = emptyList())
+data class PresenceList(
+    val items: List<Presence> = emptyList(),
+    val extensions: List<ExtensionState> = emptyList(),
+    @SerialName("registrations_known") val registrationsKnown: Boolean = false,
+)
 
 @Serializable
 data class PeopleList(val items: List<Person> = emptyList())

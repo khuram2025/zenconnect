@@ -100,22 +100,33 @@ func (s *Service) Start(ctx context.Context, tid string, a Actor, req StartReque
 			if req.Text == "" {
 				req.Text = "[template " + req.Template.Name + "]"
 			}
+		case model.ChannelSMS:
+			if ident, err = NormalizeIdentity(model.Identity{Kind: model.IdentPhone, Value: req.To}); err != nil {
+				return &FieldError{"to", "phone number in international format"}
+			}
+			if strings.TrimSpace(req.Text) == "" {
+				return &FieldError{"text", "required"}
+			}
 		default:
-			return &FieldError{"account_id", "outbound conversations are for email and WhatsApp"}
+			// Messenger, Instagram and Telegram only allow replies to people who wrote first.
+			return &FieldError{"account_id", "outbound conversations are for email, WhatsApp and SMS"}
 		}
 		custID, _, err := tx.FindOrCreateCustomer(ctx, events.UUIDv7(), ident, req.Name, "")
 		if err != nil {
 			return err
 		}
-		if acct.Kind == model.ChannelWhatsApp {
+		if acct.Kind == model.ChannelWhatsApp || acct.Kind == model.ChannelSMS {
 			if prev, err := tx.LatestConversation(ctx, acct.ID, custID, ""); err == nil && prev.Status != model.StatusClosed {
-				return ErrState // one open WhatsApp thread per customer: reply in it instead
+				return ErrState // one open thread per customer: reply in it instead
 			}
 		}
 		now := s.now()
 		thread := ""
-		if acct.Kind == model.ChannelWhatsApp {
+		switch acct.Kind {
+		case model.ChannelWhatsApp:
 			thread = strings.TrimPrefix(ident.Value, "+")
+		case model.ChannelSMS:
+			thread = ident.Value
 		}
 		c = model.Conversation{
 			ID: events.UUIDv7(), TenantID: tid, AccountID: acct.ID, Channel: acct.Kind, CustomerID: custID,
