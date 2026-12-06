@@ -60,6 +60,7 @@ import nats
 from nats.js.api import StorageType, StreamConfig
 from nats.js.errors import NotFoundError
 
+import extstatus
 import ivr
 
 log = logging.getLogger("pbx-control")
@@ -77,8 +78,8 @@ FS_RECORDINGS_DIR = ENV("FS_RECORDINGS_DIR", "/var/lib/freeswitch/recordings")
 FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemail")
 RECORDINGS_DIR = ENV("RECORDINGS_DIR", "/recordings")
 PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-ESL_EVENTS = ("CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
-              "CHANNEL_HANGUP_COMPLETE CHANNEL_EXECUTE_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency zc::ivr "
+ESL_EVENTS = ("RELOADXML CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
+              "CHANNEL_HANGUP_COMPLETE CHANNEL_EXECUTE_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency zc::ivr vm::maintenance "
               "sofia::gateway_state "
               "sofia::register sofia::unregister sofia::expire")
 REG_EVENTS = ("sofia::register", "sofia::unregister", "sofia::expire")
@@ -302,6 +303,7 @@ class Control:
         self.bridged_to = {}     # A-leg call_id -> leg it is bridged to
         self.exec_wait = {}      # sendmsg event-uuid -> Future(CHANNEL_EXECUTE_COMPLETE event)
         self.ivr = ivr.Runtime(self)
+        self.xs = extstatus.ExtStatus(self)   # extension status globals for call handling (023-025, 036)
         self.registered = {}     # (tid, ext) -> a phone is registered (last state published)
 
     # --- tenant directory
@@ -453,6 +455,12 @@ class Control:
             return
         if name == "CUSTOM" and e.get("Event-Subclass") == "zc::ivr":
             self.ivr.start(e)
+            return
+        if name == "RELOADXML":
+            self.xs.reset()  # the dial plan's X-PRE-PROCESS defaults overwrote the ring-group globals
+            return
+        if name == "CUSTOM" and e.get("Event-Subclass") == "vm::maintenance":
+            asyncio.create_task(self.xs.on_voicemail(e))
             return
         if name == "CHANNEL_HANGUP_COMPLETE":
             self.ivr.hangup(u)
@@ -1759,6 +1767,16 @@ async def main():
         await nc.subscribe(subj, queue="pbx-control", cb=ctl.on_command)
     for action in ("set_state", "answer", "hold", "resume", "hangup", "transfer"):
         await nc.subscribe(f"zc.*.pbx.cmd.{action}", queue="pbx-control", cb=ctl.on_desktop)
+    async def on_presence(m):
+        parts = m.subject.split(".")
+        try:
+            ev = json.loads(m.data)
+        except ValueError:
+            return
+        if len(parts) == 5 and ev.get("tenantid") == parts[1] and isinstance(ev.get("data"), dict):
+            ctl.xs.on_presence(parts[1], ev["data"])
+    await nc.subscribe("zc.*.collab.presence.changed", cb=on_presence)
+    asyncio.create_task(ctl.xs.run(STATE))
     log.info("serving call.cmd.*, pbx.cmd.device_check_sync, pbx.cmd.vm_list|vm_update and pbx.cmd.registrations; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
     await ctl.esl.run()
 
