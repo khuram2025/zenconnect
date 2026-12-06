@@ -129,7 +129,8 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
 
           <div className="grid gap-4 lg:grid-cols-3">
             <Card className="p-5">
-              <h3 className="mb-3 text-[14px] font-semibold">Failed calls by SIP code</h3>
+              <h3 className="mb-1 text-[14px] font-semibold">Failed calls by SIP code</h3>
+              <p className="mb-3 text-[12px] text-muted-fg">A carrier's 503 is counted as 500.</p>
               {h.sip_codes.length ? (
                 <ul className="space-y-2 text-[13px]">
                   {h.sip_codes.map((c) => (
