@@ -21,7 +21,7 @@ import { LinkExtension } from "@/components/phone/LinkExtension";
 import { useMe, useTenantId } from "@/lib/session";
 import { audioPrefs, canPickOutput, isTestDevice, listAudioDevices, micConstraints, micProblem, routeOutput, setAudioPrefs, type DeviceList } from "@/lib/audio";
 import type { Softphone } from "@/lib/softphone";
-import { useCollab, useExtensionState, usePresence } from "@/lib/collab";
+import { linePresence, useCollab, useExtensionState, usePresence, useRegistrationsKnown } from "@/lib/collab";
 import { PresenceAvatar, presenceText } from "@/components/collab/presence";
 import { useOpenChat } from "@/components/collab/actions";
 
@@ -290,7 +290,8 @@ function DirectoryRow({ p, ready, onCall }: { p: DirectoryEntry; ready: boolean;
   const live = usePresence(c?.enabled ? p.user_id : null);
   const line = useExtensionState(c?.enabled ? p.extension : null);
   const { open, busy } = useOpenChat();
-  const lineText = line?.state === "on_call" ? "On a call" : line?.state === "ringing" ? "Ringing" : line?.state === "on_hold" ? "On hold" : null;
+  const regKnown = useRegistrationsKnown();
+  const lineText = c?.enabled && !p.user_id ? linePresence(p.extension, line, regKnown).label : line?.state === "on_call" ? "On a call" : line?.state === "ringing" ? "Ringing" : line?.state === "on_hold" ? "On hold" : null;
   const status = live ? presenceText(live) : lineText;
   return (
     <li className="flex items-center gap-3 px-3 py-2.5">

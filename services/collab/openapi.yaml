@@ -123,7 +123,10 @@ paths:
   /api/v1/tenants/{tenant_id}/presence:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
-      summary: Presence of everyone, plus call state of busy extensions
+      summary: Presence of everyone, plus line state of extensions that are busy or whose phone registration is known
+      description: >
+        An extension that is not listed is idle; it is unregistered when registrations_known is true,
+        and its registration is unknown otherwise (the phone system has not answered yet).
       responses:
         "200":
           description: ok
@@ -134,6 +137,29 @@ paths:
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/Presence" } }
                   extensions: { type: array, items: { $ref: "#/components/schemas/ExtensionState" } }
+                  registrations_known: { type: boolean }
+  /api/v1/tenants/{tenant_id}/directory:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: The Team directory - every extension (with its person, if any) and every person without one
+      description: >
+        Extensions nobody signs in with (a reception desk phone) are listed with user_id null: they can
+        be called and show their line state, but cannot be chatted with. Disabled people are left out.
+        Favourites first, then by name.
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 80 }, description: "name, extension name, email, extension prefix, title or department" }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 500 } }
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/DirectoryEntry" } }
+                  truncated: { type: boolean }
+                  registrations_known: { type: boolean }
   /api/v1/tenants/{tenant_id}/people:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
@@ -304,6 +330,7 @@ components:
         agent_reason: { type: [string, "null"] }
         clients: { type: array, items: { type: string }, description: apps open now (web, desktop, chrome, android) }
         on_call_since: { type: [string, "null"], format: date-time }
+        phone_online: { type: [boolean, "null"], description: "a phone is registered on the person's extension (null: no extension, unknown, or appearing offline). With no app open this makes the person available (label Available on phone)" }
         since: { type: string, format: date-time, description: when the dot or activity last changed }
         last_seen_at: { type: [string, "null"], format: date-time }
     ExtensionState:
@@ -313,6 +340,22 @@ components:
         state: { type: string, enum: [idle, ringing, on_call, on_hold] }
         user_id: { type: [string, "null"] }
         since: { type: [string, "null"], format: date-time }
+        registered: { type: [boolean, "null"], description: a phone is signed in on the extension; null while unknown }
+    DirectoryEntry:
+      type: object
+      properties:
+        user_id: { type: [string, "null"], format: uuid, description: null for an extension nobody signs in with }
+        extension: { type: [string, "null"] }
+        name: { type: string, description: "the person's name, else the extension's name, else Extension <n>" }
+        label: { type: [string, "null"], description: "the extension's own name when it differs from the person's" }
+        email: { type: [string, "null"] }
+        roles: { type: array, items: { type: string } }
+        title: { type: [string, "null"] }
+        department: { type: [string, "null"] }
+        favorite: { type: boolean }
+        is_me: { type: boolean }
+        presence: { oneOf: [{ $ref: "#/components/schemas/Presence" }, { type: "null" }] }
+        line: { oneOf: [{ $ref: "#/components/schemas/ExtensionState" }, { type: "null" }] }
     Person:
       type: object
       properties:

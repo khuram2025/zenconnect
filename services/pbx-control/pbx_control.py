@@ -26,6 +26,10 @@ the call/extension (else tenant_mismatch):
   zc.<tid>.pbx.cmd.vm_update       {extension, id, action: read|unread|delete} -> {ok, id, action, new, total}; the message
                                     must be in that extension's box; vm_read / vm_delete refresh the MWI lamp.
                                     For both, the FreeSWITCH domain comes from <tid> (generated directory), never the request.
+  zc.<tid>.pbx.cmd.registrations  {} -> {ok, extensions: ["1001", ...]}: the tenant's extensions with a phone registered
+                                    now (desk phone, softphone, app); collab seeds presence with it.
+Registration events (core NATS, not stored): zc.<tid>.pbx.registration.changed {extension, registered} when an
+  extension goes from no phone registered to at least one, or back (sofia::register|unregister|expire).
 Agent desktop (web-admin), fire-and-forget, no reply: zc.<tid>.pbx.cmd.set_state|hangup|hold|resume|transfer|answer
   {agent_extension, state?, call_id? (or call_uuid), target?}: set_state -> zc.<tid>.queue.cmd.agent_state at the ACD
   (offline = logged_out); hangup/hold/resume/transfer act on the call (it must be this tenant's).
@@ -69,7 +73,9 @@ FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemai
 RECORDINGS_DIR = ENV("RECORDINGS_DIR", "/recordings")
 PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 ESL_EVENTS = ("CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
-              "CHANNEL_HANGUP_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency sofia::gateway_state")
+              "CHANNEL_HANGUP_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency sofia::gateway_state "
+              "sofia::register sofia::unregister sofia::expire")
+REG_EVENTS = ("sofia::register", "sofia::unregister", "sofia::expire")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(r"^[0-9]{3,6}$")
 QUEUE_RE = re.compile(r"^80[0-9]{2}$")
@@ -288,6 +294,7 @@ class Control:
         self.dial_replies = {}   # envelope id -> first reply (idempotent retries)
         self.held = {}           # call_id -> True while on hold (call.held / call.resumed once per change)
         self.bridged_to = {}     # A-leg call_id -> leg it is bridged to
+        self.registered = {}     # (tid, ext) -> a phone is registered (last state published)
 
     # --- tenant directory
     def load_tenants(self):
@@ -444,6 +451,9 @@ class Control:
                 fut.set_result(name != "CHANNEL_HANGUP_COMPLETE")
         if name == "CUSTOM" and e.get("Event-Subclass") == "sofia::gateway_state":
             asyncio.create_task(self.on_gateway_state(e))
+            return
+        if name == "CUSTOM" and e.get("Event-Subclass") in REG_EVENTS:
+            asyncio.create_task(self.on_registration(e))
             return
         if name == "CUSTOM" and e.get("Event-Subclass") == "zc::queue":
             asyncio.create_task(self.on_queue(e))
@@ -613,6 +623,63 @@ class Control:
         await self.publish_domain(tr["tenant_id"], "pbx", "trunk.status",
                                   {"trunk_id": trunk_id, "state": state, "last_error": err}, trunk_id)
         log.info("trunk %s (%s): %s%s", trunk_id, raw, state, f" - {err}" if err else "")
+
+    # --- phone registrations (presence)
+    def tenant_of_domain(self, dom):
+        for tid, d in self.tenants.items():
+            if d == dom:
+                return tid
+        for tid, d in self.load_tenants().items():
+            if d == dom:
+                return tid
+        return None
+
+    async def on_registration(self, e):
+        """A phone registered, unregistered or expired: publish when the extension's state changes."""
+        try:
+            ext = e.get("from-user") or e.get("username") or e.get("user") or ""
+            dom = e.get("from-host") or e.get("realm") or e.get("host") or ""
+            if not EXT_RE.match(ext) or not dom:
+                return
+            tid = self.tenant_of_domain(dom)
+            if not tid:
+                return
+            if e.get("Event-Subclass") != "sofia::register":
+                await asyncio.sleep(0.3)  # let mod_sofia remove the row before asking
+            # Another phone may still be registered on the extension: ask rather than trust the event.
+            out = (await self.esl.api(f"sofia_contact */{ext}@{dom}")).strip()
+            on = bool(out) and not out.startswith("error/") and not out.startswith("-ERR")
+            if self.registered.get((tid, ext)) == on:
+                return
+            self.registered[(tid, ext)] = on
+            await self.publish_core(tid, "pbx", "registration.changed", {"extension": ext, "registered": on}, f"extension/{ext}")
+            log.info("extension %s@%s %s", ext, dom, "registered" if on else "unregistered")
+        except Exception as ex:  # noqa: BLE001
+            log.error("registration event failed: %s", ex)
+
+    async def registrations(self, tid, req):
+        dom = self.domain(tid)
+        if not dom:
+            return {"ok": False, "code": "unknown_tenant", "message": "this tenant has no phone system domain"}
+        out = await self.esl.api("show registrations as json")
+        try:
+            rows = json.loads(out).get("rows") or []
+        except ValueError:
+            return {"ok": False, "code": "failed", "message": out.strip()[:120]}
+        exts = sorted({r.get("reg_user") for r in rows
+                       if (r.get("realm") or "").lower() == dom.lower() and EXT_RE.match(r.get("reg_user") or "")})
+        for (t, ext) in [k for k in self.registered if k[0] == tid]:
+            self.registered[(t, ext)] = ext in exts
+        for ext in exts:
+            self.registered[(tid, ext)] = True
+        return {"ok": True, "extensions": exts}
+
+    async def publish_core(self, tid, domain, kind, data, subject):
+        """A live fact nobody needs to replay (core NATS, no stream)."""
+        env = {"specversion": "1.0", "id": uuid7(), "type": f"zc.{domain}.{kind}", "source": SOURCE, "time": now_iso(),
+               "tenantid": tid, "subject": subject, "datacontenttype": "application/json",
+               "dataschema": f"zc.{domain}.{kind}/v1", "data": data}
+        await self.nc.publish(f"zc.{tid}.{domain}.{kind}", json.dumps(env, separators=(",", ":")).encode())
 
     async def publish_domain(self, tid, domain, kind, data, correlation):
         eid = uuid7()
@@ -1491,6 +1558,8 @@ class Control:
                 reply = await self.vm_list(tid, req)
             elif (area, action) == ("pbx", "vm_update"):
                 reply = await self.vm_update(tid, req)
+            elif (area, action) == ("pbx", "registrations"):
+                reply = await self.registrations(tid, req)
             else:
                 reply = {"ok": False, "code": "invalid", "message": f"unknown command {action}"}
         except _Reply as r:
@@ -1564,11 +1633,12 @@ async def main():
     await ensure_stream(js, STREAM, ["zc.*.call.*"])  # four tokens: events only, never call.cmd.*
     ctl = Control(nc, js)
     ctl.load_tenants()
-    for subj in ("zc.*.call.cmd.*", "zc.*.pbx.cmd.device_check_sync", "zc.*.pbx.cmd.vm_list", "zc.*.pbx.cmd.vm_update"):
+    for subj in ("zc.*.call.cmd.*", "zc.*.pbx.cmd.device_check_sync", "zc.*.pbx.cmd.vm_list", "zc.*.pbx.cmd.vm_update",
+                 "zc.*.pbx.cmd.registrations"):
         await nc.subscribe(subj, queue="pbx-control", cb=ctl.on_command)
     for action in ("set_state", "answer", "hold", "resume", "hangup", "transfer"):
         await nc.subscribe(f"zc.*.pbx.cmd.{action}", queue="pbx-control", cb=ctl.on_desktop)
-    log.info("serving call.cmd.*, pbx.cmd.device_check_sync and pbx.cmd.vm_list|vm_update; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
+    log.info("serving call.cmd.*, pbx.cmd.device_check_sync, pbx.cmd.vm_list|vm_update and pbx.cmd.registrations; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
     await ctl.esl.run()
 
 
