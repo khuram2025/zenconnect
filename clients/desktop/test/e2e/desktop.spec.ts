@@ -51,7 +51,7 @@ async function openPage(page: Page, name: string, url: RegExp): Promise<void> {
   await link.filter({ visible: true }).first().click();
   await expect(page).toHaveURL(url);
 }
-const openPhonePage = (page: Page) => openPage(page, "Phone", /\/t\/t1\/phone/);
+const openPhonePage = (page: Page) => openPage(page, "Phone", /\/acme\/phone/);
 
 async function consolePage(): Promise<Page> {
   await expect.poll(() => app.windows().find((w) => w.url().startsWith(fake.origin)) !== undefined, { timeout: 30_000 }).toBe(true);
@@ -411,7 +411,7 @@ test.describe.serial("ZenConnect desktop", () => {
     }
     await scan("phone dock");
     await page.keyboard.press("Escape");
-    await openPage(page, "Agent desktop", /\/t\/t1\/agent/);
+    await openPage(page, "Agent desktop", /\/acme\/agent/);
     await expect(page.getByText("Sam Waiting").first()).toBeAttached(); // live data arrived (the column is hidden below 1024 px)
     // The waiting-callers list scrolls, so it takes keyboard focus (the column is hidden below 1024 px).
     const waitingList = page.getByRole("region", { name: "Waiting callers" });
