@@ -23,6 +23,10 @@ type callData struct {
 // HandleEvent applies a watched NATS event: typ is the subject after the tenant,
 // e.g. "call.answered", "agent.state_changed", "pbx.extension.created".
 func (e *Engine) HandleEvent(ctx context.Context, tid, typ string, data json.RawMessage) {
+	if typ == "pbx.registration.changed" {
+		e.handleRegistration(ctx, tid, data)
+		return
+	}
 	if len(typ) > 14 && typ[:14] == "pbx.extension." {
 		if err := e.Reload(ctx, tid); err != nil && e.Log != nil {
 			e.Log.Warn("presence reload", "tenant", tid, "err", err)
@@ -86,7 +90,7 @@ func (e *Engine) HandleEvent(ctx context.Context, tid, typ string, data json.Raw
 		for _, ext := range d.Extensions {
 			set(ext, "talking")
 		}
-		if _, ok := t.byExt[d.DestinationNumber]; ok && !contains(d.Extensions, d.DestinationNumber) {
+		if t.isExtension(d.DestinationNumber) && !contains(d.Extensions, d.DestinationNumber) {
 			set(d.DestinationNumber, "ringing")
 		}
 	case "call.answered":
@@ -168,4 +172,32 @@ func contains(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// handleRegistration applies zc.<tid>.pbx.registration.changed {extension, registered}.
+func (e *Engine) handleRegistration(ctx context.Context, tid string, data json.RawMessage) {
+	var d struct {
+		Extension  string `json:"extension"`
+		Registered *bool  `json:"registered"`
+	}
+	if err := json.Unmarshal(data, &d); err != nil || d.Extension == "" || d.Registered == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	t, err := e.ensure(ctx, tid)
+	if err != nil {
+		return
+	}
+	if *d.Registered {
+		t.reg[d.Extension] = true
+	} else if t.regKnown {
+		delete(t.reg, d.Extension)
+	} else {
+		t.reg[d.Extension] = false
+	}
+	e.emitExt(tid, t, d.Extension)
+	if u := t.users[t.byExt[d.Extension]]; u != nil {
+		e.emit(tid, t, u)
+	}
 }

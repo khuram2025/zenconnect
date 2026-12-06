@@ -260,7 +260,7 @@ components:
       properties:
         extension: {type: string, pattern: "^[0-9]{3,6}$", description: "SIP extension of this tenant (or sip_subscriber_id). An agent without one takes chat, WhatsApp and email only and needs user_id."}
         sip_subscriber_id: {type: integer}
-        user_id: {type: [string, "null"], format: uuid, description: "web user who signs in as this agent"}
+        user_id: {type: [string, "null"], format: uuid, description: "web user who signs in as this agent. Leave out for an agent with an extension: the user linked to that extension is used."}
         display_name: {type: string, maxLength: 120, description: "required when there is no extension"}
         enabled: {type: boolean, default: true}
         skills: {type: array, items: {$ref: "#/components/schemas/SkillRef"}}
@@ -280,7 +280,8 @@ components:
         id: {type: string, format: uuid}
         sip_subscriber_id: {type: [integer, "null"]}
         extension: {type: [string, "null"]}
-        user_id: {type: [string, "null"]}
+        user_id: {type: [string, "null"], description: "the agent's own user_id, else the (enabled) web user linked to its extension"}
+        user_from_extension: {type: boolean, description: "true when user_id comes from the extension's linked user"}
         display_name: {type: string}
         enabled: {type: boolean}
         skills: {type: array, items: {$ref: "#/components/schemas/SkillLevel"}}

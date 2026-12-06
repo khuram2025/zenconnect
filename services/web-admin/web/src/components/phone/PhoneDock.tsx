@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { LinkExtension } from "./LinkExtension";
 import { Link, useNavigate } from "react-router-dom";
 import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
@@ -87,7 +88,7 @@ export function PhonePanel({ tid, sp, now, compact, onDialled }: { tid: string; 
 }
 
 /** Phone button in the top bar: status, missed-call badge, live call timer; opens the full phone. */
-export function PhoneDock({ tid, isAdmin }: { tid: string | undefined; isAdmin: boolean }) {
+export function PhoneDock({ tid }: { tid: string | undefined }) {
   const { phone: sp, reason } = usePhone();
   const [open, setOpen] = useState(false);
   const now = useNow();
@@ -192,21 +193,9 @@ export function PhoneDock({ tid, isAdmin }: { tid: string | undefined; isAdmin: 
                 <PhonePanel tid={tid} sp={sp} now={now} compact />
               </>
             ) : (
-              <div className="space-y-3 py-2 text-center">
-                <span className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-muted text-muted-fg"><Phone className="h-5 w-5" /></span>
-                <div className="text-[13.5px] font-medium">No extension on your account</div>
-                <p className="text-[12.5px] text-muted-fg">
-                  {isAdmin
-                    ? "Link an extension to your user to make and take calls from this browser."
-                    : "Ask an administrator to link an extension to your account. You can then make and take calls from this browser."}
-                </p>
-                {isAdmin && (
-                  <Link to={`/t/${tid}/users`} onClick={() => setOpen(false)}
-                    className="inline-flex h-8 items-center rounded-lg border border-border bg-card px-3 text-[12.5px] font-medium hover:bg-muted">
-                    Open Users
-                  </Link>
-                )}
-              </div>
+              tid ? <LinkExtension tid={tid} compact onDone={() => setOpen(false)} /> : (
+                <p className="py-2 text-center text-[12.5px] text-muted-fg">Open a company to use the phone.</p>
+              )
             )}
           </div>
         </Popover.Content>

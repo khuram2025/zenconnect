@@ -1,7 +1,7 @@
 import { lazy, type ComponentType } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { Loader2 } from "lucide-react";
-import { useMe, homePath } from "@/lib/session";
+import { useMe, homePath, tenantHome, useTenantId } from "@/lib/session";
 import { AppShell } from "@/layout/AppShell";
 import { LoginPage } from "@/pages/LoginPage";
 import { AccountPage } from "@/pages/AccountPage";
@@ -35,6 +35,13 @@ const AgentDesktopPage = named(() => import("@/pages/live/AgentDesktopPage"), "A
 const TeamPage = named(() => import("@/pages/live/TeamPage"), "TeamPage");
 const PhonePage = named(() => import("@/pages/PhonePage"), "PhonePage");
 
+/** /t/<tid> opens the first page of the view the user is in (phone in the user view). */
+function TenantHome() {
+  const { data: me } = useMe();
+  const tid = useTenantId();
+  return <Navigate to={me ? tenantHome(me, tid) : `/t/${tid}/overview`} replace />;
+}
+
 export function App() {
   const { data: me, isLoading } = useMe();
   const loc = useLocation();
@@ -64,7 +71,7 @@ export function App() {
         <Route path="/platform/admins" element={<AdminsPage />} />
         <Route path="/platform/ai" element={<PlatformAiPage />} />
         <Route path="/t/:tid">
-          <Route index element={<Navigate to="overview" replace />} />
+          <Route index element={<TenantHome />} />
           <Route path="overview" element={<OverviewPage />} />
           <Route path="extensions" element={<ExtensionsPage />} />
           <Route path="lines" element={<TrunksPage />} />

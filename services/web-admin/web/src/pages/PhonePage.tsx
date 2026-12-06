@@ -17,10 +17,11 @@ import { duration, phone as fmtPhone, relative } from "@/lib/format";
 import { usePhone } from "@/lib/phone";
 import { useNow } from "@/lib/live";
 import { InCall } from "@/components/phone/parts";
+import { LinkExtension } from "@/components/phone/LinkExtension";
 import { useMe, useTenantId } from "@/lib/session";
 import { audioPrefs, canPickOutput, isTestDevice, listAudioDevices, micConstraints, micProblem, routeOutput, setAudioPrefs, type DeviceList } from "@/lib/audio";
 import type { Softphone } from "@/lib/softphone";
-import { useCollab, useExtensionState, usePresence } from "@/lib/collab";
+import { linePresence, useCollab, useExtensionState, usePresence, useRegistrationsKnown } from "@/lib/collab";
 import { PresenceAvatar, presenceText } from "@/components/collab/presence";
 import { useOpenChat } from "@/components/collab/actions";
 
@@ -130,6 +131,11 @@ export function PhonePage() {
           </Badge>
         }
       />
+      {reason && (
+        <Card className="mb-5" data-testid="phone-setup">
+          <LinkExtension tid={tid} />
+        </Card>
+      )}
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
         <Card>
           <div role="tablist" aria-label="Phone sections" className="flex gap-1 border-b border-border px-3 pt-3">
@@ -284,7 +290,8 @@ function DirectoryRow({ p, ready, onCall }: { p: DirectoryEntry; ready: boolean;
   const live = usePresence(c?.enabled ? p.user_id : null);
   const line = useExtensionState(c?.enabled ? p.extension : null);
   const { open, busy } = useOpenChat();
-  const lineText = line?.state === "on_call" ? "On a call" : line?.state === "ringing" ? "Ringing" : line?.state === "on_hold" ? "On hold" : null;
+  const regKnown = useRegistrationsKnown();
+  const lineText = c?.enabled && !p.user_id ? linePresence(p.extension, line, regKnown).label : line?.state === "on_call" ? "On a call" : line?.state === "ringing" ? "Ringing" : line?.state === "on_hold" ? "On hold" : null;
   const status = live ? presenceText(live) : lineText;
   return (
     <li className="flex items-center gap-3 px-3 py-2.5">
@@ -349,7 +356,7 @@ function VoicemailPanel({ tid, sp, hasExtension, q }: {
   });
 
   if (!hasExtension) {
-    return <EmptyState icon={<Voicemail className="h-5 w-5" />} title="No mailbox" description="Your account has no extension, so it has no voicemail. Ask an admin to link one in Users." />;
+    return <EmptyState icon={<Voicemail className="h-5 w-5" />} title="No mailbox" description="Your account has no extension, so it has no voicemail. Link one above to get a mailbox." />;
   }
   if (q.isPending) {
     return <div className="space-y-2" aria-busy="true" aria-label="Loading voicemail">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-14" />)}</div>;

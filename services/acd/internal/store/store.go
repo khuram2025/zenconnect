@@ -117,16 +117,21 @@ type Queue struct {
 
 // Agent is an agent as stored.
 type Agent struct {
-	ID              string         `json:"id"`
-	SipSubscriberID *int64         `json:"sip_subscriber_id"` // null for agents without a phone
-	Extension       *string        `json:"extension"`
-	UserID          *string        `json:"user_id"`
-	DisplayName     string         `json:"display_name"`
-	Enabled         bool           `json:"enabled"`
-	Skills          []SkillLevel   `json:"skills"`
-	Capacity        map[string]int `json:"capacity"`
-	CreatedAt       time.Time      `json:"created_at"`
-	UpdatedAt       time.Time      `json:"updated_at"`
+	ID              string  `json:"id"`
+	SipSubscriberID *int64  `json:"sip_subscriber_id"` // null for agents without a phone
+	Extension       *string `json:"extension"`
+	// UserID is the web user who works as this agent (agent desktop, chats).
+	// For an agent with a phone it defaults to the user linked to that
+	// extension (web_users.sip_subscriber_id); UserFromExtension says so.
+	UserID            *string        `json:"user_id"`
+	UserFromExtension bool           `json:"user_from_extension"`
+	ownUserID         *string        // acd_agents.user_id as stored
+	DisplayName       string         `json:"display_name"`
+	Enabled           bool           `json:"enabled"`
+	Skills            []SkillLevel   `json:"skills"`
+	Capacity          map[string]int `json:"capacity"`
+	CreatedAt         time.Time      `json:"created_at"`
+	UpdatedAt         time.Time      `json:"updated_at"`
 }
 
 // Errors the API maps to problems.

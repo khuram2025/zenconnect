@@ -298,7 +298,7 @@ requester would take as the reply. `ZC_CALL` should therefore capture
 | `GET/POST /tenants/{tid}/skills`, `PATCH/DELETE .../skills/{id}` | read: supervisor; write: tenant_admin |
 | `GET/POST /tenants/{tid}/queues`, `GET/PATCH/DELETE .../queues/{id}` (body includes `skills` and `members`) | read: supervisor; write: tenant_admin |
 | `GET/POST /tenants/{tid}/agents`, `GET/PATCH/DELETE .../agents/{id}` (body includes `skills`) | read: supervisor; write: tenant_admin |
-| `GET /tenants/{tid}/agents/me`, `PUT /tenants/{tid}/agents/me/state` | agent (by `user_id` = JWT `sub`) |
+| `GET /tenants/{tid}/agents/me`, `PUT /tenants/{tid}/agents/me/state` | agent (by `user_id` = JWT `sub`; an agent with an extension and no `user_id` of its own uses the web user linked to that extension) |
 | `PUT /tenants/{tid}/agents/{id}/state` | supervisor, or the agent itself |
 | `GET /tenants/{tid}/wallboard` | supervisor (snapshot: queues with stats, agents with state, waiting contacts with caller number and name) |
 | `POST /tenants/{tid}/contacts` and `POST .../contacts/{id}/end` | service callers and tests: same as the NATS enqueue command / call end |
