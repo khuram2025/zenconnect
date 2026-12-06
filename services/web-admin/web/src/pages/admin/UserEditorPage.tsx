@@ -18,6 +18,7 @@ import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Avatar, CopyField, EmptyState, Skeleton } from "@/components/ui/misc";
 import { VoicemailGreetings } from "@/components/VoicemailGreetings";
+import { OfficeHoursCard, TestRulesCard, type HoursSettings } from "@/components/CallRulesExtras";
 
 // ------------------------------------------------------------------ types (server: routes/extension-settings.ts)
 
@@ -28,7 +29,7 @@ type Case = (typeof CASES)[number];
 export type DestType = "voicemail" | "extension" | "mobile" | "external" | "queue" | "ivr" | "busy";
 export interface Dest { type: DestType; value?: string; internal?: Dest | null }
 export interface StatusRule { ring: boolean; no_answer: Dest; busy: Dest; offline: Dest; log_out_queues: boolean; ring_groups: boolean }
-export interface ExtSettings {
+export interface ExtSettings extends HoursSettings {
   extension_id: string; extension: string; user_id: string | null; has_mobile: boolean;
   ring_seconds: number; call_waiting: boolean; manual_status: "auto" | Status; status_until: string | null;
   forwarding: Record<Status, StatusRule>;
@@ -167,7 +168,7 @@ export function UserEditorPage() {
         )}
         {tab !== "general" && extId && (!s ? <Skeleton className="h-96" /> : (
           <>
-            {tab === "calls" && <CallsTab s={s} setS={setS} fieldErr={fieldErr} />}
+            {tab === "calls" && <CallsTab s={s} setS={setS} fieldErr={fieldErr} tid={tid} />}
             {tab === "voicemail" && <VoicemailTab s={s} setS={setS} tid={tid} canEdit={canEdit} fieldErr={fieldErr} />}
             {tab === "phones" && <PhonesTab tid={tid} ext={s.extension} domain={extension?.domain ?? ""} />}
             {tab === "options" && <OptionsTab s={s} setS={setS} record={record ?? false} setRecord={setRecord} />}
@@ -305,7 +306,7 @@ function NotLiveYet() {
   );
 }
 
-function CallsTab({ s, setS, fieldErr }: { s: ExtSettings; setS: (s: ExtSettings) => void; fieldErr: (f: string) => string | undefined }) {
+function CallsTab({ s, setS, fieldErr, tid }: { s: ExtSettings; setS: (s: ExtSettings) => void; fieldErr: (f: string) => string | undefined; tid: string }) {
   const [status, setStatus] = useState<Status>("available");
   const rule = s.forwarding[status];
   const setRule = (r: Partial<StatusRule>) => setS({ ...s, forwarding: { ...s.forwarding, [status]: { ...rule, ...r } } });
@@ -326,6 +327,8 @@ function CallsTab({ s, setS, fieldErr }: { s: ExtSettings; setS: (s: ExtSettings
           </div>
         </CardBody>
       </Card>
+
+      <OfficeHoursCard tid={tid} s={s} setS={setS} fieldErr={fieldErr} />
 
       <Card>
         <CardHeader title="What happens to calls in each status" description="Pick a status, then where calls go. Internal callers can go somewhere else than outside callers." />
@@ -353,6 +356,8 @@ function CallsTab({ s, setS, fieldErr }: { s: ExtSettings; setS: (s: ExtSettings
           {fieldErr("forwarding") && <p className="text-[12.5px] text-danger">{fieldErr("forwarding")}</p>}
         </CardBody>
       </Card>
+
+      <TestRulesCard tid={tid} extId={s.extension_id} draft={settingsBody(s) as Record<string, unknown>} />
     </>
   );
 }

@@ -7,6 +7,7 @@ import { badRequest, notFound } from "../lib/problem.js";
 import type { Tx } from "../lib/db.js";
 import { parse, z } from "../lib/validate.js";
 import { makeEvent } from "../events/envelope.js";
+import { DAYS, evaluate, type ScheduleDoc } from "../lib/schedule.js";
 
 /**
  * Call handling per extension (migration 023, docs/user-settings.md): ring time, call waiting,
@@ -44,6 +45,18 @@ const StatusRule = z.object({
 });
 const Forwarding = z.object(Object.fromEntries(STATUSES.map((s) => [s, StatusRule.optional()])) as Record<(typeof STATUSES)[number], z.ZodOptional<typeof StatusRule>>);
 
+const HHMM = z.string().regex(/^([01][0-9]|2[0-3]):[0-5][0-9]$|^24:00$/, "HH:MM");
+const Window = z.object({ days: z.array(z.enum(DAYS as [string, ...string[]])).min(1).max(7), open: HHMM, close: HHMM })
+  .refine((w) => w.close === "00:00" || w.close === "24:00" || w.close > w.open, { message: "Closes before it opens", path: ["close"] });
+function validZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: tz });
+    return /^[A-Za-z_]+(\/[A-Za-z0-9_+-]+)*$/.test(tz);
+  } catch {
+    return false;
+  }
+}
+
 const EditSettings = z.object({
   ring_seconds: z.number().int().min(5).max(120).optional(),
   call_waiting: z.boolean().optional(),
@@ -57,6 +70,12 @@ const EditSettings = z.object({
   external_calls: z.boolean().optional(),
   missed_call_email: z.boolean().optional(),
   hidden: z.boolean().optional(),
+  hours_mode: z.enum(["none", "company", "own"]).optional(),
+  schedule_id: z.uuid().nullable().optional(),
+  own_hours: z.array(Window).max(28).optional(),
+  own_timezone: z.string().trim().max(64).refine(validZone, "Unknown time zone").nullable().optional(),
+  after_hours_status: z.enum(["away", "dnd", "out_of_office"]).optional(),
+  block_outbound_after_hours: z.boolean().optional(),
   // Voicemail PIN: digits, never returned; null removes it.
   vm_pin: z.string().regex(/^[0-9]{4,10}$/, "4 to 10 digits").nullable().optional(),
 });
@@ -80,7 +99,11 @@ export const DEFAULTS = {
   ring_seconds: 30, call_waiting: true, manual_status: "auto", status_until: null,
   voicemail_enabled: true, voicemail_email: "off", voicemail_play_caller_id: true,
   apps_allowed: true, external_calls: true, missed_call_email: false, hidden: false, version: 0,
+  hours_mode: "none", schedule_id: null, own_hours: [] as unknown[], own_timezone: null,
+  after_hours_status: "out_of_office", block_outbound_after_hours: false,
 };
+/** Columns added by migration 025, written after the main upsert. */
+const HOURS_KEYS = ["hours_mode", "schedule_id", "own_hours", "own_timezone", "after_hours_status", "block_outbound_after_hours"] as const;
 
 /** Stored rules over the defaults, status by status and case by case. */
 export function mergeForwarding(stored: Record<string, any> | null | undefined) {
@@ -117,9 +140,78 @@ async function checkForwarding(c: Tx, f: NonNullable<Edit["forwarding"]>, mobile
   if (errors.length) throw badRequest("Check the highlighted fields", errors);
 }
 
+async function checkHours(c: Tx, next: Record<string, any>) {
+  if (next.hours_mode === "company") {
+    if (!next.schedule_id) throw badRequest("Pick the business hours to follow", [{ field: "schedule_id", message: "Required" }]);
+    const r = await c.query("SELECT 1 FROM ivr_schedules WHERE id = $1", [next.schedule_id]);
+    if (!r.rowCount) throw badRequest("Business hours not found", [{ field: "schedule_id", message: "Not found" }]);
+  }
+  if (next.hours_mode === "own" && !(next.own_hours ?? []).length) {
+    throw badRequest("Add at least one working-hours window", [{ field: "own_hours", message: "Required" }]);
+  }
+}
+
+/** Where a call would go now (or at `at`), and why. Same precedence the phone system uses. */
+export async function preview(c: Tx, row: Record<string, any>, settings: Record<string, any>, q: { at: Date; caller: "internal" | "external"; outcome: "no_answer" | "busy" | "offline" }) {
+  const steps: string[] = [];
+  let status: string = "available";
+  let reason = "No status set and inside office hours";
+  const manualLive = settings.manual_status !== "auto" && (!settings.status_until || q.at < new Date(settings.status_until));
+  let afterHours = false;
+  let hoursState: string | null = null;
+  if (settings.hours_mode === "company" && settings.schedule_id) {
+    const r = await c.query("SELECT name, timezone, weekly, holidays, override FROM ivr_schedules WHERE id = $1", [settings.schedule_id]);
+    if (r.rows[0]) {
+      hoursState = evaluate(r.rows[0] as ScheduleDoc, q.at);
+      afterHours = hoursState !== "open";
+      if (afterHours) reason = `Outside \u201c${r.rows[0].name}\u201d (${hoursState === "holiday" ? "holiday" : "closed"})`;
+    }
+  } else if (settings.hours_mode === "own") {
+    hoursState = evaluate({ timezone: settings.own_timezone ?? row.user_time_zone ?? "UTC", weekly: settings.own_hours ?? [] }, q.at);
+    afterHours = hoursState !== "open";
+    if (afterHours) reason = "Outside their own working hours";
+  }
+  let chat: string | null = null;
+  if (row.user_id) {
+    const r = await c.query("SELECT status, status_until FROM collab_profiles WHERE user_id = $1", [row.user_id]);
+    const p = r.rows[0];
+    if (p && (!p.status_until || q.at < new Date(p.status_until))) chat = p.status;
+  }
+  if (manualLive) {
+    status = settings.manual_status;
+    reason = settings.status_until ? `Set on the extension until ${new Date(settings.status_until).toISOString()}` : "Set on the extension";
+  } else if (chat === "dnd" || chat === "away") {
+    status = chat;
+    reason = "Their team chat status";
+  } else if (afterHours) {
+    status = settings.after_hours_status;
+  }
+  steps.push(`Status: ${status.replace(/_/g, " ")} (${reason})`);
+  const rule = (settings.forwarding ?? defaultForwarding())[status];
+  const rings = !!rule.ring;
+  let d = rings ? rule[q.outcome] : rule.no_answer;
+  if (rings) {
+    steps.push(q.outcome === "offline" ? "No phone or app is signed in" : q.outcome === "busy" ? "They are on another call" : `Rings their phones for ${settings.ring_seconds} seconds, no answer`);
+  } else {
+    steps.push("Phones don't ring in this status");
+  }
+  if (q.caller === "internal" && d?.internal) {
+    d = d.internal;
+    steps.push("Internal callers have their own rule");
+  }
+  const { internal: _i, ...destination } = d ?? { type: "voicemail" };
+  void _i;
+  if (destination.type === "voicemail" && settings.voicemail_enabled === false) {
+    steps.push("Voicemail is off, so the call ends with a busy tone");
+    return { status, reason, rings, ring_seconds: settings.ring_seconds, destination: { type: "busy" }, steps, office_hours: hoursState };
+  }
+  return { status, reason, rings, ring_seconds: settings.ring_seconds, destination, steps, office_hours: hoursState };
+}
+
 async function load(c: Tx, id: string) {
   const r = await c.query(
-    `SELECT s.id::text, s.username AS extension, s.domain, u.id AS user_id, u.mobile,
+    `SELECT s.id::text, s.username AS extension, s.domain, u.id AS user_id, u.mobile, u.time_zone AS user_time_zone,
+            e.hours_mode, e.schedule_id, e.own_hours, e.own_timezone, e.after_hours_status, e.block_outbound_after_hours,
             e.ring_seconds, e.call_waiting, e.manual_status, e.status_until, e.forwarding,
             e.voicemail_enabled, e.voicemail_email, e.voicemail_play_caller_id, e.apps_allowed,
             e.external_calls, e.missed_call_email, e.hidden, e.version, e.updated_at,
@@ -183,6 +275,12 @@ export async function extensionSettingsRoutes(api: FastifyInstance, ctx: Ctx) {
          next.voicemail_enabled, next.voicemail_email, next.voicemail_play_caller_id, next.apps_allowed,
          next.external_calls, next.missed_call_email, next.hidden],
       );
+      await checkHours(c, next);
+      if (next.hours_mode === "own" && !next.own_timezone) next.own_timezone = cur.user_time_zone ?? "UTC";
+      await c.query(
+        `UPDATE extension_settings SET ${HOURS_KEYS.map((k, i) => `${k} = $${i + 2}`).join(", ")} WHERE subscriber_id = $1`,
+        [id, ...HOURS_KEYS.map((k) => (k === "own_hours" ? JSON.stringify(next[k]) : next[k]))],
+      );
       if (b.vm_pin !== undefined) await c.query("UPDATE extension_settings SET vm_pin = $2 WHERE subscriber_id = $1", [id, b.vm_pin]);
       const { vm_pin, ...logged } = b;
       await audit(c, tid, principal.id, "pbx.extension_settings_updated", `extension/${cur.extension}`,
@@ -195,6 +293,27 @@ export async function extensionSettingsRoutes(api: FastifyInstance, ctx: Ctx) {
     });
     await ctx.bus.publish(ev.subject, ev.envelope);
     return view(row);
+  });
+
+  api.post<P>("/tenants/:tid/extensions/:id/settings/preview", async (req) => {
+    const { tid, id } = req.params;
+    await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor"]);
+    if (!/^\d+$/.test(id)) throw notFound("Extension");
+    const b = parse(z.object({
+      at: z.iso.datetime({ offset: true }).optional(),
+      caller: z.enum(["internal", "external"]).default("external"),
+      outcome: z.enum(["no_answer", "busy", "offline"]).default("no_answer"),
+      // Unsaved changes to try out; nothing is stored.
+      settings: EditSettings.omit({ vm_pin: true }).optional(),
+    }), req.body);
+    return ctx.db.tenant(tid, async (c) => {
+      const row = await load(c, id);
+      if (!row) throw notFound("Extension");
+      const cur = view(row) as Record<string, any>;
+      const draft = { ...cur, ...(b.settings ?? {}) };
+      draft.forwarding = mergeForwarding({ ...(row.forwarding ?? {}), ...(b.settings?.forwarding ?? {}) });
+      return preview(c, row, draft, { at: b.at ? new Date(b.at) : new Date(), caller: b.caller, outcome: b.outcome });
+    });
   });
 
   // ---------------------------------------------------------------- voicemail greetings
