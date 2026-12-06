@@ -134,6 +134,57 @@ paths:
         "422": { $ref: "#/components/responses/Invalid" }
         "429": { $ref: "#/components/responses/Busy" }
         "504": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/reporting/query/batch:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: Run up to 24 report builder queries at once (analytics screens)
+      description: >
+        A query without a period takes the batch period; time_zone applies to every query.
+        Each query succeeds or fails on its own: a failed one has `error` instead of `result`.
+        A malformed body, duplicate keys or more than 24 queries fail the whole request with 422.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [queries]
+              properties:
+                period: { $ref: "#/components/schemas/Period" }
+                time_zone: { type: string }
+                queries:
+                  type: array
+                  minItems: 1
+                  maxItems: 24
+                  items:
+                    type: object
+                    required: [key, query]
+                    properties:
+                      key: { type: string, pattern: "^[A-Za-z0-9_.:-]{1,64}$" }
+                      query: { $ref: "#/components/schemas/Spec" }
+      responses:
+        "200":
+          description: One entry per query, in request order
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        key: { type: string }
+                        result: { $ref: "#/components/schemas/Result" }
+                        error:
+                          type: object
+                          properties:
+                            status: { type: integer, description: "422 invalid query, 429 busy, 504 timeout, 500" }
+                            detail: { type: string }
+                            errors: { type: array, items: { type: object } }
+        "422": { $ref: "#/components/responses/Invalid" }
 
   /api/v1/tenants/{tenant_id}/reporting/saved:
     parameters: [{ $ref: "#/components/parameters/TenantId" }]
@@ -409,7 +460,7 @@ components:
   parameters:
     TenantId: { name: tenant_id, in: path, required: true, schema: { type: string, format: uuid } }
     Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
-    Preset: { name: preset, in: query, schema: { type: string, enum: [today, yesterday, this_week, last_week, this_month, last_month, last_7_days, last_30_days, last_90_days, this_year, last_year] } }
+    Preset: { name: preset, in: query, schema: { type: string, enum: [today, yesterday, this_week, last_week, this_month, last_month, last_7_days, last_30_days, last_90_days, last_6_months, last_12_months, this_year, last_year] } }
     From: { name: from, in: query, schema: { type: string }, description: "YYYY-MM-DD (inclusive, tenant time zone) or RFC 3339" }
     To: { name: to, in: query, schema: { type: string }, description: "YYYY-MM-DD (inclusive) or RFC 3339 (exclusive)" }
     TimeZone: { name: time_zone, in: query, schema: { type: string }, description: IANA zone; default the tenant's }

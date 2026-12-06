@@ -330,3 +330,58 @@ func TestAnalyticsAsk(t *testing.T) {
 }
 
 func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
+
+func TestQueryBatch(t *testing.T) {
+	e := setup(t)
+	base := "/api/v1/tenants/" + e.f.Tenant + "/reporting"
+	sup := e.token("sup-1", e.f.Tenant, "supervisor")
+	e.want(e.do("POST", base+"/query/batch", e.token("agent-1", e.f.Tenant, "agent"), map[string]any{}), 403)
+
+	body := map[string]any{
+		"period":    map[string]any{"preset": "last_7_days"},
+		"time_zone": "Asia/Dubai",
+		"queries": []any{
+			map[string]any{"key": "kpis", "query": map[string]any{"metrics": []string{"offered", "service_level_pct", "calls"}, "compare": "previous_period"}},
+			map[string]any{"key": "trend", "query": map[string]any{"metrics": []string{"offered"}, "dimensions": []string{"day"}}},
+			// Keeps its own period.
+			map[string]any{"key": "yesterday", "query": map[string]any{"metrics": []string{"offered"}, "period": map[string]any{"preset": "yesterday"}}},
+			// Fails on its own without failing the batch.
+			map[string]any{"key": "bad", "query": map[string]any{"metrics": []string{"offered"}, "dimensions": []string{"hangup_cause"}}},
+		},
+	}
+	res := e.want(e.do("POST", base+"/query/batch", sup, body), 200).json(t)["results"].([]any)
+	if len(res) != 4 {
+		t.Fatalf("results: %v", res)
+	}
+	get := func(i int) map[string]any { return res[i].(map[string]any) }
+	if get(0)["key"] != "kpis" || get(0)["result"] == nil {
+		t.Fatalf("kpis: %v", get(0))
+	}
+	kp := get(0)["result"].(map[string]any)
+	if kp["previous_period"] == nil || kp["period"].(map[string]any)["time_zone"] != "Asia/Dubai" {
+		t.Errorf("kpis period: %v / %v", kp["period"], kp["previous_period"])
+	}
+	if rows := get(1)["result"].(map[string]any)["rows"].([]any); len(rows) != 7 {
+		t.Errorf("trend has %d days, want 7", len(rows))
+	}
+	if l := get(2)["result"].(map[string]any)["period"].(map[string]any)["label"]; l != "yesterday" {
+		t.Errorf("pinned period label %v", l)
+	}
+	if er, _ := get(3)["error"].(map[string]any); er == nil || er["status"].(float64) != 422 || get(3)["result"] != nil {
+		t.Errorf("bad query: %v", get(3))
+	}
+
+	// Duplicate keys, too many queries and unknown fields are refused as a whole.
+	dup := map[string]any{"queries": []any{
+		map[string]any{"key": "a", "query": map[string]any{"metrics": []string{"offered"}, "period": map[string]any{"preset": "today"}}},
+		map[string]any{"key": "a", "query": map[string]any{"metrics": []string{"offered"}, "period": map[string]any{"preset": "today"}}},
+	}}
+	e.want(e.do("POST", base+"/query/batch", sup, dup), 422)
+	many := []any{}
+	for i := 0; i < server.MaxBatch+1; i++ {
+		many = append(many, map[string]any{"key": "k" + strings.Repeat("x", i%5) + string(rune('a'+i%26)) + string(rune('a'+i/26)), "query": map[string]any{"metrics": []string{"offered"}}})
+	}
+	e.want(e.do("POST", base+"/query/batch", sup, map[string]any{"queries": many}), 422)
+	e.want(e.do("POST", base+"/query/batch", sup, map[string]any{"queries": []any{}, "sql": "SELECT 1"}), 422)
+	e.want(e.do("POST", base+"/query/batch", sup, map[string]any{"time_zone": "Mars/Base", "queries": dup["queries"]}), 422)
+}

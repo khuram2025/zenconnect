@@ -104,6 +104,13 @@ func (c *Catalog) Compile(p *Plan, rng Range) Query {
 		case "agent":
 			fmt.Fprintf(&outer, ", coalesce(e%d.display_name, j.d_%d) AS d_%d_label", i+1, i+1, i+1)
 			lj = append(lj, fmt.Sprintf("LEFT JOIN acd_agents e%d ON e%d.id::text = j.d_%d", i+1, i+1, i+1))
+		case "extension":
+			// "201 · Front desk" when the extension has a name, else the number.
+			fmt.Fprintf(&outer, ", coalesce(j.d_%[1]d || nullif(' · ' || e%[1]d.display_name, ' · '), j.d_%[1]d) AS d_%[1]d_label", i+1)
+			lj = append(lj, fmt.Sprintf("LEFT JOIN LATERAL (SELECT display_name FROM sip_subscribers WHERE username = j.d_%[1]d LIMIT 1) e%[1]d ON true", i+1))
+		case "trunk":
+			fmt.Fprintf(&outer, ", coalesce(e%d.name, j.d_%d) AS d_%d_label", i+1, i+1, i+1)
+			lj = append(lj, fmt.Sprintf("LEFT JOIN sip_trunks e%d ON e%d.id::text = j.d_%d", i+1, i+1, i+1))
 		}
 	}
 	fmt.Fprintf(&outer, " FROM (%s) j ", joined)
@@ -296,6 +303,8 @@ func (c *Catalog) orderBy(p *Plan) []string {
 		switch d {
 		case "wait_band":
 			return fmt.Sprintf("array_position(ARRAY['%s'], j.d_%d)", strings.Join(WaitBands, "','"), i)
+		case "duration_band":
+			return fmt.Sprintf("array_position(ARRAY['%s'], j.d_%d)", strings.Join(DurationBands, "','"), i)
 		case "hour_of_day":
 			return fmt.Sprintf("j.d_%d::int", i)
 		case "day_of_week":

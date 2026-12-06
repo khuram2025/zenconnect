@@ -3,7 +3,7 @@ import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-route
 import {
   Activity, ArrowLeft, Building2, Cable, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
   Scale, Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings, Video, ClipboardCheck, Disc3,
-  Network,
+  Network, ChartNoAxesCombined,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Logo } from "@/components/Logo";
@@ -37,6 +37,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: tenantPath(tid, `team`), label: "Team chat", icon: MessageCircle, roles: ["agent", "supervisor", "tenant_admin", "developer"], group: "Workspace", shortcut: "G H", badge: "team", user: true },
       { to: tenantPath(tid, `inbox`), label: "Inbox", icon: Inbox, roles: ["agent", "supervisor", "tenant_admin"], group: "Workspace", shortcut: "G N", user: true },
       { to: tenantPath(tid, `campaigns`), label: "Campaigns", icon: Megaphone, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G M" },
+      { to: tenantPath(tid, `analytics`), label: "Analytics", icon: ChartNoAxesCombined, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G Y" },
       { to: tenantPath(tid, `reports`), label: "Reports", icon: BarChart3, roles: ["supervisor", "tenant_admin"], group: "Workspace", shortcut: "G R" },
       { to: tenantPath(tid, `quality`), label: "Quality", icon: ClipboardCheck, roles: ["agent", "supervisor", "tenant_admin"], group: "Workspace", shortcut: "G S", user: true },
       { to: tenantPath(tid, `overview`), label: "Overview", icon: LayoutDashboard, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G O" },

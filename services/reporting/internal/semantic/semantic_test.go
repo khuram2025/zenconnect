@@ -25,6 +25,8 @@ func TestResolvePeriod(t *testing.T) {
 		{semantic.Period{Preset: "last_month"}, 1, "2026-11-01T00:00", "2026-12-01T00:00"},
 		{semantic.Period{Preset: "last_7_days"}, 1, "2026-11-25T00:00", "2026-12-02T00:00"},
 		{semantic.Period{From: "2026-11-01", To: "2026-11-01"}, 1, "2026-11-01T00:00", "2026-11-02T00:00"},
+		{semantic.Period{Preset: "last_6_months"}, 1, "2026-07-01T00:00", "2026-12-02T10:00"},
+		{semantic.Period{Preset: "last_12_months"}, 1, "2026-01-01T00:00", "2026-12-02T10:00"},
 	} {
 		r, err := semantic.ResolvePeriod(c.p, now, dubai, c.ws)
 		if err != nil {
@@ -33,6 +35,10 @@ func TestResolvePeriod(t *testing.T) {
 		if f, to := r.From.In(dubai).Format("2006-01-02T15:04"), r.To.In(dubai).Format("2006-01-02T15:04"); f != c.from || (to != c.to && !strings.HasPrefix(c.p.Preset, "today")) {
 			t.Errorf("%+v ws=%d: %s - %s, want %s - %s", c.p, c.ws, f, to, c.from, c.to)
 		}
+	}
+	r, _ := semantic.ResolvePeriod(semantic.Period{Preset: "last_6_months"}, now, dubai, 1)
+	if prev := r.Previous("last_6_months", dubai); prev.From.In(dubai).Format("2006-01-02") != "2026-01-01" || prev.To.In(dubai).Format("2006-01-02T15:04") != "2026-06-02T10:00" {
+		t.Errorf("last_6_months previous = %s - %s", prev.From.In(dubai), prev.To.In(dubai))
 	}
 	for _, p := range []semantic.Period{{Preset: "someday"}, {Preset: "today", From: "2026-01-01"}, {From: "2026-02-01", To: "2026-01-01"}, {From: "yesterday"}} {
 		if _, err := semantic.ResolvePeriod(p, now, dubai, 1); err == nil {
