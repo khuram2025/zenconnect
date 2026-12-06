@@ -122,8 +122,10 @@ class Dialplan(unittest.TestCase):
         s = ET.tostring(e, encoding="unicode")
         self.assertIn("conference_auto_outcall_flags=mute", s)
         self.assertIn("answer-after=0", s)
+        self.assertIn("conference_utils_auto_outcall_flags=mute", s)  # the name FreeSWITCH 1.10 actually reads
         outcalls = [x.get("data") for x in e.iter("anti-action") if x.get("application") == "conference_set_auto_outcall"]
         self.assertEqual(len(outcalls), 3)
+        self.assertFalse(any("," in o for o in outcalls))  # mod_conference splits the list on ","
         allowed = e.findall("condition")[1]
         self.assertEqual(allowed.get("expression"), "^(1001|1002)$")
 

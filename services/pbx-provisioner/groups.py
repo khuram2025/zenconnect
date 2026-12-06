@@ -369,6 +369,7 @@ def paging_xml(t, p):
         <anti-action application="respond" data="403 Not allowed to page this group"/>
       </condition>"""
     flags = "mute" if p["mode"] == "page" else ""
+    # mod_conference splits the outcall list on ",", so the leg variables go in the prefix, which it does not split
     auto = (f"{{sip_auto_answer=true,sip_h_Call-Info=<sip:{dom}>;answer-after=0,"
             f"sip_h_Alert-Info=info=alert-autoanswer,zc_paging={num}}}")
     out += f"""
@@ -377,13 +378,15 @@ def paging_xml(t, p):
         <action application="set" data="conference_auto_outcall_caller_id_name=Page ${{caller_id_name}}"/>
         <action application="set" data="conference_auto_outcall_caller_id_number=${{caller_id_number}}"/>
         <action application="set" data="conference_auto_outcall_timeout=10"/>
+        <action application="set" data={a("conference_auto_outcall_prefix=" + auto)}/>
 {'''        <action application="set" data="conference_auto_outcall_flags=mute"/>
+        <action application="set" data="conference_utils_auto_outcall_flags=mute"/>
 ''' if flags else ''}        <action application="sched_hangup" data="+{int(p.get('max_seconds') or 120)} ALLOTTED_TIMEOUT"/>
       </condition>"""
     for m in members:  # everyone but the caller
         out += f"""
       <condition field="caller_id_number" expression="^{m}$" break="never">
-        <anti-action application="conference_set_auto_outcall" data={a(auto + f"user/{m}@{dom}")}/>
+        <anti-action application="conference_set_auto_outcall" data={a(f"user/{m}@{dom}")}/>
       </condition>"""
     return out + f"""
       <condition>
