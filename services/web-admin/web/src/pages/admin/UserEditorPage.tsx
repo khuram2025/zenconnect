@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import { ArrowLeft, Copy, Info, PhoneForwarded, Save } from "lucide-react";
+import { ArrowLeft, Copy, PhoneForwarded, Save } from "lucide-react";
 import { api, ApiError, errorText, patch } from "@/lib/api";
 import { rolesIn, tenantPath, useMe, useTenantId } from "@/lib/session";
 import { ROLE_LABEL, type Extension, type Page, type Role, type WebUser } from "@/lib/types";
@@ -311,22 +311,12 @@ function GeneralTab({ u, setU, exts, selfId, fieldErr, tid }: {
 
 // ------------------------------------------------------------------ Call handling
 
-function NotLiveYet() {
-  return (
-    <div className="flex gap-2.5 rounded-xl border border-info/30 bg-info/5 px-4 py-3 text-[13px]">
-      <Info className="mt-0.5 h-4 w-4 shrink-0 text-info" />
-      <div>These settings are saved now. Calls follow them once the phone system update for call handling is installed; until then extensions ring for 30 seconds, then go to voicemail.</div>
-    </div>
-  );
-}
-
 function CallsTab({ s, setS, fieldErr, tid }: { s: ExtSettings; setS: (s: ExtSettings) => void; fieldErr: (f: string) => string | undefined; tid: string }) {
   const [status, setStatus] = useState<Status>("available");
   const rule = s.forwarding[status];
   const setRule = (r: Partial<StatusRule>) => setS({ ...s, forwarding: { ...s.forwarding, [status]: { ...rule, ...r } } });
   return (
     <>
-      <NotLiveYet />
       <Card>
         <CardHeader title="Ringing" />
         <CardBody className="grid gap-4 sm:grid-cols-2">
@@ -358,7 +348,7 @@ function CallsTab({ s, setS, fieldErr, tid }: { s: ExtSettings; setS: (s: ExtSet
           <div className="grid gap-3 sm:grid-cols-3">
             <Toggle label="Ring my phones" hint="Off sends every call straight to the “no answer” destination." checked={rule.ring} onChange={(v) => setRule({ ring: v })} />
             <Toggle label="Take ring group calls" checked={rule.ring_groups} onChange={(v) => setRule({ ring_groups: v })} />
-            <Toggle label="Log out of queues" hint="While in this status, queues skip them." checked={rule.log_out_queues} onChange={(v) => setRule({ log_out_queues: v })} />
+            <Toggle label="Log out of queues" hint="While in this status, queues skip them. Saved, but the phone system does not apply it yet." checked={rule.log_out_queues} onChange={(v) => setRule({ log_out_queues: v })} />
           </div>
           <div className="divide-y divide-border rounded-xl border border-border">
             {CASES.filter((k) => rule.ring || k === "no_answer").map((k) => (
@@ -415,7 +405,6 @@ function DestRow({ title, hint, dest, onChange, hasMobile, error }: { title: str
 function VoicemailTab({ s, setS, tid, canEdit, fieldErr }: { s: ExtSettings; setS: (s: ExtSettings) => void; tid: string; canEdit: boolean; fieldErr: (f: string) => string | undefined }) {
   return (
     <>
-      <NotLiveYet />
       <Card>
         <CardHeader title="Voicemail" description="Callers leave a message when the call handling rules send them to voicemail." />
         <CardBody className="space-y-4">
@@ -428,7 +417,7 @@ function VoicemailTab({ s, setS, tid, canEdit, fieldErr }: { s: ExtSettings; set
               { value: "attach_delete", label: "Attach, then delete from the mailbox" },
             ]} />
           </Field>
-          <Toggle label="Play caller number and time" hint="Read before each message when listening from a phone." checked={s.voicemail_play_caller_id} onChange={(v) => setS({ ...s, voicemail_play_caller_id: v })} />
+          <Toggle label="Play caller number and time" hint="Read before each message when listening from a phone. Saved, but the phone system does not apply it yet." checked={s.voicemail_play_caller_id} onChange={(v) => setS({ ...s, voicemail_play_caller_id: v })} />
           <Field label="Mailbox PIN" htmlFor="vm-pin" error={fieldErr("vm_pin")}
             hint={s.vm_pin === null ? "PIN will be removed when you save" : s.has_vm_pin ? "A PIN is set. Type a new one to change it" : "4 to 10 digits, for listening to messages from a desk phone"}>
             <div className="flex gap-2">
@@ -510,8 +499,8 @@ function OptionsTab({ s, setS, record, setRecord }: { s: ExtSettings; setS: (s: 
         <CardBody className="space-y-4">
           <Toggle label="Outside calls allowed" hint="Off: only internal and emergency calls can be made." checked={s.external_calls} onChange={(v) => setS({ ...s, external_calls: v })} />
           <Toggle label="May use the apps" hint="Web phone, desktop, Chrome and mobile apps. Off leaves desk phones only." checked={s.apps_allowed} onChange={(v) => setS({ ...s, apps_allowed: v })} />
-          <Toggle label="E-mail missed calls" checked={s.missed_call_email} onChange={(v) => setS({ ...s, missed_call_email: v })} />
-          <Toggle label="Hide from the company directory" hint="Still reachable by dialling the extension." checked={s.hidden} onChange={(v) => setS({ ...s, hidden: v })} />
+          <Toggle label="E-mail missed calls" hint="Saved, but the phone system does not apply it yet." checked={s.missed_call_email} onChange={(v) => setS({ ...s, missed_call_email: v })} />
+          <Toggle label="Hide from the company directory" hint="Still reachable by dialling the extension. Saved, but the phone system does not apply it yet." checked={s.hidden} onChange={(v) => setS({ ...s, hidden: v })} />
         </CardBody>
       </Card>
     </>
