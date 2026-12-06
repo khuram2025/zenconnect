@@ -1,0 +1,224 @@
+"""Extension status for call handling (services/web-admin/docs/user-settings.md, migrations 023-025, 036).
+
+pbx-provisioner renders each extension's rules into the dial plan; what changes without a settings
+change is kept here and handed to FreeSWITCH as global variables the dial plan reads at call time:
+
+  zc_xs_<id>   available | away | dnd | out_of_office
+  zc_xh_<id>   open | closed (office hours)
+  zc_xrg_<id>  ring-group leg: user/<ext>@<domain>, or error/NO_ANSWER when the status takes no ring-group calls
+
+(<id> = sip_subscribers.id). Status, first match wins: manual_status (not auto, status_until empty or
+ahead) -> team-chat status dnd/away (collab_profiles via the provisioner's seed, then
+zc.<tid>.collab.presence.changed) -> after_hours_status outside office hours -> available.
+Recomputed every few seconds (minute-accurate office hours and status_until), on every presence
+event, and pushed again after reloadxml or an event-socket reconnect.
+
+Voicemail e-mail (voicemail_email notify|attach|attach_delete): on vm::maintenance leave-message,
+mail the linked user with the appliance's SMTP_* settings (no SMTP_HOST = off); attach_delete
+removes the message from the box once the mail is accepted.
+"""
+import asyncio
+import json
+import logging
+import os
+import smtplib
+import ssl
+import time
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from pathlib import Path
+
+import ivr
+
+log = logging.getLogger("pbx-control")
+ENV = os.environ.get
+STATUS_FILE = Path(ENV("ZEN_DIR", "/zen")) / "ext-status.json"
+STATUSES = ("available", "away", "dnd", "out_of_office")
+TICK_S = float(ENV("EXT_STATUS_TICK_S", "5"))
+FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemail")
+VOICEMAIL_DIR = ENV("VOICEMAIL_DIR", "/voicemail")
+MAX_ATTACH = 20 * 1024 * 1024
+
+
+def _ts(v):
+    if v is None or v == "":
+        return None
+    try:
+        d = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def compute(x, chat, now):
+    """(status, hours) for one extension entry of ext-status.json; chat = (status, until) or None."""
+    hours = "open"
+    if isinstance(x.get("hours"), dict):
+        hours = "open" if ivr.schedule_state(x["hours"], now) == "open" else "closed"
+    ms = x.get("manual_status") or "auto"
+    until = _ts(x.get("status_until"))
+    if ms != "auto" and ms in STATUSES and (until is None or now < until):
+        return ms, hours
+    if chat:
+        st, cu = chat
+        cu = _ts(cu)
+        if st in ("dnd", "away") and (cu is None or now < cu):
+            return st, hours
+    if hours == "closed":
+        a = x.get("after_hours_status")
+        return (a if a in STATUSES else "out_of_office"), hours
+    return "available", hours
+
+
+class ExtStatus:
+    def __init__(self, ctl):
+        self.ctl = ctl
+        self.mtime = None
+        self.doc = {}           # sid -> entry
+        self.generated = 0.0
+        self.chat = {}          # user_id -> (status, until, at)
+        self.pushed = {}        # variable -> value FreeSWITCH has
+        self.wake = asyncio.Event()
+        self.esl_seen = False
+
+    # --- inputs
+    def load(self):
+        try:
+            m = STATUS_FILE.stat().st_mtime
+        except OSError:
+            return
+        if m == self.mtime:
+            return
+        try:
+            d = json.loads(STATUS_FILE.read_text())
+        except (OSError, ValueError) as ex:
+            log.warning("ext-status.json unreadable: %s", ex)
+            return
+        self.mtime = m
+        self.doc = d.get("extensions") or {}
+        self.generated = float(d.get("generated_at") or 0)
+        for x in self.doc.values():
+            uid, seed = x.get("user_id"), x.get("chat")
+            if uid and seed and (uid not in self.chat or self.chat[uid][2] < self.generated):
+                self.chat[uid] = (seed[0], seed[1], self.generated)
+        log.info("extension status inputs loaded: %d extensions", len(self.doc))
+
+    def on_presence(self, tid, data):
+        uid = data.get("user_id")
+        if not isinstance(uid, str):
+            return
+        self.chat[uid] = (data.get("status"), data.get("status_until"), time.time())
+        self.wake.set()
+
+    def reset(self):
+        """FreeSWITCH lost or overwrote its globals (reconnect, reloadxml): push everything again."""
+        self.pushed = {}
+        self.wake.set()
+
+    # --- output
+    def wanted(self, now):
+        out = {}
+        for sid, x in self.doc.items():
+            c = self.chat.get(x.get("user_id"))
+            st, hours = compute(x, (c[0], c[1]) if c else None, now)
+            out[f"zc_xs_{sid}"] = st
+            out[f"zc_xh_{sid}"] = hours
+            rg = (x.get("ring_groups") or {}).get(st, st == "available")
+            out[f"zc_xrg_{sid}"] = f"user/{x['extension']}@{x['domain']}" if rg else "error/NO_ANSWER"
+        return out
+
+    async def push(self):
+        want = self.wanted(datetime.now(timezone.utc))
+        for k, v in want.items():
+            if self.pushed.get(k) != v:
+                await self.ctl.esl.api(f"global_setvar {k}={v}")
+                if k.startswith("zc_xs_") and k in self.pushed:
+                    log.info("extension %s status -> %s", k[6:], v)
+                self.pushed[k] = v
+        for k in [k for k in self.pushed if k not in want]:
+            await self.ctl.esl.api(f"global_setvar {k}=")
+            del self.pushed[k]
+
+    async def run(self, state):
+        while True:
+            try:
+                await asyncio.wait_for(self.wake.wait(), TICK_S)
+            except asyncio.TimeoutError:
+                pass
+            self.wake.clear()
+            if not state.get("esl"):
+                self.esl_seen = False
+                continue
+            if not self.esl_seen:
+                self.esl_seen = True
+                self.pushed = {}
+            try:
+                self.load()
+                await self.push()
+            except Exception as ex:  # noqa: BLE001
+                log.warning("extension status push failed: %s", ex)
+
+    # --- voicemail e-mail
+    def entry(self, dom, ext):
+        for x in self.doc.values():
+            if x.get("domain") == dom and x.get("extension") == ext:
+                return x
+        return None
+
+    async def on_voicemail(self, e):
+        if e.get("VM-Action") != "leave-message":
+            return
+        dom, ext = e.get("VM-Domain"), e.get("VM-User")
+        x = self.entry(dom, ext)
+        if not x or not x.get("voicemail_email") or not x.get("email") or not ENV("SMTP_HOST"):
+            return
+        mode = x["voicemail_email"]
+        path = e.get("VM-File-Path") or ""
+        local = None
+        if path.startswith(FS_VOICEMAIL_DIR + "/") and ".." not in path:
+            local = Path(VOICEMAIL_DIR) / path[len(FS_VOICEMAIL_DIR) + 1:]
+        caller = (e.get("VM-Caller-ID-Number") or "unknown")[:40]
+        name = (e.get("VM-Caller-ID-Name") or "")[:60]
+        secs = e.get("VM-Message-Len") or "?"
+        msg = EmailMessage()
+        msg["From"] = ENV("SMTP_FROM") or f"voicemail@{dom}"
+        msg["To"] = x["email"]
+        msg["Subject"] = f"New voicemail for {ext} from {name + ' ' if name and name != caller else ''}{caller}"
+        msg.set_content(f"You have a new voicemail on extension {ext}.\n\nFrom: {name} {caller}\n"
+                        f"Length: {secs} s\nReceived: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}\n")
+        if mode in ("attach", "attach_delete") and local:
+            try:
+                data = local.read_bytes()
+                if len(data) <= MAX_ATTACH:
+                    msg.add_attachment(data, maintype="audio", subtype="wav", filename=f"voicemail-{ext}.wav")
+            except OSError as ex:
+                log.warning("voicemail %s@%s: recording not readable for the e-mail: %s", ext, dom, ex)
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, send_mail, msg)
+        except Exception as ex:  # noqa: BLE001
+            log.error("voicemail e-mail for %s@%s failed: %s", ext, dom, ex)
+            return
+        log.info("voicemail e-mail sent for %s@%s (%s)", ext, dom, mode)
+        if mode == "attach_delete" and e.get("VM-UUID"):
+            out = await self.ctl.esl.api(f"vm_delete {ext}@{dom} {e['VM-UUID']}")
+            log.info("voicemail %s@%s deleted after e-mail: %s", ext, dom, out[:40])
+
+
+def send_mail(msg):
+    host, port = ENV("SMTP_HOST"), int(ENV("SMTP_PORT") or 0)
+    mode = (ENV("SMTP_TLS") or "starttls").lower()
+    if mode == "tls":
+        s = smtplib.SMTP_SSL(host, port or 465, timeout=20, context=ssl.create_default_context())
+    else:
+        s = smtplib.SMTP(host, port or (25 if mode == "none" else 587), timeout=20)
+    try:
+        if mode == "starttls":
+            s.starttls(context=ssl.create_default_context())
+        if ENV("SMTP_USER"):
+            s.login(ENV("SMTP_USER"), ENV("SMTP_PASSWORD") or "")
+        s.send_message(msg)
+    finally:
+        try:
+            s.quit()
+        except Exception:  # noqa: BLE001
+            pass

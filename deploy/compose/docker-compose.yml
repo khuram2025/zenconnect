@@ -218,11 +218,20 @@ services:
       LAB_TRUNK_PREFIX: ${LAB_TRUNK_PREFIX-+99900}
       LAB_TRUNK_TARGET: ${SIP_IP}:5094
       DIAL_MAX_PER_TENANT: ${DIAL_MAX_PER_TENANT:-4}
+      # voicemail to e-mail (extension settings): empty SMTP_HOST = off
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_TLS: ${SMTP_TLS:-starttls}
     volumes:
       # tenant id -> SIP domain map (generated directory, read-only)
       - ./telephony/freeswitch/zen-generated:/zen:ro
       # recordings, read-only: call.recording_ready reports duration/channels from the WAV header
       - zc_recordings:/recordings:ro
+      # voicemail boxes, read-only: the recording attached to voicemail e-mails
+      - zc_voicemail:/voicemail:ro
     # FreeSWITCH writes recordings as freeswitch:freeswitch (gid 101), directories 750: consumers
     # of zc_recordings join that group to read them (read-only mount)
     group_add: ["101"]
