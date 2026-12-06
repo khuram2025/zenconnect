@@ -95,6 +95,14 @@ suite("meetings: scheduling, joining, lobby, guests, host controls", () => {
     expect(r.body.code_display).toMatch(/^[a-z]{3}-[a-z]{4}-[a-z]{3}$/);
     expect(r.body.passcode).toMatch(/^\d{6}$/);
     expect(r.body.join_url).toMatch(new RegExp(`/m/${r.body.code}$`));
+    // invite links use the configured console address, not the request's Host header
+    h.cfg.publicUrl = "https://console.example:9443";
+    try {
+      const again = await bob.get(`/tenants/${acme}/meetings/${r.body.id}`);
+      expect(again.body.join_url).toBe(`https://console.example:9443/m/${r.body.code}`);
+    } finally {
+      h.cfg.publicUrl = null;
+    }
     expect(r.body.invitees.map((i: any) => [i.name, i.role])).toEqual([["Bob Builder", "cohost"], ["Carol Chen", "attendee"], ["Vic Vendor", "attendee"]]);
 
     const mine = await bob.get(`/tenants/${acme}/meetings`);

@@ -32,7 +32,8 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
   `/api/v1/public/meet/{code}...` for guests, LiveKit webhooks at `/api/v1/meetings/livekit/webhook`.
   Needs `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` (and `LIVEKIT_URL`, default `http://livekit:7880`
   in production); without them the Meet page says meetings are not installed. Browsers connect to
-  `wss://<console host>/lk` unless `LIVEKIT_PUBLIC_URL` is set.
+  `wss://<console host>/lk` unless `LIVEKIT_PUBLIC_URL` is set. Invite links and `.ics` files use `PUBLIC_URL`
+  (compose: `https://<SIP_IP>:9443`, or `ZC_PUBLIC_URL` in `.env`) instead of the request's Host.
 - Reads and writes the telephony tables (`tenants`, `sip_subscribers`, `cdrs`) under row-level
   security; never creates parallel tenant or extension tables. CDRs are read-only.
 - Owns migration `deploy/compose/migrations/003_web_users.sql`: `web_users` (people who sign in,
