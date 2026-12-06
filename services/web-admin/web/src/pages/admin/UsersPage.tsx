@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
-import { Check, KeyRound, MoreHorizontal, Pencil, Plus, Search, Trash2, UserX, Users } from "lucide-react";
+import { Check, Download, KeyRound, MoreHorizontal, Pencil, Plus, Search, Trash2, Upload, UserX, Users } from "lucide-react";
 import { api, ApiError, del, errorText, patch, post } from "@/lib/api";
 import { rolesIn, tenantPath, useMe, useTenantId } from "@/lib/session";
 import { ROLE_LABEL, type Extension, type Page, type Role, type WebUser } from "@/lib/types";
@@ -16,6 +16,7 @@ import { Switch } from "@/components/ui/switch";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Avatar, CopyField, EmptyState, PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 import { cn } from "@/lib/cn";
+import { BulkUsersDialog } from "@/components/BulkUsersDialog";
 import { relative } from "@/lib/format";
 
 const ROLE_INFO: Array<{ role: Role; text: string }> = [
@@ -40,6 +41,7 @@ export function UsersPage() {
   const [roleFilter, setRoleFilter] = useState<"all" | Role>("all");
   const [creating, setCreating] = useState(params.get("new") === "1");
   const [deleting, setDeleting] = useState<WebUser | null>(null);
+  const [importing, setImporting] = useState(false);
   const [secret, setSecret] = useState<{ email: string; password: string; title: string } | null>(null);
 
   useEffect(() => {
@@ -84,7 +86,13 @@ export function UsersPage() {
       <PageHeader
         title="Users"
         description="People who sign in to ZenConnect, their roles, and the extension they answer calls on."
-        actions={canEdit && <Button onClick={() => setCreating(true)}><Plus className="h-4 w-4" />Add user</Button>}
+        actions={canEdit && (
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" onClick={() => window.location.assign(`/api/v1/tenants/${tid}/users/export.csv`)}><Download className="h-4 w-4" />Export</Button>
+            <Button variant="secondary" onClick={() => setImporting(true)}><Upload className="h-4 w-4" />Import</Button>
+            <Button onClick={() => setCreating(true)}><Plus className="h-4 w-4" />Add user</Button>
+          </div>
+        )}
       />
       <Card>
         <div className="flex flex-wrap items-center gap-3 border-b border-border px-5 py-3">
@@ -202,6 +210,8 @@ export function UsersPage() {
           </>
         }
       />
+
+      <BulkUsersDialog tid={tid} open={importing} onClose={() => setImporting(false)} onApplied={refresh} />
 
       <Dialog
         open={!!secret}
