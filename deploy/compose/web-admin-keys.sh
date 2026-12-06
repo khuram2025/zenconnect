@@ -4,6 +4,7 @@
 #   secrets/web-admin.env       env_file for the web-admin container: JWT_PRIVATE_KEY_PEM and the
 #                               first-start platform admin (ZC_BOOTSTRAP_ADMIN_*) (600)
 #   secrets/web-admin-logins.txt  sign-in details for people (600); web-admin-seed.sh adds tenant users
+#   secrets/livekit.env         LIVEKIT_KEYS for the meetings SFU; the same key goes into web-admin.env (600)
 #   secrets/service-jwks.json   public keys the ACD and the dialer accept: web-admin's key plus the
 #                               dev key from acd-dev-keys.sh, so test tokens keep working (644, public)
 set -euo pipefail
@@ -34,6 +35,20 @@ if [ ! -s "$ENVF" ]; then
   echo "created $ENVF and the platform admin login in $LOGINS"
 fi
 chmod 600 "$ENVF"
+
+# Meetings (LiveKit): one API key "zenconnect" shared by the SFU (secrets/livekit.env) and web-admin.
+LKENV=secrets/livekit.env
+if [ ! -s "$LKENV" ]; then
+  lks=$(head -c 48 /dev/urandom | base64 | tr -d '/+=\n' | head -c 48)
+  printf 'LIVEKIT_KEYS=zenconnect: %s\n' "$lks" > "$LKENV"
+  echo "created $LKENV"
+fi
+chmod 600 "$LKENV"
+if ! grep -q '^LIVEKIT_API_SECRET=' "$ENVF"; then
+  lks=$(sed -n 's/^LIVEKIT_KEYS=zenconnect: //p' "$LKENV")
+  printf 'LIVEKIT_API_KEY=zenconnect\nLIVEKIT_API_SECRET=%s\n' "$lks" >> "$ENVF"
+  echo "added the LiveKit API key to $ENVF"
+fi
 [ -f "$LOGINS" ] && chmod 600 "$LOGINS"
 
 # JWKS the ACD and the dialer verify with: web-admin's public key (+ the dev key while tests mint with it)

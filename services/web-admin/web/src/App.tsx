@@ -1,4 +1,4 @@
-import { lazy, type ComponentType } from "react";
+import { lazy, Suspense, type ComponentType } from "react";
 import { Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { Loader2 } from "lucide-react";
 import { useMe, homePath, tenantHome, useTenantId, findTenant, rememberTenants, tenantPath } from "@/lib/session";
@@ -36,6 +36,17 @@ const WallboardPage = named(() => import("@/pages/live/WallboardPage"), "Wallboa
 const AgentDesktopPage = named(() => import("@/pages/live/AgentDesktopPage"), "AgentDesktopPage");
 const TeamPage = named(() => import("@/pages/live/TeamPage"), "TeamPage");
 const PhonePage = named(() => import("@/pages/PhonePage"), "PhonePage");
+const MeetPage = named(() => import("@/pages/MeetPage"), "MeetPage");
+const MeetingPage = named(() => import("@/pages/MeetingPage"), "MeetingPage");
+
+/** The meeting screen (/m/<code>) is full-screen and also opens for guests who are not signed in. */
+function MeetingRoute() {
+  return (
+    <Suspense fallback={<div className="flex h-screen items-center justify-center bg-slate-950 text-white/60"><Loader2 className="h-5 w-5 animate-spin" /></div>}>
+      <MeetingPage />
+    </Suspense>
+  );
+}
 
 /** /<company> opens the first page of the view the user is in (phone in the user view). */
 function TenantHome() {
@@ -59,6 +70,7 @@ export function App() {
     return (
       <Routes>
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/m/:code" element={<MeetingRoute />} />
         <Route path="*" element={<Navigate to={`/login${loc.pathname !== "/" ? `?next=${encodeURIComponent(loc.pathname)}` : ""}`} replace />} />
       </Routes>
     );
@@ -67,6 +79,7 @@ export function App() {
   return (
     <Routes>
       <Route path="/login" element={<Navigate to={homePath(me)} replace />} />
+      <Route path="/m/:code" element={<MeetingRoute />} />
       <Route element={<AppShell me={me} />}>
         <Route index element={<Navigate to={homePath(me)} replace />} />
         <Route path="/account" element={<AccountPage />} />
@@ -99,6 +112,7 @@ export function App() {
           <Route path="team" element={<TeamPage />} />
           <Route path="team/:cid" element={<TeamPage />} />
           <Route path="phone" element={<PhonePage />} />
+          <Route path="meet" element={<MeetPage />} />
         </Route>
         <Route path="/t/:tid/*" element={<OldCompanyLink me={me} />} />
         <Route path="*" element={<NotFoundPage />} />

@@ -1,4 +1,6 @@
 // Configuration from environment variables only (ADR 0001 / 0003).
+import type { LiveKitConfig } from "./meetings/livekit.js";
+
 export interface Config {
   port: number;
   host: string;
@@ -23,6 +25,8 @@ export interface Config {
   /** Where FreeSWITCH writes recordings; cdrs.recording_path starts with it. */
   fsRecordingsDir: string;
   webRoot: string | null;
+  /** The meetings SFU (LiveKit); null = Meet is not installed (the page says so). */
+  livekit: LiveKitConfig | null;
 }
 
 function int(v: string | undefined, d: number): number {
@@ -76,6 +80,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     // FreeSWITCH voicemail boxes (zc_voicemail volume, read-only) for personal voicemail playback.
     voicemailDir: env.VOICEMAIL_DIR ? env.VOICEMAIL_DIR.replace(/\/$/, "") : env.VOICEMAIL_DIR === "" ? null : production ? "/voicemail" : null,
     webRoot: env.WEB_ROOT ?? null,
+    livekit: env.LIVEKIT_API_KEY && env.LIVEKIT_API_SECRET
+      ? {
+          url: env.LIVEKIT_URL || (production ? "http://livekit:7880" : "http://127.0.0.1:7880"),
+          apiKey: env.LIVEKIT_API_KEY,
+          apiSecret: env.LIVEKIT_API_SECRET,
+          publicUrl: env.LIVEKIT_PUBLIC_URL || null,
+        }
+      : null,
   };
   if (production) {
     if (!cfg.valkeyUrl) throw new Error("VALKEY_URL or VALKEY_PASSWORD is required in production");

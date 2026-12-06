@@ -28,6 +28,11 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
 
 ## Data and contracts
 
+- Meetings (ADR 0017, migration 037): `/api/v1/tenants/{tid}/meetings...` for signed-in people,
+  `/api/v1/public/meet/{code}...` for guests, LiveKit webhooks at `/api/v1/meetings/livekit/webhook`.
+  Needs `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` (and `LIVEKIT_URL`, default `http://livekit:7880`
+  in production); without them the Meet page says meetings are not installed. Browsers connect to
+  `wss://<console host>/lk` unless `LIVEKIT_PUBLIC_URL` is set.
 - Reads and writes the telephony tables (`tenants`, `sip_subscribers`, `cdrs`) under row-level
   security; never creates parallel tenant or extension tables. CDRs are read-only.
 - Owns migration `deploy/compose/migrations/003_web_users.sql`: `web_users` (people who sign in,
@@ -112,6 +117,10 @@ idle lifetime of `CLIENT_TOKEN_TTL_DAYS` (default 30) so a phone stays registere
 `POST /api/v1/auth/token/revoke` signs it out, and disabling the user ends it.
 
 ## Tests
+
+Meetings end to end (real LiveKit, three Chromium windows with fake cameras): `npm run build`, then
+`LIVEKIT_BIN=<livekit-server> npx tsx e2e/meet.e2e.ts` (or leave LIVEKIT_BIN unset to use Docker), with the
+same `TEST_PG_ADMIN_URL` as the unit tests.
 
 ```sh
 npm run typecheck
