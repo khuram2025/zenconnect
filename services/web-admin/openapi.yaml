@@ -147,6 +147,12 @@ paths:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
     patch: { summary: Update display name or recording; publishes extension.updated, responses: { "200": { description: OK } } }
     delete: { summary: Delete; publishes extension.deleted, responses: { "204": { description: Deleted } } }
+  /tenants/{tid}/extensions/{id}/settings:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    get: { summary: "Call handling for the extension with defaults filled in (docs/user-settings.md). Admins and supervisors.", responses: { "200": { description: OK } } }
+    put:
+      summary: "Change call handling (any subset of fields; forwarding statuses sent replace stored ones). Publishes pbx.extension.updated with settings_version. Admins."
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/extensions/{id}/reset_password:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
     post:
@@ -162,7 +168,8 @@ paths:
       responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } } }
   /tenants/{tid}/users/{id}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
-    patch: { summary: Update name, roles, extension or disabled, responses: { "200": { description: OK } } }
+    get: { summary: "One user, with profile fields (first_name, last_name, mobile E.164, language, time_zone)", responses: { "200": { description: OK } } }
+    patch: { summary: "Update name, roles, extension, disabled and profile fields (first_name, last_name, mobile, language, time_zone; null clears)", responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } } }
     delete: { summary: Delete a user, responses: { "204": { description: Deleted } } }
   /tenants/{tid}/users/{id}/reset_password:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]

@@ -16,6 +16,7 @@ export interface Extension {
 export interface WebUser {
   id: string; email: string; display_name: string; roles: Role[]; disabled: boolean; last_login_at: string | null; created_at: string;
   sip_subscriber_id: string | null; extension: string | null; initial_password?: string;
+  first_name?: string | null; last_name?: string | null; mobile?: string | null; language?: string | null; time_zone?: string | null;
 }
 
 export interface Cdr {

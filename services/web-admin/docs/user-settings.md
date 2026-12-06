@@ -1,0 +1,67 @@
+# User and extension settings (migration 023)
+
+The console's user editor (`/<company>/users/<id>`) keeps profile fields on the person (`web_users`)
+and call handling on the extension (`extension_settings`), so a phone with no user still has
+forwarding and voicemail. web-admin writes both under RLS as `zen_app`; the phone system reads
+`extension_settings` (and `web_users.mobile`, column grant only) as `zen_pbx_provisioner`.
+
+Plan and comparison with 3CX, Genesys, Teams, RingCentral and Zoom: the "ZenConnect user settings
+plan" doc linked from the PR.
+
+## API
+
+- `GET /api/v1/tenants/{tid}/users/{id}`, `PATCH` takes `first_name`, `last_name`, `mobile` (E.164),
+  `language` (BCP 47), `time_zone` (IANA); `null` clears a field.
+- `GET /api/v1/tenants/{tid}/extensions/{id}/settings` returns every field with defaults filled in.
+- `PUT` the same path with any subset. `forwarding` statuses that are sent replace the stored ones;
+  statuses not sent stay. Every save bumps `version`.
+
+## Event
+
+`zc.<tid>.pbx.extension.updated` with `data = {extension, domain, settings_version, actor_user_id}`.
+On it, the phone system re-reads the extension's row and rebuilds its dial plan.
+
+## Settings
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `ring_seconds` | 30 | 5-120, then the `no_answer` rule |
+| `call_waiting` | true | false = a second call follows the `busy` rule |
+| `manual_status` | `auto` | `auto` (team-chat status; DND there = DND for calls, else available), `available`, `away`, `dnd`, `out_of_office` |
+| `status_until` | null | back to `auto` after this time |
+| `forwarding` | see below | rules per status |
+| `voicemail_enabled` | true | false = calls that would reach voicemail get a busy tone |
+| `voicemail_email` | `off` | `off`, `notify`, `attach`, `attach_delete` (to the user's e-mail) |
+| `voicemail_play_caller_id` | true | announce caller and time before each message |
+| `apps_allowed` | true | may sign in to web/desktop/Chrome/mobile apps with the extension |
+| `external_calls` | true | false = internal and emergency calls only |
+| `missed_call_email` | false | e-mail the user on each missed call |
+| `hidden` | false | left out of the directory and team lists |
+
+### Forwarding
+
+```json
+{
+  "available":     { "ring": true,  "no_answer": Dest, "busy": Dest, "offline": Dest, "log_out_queues": false, "ring_groups": true },
+  "away":          { "ring": true,  ...,                                               "log_out_queues": true,  "ring_groups": false },
+  "dnd":           { "ring": false, ... },
+  "out_of_office": { "ring": false, ... }
+}
+```
+
+`Dest = {"type": T, "value"?: string, "internal"?: Dest}`. When `internal` is present, calls from
+other extensions go there instead. `ring: false` = don't ring, send every call to `no_answer`.
+A missing status or case means voicemail.
+
+| type | value |
+| --- | --- |
+| `voicemail` | optional: another extension's box |
+| `extension` | extension number (checked to exist) |
+| `mobile` | none; the linked user's `web_users.mobile` (must be set) |
+| `external` | number, `+` and 3-15 digits; dialled with the company's dialling rules |
+| `queue` | queue number |
+| `ivr` | IVR id |
+| `busy` | none; busy tone and hang up |
+
+Which status applies: `manual_status` if not `auto`, else the user's collab status (`dnd` -> dnd,
+`away` -> away, anything else -> available). Office-hours schedules come later (P1).
