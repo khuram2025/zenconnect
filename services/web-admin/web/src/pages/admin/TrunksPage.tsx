@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "re
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  ArrowDown, ArrowUp, BadgeCheck, Cable, Globe2, Hash, KeyRound, ListOrdered, MoreHorizontal, Pencil, Phone, PhoneIncoming, PhoneOutgoing,
+  ArrowDown, ArrowUp, BadgeCheck, ChevronDown, ExternalLink, LayoutDashboard, SlidersHorizontal, Cable, Globe2, Hash, KeyRound, ListOrdered, MoreHorizontal, Pencil, Phone, PhoneIncoming, PhoneOutgoing,
   Plus, Search, ShieldAlert, ShieldCheck, Siren, Star, Trash2, Voicemail, Workflow, X,
 } from "lucide-react";
 import { COUNTRIES, defaultEmergencyNumbers, toE164, type Dialing } from "@server/lib/dialing";
@@ -10,6 +10,10 @@ import { api, ApiError, del, errorText, patch, post } from "@/lib/api";
 import { rolesIn, useMe, useTenantId } from "@/lib/session";
 import type { Extension, Page } from "@/lib/types";
 import { svc, useServiceAvailable } from "@/lib/svc";
+import { STATE, stateOf, type Trunk } from "@/lib/lines";
+import { KIND_LABEL, PHONE_SIDE_LIMITS, templateById, type TrunkTemplate } from "@server/lib/trunk-templates";
+import { LinesOverview } from "@/components/lines/LinesOverview";
+import { AddConnectionDialog } from "@/components/lines/AddConnection";
 import { relative } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { ConfirmDelete, fe, Tabs } from "@/components/admin";
@@ -23,16 +27,7 @@ import { Switch } from "@/components/ui/switch";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { EmptyState, PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 
-// ---- shapes (server/src/routes/trunks.ts, ADR 0014) ----
-type TrunkState = "up" | "down" | "registering" | "failed" | "unknown";
-interface Trunk {
-  id: string; name: string; host: string; port: number; transport: "udp" | "tcp" | "tls"; auth_mode: "register" | "ip";
-  username: string | null; register: boolean; inbound_cidrs: string[]; codecs: string[];
-  caller_id_mode: "extension" | "trunk_number" | "passthrough"; caller_id_number: string | null; caller_id_name: string | null;
-  failover_order: number | null; is_default_outbound: boolean; outbound_prefix: string | null; max_channels: number | null; enabled: boolean;
-  has_password: boolean; status: { state: TrunkState; last_error: string | null; updated_at: string } | null; did_count: number;
-  created_at: string; updated_at: string;
-}
+// ---- shapes (server/src/routes/trunks.ts, ADR 0014); trunks in lib/lines.ts ----
 type TargetType = "extension" | "queue" | "ivr" | "voicemail";
 interface Did {
   id: string; e164: string; trunk_id: string | null; trunk_name: string | null; target_type: TargetType; target_value: string;
@@ -44,23 +39,6 @@ interface DialingSettings extends Dialing {
 }
 interface AcdQueue { id: string; name: string; display_name: string; number: string | null }
 interface IvrFlow { id: string; name: string; published_version?: number | null }
-
-const STATE: Record<TrunkState | "pending" | "off" | "accepting", { label: string; tone: "success" | "neutral" | "warning" | "danger"; dot: string }> = {
-  up: { label: "Connected", tone: "success", dot: "bg-success" },
-  registering: { label: "Registering", tone: "warning", dot: "bg-warning animate-pulse" },
-  down: { label: "Down", tone: "danger", dot: "bg-danger" },
-  failed: { label: "Failed", tone: "danger", dot: "bg-danger" },
-  unknown: { label: "Unknown", tone: "neutral", dot: "bg-muted-fg" },
-  pending: { label: "Waiting for the phone system", tone: "neutral", dot: "bg-muted-fg" },
-  // IP-authenticated trunks are not pinged, so the phone system reports them as unknown by design.
-  accepting: { label: "Accepting calls from the carrier's addresses", tone: "success", dot: "bg-success/60" },
-  off: { label: "Off", tone: "neutral", dot: "bg-muted-fg/60" },
-};
-const stateOf = (t: Trunk) => {
-  if (!t.enabled) return "off";
-  if (t.auth_mode === "ip" && (!t.status || t.status.state === "unknown")) return "accepting";
-  return t.status?.state ?? "pending";
-};
 
 const CODECS = [
   { id: "PCMA", label: "G.711 A-law", hint: "Most carriers outside North America" },
@@ -107,7 +85,7 @@ export function TrunksPage() {
   const tid = useTenantId();
   const { data: me } = useMe();
   const isAdmin = rolesIn(me).has("tenant_admin");
-  const [tab, setTab] = useState<"trunks" | "numbers" | "dialing">("trunks");
+  const [tab, setTab] = useState<"overview" | "trunks" | "numbers" | "dialing">("overview");
   // Poll faster while a trunk is still connecting, so "Registering" turns into a result quickly.
   const trunks = useQuery({
     queryKey: ["trunks", tid], queryFn: () => api<Page<Trunk>>(`/tenants/${tid}/trunks`),
@@ -115,7 +93,8 @@ export function TrunksPage() {
   });
   const dialing = useDialing(tid);
   const dids = useQuery({ queryKey: ["dids", tid], queryFn: () => api<Page<Did>>(`/tenants/${tid}/dids`) });
-  const [editTrunk, setEditTrunk] = useState<{ trunk?: Trunk } | null>(null);
+  const [editTrunk, setEditTrunk] = useState<{ trunk?: Trunk; template?: TrunkTemplate } | null>(null);
+  const [adding, setAdding] = useState(false);
   const [editDid, setEditDid] = useState<{ did?: Did } | null>(null);
 
   const list = trunks.data?.items ?? [];
@@ -125,18 +104,18 @@ export function TrunksPage() {
   return (
     <div className="mx-auto max-w-7xl px-6 py-8">
       <PageHeader
-        title="Phone lines"
-        description="Connect your carrier's SIP trunks, then choose where each of your phone numbers rings."
-        actions={isAdmin && (tab === "trunks"
-          ? <Button onClick={() => setEditTrunk({})}><Plus className="h-4 w-4" />Add trunk</Button>
+        title="Voice & chat"
+        description="Carriers, links to other phone systems, gateways and messaging channels, with their live health. Then choose where each number rings."
+        actions={isAdmin && (tab === "trunks" || tab === "overview"
+          ? <Button onClick={() => setAdding(true)}><Plus className="h-4 w-4" />Add connection</Button>
           : tab === "numbers" ? <Button onClick={() => setEditDid({})} disabled={!list.length && !dids.data?.items.length}><Plus className="h-4 w-4" />Add number</Button> : null)}
       />
 
-      <div className="mb-6 grid gap-3 sm:grid-cols-3">
+      {tab !== "overview" && <div className="mb-6 grid gap-3 sm:grid-cols-3">
         <Summary icon={<Cable className="h-4 w-4" />} label="Trunks connected" value={trunks.isLoading ? "–" : `${up} of ${list.filter((t) => t.enabled).length}`} />
         <Summary icon={<Hash className="h-4 w-4" />} label="Phone numbers" value={dids.isLoading ? "–" : String(dids.data?.items.length ?? 0)} />
         <Summary icon={<PhoneOutgoing className="h-4 w-4" />} label="Outgoing calls use" value={trunks.isLoading ? "–" : def?.name ?? "No default trunk"} muted={!def} />
-      </div>
+      </div>}
 
       {dialing.data && !dialing.data.configured && tab !== "dialing" && (
         <div className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-warning/30 bg-warning/5 px-4 py-3 text-[13px]">
@@ -147,14 +126,18 @@ export function TrunksPage() {
       )}
 
       <Tabs value={tab} onChange={setTab} tabs={[
-        { id: "trunks", label: <><Cable className="h-3.5 w-3.5" />Trunks</> },
+        { id: "overview", label: <><LayoutDashboard className="h-3.5 w-3.5" />Overview</> },
+        { id: "trunks", label: <><Cable className="h-3.5 w-3.5" />Trunks and links</> },
         { id: "numbers", label: <><PhoneIncoming className="h-3.5 w-3.5" />Numbers</> },
         { id: "dialing", label: <><Globe2 className="h-3.5 w-3.5" />Dialling and emergency</> },
       ]} />
 
-      {tab === "trunks" ? (
+      {tab === "overview" ? (
+        <LinesOverview tid={tid} trunks={trunks.data?.items} numbers={dids.data?.items.length} isAdmin={isAdmin}
+          onAdd={() => setAdding(true)} onOpenTrunk={(t) => (isAdmin ? setEditTrunk({ trunk: t }) : setTab("trunks"))} />
+      ) : tab === "trunks" ? (
         <>
-          <TrunkList tid={tid} isAdmin={isAdmin} q={trunks} onEdit={(t) => setEditTrunk({ trunk: t })} onAdd={() => setEditTrunk({})} />
+          <TrunkList tid={tid} isAdmin={isAdmin} q={trunks} onEdit={(t) => setEditTrunk({ trunk: t })} onAdd={() => setAdding(true)} />
           {list.length > 1 && <FailoverCard tid={tid} isAdmin={isAdmin} trunks={list} />}
         </>
       ) : tab === "numbers" ? (
@@ -163,7 +146,8 @@ export function TrunksPage() {
         <DialingSettingsCard tid={tid} isAdmin={isAdmin} q={dialing} trunks={list} />
       )}
 
-      {editTrunk && <TrunkDialog tid={tid} trunk={editTrunk.trunk} dialing={dialing.data} onClose={() => setEditTrunk(null)} />}
+      {adding && <AddConnectionDialog tid={tid} countryCode={dialing.data?.country_code} onClose={() => setAdding(false)} onPick={(t) => { setAdding(false); setEditTrunk({ template: t }); }} />}
+      {editTrunk && <TrunkDialog tid={tid} trunk={editTrunk.trunk} template={editTrunk.template} dialing={dialing.data} onClose={() => setEditTrunk(null)} />}
       {editDid && <DidDialog tid={tid} did={editDid.did} trunks={list} dialing={dialing.data} onClose={() => setEditDid(null)} />}
     </div>
   );
@@ -215,7 +199,7 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd }: {
           icon={<Cable />}
           title="No carrier connected yet"
           description="Add the SIP trunk your carrier gave you: their server address, and either a username and password or the addresses they call from."
-          action={isAdmin && <Button onClick={onAdd}><Plus className="h-4 w-4" />Add trunk</Button>}
+          action={isAdmin && <Button onClick={onAdd}><Plus className="h-4 w-4" />Add connection</Button>}
         />
       </Card>
     );
@@ -235,6 +219,7 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd }: {
                     <span className="truncate text-[15px] font-semibold">{t.name}</span>
                     {t.is_default_outbound && <Badge tone="primary"><Star className="h-3 w-3" />Default</Badge>}
                     {!t.is_default_outbound && t.failover_order != null && <Badge tone="info">Fallback {t.failover_order}</Badge>}
+                    {t.kind !== "carrier" && <Badge>{KIND_LABEL[t.kind]}</Badge>}
                   </div>
                   <div className="truncate font-mono text-[12.5px] text-muted-fg">{t.host}:{t.port} · {t.transport.toUpperCase()}</div>
                 </div>
@@ -263,7 +248,9 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd }: {
                   {t.caller_id_name && <span className="block truncate text-[11.5px] text-muted-fg">{t.caller_id_name}</span>}
                 </Fact>
                 <Fact label="Dial prefix">{t.outbound_prefix ? <span className="font-mono">{t.outbound_prefix}</span> : <span className="text-muted-fg">None</span>}</Fact>
-                <Fact label="Channels">{t.max_channels ?? <span className="text-muted-fg">No limit</span>}</Fact>
+                <Fact label="Channels">{t.max_channels ?? <span className="text-muted-fg">No limit</span>}{(t.max_inbound || t.max_outbound) && <span className="block text-[11.5px] text-muted-fg">{t.max_inbound ? `${t.max_inbound} in` : ""}{t.max_inbound && t.max_outbound ? " · " : ""}{t.max_outbound ? `${t.max_outbound} out` : ""}</span>}</Fact>
+                <Fact label="Security">{t.transport === "tls" ? `TLS${t.srtp !== "off" ? ` + SRTP${t.srtp === "required" ? " required" : ""}` : ""}` : t.srtp !== "off" ? "SRTP offered" : <span className="text-muted-fg">Not encrypted</span>}</Fact>
+                <Fact label="Direction">{t.allow_inbound && t.allow_outbound ? "In and out" : t.allow_inbound ? "Incoming only" : t.allow_outbound ? "Outgoing only" : <span className="text-warning">Blocked both ways</span>}</Fact>
               </dl>
               <div className="mt-3 flex flex-wrap gap-1">{t.codecs.map((c) => <Badge key={c}>{CODECS.find((x) => x.id === c)?.label ?? c}</Badge>)}</div>
               {t.auth_mode === "register" && !t.has_password && <p className="mt-3 text-[12px] text-warning">No password saved yet.</p>}
@@ -337,6 +324,18 @@ function Choice({ active, onClick, icon, title, text }: { active: boolean; onCli
   );
 }
 
+function Toggle({ id, label, hint, checked, onChange }: { id: string; label: string; hint?: string; checked: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <label htmlFor={id} className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border p-3">
+      <span className="min-w-0">
+        <span className="block text-[13px] font-medium">{label}</span>
+        {hint && <span className="block text-[12px] text-muted-fg">{hint}</span>}
+      </span>
+      <Switch id={id} checked={checked} onCheckedChange={onChange} />
+    </label>
+  );
+}
+
 function Segmented<T extends string>({ value, onChange, options }: { value: T; onChange: (v: T) => void; options: Array<{ value: T; label: ReactNode }> }) {
   return (
     <div className="inline-flex rounded-lg bg-muted p-1" role="radiogroup">
@@ -352,18 +351,49 @@ function Segmented<T extends string>({ value, onChange, options }: { value: T; o
 
 const portFor = (t: string) => (t === "tls" ? 5061 : 5060);
 
-function TrunkDialog({ tid, trunk, dialing, onClose }: { tid: string; trunk?: Trunk; dialing?: Dialing; onClose: () => void }) {
+const ADVANCED_FIELDS = new Set(["auth_username", "sip_domain", "outbound_proxy", "outbound_proxy_port", "register_expiry_s", "public_address",
+  "srtp", "tls_verify", "dtmf_mode", "identity_header", "max_inbound", "max_outbound", "max_cps", "max_call_s"]);
+const n2s = (v: number | null | undefined) => (v == null ? "" : String(v));
+const s2n = (v: string) => (v.trim() ? Number(v) : null);
+
+function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { tid: string; trunk?: Trunk; template?: TrunkTemplate; dialing?: Dialing; onClose: () => void }) {
   const qc = useQueryClient();
+  const tpl = tpl0 ?? templateById(trunk?.template_id);
+  const d = tpl0?.defaults ?? {};
+  const [advanced, setAdvanced] = useState(false);
   const [f, setF] = useState(() => ({
-    name: trunk?.name ?? "",
-    host: trunk?.host ?? "",
-    port: String(trunk?.port ?? 5060),
-    transport: trunk?.transport ?? "udp",
-    auth_mode: trunk?.auth_mode ?? "register",
+    name: trunk?.name ?? (tpl0 && !tpl0.id.startsWith("generic") ? tpl0.name : ""),
+    host: trunk?.host ?? d.host ?? "",
+    port: String(trunk?.port ?? d.port ?? 5060),
+    transport: trunk?.transport ?? d.transport ?? "udp",
+    auth_mode: trunk?.auth_mode ?? d.auth_mode ?? "register",
     username: trunk?.username ?? "",
-    register: trunk?.register ?? true,
-    cidrs: (trunk?.inbound_cidrs ?? []).join("\n"),
-    codecs: trunk?.codecs ?? ["PCMA", "PCMU"],
+    register: trunk?.register ?? d.register ?? true,
+    cidrs: (trunk?.inbound_cidrs ?? d.inbound_cidrs ?? []).join("\n"),
+    codecs: trunk?.codecs ?? d.codecs ?? ["PCMA", "PCMU"],
+    kind: trunk?.kind ?? tpl0?.kind ?? "carrier",
+    auth_username: trunk?.auth_username ?? "",
+    sip_domain: trunk?.sip_domain ?? "",
+    outbound_proxy: trunk?.outbound_proxy ?? "",
+    outbound_proxy_port: n2s(trunk?.outbound_proxy_port),
+    register_expiry_s: String(trunk?.register_expiry_s ?? 300),
+    tls_verify: trunk?.tls_verify ?? d.tls_verify ?? true,
+    srtp: trunk?.srtp ?? d.srtp ?? "off",
+    dtmf_mode: trunk?.dtmf_mode ?? d.dtmf_mode ?? "rfc2833",
+    t38: trunk?.t38 ?? false,
+    allow_refer: trunk?.allow_refer ?? d.allow_refer ?? false,
+    allow_replaces: trunk?.allow_replaces ?? true,
+    send_diversion: trunk?.send_diversion ?? true,
+    identity_header: trunk?.identity_header ?? d.identity_header ?? "pai",
+    privacy: trunk?.privacy ?? true,
+    public_address: trunk?.public_address ?? "",
+    allow_inbound: trunk?.allow_inbound ?? true,
+    allow_outbound: trunk?.allow_outbound ?? true,
+    max_inbound: n2s(trunk?.max_inbound),
+    max_outbound: n2s(trunk?.max_outbound),
+    max_cps: n2s(trunk?.max_cps),
+    max_call_s: trunk?.max_call_s ? String(Math.round(trunk.max_call_s / 60)) : "",
+    inbound_e164: trunk?.inbound_e164 ?? true,
     caller_id_mode: trunk?.caller_id_mode ?? "trunk_number",
     caller_id_number: trunk?.caller_id_number ?? "",
     caller_id_name: trunk?.caller_id_name ?? "",
@@ -387,7 +417,15 @@ function TrunkDialog({ tid, trunk, dialing, onClose }: { tid: string; trunk?: Tr
         caller_id_number: f.caller_id_number.trim() || null, caller_id_name: f.caller_id_name.trim() || null,
         is_default_outbound: f.is_default_outbound, outbound_prefix: f.outbound_prefix.trim() || null,
         max_channels: f.max_channels ? Number(f.max_channels) : null, enabled: f.enabled,
+        kind: f.kind, auth_username: f.auth_mode === "register" ? f.auth_username.trim() || null : null,
+        sip_domain: f.sip_domain.trim() || null, outbound_proxy: f.outbound_proxy.trim() || null, outbound_proxy_port: s2n(f.outbound_proxy_port),
+        register_expiry_s: Number(f.register_expiry_s) || 300, tls_verify: f.tls_verify, srtp: f.srtp, dtmf_mode: f.dtmf_mode, t38: f.t38,
+        allow_refer: f.allow_refer, allow_replaces: f.allow_replaces, send_diversion: f.send_diversion, identity_header: f.identity_header,
+        privacy: f.privacy, public_address: f.public_address.trim() || null, allow_inbound: f.allow_inbound, allow_outbound: f.allow_outbound,
+        max_inbound: s2n(f.max_inbound), max_outbound: s2n(f.max_outbound), max_cps: s2n(f.max_cps),
+        max_call_s: f.max_call_s.trim() ? Number(f.max_call_s) * 60 : null, inbound_e164: f.inbound_e164,
       };
+      if (!trunk && tpl0) body.template_id = tpl0.id;
       if (f.auth_mode === "ip") body.password = null;
       else if (clearPassword) body.password = null;
       else if (password) body.password = password;
@@ -402,6 +440,10 @@ function TrunkDialog({ tid, trunk, dialing, onClose }: { tid: string; trunk?: Tr
   const err = save.error;
   const generic = err instanceof ApiError && !err.errors.length ? errorText(err) : err && !(err instanceof ApiError) ? errorText(err) : null;
   const cidrErr = err instanceof ApiError ? err.errors.find((e) => e.field.startsWith("inbound_cidrs"))?.message : undefined;
+  // A refused advanced setting opens the section, so the message is never hidden.
+  useEffect(() => {
+    if (err instanceof ApiError && err.errors.some((e) => ADVANCED_FIELDS.has(e.field))) setAdvanced(true);
+  }, [err]);
   const toggleCodec = (c: string) => set("codecs", f.codecs.includes(c) ? f.codecs.filter((x) => x !== c) : [...f.codecs, c]);
 
   function submit(e: FormEvent) {
@@ -414,8 +456,8 @@ function TrunkDialog({ tid, trunk, dialing, onClose }: { tid: string; trunk?: Tr
       open
       wide
       onOpenChange={(v) => !v && onClose()}
-      title={trunk ? `Edit ${trunk.name}` : "Add a SIP trunk"}
-      description="Use the details from your carrier's welcome email or portal."
+      title={trunk ? `Edit ${trunk.name}` : tpl0 ? `Add ${tpl0.name}` : "Add a SIP trunk"}
+      description={tpl0?.description ?? "Use the details from your carrier's welcome email or portal."}
       footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button type="submit" form="trunk-form" loading={save.isPending} disabled={!f.name.trim() || !f.host.trim() || !f.codecs.length}>{trunk ? "Save changes" : "Add trunk"}</Button></>}
     >
       <form id="trunk-form" onSubmit={submit} className="space-y-6">
@@ -427,14 +469,32 @@ function TrunkDialog({ tid, trunk, dialing, onClose }: { tid: string; trunk?: Tr
           </p>
         )}
 
-        <Section title="Carrier">
+        {tpl && (tpl.notes.length > 0 || tpl.docs_url) && (
+          <div className="rounded-xl border border-info/25 bg-info/5 px-4 py-3 text-[12.5px]">
+            <div className="mb-1 flex flex-wrap items-center gap-2 font-medium">
+              Template: {tpl.name}{!tpl.verified && <Badge>Not tested with a live account yet</Badge>}
+              {tpl.docs_url && <a href={tpl.docs_url} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-0.5 font-normal text-primary hover:underline">Provider's guide<ExternalLink className="h-3 w-3" /></a>}
+            </div>
+            <ul className="list-disc space-y-0.5 pl-4 text-muted-fg">{tpl.notes.map((n) => <li key={n}>{n}</li>)}</ul>
+          </div>
+        )}
+
+        <Section title={f.kind === "carrier" ? "Carrier" : KIND_LABEL[f.kind]}>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Name" htmlFor="t-name" error={fe(err, "name")} hint="For you, e.g. the carrier and the site">
               <Input id="t-name" value={f.name} onChange={(e) => set("name", e.target.value)} placeholder="du main line" autoFocus />
             </Field>
             <Field label="SIP server" htmlFor="t-host" error={fe(err, "host")} hint="Host name or IPv4 address. IPv6 isn't supported yet.">
-              <Input id="t-host" value={f.host} onChange={(e) => set("host", e.target.value.replace(/^sips?:/i, ""))} placeholder="sip.carrier.example" className="font-mono" />
+              <Input id="t-host" value={f.host} onChange={(e) => set("host", e.target.value.replace(/^sips?:/i, ""))} placeholder={tpl?.host_hint ?? "sip.carrier.example"} className="font-mono" />
             </Field>
+            <Field label="Type of connection" htmlFor="t-kind" error={fe(err, "kind")}>
+              <Select id="t-kind" value={f.kind} onValueChange={(v) => set("kind", v as Trunk["kind"])}
+                options={(Object.keys(KIND_LABEL) as Array<Trunk["kind"]>).map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
+            </Field>
+            <div className="flex flex-wrap items-end gap-2 sm:col-span-1">
+              <Toggle id="t-in" label="Incoming calls" checked={f.allow_inbound} onChange={(v) => set("allow_inbound", v)} />
+              <Toggle id="t-out" label="Outgoing calls" checked={f.allow_outbound} onChange={(v) => set("allow_outbound", v)} />
+            </div>
             <Field label="Transport">
               <Segmented value={f.transport} onChange={(v) => { if (f.port === String(portFor(f.transport))) set("port", String(portFor(v))); set("transport", v); }}
                 options={[{ value: "udp", label: "UDP" }, { value: "tcp", label: "TCP" }, { value: "tls", label: "TLS" }]} />
@@ -510,7 +570,7 @@ function TrunkDialog({ tid, trunk, dialing, onClose }: { tid: string; trunk?: Tr
 
         <Section title="Audio codecs" hint="Offered in this order. Pick what the carrier supports; G.711 works almost everywhere.">
           <div className="grid gap-2 sm:grid-cols-2">
-            {CODECS.map((c) => {
+            {CODECS.filter((c) => c.id !== "G729" || f.codecs.includes("G729")).map((c) => {
               const i = f.codecs.indexOf(c.id);
               return (
                 <button key={c.id} type="button" onClick={() => toggleCodec(c.id)} aria-pressed={i >= 0}
@@ -526,6 +586,92 @@ function TrunkDialog({ tid, trunk, dialing, onClose }: { tid: string; trunk?: Tr
           </div>
           {fe(err, "codecs") && <p className="text-[12.5px] text-danger">{fe(err, "codecs")}</p>}
         </Section>
+
+        <section className="rounded-xl border border-border">
+          <button type="button" onClick={() => setAdvanced((v) => !v)} aria-expanded={advanced} className="flex w-full items-center gap-2 px-4 py-3 text-left">
+            <SlidersHorizontal className="h-4 w-4 text-muted-fg" />
+            <span className="flex-1"><span className="block text-[13.5px] font-semibold">Advanced SIP</span><span className="block text-[12px] text-muted-fg">Security, DTMF, headers, NAT, limits. The defaults suit most carriers.</span></span>
+            <ChevronDown className={cn("h-4 w-4 text-muted-fg transition-transform", advanced && "rotate-180")} />
+          </button>
+          {advanced && (
+            <div className="space-y-6 border-t border-border p-4">
+              <Section title="Sign-in and server">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  {f.auth_mode === "register" && (
+                    <Field label="Authentication ID" htmlFor="t-authid" error={fe(err, "auth_username")} hint="Only if the carrier gave one that differs from the username">
+                      <Input id="t-authid" value={f.auth_username} onChange={(e) => set("auth_username", e.target.value)} className="font-mono" autoComplete="off" />
+                    </Field>
+                  )}
+                  <Field label="SIP domain" htmlFor="t-domain" error={fe(err, "sip_domain")} hint="Put in From and To when it differs from the server">
+                    <Input id="t-domain" value={f.sip_domain} onChange={(e) => set("sip_domain", e.target.value)} className="font-mono" placeholder="carrier.example" />
+                  </Field>
+                  <Field label="Outbound proxy" htmlFor="t-proxy" error={fe(err, "outbound_proxy")} hint="Optional. Sends all requests through this address.">
+                    <Input id="t-proxy" value={f.outbound_proxy} onChange={(e) => set("outbound_proxy", e.target.value.replace(/^sips?:/i, ""))} className="font-mono" />
+                  </Field>
+                  <Field label="Proxy port" htmlFor="t-proxyport" error={fe(err, "outbound_proxy_port")}>
+                    <Input id="t-proxyport" value={f.outbound_proxy_port} onChange={(e) => set("outbound_proxy_port", e.target.value.replace(/\D/g, "").slice(0, 5))} className="w-28 font-mono" inputMode="numeric" placeholder="5060" />
+                  </Field>
+                  {f.auth_mode === "register" && f.register && (
+                    <Field label="Re-register every (seconds)" htmlFor="t-exp" error={fe(err, "register_expiry_s")}>
+                      <Input id="t-exp" value={f.register_expiry_s} onChange={(e) => set("register_expiry_s", e.target.value.replace(/\D/g, "").slice(0, 5))} className="w-28" inputMode="numeric" />
+                    </Field>
+                  )}
+                  <Field label="Public address" htmlFor="t-pub" error={fe(err, "public_address")} hint="Only if calls connect with no audio: the address the carrier should send audio to">
+                    <Input id="t-pub" value={f.public_address} onChange={(e) => set("public_address", e.target.value)} className="font-mono" placeholder="Detected automatically" />
+                  </Field>
+                </div>
+              </Section>
+
+              <Section title="Security">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field label="Encrypt audio (SRTP)" error={fe(err, "srtp")} hint={f.srtp === "required" && f.transport !== "tls" ? "Requiring SRTP needs the TLS transport" : undefined}>
+                    <Segmented value={f.srtp} onChange={(v) => set("srtp", v)} options={[{ value: "off", label: "Off" }, { value: "offer", label: "If possible" }, { value: "required", label: "Required" }]} />
+                  </Field>
+                  {f.transport === "tls" && <Toggle id="t-tlsv" label="Check the carrier's certificate" hint="Turn off only for a lab carrier with a self-signed certificate" checked={f.tls_verify} onChange={(v) => set("tls_verify", v)} />}
+                </div>
+              </Section>
+
+              <Section title="Calls and headers">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field label="Keypad tones (DTMF)" htmlFor="t-dtmf" hint={f.dtmf_mode === "inband" ? PHONE_SIDE_LIMITS.inband : undefined}>
+                    <Select id="t-dtmf" value={f.dtmf_mode} onValueChange={(v) => set("dtmf_mode", v as Trunk["dtmf_mode"])} options={[
+                      { value: "rfc2833", label: "RFC 2833 / 4733 (most carriers)" }, { value: "info", label: "SIP INFO" },
+                      { value: "auto", label: "Detect automatically" }, { value: "inband", label: "In the audio (not available yet)" },
+                    ]} />
+                  </Field>
+                  <Field label="Caller identity header" htmlFor="t-idh">
+                    <Select id="t-idh" value={f.identity_header} onValueChange={(v) => set("identity_header", v as Trunk["identity_header"])} options={[
+                      { value: "pai", label: "P-Asserted-Identity" }, { value: "rpid", label: "Remote-Party-ID (older carriers)" }, { value: "none", label: "None" },
+                    ]} />
+                  </Field>
+                  <Toggle id="t-priv" label="Honour withheld numbers" hint="Callers who hide their number are sent with Privacy: id" checked={f.privacy} onChange={(v) => set("privacy", v)} />
+                  <Toggle id="t-e164" label="Show incoming numbers as +E.164" hint="Uses your dialling country, so 050… shows as +97150…" checked={f.inbound_e164} onChange={(v) => set("inbound_e164", v)} />
+                  <Toggle id="t-div" label="Send Diversion on forwarded calls" hint="Tells the carrier which of your numbers forwarded the call" checked={f.send_diversion} onChange={(v) => set("send_diversion", v)} />
+                  <Toggle id="t-refer" label="Let the carrier transfer calls (REFER)" hint="Hands transferred calls back to the carrier, freeing channels" checked={f.allow_refer} onChange={(v) => set("allow_refer", v)} />
+                  <Toggle id="t-repl" label="Support Replaces" hint="Attended transfer and call pickup across systems" checked={f.allow_replaces} onChange={(v) => set("allow_replaces", v)} />
+                  <Toggle id="t-t38" label="Fax (T.38)" hint={PHONE_SIDE_LIMITS.t38} checked={f.t38} onChange={(v) => set("t38", v)} />
+                </div>
+              </Section>
+
+              <Section title="Limits" hint="Empty means no limit. The total above still applies.">
+                <div className="grid gap-4 sm:grid-cols-4">
+                  <Field label="Incoming calls" htmlFor="t-maxin" error={fe(err, "max_inbound")}>
+                    <Input id="t-maxin" value={f.max_inbound} onChange={(e) => set("max_inbound", e.target.value.replace(/\D/g, "").slice(0, 5))} inputMode="numeric" />
+                  </Field>
+                  <Field label="Outgoing calls" htmlFor="t-maxout" error={fe(err, "max_outbound")}>
+                    <Input id="t-maxout" value={f.max_outbound} onChange={(e) => set("max_outbound", e.target.value.replace(/\D/g, "").slice(0, 5))} inputMode="numeric" />
+                  </Field>
+                  <Field label="New calls per second" htmlFor="t-cps" error={fe(err, "max_cps")}>
+                    <Input id="t-cps" value={f.max_cps} onChange={(e) => set("max_cps", e.target.value.replace(/\D/g, "").slice(0, 4))} inputMode="numeric" />
+                  </Field>
+                  <Field label="Longest call (minutes)" htmlFor="t-maxlen" error={fe(err, "max_call_s")}>
+                    <Input id="t-maxlen" value={f.max_call_s} onChange={(e) => set("max_call_s", e.target.value.replace(/\D/g, "").slice(0, 4))} inputMode="numeric" />
+                  </Field>
+                </div>
+              </Section>
+            </div>
+          )}
+        </section>
       </form>
     </Dialog>
   );
