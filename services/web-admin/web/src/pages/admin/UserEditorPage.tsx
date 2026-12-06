@@ -18,6 +18,7 @@ import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Avatar, CopyField, EmptyState, Skeleton } from "@/components/ui/misc";
 import { VoicemailGreetings } from "@/components/VoicemailGreetings";
+import { CallCenterTab } from "@/components/CallCenterTab";
 import { OfficeHoursCard, TestRulesCard, type HoursSettings } from "@/components/CallRulesExtras";
 
 // ------------------------------------------------------------------ types (server: routes/extension-settings.ts)
@@ -59,7 +60,7 @@ const LANGUAGES = [
 ];
 const TENANT_ROLES: Role[] = ["agent", "supervisor", "tenant_admin", "developer"];
 
-type Tab = "general" | "calls" | "voicemail" | "phones" | "options";
+type Tab = "general" | "calls" | "voicemail" | "callcenter" | "phones" | "options";
 
 /** One page for everything about a person and their extension (replaces the small edit dialog). */
 export function UserEditorPage() {
@@ -134,6 +135,7 @@ export function UserEditorPage() {
     { id: "general", label: "General" },
     { id: "calls", label: "Call handling" },
     { id: "voicemail", label: "Voicemail" },
+    { id: "callcenter", label: "Contact center" },
     { id: "phones", label: "Phones" },
     { id: "options", label: "Options" },
   ];
@@ -170,6 +172,7 @@ export function UserEditorPage() {
           <>
             {tab === "calls" && <CallsTab s={s} setS={setS} fieldErr={fieldErr} tid={tid} />}
             {tab === "voicemail" && <VoicemailTab s={s} setS={setS} tid={tid} canEdit={canEdit} fieldErr={fieldErr} />}
+            {tab === "callcenter" && <CallCenterTab tid={tid} extension={s.extension} displayName={u.display_name} canEdit={canEdit} />}
             {tab === "phones" && <PhonesTab tid={tid} ext={s.extension} domain={extension?.domain ?? ""} />}
             {tab === "options" && <OptionsTab s={s} setS={setS} record={record ?? false} setRecord={setRecord} />}
           </>
