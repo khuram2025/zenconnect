@@ -1,5 +1,7 @@
 // Offscreen documents cannot show Chrome's permission prompt, so the microphone is granted to the
 // extension once from this tab. The grant covers the whole extension, including the offscreen phone.
+import { micIssue, micProblem } from "../core/sip-utils";
+
 const statusEl = document.getElementById("status")!;
 const button = document.getElementById("allow") as HTMLButtonElement;
 
@@ -15,10 +17,12 @@ async function ask() {
     button.onclick = () => window.close();
     setTimeout(() => window.close(), 2500);
   } catch (e) {
-    const denied = e instanceof DOMException && (e.name === "NotAllowedError" || e.name === "SecurityError");
-    statusEl.textContent = denied
-      ? "The microphone is blocked. Click the camera/microphone icon in the address bar, allow it, then try again."
-      : `No microphone found (${e instanceof Error ? e.message : String(e)}). Plug in a headset and try again.`;
+    // No device, blocked and busy are different problems with different fixes.
+    const name = e instanceof DOMException ? e.name : "";
+    statusEl.textContent = micIssue(name) === "blocked"
+      ? "The microphone is blocked for ZenConnect. Click the camera/microphone icon in the address bar, allow it, then try again."
+      : micProblem(name);
+    statusEl.dataset.issue = micIssue(name);
     statusEl.className = "alert";
   }
 }
@@ -30,4 +34,4 @@ navigator.permissions.query({ name: "microphone" as PermissionName }).then((p) =
     statusEl.className = "ok-text";
   } else ask();
 }).catch(ask);
-export {};
+

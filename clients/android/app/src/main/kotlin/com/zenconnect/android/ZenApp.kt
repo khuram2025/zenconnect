@@ -2,6 +2,8 @@ package com.zenconnect.android
 
 import android.app.Application
 import android.content.Context
+import com.zenconnect.android.collab.ChatNotifications
+import com.zenconnect.android.collab.CollabManager
 import com.zenconnect.android.data.SessionManager
 import com.zenconnect.android.data.Settings
 import com.zenconnect.android.phone.Notifications
@@ -20,8 +22,13 @@ class ZenApp : Application() {
     override fun onCreate() {
         super.onCreate()
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            override fun onActivityStarted(a: android.app.Activity) { visibleActivities++ }
-            override fun onActivityStopped(a: android.app.Activity) { visibleActivities = (visibleActivities - 1).coerceAtLeast(0) }
+            override fun onActivityStarted(a: android.app.Activity) {
+                if (visibleActivities++ == 0) graph.collab.onForeground(true)
+            }
+            override fun onActivityStopped(a: android.app.Activity) {
+                visibleActivities = (visibleActivities - 1).coerceAtLeast(0)
+                if (visibleActivities == 0) graph.collab.onForeground(false)
+            }
             override fun onActivityCreated(a: android.app.Activity, b: android.os.Bundle?) {}
             override fun onActivityResumed(a: android.app.Activity) {}
             override fun onActivityPaused(a: android.app.Activity) {}
@@ -30,6 +37,7 @@ class ZenApp : Application() {
         })
         graph = AppGraph(this)
         Notifications.createChannels(this)
+        ChatNotifications.createChannels(this)
         graph.sessions.resume()
     }
 }
@@ -40,11 +48,13 @@ class AppGraph(val app: Application) {
     val http: OkHttpClient
     val sessions: SessionManager
     val phone: PhoneController
+    val collab: CollabManager
 
     init {
         TrustStore.setTrusted(settings.trustedCas)
         http = TrustStore.client(OkHttpClient())
         phone = PhoneController(app, this)
+        collab = CollabManager(this)
         sessions = SessionManager(this)
     }
 }

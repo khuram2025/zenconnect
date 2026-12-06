@@ -21,6 +21,15 @@ components:
     limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
     cursor: { name: cursor, in: query, schema: { type: string } }
   schemas:
+    LoginRequest:
+      type: object
+      required: [password]
+      description: "email, or extension + tenant (never both)."
+      properties:
+        email: { type: string }
+        extension: { type: string, pattern: "^[0-9]{3,6}$" }
+        tenant: { type: string, description: Tenant slug or its SIP domain (case-insensitive) }
+        password: { type: string }
     Problem:
       type: object
       properties:
@@ -62,8 +71,13 @@ paths:
   /auth/login:
     post:
       security: []
-      summary: Sign in (rate limited, 10/min per IP)
-      requestBody: { content: { application/json: { schema: { type: object, required: [email, password], properties: { email: { type: string }, password: { type: string } } } } } }
+      summary: Sign in with e-mail, or company + extension (rate limited, 10/min per IP)
+      description: |
+        Either `email` or `extension` + `tenant` (the tenant slug or its SIP domain, any case), never both;
+        always the web password. An extension signs in the enabled web user linked to it. Every failure is
+        the same 401 invalid_credentials (no hint which part was wrong). `tenant` with `email` must match
+        the account's own tenant.
+      requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/LoginRequest" } } } }
       responses: { "200": { description: Session cookie set }, "401": { $ref: "#/components/responses/Problem" } }
   /auth/token:
     post:
@@ -77,13 +91,13 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              required: [email, password, client]
-              properties:
-                email: { type: string }
-                password: { type: string }
-                client: { type: string, enum: [chrome-extension, android, desktop] }
-                device_name: { type: string, maxLength: 120 }
+              allOf:
+                - $ref: "#/components/schemas/LoginRequest"
+                - type: object
+                  required: [client]
+                  properties:
+                    client: { type: string, enum: [chrome-extension, android, desktop] }
+                    device_name: { type: string, maxLength: 120 }
       responses:
         "200":
           description: Signed in (Cache-Control no-store)
@@ -102,6 +116,7 @@ paths:
   /auth/token/revoke: { post: { summary: Sign out the bearer token (or cookie) this request carries, responses: { "204": { description: Signed out } } } }
   /auth/logout: { post: { summary: Sign out, responses: { "204": { description: Signed out } } } }
   /auth/me: { get: { summary: Current user and the tenants they can open, responses: { "200": { description: OK }, "401": { $ref: "#/components/responses/Problem" } } } }
+  /auth/session: { get: { summary: "Same as /auth/me, but 204 (not 401) when nobody is signed in; the console's start-up check", responses: { "200": { description: OK }, "204": { description: Not signed in } } } }
   /auth/password:
     post:
       summary: Change own password
@@ -189,6 +204,44 @@ paths:
       summary: "Agent actions: set_state, answer, hold, resume, hangup, transfer (publishes zc.<tid>.pbx.cmd.<action>)"
       requestBody: { content: { application/json: { schema: { type: object, required: [action], properties: { action: { type: string, enum: [set_state, answer, hold, resume, hangup, transfer] }, call_uuid: { type: string }, state: { type: string, enum: [available, away, wrap_up, offline] }, disposition: { type: string }, notes: { type: string }, target: { type: string } } } } } }
       responses: { "202": { description: Accepted } }
+  /tenants/{tid}/agent/profile:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The caller's call-center profile. {eligible:false, reason: not_an_agent|no_contact_center} for people the ACD does not know (show no call-center controls); else {eligible:true, agent:{state, reason, pending_state, since, enabled, extension, answered_today}, queues:[{id, name, display_name, number}], queues_unavailable}"
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/agent/state:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    put:
+      summary: "Set the caller's own availability in the ACD (agent, supervisor, tenant_admin). available also finishes wrap-up; reason only with away. {ok, pending, state}: pending when the change waits for the current call to end."
+      requestBody: { content: { application/json: { schema: { type: object, required: [state], properties: { state: { type: string, enum: [available, away, logged_out] }, reason: { type: string, enum: [break, lunch, meeting, training, outbound, other] } } } } } }
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/directory:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Company directory for click-to-call (any member of the tenant): {items:[{extension, name, label, is_me, user_id}], truncated}. No e-mail addresses. user_id is the linked web user, or null."
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 60 }, description: Extension prefix or part of a name }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 200 } }
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/me/voicemail:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The caller's OWN mailbox (their extension's): {extension, new, total, items:[{id, folder, created_at, read_at, caller_name, caller_number, duration_seconds, audio}]}. Cache-Control no-store. 409 no_extension, 503 voicemail_unavailable."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/me/voicemail/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: Mark one of your messages read or unread (updates the phone's message-waiting light)
+      requestBody: { content: { application/json: { schema: { type: object, required: [action], properties: { action: { type: string, enum: [read, unread] } } } } } }
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+    delete:
+      summary: Delete one of your messages (audited)
+      responses: { "204": { description: Deleted }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/me/voicemail/{id}/audio:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      summary: "The recording (audio/wav or audio/mpeg, Range supported, private no-store). Only from your own box; playback is audited."
+      responses: { "200": { description: Audio }, "206": { description: Partial audio }, "404": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/agent/sip:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:

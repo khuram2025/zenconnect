@@ -22,9 +22,17 @@ export interface ServiceDef {
   publicGets?: string[];
   /** A browser UI the service ships, embedded in the console (files under <base>/<ui.dir>/). */
   ui?: { dir: string; files: string[]; apiBaseVar: string };
+  /** Tenant-less path prefixes platform admins may call with any method (site-wide settings). */
+  platformPaths?: string[];
+  /** Tell the service when a platform admin acts in a tenant (adds platform_admin to the token's roles). */
+  platformRole?: boolean;
+  /** GET paths (after /api/v1/) that are long-lived server-sent event streams: piped, never buffered or timed out. */
+  streams?: RegExp[];
 }
 
 export const SERVICES: Record<string, ServiceDef> = {
+  // AI provider keys and model choices (ADR 0016). Site-wide keys under ai/platform/.
+  "ai-gateway": { aud: "ai-gateway", port: 8091, publicGets: ["ai/catalog"], platformPaths: ["ai/platform/"], platformRole: true },
   acd: { aud: "acd", port: 8093 },
   "ivr-studio": { aud: "ivr-studio", port: 8092, ui: { dir: "studio", files: ["index.html", "app.js", "studio.css"], apiBaseVar: "ZC_IVR_API_BASE" } },
   "device-provisioning": { aud: "device-provisioning", port: 8094, publicGets: ["phone-models"] },
@@ -33,6 +41,7 @@ export const SERVICES: Record<string, ServiceDef> = {
   "conv-intel": { aud: "conv-intel", port: 8102 },
   reporting: { aud: "reporting", port: 8104 },
   dialer: { aud: "dialer", port: 8105 },
+  collab: { aud: "collab", port: 8107, streams: [/^tenants\/[0-9a-f-]{36}\/stream$/] },
 };
 
 /** Base URL for a service: <NAME>_URL (e.g. IVR_STUDIO_URL), else http://<name>:<port> in production. */
@@ -145,6 +154,19 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
   await api.register(async (svc) => {
     // Pass CSV and plain-text bodies through (e.g. dialer list imports).
     svc.addContentTypeParser(["text/csv", "text/plain"], { parseAs: "string", bodyLimit: 10 * 1024 * 1024 }, (_req, body, done) => done(null, body));
+    // JSON as usual, but an empty body (curl -X DELETE -H 'Content-Type: application/json') is no body.
+    svc.removeContentTypeParser("application/json");
+    svc.addContentTypeParser("application/json", { parseAs: "string", bodyLimit: 10 * 1024 * 1024 }, (_req, body, done) => {
+      const text = String(body);
+      if (!text.trim()) return done(null, undefined);
+      try {
+        done(null, JSON.parse(text));
+      } catch {
+        done(Object.assign(new Error("The request body is not valid JSON"), { statusCode: 400 }), undefined);
+      }
+    });
+    // Any other body (file uploads: images, PDFs, octet-stream) passes through as bytes.
+    svc.addContentTypeParser("*", { parseAs: "buffer", bodyLimit: 10 * 1024 * 1024 }, (_req, body, done) => done(null, body));
 
     svc.all("/svc/:service/*", { bodyLimit: 10 * 1024 * 1024 }, async (req: Req, reply: FastifyReply) => {
       const { service } = req.params;
@@ -162,8 +184,10 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
         tid = m[1]!;
         if (!isUuid(tid)) throw notFound("Tenant");
         roles = (await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor", "agent", "developer"])).roles;
+        if (def.platformRole && isPlatformAdmin(user)) roles = ["platform_admin", ...roles];
       } else {
-        const ok = req.method === "GET" && (def.publicGets ?? []).some((p) => path === p || path.startsWith(`${p}/`) || path.startsWith(`${p}?`));
+        const platformOk = isPlatformAdmin(user) && (def.platformPaths ?? []).some((p) => path.startsWith(p));
+        const ok = platformOk || (req.method === "GET" && (def.publicGets ?? []).some((p) => path === p || path.startsWith(`${p}/`) || path.startsWith(`${p}?`)));
         if (!ok) throw forbidden("This service path is not available from the console");
         roles = isPlatformAdmin(user) ? ["platform_admin"] : user.roles;
       }
@@ -193,12 +217,14 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
       headers["x-correlation-id"] ??= req.id;
       const qs = req.raw.url!.includes("?") ? req.raw.url!.slice(req.raw.url!.indexOf("?")) : "";
       const hasBody = req.method !== "GET" && req.method !== "HEAD" && req.body !== undefined && req.body !== null;
+      const isStream = req.method === "GET" && (def.streams ?? []).some((re) => re.test(path));
+      if (isStream) return pipeStream(req, reply, service, `${base}/api/v1/${path}${qs}`, headers);
       let res: Response;
       try {
         res = await fetch(`${base}/api/v1/${path}${qs}`, {
           method: req.method,
           headers,
-          body: hasBody ? (typeof req.body === "string" ? req.body : JSON.stringify(req.body)) : undefined,
+          body: hasBody ? (typeof req.body === "string" ? req.body : Buffer.isBuffer(req.body) ? new Uint8Array(req.body) : JSON.stringify(req.body)) : undefined,
           signal: AbortSignal.timeout(30_000),
           redirect: "manual",
         });
@@ -221,4 +247,53 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
       return reply.send(Buffer.from(await res.arrayBuffer()));
     });
   });
+}
+
+/**
+ * Pipes a service's server-sent event stream to the caller (collab's live stream). The token
+ * was checked when the stream opened; it ends when either side closes. Comments the service
+ * sends every 25 s keep proxies from closing an idle stream.
+ */
+async function pipeStream(req: FastifyRequest, reply: FastifyReply, service: string, url: string, headers: Record<string, string>) {
+  const ac = new AbortController();
+  const onClose = () => ac.abort();
+  req.raw.on("close", onClose);
+  let res: Response;
+  try {
+    res = await fetch(url, { headers: { ...headers, accept: "text/event-stream" }, signal: ac.signal, redirect: "manual" });
+  } catch {
+    req.raw.off("close", onClose);
+    throw new Problem(503, "service_unavailable", "Service unavailable", `The ${service} service did not answer. Try again in a moment.`);
+  }
+  if (!res.ok || !res.body || !(res.headers.get("content-type") ?? "").startsWith("text/event-stream")) {
+    req.raw.off("close", onClose);
+    if (res.status === 401) throw new Problem(502, "service_auth_failed", "Service refused the request", `The ${service} service did not accept this console's sign-in.`);
+    reply.status(res.status === 200 ? 502 : res.status);
+    const ct = res.headers.get("content-type");
+    if (ct) reply.header("content-type", ct);
+    return reply.send(Buffer.from(await res.arrayBuffer()));
+  }
+  reply.hijack();
+  const out = reply.raw;
+  out.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  out.flushHeaders?.();
+  const reader = res.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || out.destroyed) break;
+      out.write(value);
+    }
+  } catch {
+    // Client went away or the service closed the stream: just end ours.
+  } finally {
+    req.raw.off("close", onClose);
+    ac.abort();
+    if (!out.destroyed) out.end();
+  }
 }

@@ -28,3 +28,10 @@ if [ "${CI:-}" = "true" ] && [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
   npx playwright install --with-deps chromium
 fi
 npm run e2e
+# The popup agent features (People, Voicemail, Queue, sign-in by extension) against the API stand-in.
+node test/e2e/popup-features.mjs
+# Presence and team chat (People, status, chats) against the API stand-in with the collab stand-in.
+node test/e2e/collab-features.mjs
+# The same features against the real services/collab (throw-away PostgreSQL + the Go service);
+# skips by itself without Go or the PostgreSQL server binaries.
+node test/e2e/collab-real.mjs

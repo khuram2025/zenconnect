@@ -7,8 +7,9 @@ export function useMe() {
   return useQuery({
     queryKey: ["me"],
     queryFn: async () => {
+      // 204 when nobody is signed in; /auth/session never answers 401, so no console noise.
       try {
-        return await api<Me>("/auth/me");
+        return (await api<Me | undefined>("/auth/session")) ?? null;
       } catch (e) {
         if (e instanceof ApiError && e.status === 401) return null;
         throw e;

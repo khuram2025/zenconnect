@@ -3,7 +3,9 @@
  * WebSocket transport, real WebRTC media to a second phone). Covers first-run setup with the
  * appliance's own CA, sign-in, registration, ringing while minimised (ring window, notification,
  * taskbar flash), answering from the ring window, media both ways, hotkeys, tel: links handed
- * over by a second launch, missed-call badge and click-to-dial from the clipboard.
+ * over by a second launch, missed-call badge and click-to-dial from the clipboard, and the Phone
+ * page (directory click-to-call, voicemail, microphone test, call-center availability) and
+ * signing in with company + extension.
  *
  * Needs services/web-admin built (npm run build there) or WEB_DIST pointing at a built console.
  * ZC_E2E_EXECUTABLE runs the packaged app instead of the source build.
@@ -41,6 +43,15 @@ const zc = <T,>(fn: (z: any) => T | Promise<T>): Promise<T> => app.evaluate(asyn
 }, fn.toString()) as Promise<T>;
 
 const peerState = () => peer.evaluate(() => (window as any).peer.state());
+
+/** Opens a page from the sidebar; below 1024 px the sidebar is behind "Open navigation". */
+async function openPage(page: Page, name: string, url: RegExp): Promise<void> {
+  const link = page.getByRole("link", { name, exact: true });
+  if (!(await link.first().isVisible())) await page.getByRole("button", { name: "Open navigation" }).click();
+  await link.filter({ visible: true }).first().click();
+  await expect(page).toHaveURL(url);
+}
+const openPhonePage = (page: Page) => openPage(page, "Phone", /\/t\/t1\/phone/);
 
 async function consolePage(): Promise<Page> {
   await expect.poll(() => app.windows().find((w) => w.url().startsWith(fake.origin)) !== undefined, { timeout: 30_000 }).toBe(true);
@@ -111,8 +122,9 @@ test.describe.serial("ZenConnect desktop", () => {
       expect(entry).toMatch(/^Exec=".+" --hidden$/m);
     }
     // Every hotkey is registered with the system.
+    // (ZC_E2E_HOTKEYS_IN_USE=1 when an installed copy of the app on the same desktop holds them.)
     const keys = await zc((z) => z.hotkeysRegistered());
-    expect(keys.filter((k: [string, string, boolean]) => !k[2])).toEqual([]);
+    if (!process.env.ZC_E2E_HOTKEYS_IN_USE) expect(keys.filter((k: [string, string, boolean]) => !k[2])).toEqual([]);
   });
 
   test("rings while minimised and answers from the ring window, with audio both ways", async () => {
@@ -200,7 +212,8 @@ test.describe.serial("ZenConnect desktop", () => {
     const bad = await zc((z) => z.applySettings({ hotkeys: { answer: "A" } }));
     expect(bad.ok).toBe(false);
     const ok = await zc((z) => z.applySettings({ hotkeys: { answer: "CommandOrControl+Alt+F9" } }));
-    expect(ok).toEqual({ ok: true, errors: [] });
+    if (process.env.ZC_E2E_HOTKEYS_IN_USE) expect(ok.errors.filter((e: string) => !/taken by another app/.test(e))).toEqual([]);
+    else expect(ok).toEqual({ ok: true, errors: [] });
     expect(await app.evaluate(({ globalShortcut }) => globalShortcut.isRegistered("CommandOrControl+Alt+F9"))).toBe(true);
     expect(await app.evaluate(({ globalShortcut }) => globalShortcut.isRegistered("CommandOrControl+Alt+A"))).toBe(false);
     if (SHOTS) {
@@ -211,6 +224,221 @@ test.describe.serial("ZenConnect desktop", () => {
       await shot(sw, "settings");
       await sw.close();
     }
+  });
+
+  test("Phone page: search the directory and call a colleague; the call says it is test audio", async () => {
+    await zc((z) => z.showMain());
+    const page = await consolePage();
+    await openPhonePage(page);
+    const list = page.getByTestId("dir-list");
+    await expect(list).toContainText("Omar Caller");
+    await expect(list).not.toContainText("Dana Agent"); // not your own extension
+    await expect(list).not.toContainText("@"); // no e-mail addresses
+    await page.getByTestId("dir-search").fill("omar");
+    await expect(list.locator("li")).toHaveCount(1);
+    await shot(page, "phone-directory");
+    // Keyboard: Down from the search box to the row's Call button, Enter calls.
+    await page.getByTestId("dir-search").press("ArrowDown");
+    await expect(page.getByRole("button", { name: "Call Omar Caller, extension 1002" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect.poll(async () => (await peerState()).call).toBe("incoming");
+    expect(fake.sipLog).toContain("INVITE 1001->1002");
+    await peer.evaluate(() => (window as any).peer.answer());
+    await expect.poll(() => zc((z) => z.phone.call?.state)).toBe("talking");
+    // This run uses Chromium's fake capture device, and the call says so instead of naming a mic.
+    await expect(page.getByTestId("current-call").getByTestId("call-mic")).toHaveText("Test audio (not a real microphone)");
+    await expect.poll(async () => (await peer.evaluate(() => (window as any).peer.stats()))?.packets ?? 0, { timeout: 15_000 }).toBeGreaterThan(50);
+    await shot(page, "phone-in-call");
+    const ended = (await peerState()).ended;
+    await zc((z) => z.hotkey("hangup"));
+    await expect.poll(() => zc((z) => z.phone.call)).toBeNull();
+    await expect.poll(async () => (await peerState()).ended).toBe(ended + 1);
+  });
+
+  test("Enter right after typing a search calls the match for that search, never an older result", async () => {
+    const page = await consolePage();
+    await page.getByTestId("phone-tab-directory").click();
+    const search = page.getByTestId("dir-search");
+    const list = page.getByTestId("dir-list");
+    await search.fill("");
+    await expect(list.locator("li").first()).toContainText("Omar Caller");
+    const invites = () => fake.sipLog.filter((l) => l.startsWith("INVITE 1001->")).length;
+    const before = invites();
+    const peerBefore = await peerState();
+    fake.phone.directoryDelayMs = 800;
+    try {
+      // QA's case: Omar is the first result, a query that matches nobody, Enter at once.
+      await search.fill("zzz");
+      await search.press("Enter");
+      await expect(page.getByText(/No one matches|No match/i).first()).toBeVisible();
+      await page.waitForTimeout(1000);
+      expect(invites()).toBe(before);
+      expect(await zc((z) => z.phone.call)).toBeNull();
+      // Typing after Enter cancels the waiting call.
+      await search.fill("omar");
+      await search.press("Enter");
+      await search.fill("omarx");
+      await page.waitForTimeout(1500);
+      expect(invites()).toBe(before);
+      // A query that matches: Enter at once waits for its results, then calls that person.
+      await search.fill("lobby");
+      await search.press("Enter");
+      await expect.poll(() => fake.sipLog.includes("INVITE 1001->1003")).toBe(true);
+      expect(invites()).toBe(before + 1);
+      await zc((z) => z.hotkey("hangup"));
+      await expect.poll(() => zc((z) => z.phone.call)).toBeNull();
+      expect((await peerState()).ended).toBe(peerBefore.ended);
+    } finally {
+      fake.phone.directoryDelayMs = 0;
+    }
+  });
+
+  test("no microphone and a blocked microphone are told apart, and neither rings the other phone", async () => {
+    const page = await consolePage();
+    const invites = () => fake.sipLog.filter((l) => l === "INVITE 1001->1002").length;
+    const before = invites();
+    const peerBefore = await peerState();
+    const cases = [
+      { name: "NotFoundError", title: "No microphone", text: /No microphone found.*Record from this computer/ },
+      { name: "NotAllowedError", title: "Microphone blocked", text: /Allow microphone access/ },
+    ];
+    for (const c of cases) {
+      // getUserMedia fails the way Windows does with no capture device, then the way it does when access is denied.
+      await page.evaluate((name) => {
+        const md = navigator.mediaDevices as any;
+        md.__real ??= md.getUserMedia.bind(md);
+        md.getUserMedia = () => Promise.reject(new DOMException("test", name));
+      }, c.name);
+      await page.getByTestId("phone-tab-directory").click();
+      await page.getByTestId("dir-search").fill("omar");
+      await page.getByRole("button", { name: "Call Omar Caller, extension 1002" }).click();
+      const toast = page.locator("[data-sonner-toast]").filter({ hasText: c.title });
+      await expect(toast).toBeVisible();
+      await expect(toast).toContainText("The call to Omar Caller was not placed.");
+      await expect(toast).toContainText(c.text);
+      await expect.poll(() => zc((z) => z.phone.call)).toBeNull();
+      await shot(page, `mic-${c.name}`);
+      if (c.name === "NotFoundError") {
+        await expect(toast).not.toContainText(/blocked/i);
+        // The toast's action goes to the audio settings.
+        await toast.getByRole("button", { name: "Audio settings" }).click();
+        await expect(page.getByTestId("phone-tab-settings")).toHaveAttribute("aria-selected", "true");
+      }
+    }
+    // The other phone never rang: no INVITE left this phone.
+    expect(invites()).toBe(before);
+    expect((await peerState()).ended).toBe(peerBefore.ended);
+    await page.evaluate(() => { const md = navigator.mediaDevices as any; md.getUserMedia = md.__real; });
+  });
+
+  test("Phone page: voicemail plays and is marked read, then unread, then deleted after confirming", async () => {
+    const page = await consolePage();
+    await page.getByTestId("phone-tab-voicemail").click();
+    const list = page.getByTestId("vm-list");
+    await expect(list).toContainText("Omar Caller");
+    await list.getByRole("button", { name: /^New message from Omar Caller/ }).click();
+    const audio = page.getByTestId("vm-audio");
+    await expect(audio).toBeVisible();
+    await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.readyState >= 1 && a.duration > 0.5)).toBe(true);
+    expect(fake.phone.audioFetches).toBeGreaterThan(0);
+    await expect.poll(() => fake.phone.voicemail[0]?.read_at ?? null).not.toBeNull();
+    await shot(page, "phone-voicemail");
+    await page.getByRole("button", { name: "Mark message from Omar Caller as unread" }).click();
+    await expect.poll(() => fake.phone.voicemail[0]!.read_at).toBeNull();
+    // Dismissing the confirmation keeps the message.
+    page.once("dialog", (d) => d.dismiss());
+    await page.getByRole("button", { name: "Delete message from Omar Caller" }).click();
+    await page.waitForTimeout(300);
+    expect(fake.phone.voicemail.length).toBe(1);
+    page.once("dialog", (d) => d.accept());
+    await page.getByRole("button", { name: "Delete message from Omar Caller" }).click();
+    await expect.poll(() => fake.phone.voicemail.length).toBe(0);
+    await expect(page.getByText("No messages")).toBeVisible();
+  });
+
+  test("Phone page: microphone test labels Chromium's fake device as test audio", async () => {
+    const page = await consolePage();
+    await page.getByTestId("phone-tab-settings").click();
+    await page.getByTestId("mic-test").click();
+    await expect(page.getByTestId("mic-level")).toContainText("Test audio from the browser's fake device, not a real microphone.");
+    await shot(page, "phone-settings");
+    await page.getByTestId("mic-test").click();
+    await expect(page.getByTestId("mic-level")).toHaveCount(0);
+  });
+
+  test("Phone page: call-center availability, away reason and queues", async () => {
+    const page = await consolePage();
+    const cc = page.getByTestId("call-center");
+    await expect(cc.getByTestId("agent-queues")).toContainText("Support");
+    await expect(cc.getByTestId("agent-state")).toHaveText("Logged out");
+    await cc.getByTestId("agent-available").click();
+    await expect.poll(() => fake.phone.agent.state).toBe("available");
+    await expect(cc.getByTestId("agent-state")).toHaveText("Available");
+    await cc.locator("#away-reason").selectOption("lunch");
+    await cc.getByRole("button", { name: "Away", exact: true }).click();
+    await expect.poll(() => fake.phone.agent.reason).toBe("lunch");
+    await expect(cc.getByTestId("agent-state")).toHaveText("Away (lunch)");
+    await shot(page, "phone-call-center");
+  });
+
+  test("axe: no WCAG 2.1 A/AA violations on the Phone page, the dock keypad and the agent desktop", async () => {
+    const page = await consolePage();
+    const scan = async (where: string) => {
+      if (!(await page.evaluate(() => "axe" in window))) await page.addScriptTag({ path: require.resolve("axe-core/axe.min.js") });
+      // Colours mid-transition (a popover fading in) are not what people read: let finite animations finish first.
+      await page.evaluate(() => Promise.all(document.getAnimations().filter((a) => a.effect?.getTiming().iterations !== Infinity).map((a) => a.finished.catch(() => {}))));
+      const found = await page.evaluate(async () => {
+        const r = await (window as any).axe.run(document, {
+          runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },
+          // Off by default in axe (experimental); QA runs it: names must contain the visible label.
+          rules: { "label-content-name-mismatch": { enabled: true } },
+        });
+        return r.violations.map((v: any) => `${v.id}: ${v.nodes.map((n: any) => `${n.target.join(" ")}${n.any?.[0]?.data?.contrastRatio ? ` (${n.any[0].data.fgColor} on ${n.any[0].data.bgColor} = ${n.any[0].data.contrastRatio})` : ""}`).join(", ")}`);
+      });
+      expect(found, `axe violations on ${where}`).toEqual([]);
+    };
+    for (const t of ["directory", "voicemail", "settings"]) {
+      await page.getByTestId(`phone-tab-${t}`).click();
+      await scan(`Phone > ${t}`);
+    }
+    // The dock's keypad: each key's name contains what the key shows ("2 ABC" when the letters show).
+    await page.getByTestId("phone-dock").click();
+    const keys = page.getByRole("dialog").locator("button").filter({ hasText: /^\d/ });
+    await expect(keys).toHaveCount(10);
+    for (let i = 0; i < 10; i++) {
+      const key = keys.nth(i);
+      await expect(key).toHaveAccessibleName((await key.innerText()).replace(/\s+/g, " ").trim());
+    }
+    await scan("phone dock");
+    await page.keyboard.press("Escape");
+    await openPage(page, "Agent desktop", /\/t\/t1\/agent/);
+    await expect(page.getByText("Sam Waiting").first()).toBeAttached(); // live data arrived (the column is hidden below 1024 px)
+    // The waiting-callers list scrolls, so it takes keyboard focus (the column is hidden below 1024 px).
+    const waitingList = page.getByRole("region", { name: "Waiting callers" });
+    if (await waitingList.isVisible()) {
+      await waitingList.focus();
+      await expect(waitingList).toBeFocused();
+    }
+    await scan("agent desktop");
+    await openPhonePage(page);
+  });
+
+  test("signs in with company + extension instead of e-mail", async () => {
+    const page = await consolePage();
+    await page.evaluate(() => fetch("/api/v1/auth/logout", { method: "POST", headers: { "x-requested-with": "zenconnect" } }));
+    await page.goto(`${fake.origin}/login`);
+    await page.getByTestId("login-extension").click();
+    await page.locator("#tenant").fill("ACME");
+    await page.locator("#extension").fill("1001");
+    await page.locator("#password").fill("wrong");
+    await page.locator("button[type=submit]").first().click();
+    await expect(page.getByText(/company, extension or password is not correct/i)).toBeVisible();
+    await shot(page, "login-extension");
+    await page.locator("#password").fill("desk-secret");
+    await page.locator("button[type=submit]").first().click();
+    await expect(page).toHaveURL(/\/t\/t1\//);
+    await expect.poll(() => zc((z) => z.phone.status), { timeout: 30_000 }).toBe("ready");
+    expect(fake.registered("1001")).toBe(true);
   });
 
   test("restarting the app goes straight to the console with the saved trust and session", async () => {

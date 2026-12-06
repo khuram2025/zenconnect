@@ -54,7 +54,7 @@ SIP_IP = ENV("SIP_IP", "127.0.0.1")
 EDGE = f"{SIP_IP}:5060"
 KAM_RPC = ENV("KAMAILIO_RPC_URL", "http://127.0.0.1:8088/RPC")
 TRIGGER_DURABLE = "pbx-provisioner-trunk-did"
-TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*")
+TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(rf"^{render.EXT_RE}$")
 
@@ -79,19 +79,30 @@ def read_db():
                 tenants[tid]["extensions"].append({"ext": user, "name": name, "record_calls": rec})
         cur.execute("SELECT id::text, tenant_id::text, name, host, port, transport, auth_mode, username, register, "
                     "inbound_cidrs::text[], codecs, caller_id_mode, caller_id_number, is_default_outbound, "
-                    "outbound_prefix, max_channels, enabled FROM sip_trunks ORDER BY name, id")
+                    "outbound_prefix, max_channels, enabled, failover_order, caller_id_name FROM sip_trunks ORDER BY name, id")
         cols = ("id", "tenant_id", "name", "host", "port", "transport", "auth_mode", "username", "register",
                 "inbound_cidrs", "codecs", "caller_id_mode", "caller_id_number", "is_default_outbound",
-                "outbound_prefix", "max_channels", "enabled")
+                "outbound_prefix", "max_channels", "enabled", "failover_order", "caller_id_name")
         trunks = [dict(zip(cols, row)) for row in cur if row[1] in tenants]
         cur.execute("SELECT trunk_id::text, password FROM sip_trunk_secrets")
         secrets_ = dict(cur.fetchall())
-        cur.execute("SELECT id::text, tenant_id::text, e164, trunk_id::text, target_type, target_value, enabled "
-                    "FROM did_numbers ORDER BY e164")
-        dcols = ("id", "tenant_id", "e164", "trunk_id", "target_type", "target_value", "enabled")
+        cur.execute("SELECT id::text, tenant_id::text, e164, trunk_id::text, target_type, target_value, enabled, "
+                    "description, use_as_caller_id FROM did_numbers ORDER BY e164")
+        dcols = ("id", "tenant_id", "e164", "trunk_id", "target_type", "target_value", "enabled", "description",
+                 "use_as_caller_id")
         dids = [dict(zip(dcols, row)) for row in cur if row[1] in tenants]
+        # dialling rules (020): country code, prefixes, emergency numbers/trunk/caller ID
+        cur.execute("SELECT tenant_id::text, country_code, national_prefix, international_prefix, emergency_numbers, "
+                    "emergency_trunk_id::text, emergency_caller_id FROM tenant_dialing")
+        for row in cur:
+            if row[0] in tenants:
+                tenants[row[0]]["dialing"] = dict(zip(("country_code", "national_prefix", "international_prefix",
+                                                       "emergency_numbers", "emergency_trunk_id",
+                                                       "emergency_caller_id"), row[1:]))
     for tr in trunks:
         tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
+    for d in dids:
+        tenants[d["tenant_id"]].setdefault("dids", []).append(d)
     return tenants, trunks, secrets_, dids
 
 
@@ -156,9 +167,12 @@ def render_all():
         "tenant_id": tr["tenant_id"], "name": tr["name"], "gateway": render.gateway_name(tr), "enabled": tr["enabled"],
         "auth_mode": tr["auth_mode"], "register": tr["register"], "outbound_prefix": tr["outbound_prefix"],
         "is_default_outbound": tr["is_default_outbound"], "caller_id_mode": tr["caller_id_mode"],
-        "caller_id_number": tr["caller_id_number"], "max_channels": tr["max_channels"]} for tr in trunks},
+        "caller_id_number": tr["caller_id_number"], "max_channels": tr["max_channels"],
+        "failover_order": tr["failover_order"], "transport": tr["transport"], "host": tr["host"]} for tr in trunks},
         indent=1, sort_keys=True) + "\n"
     STATE["edge_rows"] = edge_rows(trunks)
+    STATE["gw_info"] = {render.gateway_name(tr): (tr["tenant_id"], tr["id"])
+                        for tr in trunks if tr["enabled"] and tr["auth_mode"] == "register" and tr["register"]}
     gw_changed = set()
     changed = False
     for path, text in wanted.items():
@@ -199,9 +213,11 @@ def edge_rows(trunks):
         except OSError as e:
             log.warning("trunk %s: cannot resolve %s (%s)", tr["id"], tr["host"], e)
             continue
+        # over TCP/TLS the carrier's calls come from any source port (a new connection), so any port
+        port = tr["port"] if (tr.get("transport") or "udp") == "udp" else 0
         for info in infos:
             ip = info[4][0]
-            rows.add((ip, 128 if ":" in ip else 32, tr["port"], tag))
+            rows.add((ip, 128 if ":" in ip else 32, port, tag))
     return sorted(rows)
 
 
@@ -295,6 +311,15 @@ async def apply(deleted=()):
         await asyncio.sleep(0.5)
         await esl_api("sofia profile internal rescan")
         log.info("gateways reloaded: %s", ", ".join(sorted(STATE["gw_changed"])))
+        # a (re)loaded registering trunk shows "registering" until FreeSWITCH reports it up or failed
+        for gw in sorted(STATE["gw_changed"]):
+            if gw in STATE.get("gw_info", {}):
+                tid, trunk_id = STATE["gw_info"][gw]
+                try:
+                    await asyncio.get_running_loop().run_in_executor(None, write_trunk_status, tid, trunk_id,
+                                                                     "registering", None)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("trunk status write failed: %s", e)
         STATE["gw_changed"] = set()
     if STATE.get("edge_rows") is not None and (await loop.run_in_executor(None, write_edge, STATE["edge_rows"])
                                                or STATE.get("edge_reload_pending")):
@@ -334,7 +359,7 @@ def validate(msg):
 
 
 async def on_trunk_did(m):
-    """trunk/DID configuration events -> resync (ack now: the periodic resync covers a failed apply);
+    """trunk/DID/dialling configuration events -> resync (ack now: the periodic resync covers a failed apply);
     trunk.status (pbx-control) -> sip_trunk_status row. Returns "resync", "status" or None."""
     parts = m.subject.split(".")
     try:
@@ -417,8 +442,8 @@ async def main():
     js = nc.jetstream()
     # Only event subjects: zc.*.pbx.cmd.* (e.g. device_check_sync) must stay out of every stream,
     # or JetStream would answer those requests with a PubAck (ADR 0005 §8).
-    # telephony owns ZC_PBX: extension, trunk and DID events (ADR 0004); never pbx.cmd.*
-    subjects = ["zc.*.pbx.did.*", "zc.*.pbx.extension.*", "zc.*.pbx.trunk.*"]
+    # telephony owns ZC_PBX: extension, trunk, DID and dialling-rule events (ADR 0004); never pbx.cmd.*
+    subjects = ["zc.*.pbx.dialing.*", "zc.*.pbx.did.*", "zc.*.pbx.extension.*", "zc.*.pbx.trunk.*"]
     try:
         info = await js.stream_info(STREAM)
         if sorted(info.config.subjects or []) != subjects:

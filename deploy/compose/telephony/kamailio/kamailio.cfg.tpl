@@ -151,6 +151,7 @@ request_route {
 	# FreeSWITCH -> endpoint: follow the Route built from the Path header.
 	if (route(FROM_PBX)) {
 		loose_route();
+		if (is_method("REGISTER")) route(PBX_REGISTER);
 		if (is_method("INVITE")) route(RTP_FROM_PBX);
 		route(RELAY);
 		exit;
@@ -221,9 +222,61 @@ route[CARRIER] {
 		exit;
 	}
 	append_hf("X-Zen-Trunk: $avp(trunk_tag)\r\n");
+	# the first Diversion number, for the DID lookup when neither the request URI nor To holds the DID
+	if (is_present_hf("Diversion")) {
+		$var(dv) = $(hdr(Diversion){re.subst,/^[^<]*<?(sips?|tel):([^@;>]+).*$/\2/});
+		if ($var(dv) =~ "^\+?[0-9]{3,16}$") append_hf("X-Zen-Diversion: $var(dv)\r\n");
+	}
 	route(RTP_TO_PBX);
 	$du = "sip:__SIP_IP__:__FS_PORT__";
 	route(RELAY);
+}
+
+# A trunk's REGISTER (FreeSWITCH gateway -> carrier, ADR 0014): the carrier must send calls to this
+# edge, never to FreeSWITCH, so the Contact becomes SIP_IP:5060 (5061 for TLS) with the transport the
+# carrier is reached over; the gw parameter and user (the trunk's username) stay, and the edge
+# recognises the calls by the carrier's address. The transport to the carrier comes from the
+# request URI (the trunk's realm carries ;transport=tcp|tls).
+route[PBX_REGISTER] {
+	$var(t) = $(ru{uri.transport});
+	if ($var(t) == $null || $var(t) == "" || $var(t) == "0") $var(t) = "udp";
+	$var(p) = "5060";
+	if ($var(t) == "tls") $var(p) = "5061";
+	$var(cu) = $(ct{nameaddr.uri});
+	if ($var(cu) != $null && $var(cu) != "" && $ct != "*") {
+		$var(gw) = $(var(cu){uri.param,gw});
+		remove_hf("Contact");
+		if ($var(gw) != "") {
+			append_hf("Contact: <sip:$(var(cu){uri.user})@__SIP_IP__:$var(p);transport=$var(t);gw=$var(gw)>\r\n");
+		} else {
+			append_hf("Contact: <sip:$(var(cu){uri.user})@__SIP_IP__:$var(p);transport=$var(t)>\r\n");
+		}
+	}
+	$avp(reg_transport) = $var(t);
+	t_on_failure("PBX_REGISTER_FAILED");
+}
+
+# No reply from the carrier: say so (FreeSWITCH reports the reason; pbx-control adds the host).
+# t_reply does not expand variables in the reason, hence fixed words.
+failure_route[PBX_REGISTER_FAILED] {
+	# a reply from the carrier (401, 403...) goes to FreeSWITCH as it is
+	if (t_check_status("477|478")) {
+		if ($avp(reg_transport) == "tls") {
+			t_reply("503", "TLS connection failed: cannot connect");
+		} else if (t_check_status("478")) {
+			t_reply("503", "cannot resolve host");
+		} else {
+			t_reply("503", "cannot connect");
+		}
+		exit;
+	}
+	if (t_branch_timeout() && !t_any_replied()) {
+		if ($avp(reg_transport) == "tls") {
+			t_reply("503", "TLS connection failed: no TLS handshake");
+		} else {
+			t_reply("408", "No response from carrier (timeout)");
+		}
+	}
 }
 
 route[FROM_PBX] {
@@ -380,7 +433,12 @@ onreply_route[RTP_REPLY] {
 
 route[RELAY] {
 	if (!t_relay()) {
-		sl_reply_error();
+		# a trunk's REGISTER that cannot even be sent (TLS connection refused...): say why
+		if (is_method("REGISTER") && $avp(reg_transport) == "tls") {
+			t_reply("503", "TLS connection failed: cannot connect");
+		} else {
+			sl_reply_error();
+		}
 	}
 	exit;
 }

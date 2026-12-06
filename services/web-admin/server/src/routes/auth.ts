@@ -7,13 +7,32 @@ import { parse, z } from "../lib/validate.js";
 
 export const SESSION_COOKIE = "zc_session";
 
-const Login = z.object({ email: z.string().trim().min(3).max(254), password: z.string().min(1).max(256) });
+/**
+ * Sign-in by e-mail, or by phone extension within a company (tenant slug or SIP domain, e.g. "acme" or
+ * "acme.local"). Both check the person's own web password. `tenant` with an e-mail is optional and, when
+ * given, must be the account's own tenant.
+ */
+const Login = z
+  .object({
+    email: z.string().trim().min(3).max(254).optional(),
+    extension: z.string().trim().regex(/^[0-9]{3,6}$/, "Enter your extension number (3 to 6 digits)").optional(),
+    tenant: z.string().trim().toLowerCase().regex(/^[a-z0-9][a-z0-9.-]{0,252}$/, "Enter your company code or phone domain").optional(),
+    password: z.string().min(1).max(256),
+  })
+  .superRefine((b, c) => {
+    if (b.extension && b.email) c.addIssue({ code: "custom", path: ["email"], message: "Use an e-mail address or an extension, not both" });
+    else if (b.extension && !b.tenant) c.addIssue({ code: "custom", path: ["tenant"], message: "Enter your company code to sign in with an extension" });
+    else if (!b.extension && !b.email) c.addIssue({ code: "custom", path: ["email"], message: "Enter your e-mail address or extension" });
+  });
+export type LoginInput = z.infer<typeof Login>;
 /** Native clients that may ask for a bearer token. */
 export const TOKEN_CLIENTS = ["chrome-extension", "android", "desktop"] as const;
-const TokenLogin = Login.extend({
-  client: z.enum(TOKEN_CLIENTS),
-  device_name: z.string().trim().max(120).optional(),
-});
+const TokenLogin = Login.and(
+  z.object({
+    client: z.enum(TOKEN_CLIENTS),
+    device_name: z.string().trim().max(120).optional(),
+  }),
+);
 const ChangePassword = z.object({ current_password: z.string().min(1), new_password: z.string() });
 
 export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
@@ -25,13 +44,31 @@ export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
     maxAge: ctx.cfg.sessionTtlSeconds,
   };
 
-  /** Checks e-mail and password; returns the user id. Same answer for every kind of failure. */
-  const checkLogin = async (email: string, password: string): Promise<string> => {
-    const r = await ctx.db.platform((c) => c.query("SELECT * FROM auth_find_user($1)", [email]));
+  /**
+   * Checks e-mail (or company + extension) and password; returns the user id. Same answer for every
+   * kind of failure (unknown account, wrong company, wrong password, disabled), and the password hash is
+   * always verified (a dummy one for unknown accounts) so timing does not tell them apart either.
+   */
+  const checkLogin = async (b: LoginInput): Promise<string> => {
+    const r = await ctx.db.platform((c) =>
+      b.extension
+        ? c.query("SELECT * FROM auth_find_user_by_extension($1, $2)", [b.tenant, b.extension])
+        : c.query("SELECT * FROM auth_find_user($1)", [b.email]),
+    );
     const u = r.rows[0];
-    const ok = await verifyPassword(u?.password_hash ?? null, password);
-    if (!u || !ok || u.disabled) {
-      throw new Problem(401, "invalid_credentials", "Sign-in failed", "The e-mail or password is not correct");
+    const ok = await verifyPassword(u?.password_hash ?? null, b.password);
+    // E-mail with a company: the account must belong to that company (platform admins belong to none).
+    let tenantOk = true;
+    if (u && ok && b.email && b.tenant) {
+      if (!u.tenant_id) tenantOk = false;
+      else {
+        const t = await ctx.db.tenant(u.tenant_id, (c) => c.query("SELECT slug, sip_domain FROM tenants WHERE id = $1", [u.tenant_id]));
+        tenantOk = !!t.rows[0] && (t.rows[0].slug === b.tenant || String(t.rows[0].sip_domain ?? "").toLowerCase() === b.tenant);
+      }
+    }
+    if (!u || !ok || u.disabled || !tenantOk) {
+      const what = b.extension ? "The company, extension or password is not correct" : "The e-mail or password is not correct";
+      throw new Problem(401, "invalid_credentials", "Sign-in failed", what);
     }
     await ctx.db.platform((c) => c.query("SELECT auth_record_login($1)", [u.id]));
     return u.id as string;
@@ -63,7 +100,7 @@ export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
 
   api.post("/auth/login", loginLimit, async (req, reply) => {
     const body = parse(Login, req.body);
-    const userId = await checkLogin(body.email, body.password);
+    const userId = await checkLogin(body);
     const token = await ctx.sessions.create({ user_id: userId, created_at: Date.now() });
     reply.setCookie(SESSION_COOKIE, token, cookieOpts);
     return { ok: true };
@@ -74,13 +111,13 @@ export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
   // disable) with a longer sliding idle lifetime, so a phone stays registered for calls.
   api.post("/auth/token", loginLimit, async (req, reply) => {
     const body = parse(TokenLogin, req.body);
-    const userId = await checkLogin(body.email, body.password);
+    const userId = await checkLogin(body);
     const ttl = ctx.cfg.clientTokenTtlSeconds;
     const token = await ctx.sessions.create({ user_id: userId, created_at: Date.now(), client: body.client, device_name: body.device_name, ttl });
     const r = await ctx.db.platform((c) => c.query("SELECT * FROM auth_load_user($1)", [userId]));
     const u = r.rows[0];
     const p: Principal = { id: u.id, tenant_id: u.tenant_id, email: u.email, display_name: u.display_name, roles: u.roles, sip_subscriber_id: u.sip_subscriber_id };
-    req.log.info({ user: userId, client: body.client }, "client token issued");
+    req.log.info({ user: userId, client: body.client, by: body.extension ? "extension" : "email" }, "client token issued");
     reply.header("Cache-Control", "no-store");
     return { access_token: token, token_type: "Bearer", expires_in: ttl, ...(await whoAmI(p)) };
   });
@@ -99,6 +136,10 @@ export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
 
   // The signed-in user and the tenants they can open.
   api.get("/auth/me", async (req) => whoAmI(requireUser(req)));
+
+  // The console's start-up check: like /auth/me, but "not signed in" is an answer (204), not an
+  // error, so loading the sign-in page doesn't log a failed request in the browser console.
+  api.get("/auth/session", async (req, reply) => (req.principal ? whoAmI(req.principal) : reply.status(204).send()));
 
   api.post(
     "/auth/password",

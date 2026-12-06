@@ -20,6 +20,7 @@ import { userRoutes } from "./routes/users.js";
 import { serviceRoutes } from "./routes/services.js";
 import { recordingRoutes } from "./routes/recordings.js";
 import { liveRoutes } from "./routes/live.js";
+import { phoneRoutes } from "./routes/phone.js";
 import type { LiveHub } from "./live/hub.js";
 
 declare module "fastify" {
@@ -116,6 +117,9 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
       p = new Problem(429, "rate_limited", "Too many attempts", "Wait a minute and try again");
     }
     if (!p && (err as { validation?: unknown }).validation) p = new Problem(400, "bad_request", "Bad request", (err as Error).message);
+    // Fastify's own client errors (empty or broken JSON body, unsupported media type, too large) keep their 4xx.
+    const sc = (err as { statusCode?: number }).statusCode;
+    if (!p && sc && sc >= 400 && sc < 500) p = new Problem(sc, sc === 413 ? "too_large" : sc === 415 ? "unsupported_media_type" : "bad_request", "Bad request", (err as Error).message);
     if (!p) {
       req.log.error(err);
       p = new Problem(500, "internal", "Something went wrong", `Reference ${req.id}`);
@@ -141,6 +145,7 @@ export async function buildApp(ctx: Ctx): Promise<FastifyInstance> {
     await liveRoutes(api, ctx);
     await serviceRoutes(api, ctx);
     await recordingRoutes(api, ctx);
+    await phoneRoutes(api, ctx);
   }, { prefix: "/api/v1" });
 
   // Built single-page app, with history-API fallback.
