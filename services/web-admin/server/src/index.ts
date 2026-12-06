@@ -6,6 +6,7 @@ import { Bus } from "./events/bus.js";
 import { LiveHub } from "./live/hub.js";
 import { buildApp } from "./app.js";
 import { hashPassword } from "./auth/password.js";
+import { CallPolicyForwarder } from "./live/call-policy.js";
 
 const cfg = loadConfig();
 const db = new Db(cfg.db);
@@ -27,7 +28,7 @@ if (cfg.liveSimulator) app.log.warn("LIVE_SIMULATOR=1: wallboard and agent deskt
 
 if (cfg.nats) {
   // Owned by pbx-provisioner; created here only if missing. Never pbx.cmd.* (ADR 0003 §2, ADR 0004 §1).
-  await bus.ensureStream("pbx", ["zc.*.pbx.extension.*", "zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*"]).catch((e) => app.log.warn({ err: e }, "could not ensure JetStream stream ZC_PBX"));
+  await bus.ensureStream("pbx", ["zc.*.pbx.extension.*", "zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*", "zc.*.pbx.routing.*"]).catch((e) => app.log.warn({ err: e }, "could not ensure JetStream stream ZC_PBX"));
 }
 
 if (cfg.bootstrapAdmin) {
@@ -37,8 +38,13 @@ if (cfg.bootstrapAdmin) {
   if (r.rows[0]?.created) app.log.info(`created first platform admin ${b.email}`);
 }
 
+// Call rules (032): quota/fraud alerts and blocks raised by the CDR trigger -> NATS.
+const callPolicy = new CallPolicyForwarder(cfg.db, db, bus, { warn: (o, m) => app.log.warn(o, m) });
+await callPolicy.start();
+
 const shutdown = async () => {
   live.stop();
+  await callPolicy.stop();
   await app.close();
   await Promise.allSettled([bus.close(), sessions.close(), db.close()]);
   process.exit(0);

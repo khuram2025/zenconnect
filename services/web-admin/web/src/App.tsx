@@ -24,6 +24,7 @@ const ReportsPage = named(() => import("@/pages/live/ReportsPage"), "ReportsPage
 const InboxPage = named(() => import("@/pages/live/InboxPage"), "InboxPage");
 const CampaignsPage = named(() => import("@/pages/live/CampaignsPage"), "CampaignsPage");
 const TrunksPage = named(() => import("@/pages/admin/TrunksPage"), "TrunksPage");
+const CallRulesPage = named(() => import("@/pages/admin/CallRulesPage"), "CallRulesPage");
 const ChannelsPage = named(() => import("@/pages/admin/ChannelsPage"), "ChannelsPage");
 const DevicesPage = named(() => import("@/pages/admin/DevicesPage"), "DevicesPage");
 const CallsPage = named(() => import("@/pages/admin/CallsPage"), "CallsPage");
@@ -91,6 +92,7 @@ export function App() {
           <Route path="overview" element={<OverviewPage />} />
           <Route path="extensions" element={<ExtensionsPage />} />
           <Route path="lines" element={<TrunksPage />} />
+          <Route path="call-rules" element={<CallRulesPage />} />
           <Route path="users" element={<UsersPage />} />
           <Route path="users/:userId" element={<UserEditorPage />} />
           <Route path="queues" element={<QueuesPage />} />

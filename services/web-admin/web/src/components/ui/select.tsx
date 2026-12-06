@@ -3,17 +3,18 @@ import { Check, ChevronDown } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/cn";
 
-export function Select({ value, onValueChange, options, placeholder, className, id }: {
+export function Select({ value, onValueChange, options, placeholder, className, id, disabled }: {
   value: string;
   onValueChange: (v: string) => void;
   options: Array<{ value: string; label: ReactNode }>;
   placeholder?: string;
   className?: string;
   id?: string;
+  disabled?: boolean;
 }) {
   return (
-    <S.Root value={value} onValueChange={onValueChange}>
-      <S.Trigger id={id} className={cn("flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-input bg-card px-3 text-[13.5px] shadow-sm focus:border-primary focus:outline-none focus:ring-4 focus:ring-primary/15", className)}>
+    <S.Root value={value} onValueChange={onValueChange} disabled={disabled}>
+      <S.Trigger id={id} className={cn("flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-input bg-card px-3 text-[13.5px] shadow-sm focus:border-primary focus:outline-none focus:ring-4 focus:ring-primary/15 disabled:cursor-not-allowed disabled:opacity-60", className)}>
         <S.Value placeholder={<span className="text-muted-fg">{placeholder}</span>} />
         <S.Icon><ChevronDown className="h-4 w-4 text-muted-fg" /></S.Icon>
       </S.Trigger>
