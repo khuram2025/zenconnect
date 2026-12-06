@@ -79,6 +79,11 @@ func seed(t *testing.T, ctx context.Context, admin *pgx.Conn, slug string) tenan
 		}
 		tn.users[p.name] = uid
 	}
+	// An extension nobody signs in with (a desk phone in reception).
+	if _, err := admin.Exec(ctx, `INSERT INTO sip_subscribers (tenant_id, username, domain, ha1, ha1b, display_name)
+		VALUES ($1, '1100', $2, repeat('0', 32), repeat('0', 32), 'Reception')`, tn.id, domain); err != nil {
+		t.Fatal(err)
+	}
 	return tn
 }
 
@@ -255,6 +260,9 @@ func (s *stream) wait(t *testing.T, typ string, fn func(d map[string]any) bool) 
 		s.mu.Unlock()
 		time.Sleep(20 * time.Millisecond)
 	}
+	for _, f := range s.frames {
+		t.Logf("frame %v", f)
+	}
 	t.Fatalf("no %s frame", typ)
 	return nil
 }
@@ -368,6 +376,117 @@ func TestPresenceAndPeople(t *testing.T) {
 	bs.wait(t, "presence.changed", func(d map[string]any) bool {
 		return d["user_id"] == e.a.users["alice"] && d["availability"] == "offline" && len(d["clients"].([]any)) == 0
 	})
+}
+
+func TestDirectory(t *testing.T) {
+	e := start(t)
+	a := tp(e.a)
+	alice := e.token(e.a, "alice")
+	var asked []string
+	var mu sync.Mutex
+	e.bus.SetResponder(func(tid, typ string) (any, error) {
+		mu.Lock()
+		asked = append(asked, typ)
+		mu.Unlock()
+		if tid == e.a.id {
+			return map[string]any{"ok": true, "extensions": []string{"1002", "1100"}}, nil
+		}
+		return map[string]any{"ok": true, "extensions": []string{}}, nil
+	})
+	e.eng.Registrations = func(ctx context.Context, tid string) ([]string, error) {
+		raw, err := e.bus.Request(ctx, tid, "pbx.cmd.registrations", nil)
+		if err != nil {
+			return nil, err
+		}
+		var r struct{ Extensions []string }
+		return r.Extensions, json.Unmarshal(raw, &r)
+	}
+	as := e.open(e.a, "alice", "web")
+	// Bob has no app open, but his desk phone is registered.
+	as.wait(t, "presence.changed", func(d map[string]any) bool {
+		return d["user_id"] == e.a.users["bob"] && d["availability"] == "available" && d["label"] == "Available on phone" && d["phone_online"] == true
+	})
+	mu.Lock()
+	if len(asked) == 0 || asked[0] != "pbx.cmd.registrations" {
+		t.Fatalf("asked %v", asked)
+	}
+	mu.Unlock()
+
+	d := e.ok(e.do(alice, "GET", a+"/directory", nil), 200).body
+	items := d["items"].([]any)
+	if d["registrations_known"] != true || d["truncated"] != false {
+		t.Fatalf("directory: %v", d)
+	}
+	byName := map[string]map[string]any{}
+	for _, it := range items {
+		m := it.(map[string]any)
+		byName[m["name"].(string)] = m
+	}
+	// Every extension plus people without one; disabled people are left out.
+	if len(items) != 5 || byName["Gone"] != nil {
+		t.Fatalf("directory items: %v", items)
+	}
+	rec := byName["Reception"]
+	if rec == nil || rec["user_id"] != nil || rec["extension"] != "1100" || rec["presence"] != nil ||
+		rec["line"].(map[string]any)["registered"] != true || rec["line"].(map[string]any)["state"] != "idle" {
+		t.Fatalf("reception: %v", rec)
+	}
+	if byName["Alice"]["is_me"] != true || byName["Bob"]["is_me"] != false || byName["Carol"]["extension"] != nil || byName["Carol"]["line"] != nil {
+		t.Fatalf("people: %v", byName)
+	}
+	if byName["Sam"]["line"].(map[string]any)["registered"] != false || byName["Sam"]["presence"].(map[string]any)["availability"] != "offline" {
+		t.Fatalf("sam: %v", byName["Sam"])
+	}
+
+	// Search by extension and by the extension's name.
+	if it := e.ok(e.do(alice, "GET", a+"/directory?q=110", nil), 200).body["items"].([]any); len(it) != 1 {
+		t.Fatalf("q=110: %v", it)
+	}
+	if it := e.ok(e.do(alice, "GET", a+"/directory?q=recep", nil), 200).body["items"].([]any); len(it) != 1 {
+		t.Fatalf("q=recep: %v", it)
+	}
+	if it := e.ok(e.do(alice, "GET", a+"/directory?q=%25", nil), 200).body["items"].([]any); len(it) != 5 {
+		t.Fatalf("q=%%: %v", it)
+	}
+	if r := e.ok(e.do(alice, "GET", a+"/directory?limit=2", nil), 200).body; r["truncated"] != true || len(r["items"].([]any)) != 2 {
+		t.Fatalf("limit: %v", r)
+	}
+
+	// Phones signing in and out, and calls on a line nobody signs in with.
+	e.bus.Inject(e.a.id, "pbx.registration.changed", map[string]any{"extension": "1002", "registered": false})
+	as.wait(t, "presence.changed", func(d map[string]any) bool { return d["user_id"] == e.a.users["bob"] && d["availability"] == "offline" })
+	as.wait(t, "extension.changed", func(d map[string]any) bool { return d["extension"] == "1002" && d["registered"] == false })
+	e.bus.Inject(e.a.id, "pbx.registration.changed", map[string]any{"extension": "1009", "registered": true})
+	as.wait(t, "presence.changed", func(d map[string]any) bool {
+		return d["user_id"] == e.a.users["sam"] && d["label"] == "Available on phone"
+	})
+	e.bus.Inject(e.a.id, "call.started", map[string]any{"call_id": "c9", "extensions": []string{"1001"}, "destination_number": "1100"})
+	as.wait(t, "extension.changed", func(d map[string]any) bool {
+		return d["extension"] == "1100" && d["state"] == "ringing" && d["registered"] == true
+	})
+	rec = nil
+	for _, it := range e.ok(e.do(alice, "GET", a+"/directory?q=1100", nil), 200).body["items"].([]any) {
+		rec = it.(map[string]any)
+	}
+	if rec["line"].(map[string]any)["state"] != "ringing" {
+		t.Fatalf("reception ringing: %v", rec)
+	}
+	pr := e.ok(e.do(alice, "GET", a+"/presence", nil), 200).body
+	if pr["registrations_known"] != true {
+		t.Fatalf("presence: %v", pr)
+	}
+
+	// The other tenant has its own directory and its own registrations.
+	other := e.ok(e.do(e.token(e.b, "alice"), "GET", tp(e.b)+"/directory", nil), 200).body["items"].([]any)
+	for _, it := range other {
+		m := it.(map[string]any)
+		if id, _ := m["user_id"].(string); id != "" && id == e.a.users["bob"] {
+			t.Fatal("cross-tenant directory")
+		}
+	}
+	if len(other) != 5 {
+		t.Fatalf("other tenant: %v", other)
+	}
 }
 
 func TestChat(t *testing.T) {
