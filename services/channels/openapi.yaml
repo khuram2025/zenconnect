@@ -362,6 +362,24 @@ paths:
         "401": { description: Bad signature }
         "503": { description: Could not store; Meta retries }
 
+  /webhooks/messenger/{key}:
+    parameters: [{ name: key, in: path, required: true, schema: { type: string } }]
+    get: { summary: Meta subscription handshake, security: [], responses: { "200": { description: The challenge }, "403": { description: Wrong verify token } } }
+    post: { summary: "Messenger webhook, signed with X-Hub-Signature-256", security: [], responses: { "200": { description: Accepted }, "401": { description: Bad signature } } }
+  /webhooks/instagram/{key}:
+    parameters: [{ name: key, in: path, required: true, schema: { type: string } }]
+    get: { summary: Meta subscription handshake, security: [], responses: { "200": { description: The challenge }, "403": { description: Wrong verify token } } }
+    post: { summary: "Instagram messaging webhook, signed with X-Hub-Signature-256", security: [], responses: { "200": { description: Accepted }, "401": { description: Bad signature } } }
+  /webhooks/telegram/{key}:
+    parameters: [{ name: key, in: path, required: true, schema: { type: string } }]
+    post: { summary: "Telegram bot update; X-Telegram-Bot-Api-Secret-Token must match", security: [], responses: { "200": { description: Accepted }, "403": { description: Bad secret token } } }
+  /webhooks/sms/{key}:
+    parameters: [{ name: key, in: path, required: true, schema: { type: string } }]
+    post: { summary: "Inbound SMS (Twilio form signed with X-Twilio-Signature, or Telnyx JSON signed with ed25519)", security: [], responses: { "200": { description: Accepted }, "403": { description: Bad signature } } }
+  /webhooks/sms/{key}/status:
+    parameters: [{ name: key, in: path, required: true, schema: { type: string } }]
+    post: { summary: Delivery reports, security: [], responses: { "200": { description: Accepted }, "403": { description: Bad signature } } }
+
   # ---------------------------------------------------------------- web chat visitor API
   /widget.js:
     get:
@@ -489,7 +507,7 @@ components:
         errors:
           type: array
           items: { type: object, properties: { field: { type: string }, message: { type: string } } }
-    Channel: { type: string, enum: [chat, whatsapp, email] }
+    Channel: { type: string, enum: [chat, whatsapp, messenger, instagram, telegram, sms, email] }
     Status: { type: string, enum: [bot, queued, offered, assigned, backlog, closed] }
     Attempt:
       type: object
@@ -499,7 +517,7 @@ components:
       type: object
       required: [kind, value]
       properties:
-        kind: { type: string, enum: [phone, email, web_visitor] }
+        kind: { type: string, enum: [phone, email, web_visitor, messenger, instagram, telegram] }
         value: { type: string, description: "E.164 phone, lower-case email, or visitor id" }
     Customer:
       type: object
@@ -594,7 +612,7 @@ components:
         kind: { type: string, enum: [conversation, call] }
         at: { type: string, format: date-time }
         conversation_id: { type: string, format: uuid }
-        channel: { type: string, enum: [chat, whatsapp, email, voice] }
+        channel: { type: string, enum: [chat, whatsapp, messenger, instagram, telegram, sms, email, voice] }
         status: { type: string }
         subject: { type: string }
         preview: { type: string }
@@ -622,6 +640,13 @@ components:
             reopen_window_hours, idle_close_minutes.
             chat: title, subtitle, color, position, ask_name, ask_email, allowed_origins.
             whatsapp: phone_number_id (required), api_base, graph_version.
+            messenger: page_id (required), graph_version, api_base.
+            instagram: page_id (required; the Facebook Page linked to the
+            Instagram professional account), instagram_id, graph_version, api_base.
+            telegram: bot_username, api_base (the webhook is set on Check).
+            sms: provider (twilio|telnyx, required), from_number (E.164, required);
+            twilio: account_sid (required); telnyx: messaging_profile_id,
+            public_key (base64 ed25519 webhook key, required).
             email: address, imap_host, smtp_host (required), display_name, imap_port,
             imap_tls (tls|starttls|none), imap_username, imap_folder, smtp_port,
             smtp_tls, smtp_username, poll_seconds, mark_seen.
@@ -629,6 +654,8 @@ components:
           type: object
           description: |
             Write-only. whatsapp: access_token, app_secret, verify_token.
+            messenger and instagram: page_access_token, app_secret, verify_token.
+            telegram: bot_token. sms: auth_token (twilio) or api_key (telnyx).
             email: imap_password, smtp_password.
           additionalProperties: { type: string }
     Account:
@@ -646,5 +673,5 @@ components:
         last_checked_at: { type: [string, "null"], format: date-time }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
-        webhook_url: { type: string, description: "whatsapp: paste into the Meta app's webhook settings" }
+        webhook_url: { type: string, description: "whatsapp, messenger, instagram: paste into the Meta app's webhook settings; sms: the provider's inbound URL (Twilio status callbacks go to <url>/status); telegram: set automatically by Check" }
         embed_code: { type: string, description: "chat: the script tag for the website" }

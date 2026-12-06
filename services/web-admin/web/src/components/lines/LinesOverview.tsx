@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Activity, AlertTriangle, Cable, Clock, Hash, MessageCircle, MessageSquare, Mail, PhoneIncoming, PhoneOutgoing, Plus, Radio } from "lucide-react";
+import { Activity, AlertTriangle, Cable, Clock, Hash, MessageSquare, PhoneIncoming, PhoneOutgoing, Plus, Radio } from "lucide-react";
 import { KIND_LABEL } from "@server/lib/trunk-templates";
 import { api, errorText } from "@/lib/api";
 import { svc, useServiceAvailable } from "@/lib/svc";
@@ -13,6 +13,7 @@ import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { EmptyState, Skeleton } from "@/components/ui/misc";
+import { CHANNEL_ICON, channelLabel, type AnyChannel } from "@/lib/channels";
 
 // Lines overview: health strip, every connection (trunks and messaging channels) with its live
 // state and live channels, call volume over the last 24 hours, and why calls failed. Per-trunk
@@ -21,8 +22,6 @@ import { EmptyState, Skeleton } from "@/components/ui/misc";
 type Health = "unchecked" | "ok" | "degraded" | "down";
 interface ChannelAccount { id: string; kind: string; name: string; enabled: boolean; status: Health; status_detail?: string; last_checked_at: string | null }
 
-const CHANNEL_ICON: Record<string, typeof Mail> = { chat: MessageSquare, whatsapp: MessageCircle, email: Mail };
-const CHANNEL_LABEL: Record<string, string> = { chat: "Web chat", whatsapp: "WhatsApp", email: "Email", messenger: "Messenger", instagram: "Instagram", telegram: "Telegram", sms: "SMS" };
 const CHANNEL_HEALTH: Record<Health, { label: string; dot: string }> = {
   ok: { label: "Working", dot: "bg-success" },
   unchecked: { label: "Not checked yet", dot: "bg-muted-fg" },
@@ -158,14 +157,14 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
               );
             })}
             {chs.map((c) => {
-              const Icon = CHANNEL_ICON[c.kind] ?? MessageSquare;
+              const Icon = CHANNEL_ICON[c.kind as AnyChannel] ?? MessageSquare;
               const h = CHANNEL_HEALTH[c.status] ?? CHANNEL_HEALTH.unchecked;
               return (
                 <div key={c.id} className="flex items-center gap-3 py-2.5">
                   <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", c.enabled ? (c.kind === "chat" ? "bg-success" : h.dot) : "bg-muted-fg/60")} aria-hidden />
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-1.5 truncate text-[13.5px] font-medium"><Icon className="h-3.5 w-3.5 text-muted-fg" />{c.name}</span>
-                    <span className="block truncate text-[12px] text-muted-fg">{CHANNEL_LABEL[c.kind] ?? c.kind}{c.status_detail ? ` · ${c.status_detail}` : ""}</span>
+                    <span className="block truncate text-[12px] text-muted-fg">{channelLabel(c.kind)}{c.status_detail ? ` · ${c.status_detail}` : ""}</span>
                   </span>
                   {c.last_checked_at && <span className="hidden shrink-0 text-[12px] text-muted-fg sm:block">{relative(c.last_checked_at)}</span>}
                   <Badge tone={!c.enabled ? "neutral" : c.kind === "chat" || c.status === "ok" ? "success" : c.status === "down" ? "danger" : c.status === "degraded" ? "warning" : "neutral"}>

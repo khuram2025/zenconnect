@@ -281,7 +281,7 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 		}
 		for _, x := range *in.Channels {
 			if !engine.ValidChannel(x) {
-				return &FieldError{"channels", "each one of voice, chat, whatsapp, email"}
+				return &FieldError{"channels", "each one of " + strings.Join(engine.Channels, ", ")}
 			}
 		}
 		if len(q.Channels) == 0 {
@@ -812,7 +812,7 @@ func mergeCapacity(base, in map[string]int) (map[string]int, error) {
 	}
 	for ch, n := range in {
 		if !engine.ValidChannel(ch) {
-			return nil, &FieldError{"capacity", "keys are voice, chat, whatsapp, email"}
+			return nil, &FieldError{"capacity", "keys are " + strings.Join(engine.Channels, ", ")}
 		}
 		if n < 0 || n > 50 || (ch == engine.ChannelVoice && n > 1) {
 			return nil, &FieldError{"capacity." + ch, "0-50 (voice 0 or 1)"}
