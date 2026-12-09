@@ -373,6 +373,54 @@ def sync_queue_prompts():
     return len(want)
 
 
+def sync_queue_notify():
+    """Queue notification settings pbx-control needs without asking the ACD (ADR 0005 section 13, migration 052):
+    voicemail left by callers of a queue (overflow target voicemail <box>) and the e-mail of the user linked to each
+    supervisor extension -> queue/notify.json, rewritten only when it changes. Before 052 there is nothing to write.
+    {"tenants": {"<tid>": {"voicemail": [{queue_id, name, display_name, number, box, mode, emails,
+    supervisor_extensions}], "supervisor_emails": {"<ext>": "<email>"}}}}"""
+    path = OUT / "queue" / "notify.json"
+    doc = {"tenants": {}}
+    with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+        cur.execute("""SELECT count(*) FROM information_schema.columns
+                        WHERE table_name = 'acd_queues' AND column_name = 'notify_voicemail'""")
+        if not cur.fetchone()[0]:
+            return 0
+        cur.execute("""SELECT tenant_id::text, id::text, name, display_name, coalesce(number, ''),
+                              coalesce(overflow_type, ''), coalesce(overflow_value, ''), notify_voicemail,
+                              notify_emails, supervisor_extensions, notify_supervisors
+                         FROM acd_queues WHERE enabled ORDER BY tenant_id, name""")
+        sups = {}
+        for tid, qid, name, disp, number, otype, oval, mode, emails, sup_exts, notify_sups in cur.fetchall():
+            if not UUID_RE.match(tid):
+                continue
+            t = doc["tenants"].setdefault(tid, {"voicemail": [], "supervisor_emails": {}})
+            if notify_sups:
+                for x in sup_exts or []:
+                    sups.setdefault(tid, set()).add(x)
+            if mode != "off" and otype == "voicemail" and re.match(r"^[0-9]{2,8}$", oval):
+                t["voicemail"].append({"queue_id": qid, "name": name, "display_name": disp, "number": number,
+                                       "box": oval, "mode": mode, "emails": list(emails or []),
+                                       "supervisor_extensions": list(sup_exts or []) if notify_sups else []})
+        for tid, exts in sups.items():
+            # Same read as read_ext_settings: the web user linked to the extension's SIP account.
+            cur.execute("""SELECT s.username, w.email FROM sip_subscribers s
+                             JOIN web_users w ON w.sip_subscriber_id = s.id
+                            WHERE s.tenant_id = %s AND s.username = ANY(%s) AND w.email IS NOT NULL""",
+                        (tid, sorted(exts)))
+            for ext, email in cur.fetchall():
+                doc["tenants"][tid]["supervisor_emails"][ext] = email
+    text = json.dumps(doc, indent=1, sort_keys=True) + "\n"
+    try:
+        if path.read_text() == text:
+            return len(doc["tenants"])
+    except OSError:
+        pass
+    write_atomic(path, text)
+    log.info("queue notification settings written (%d tenants)", len(doc["tenants"]))
+    return len(doc["tenants"])
+
+
 def read_ext_settings(cur, by_sid):
     """Call handling (023-025) per extension: the settings row as stored (to_jsonb keeps this working
     across schema versions), the linked user's mobile/e-mail/team-chat status, greeting kinds, and the
@@ -526,6 +574,10 @@ def render_all():
         sync_queue_prompts()
     except Exception as e:  # noqa: BLE001  (queue prompts are optional: callers still hear the hold music)
         log.error("queue recording sync failed: %s", e)
+    try:
+        sync_queue_notify()
+    except Exception as e:  # noqa: BLE001  (notifications are optional: calls route without them)
+        log.error("queue notification settings sync failed: %s", e)
     features = load_features()
     pins = ensure_pins(tenants)
     try:
