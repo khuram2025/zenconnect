@@ -22,6 +22,8 @@ import datetime as dt
 import re
 from xml.sax.saxutils import escape, quoteattr
 
+import features
+
 DAY_ABBR = {"mon": "Mon", "tue": "Tue", "wed": "Wed", "thu": "Thu", "fri": "Fri", "sat": "Sat", "sun": "Sun"}
 HANGUP_SOUND = "voicemail/vm-not_available.wav"
 NUM_RE = re.compile(r"^[0-9]{3,6}$")
@@ -198,8 +200,9 @@ def features_xml(t):
     tenant's setup extensions (before extensions and outbound routes)."""
     dom = t["sip_domain"]
     out = []
+    fc = features.codes(t)
     pick = first_department(t, lambda d: d.get("pickup_enabled"))
-    if pick:
+    if pick and "pickup_group" in fc:
         conds = []
         by_dept = {}
         for e, d in sorted(pick.items()):
@@ -211,15 +214,15 @@ def features_xml(t):
         <action application="pickup" data="{pickup_key(dom, d['id'])}"/>
       </condition>""")
         out.append(f"""
-    <!-- *8: pick up a call ringing anyone in the caller's department -->
+    <!-- {fc['pickup_group']}: pick up a call ringing anyone in the caller's department -->
     <extension name="zc_group_pickup">
-      <condition field="destination_number" expression="^\\*8$"/>{''.join(conds)}
+      <condition field="destination_number" expression="^{features.rx(fc['pickup_group'])}$"/>{''.join(conds)}
       <condition>
         <action application="respond" data="404"/>
       </condition>
     </extension>""")
     op = first_department(t, lambda d: bool(d.get("operator_extension")))
-    if op:
+    if op and "operator" in fc:
         conds = []
         by_op = {}
         for e, d in sorted(op.items()):
@@ -231,9 +234,9 @@ def features_xml(t):
         <action application="transfer" data={a(f"{oper} XML {dom}")}/>
       </condition>""")
         out.append(f"""
-    <!-- 0: the caller's department receptionist -->
+    <!-- {fc['operator']}: the caller's department receptionist -->
     <extension name="zc_operator">
-      <condition field="destination_number" expression="^0$"/>{''.join(conds)}
+      <condition field="destination_number" expression="^{features.rx(fc['operator'])}$"/>{''.join(conds)}
     </extension>""")
     return "".join(out)
 

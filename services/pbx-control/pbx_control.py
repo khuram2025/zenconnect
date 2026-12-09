@@ -69,6 +69,7 @@ from nats.js.api import StorageType, StreamConfig
 from nats.js.errors import NotFoundError
 
 import extstatus
+import featurecodes
 import ivr
 
 log = logging.getLogger("pbx-control")
@@ -89,7 +90,7 @@ PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 ESL_EVENTS = ("RELOADXML CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
               "CHANNEL_HANGUP_COMPLETE CHANNEL_EXECUTE_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency zc::ivr vm::maintenance zc::trunk "
               "sofia::gateway_state "
-              "sofia::register sofia::unregister sofia::expire")
+              "sofia::register sofia::unregister sofia::expire zc::feature")
 REG_EVENTS = ("sofia::register", "sofia::unregister", "sofia::expire")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(r"^[0-9]{3,6}$")
@@ -428,6 +429,7 @@ class Control:
         self.exec_wait = {}      # sendmsg event-uuid -> Future(CHANNEL_EXECUTE_COMPLETE event)
         self.ivr = ivr.Runtime(self)
         self.xs = extstatus.ExtStatus(self)   # extension status globals for call handling (023-025, 036)
+        self.fc = featurecodes.FeatureCodes(self, uuid7, now_iso)  # *3 status, *62/*63, hot desking (048/049)
         self.registered = {}     # (tid, ext) -> a phone is registered (last state published)
         self.trunk_events = TrunkEvents()
         self.trunk_quiet = {}    # (trunk_id, kind, direction) -> time of the last limit/cps/call_failed row
@@ -583,6 +585,9 @@ class Control:
             return
         if name == "CUSTOM" and e.get("Event-Subclass") == "zc::ivr":
             self.ivr.start(e)
+            return
+        if name == "CUSTOM" and e.get("Event-Subclass") == "zc::feature":
+            asyncio.create_task(self.fc.on_event(e))
             return
         if name == "RELOADXML":
             self.xs.reset()  # the dial plan's X-PRE-PROCESS defaults overwrote the ring-group globals
@@ -2156,6 +2161,7 @@ async def main():
             ctl.xs.on_presence(parts[1], ev["data"])
     await nc.subscribe("zc.*.collab.presence.changed", cb=on_presence)
     asyncio.create_task(ctl.xs.run(STATE))
+    asyncio.create_task(ctl.fc.run(STATE))
     log.info("serving call.cmd.*, pbx.cmd.device_check_sync, pbx.cmd.vm_list|vm_update and pbx.cmd.registrations; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
     asyncio.create_task(ctl.trunk_usage_loop())
     asyncio.create_task(ctl.trunk_tidy_loop())

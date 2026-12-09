@@ -10,6 +10,7 @@ No SIP passwords or HA1 hashes are rendered: the edge authenticates against Post
 import re
 from xml.sax.saxutils import escape, quoteattr
 
+import features
 import groups
 
 EXT_RE = r"[0-9]{3,6}"
@@ -86,7 +87,7 @@ def dialplan_xml(t, ivr_ready=frozenset()):
         <action application="set" data="zc_dir=internal" inline="true"/>
       </condition>
     </extension>
-{caller_xml(t)}{emergency_xml(t)}{caller_policy_xml(t)}{groups.features_xml(t)}
+{caller_xml(t)}{emergency_xml(t)}{caller_policy_xml(t)}{groups.features_xml(t)}{features.features_xml(t, emergency_numbers(t.get('dialing') or {}))}
     <!-- clock for time conditions; global var zen_fake_hour (HH) overrides it for tests -->
     <extension name="zen_clock" continue="true">
       <condition field="${{zen_fake_hour}}" expression="^([0-9]{{2}})$">
@@ -100,43 +101,7 @@ def dialplan_xml(t, ivr_ready=frozenset()):
         <action application="answer"/>
         <action application="echo"/>
       </condition>
-    </extension>
-
-    <extension name="voicemail_check">
-      <condition field="destination_number" expression="^\\*98$">
-        <action application="answer"/>
-        <action application="voicemail" data="check default {dom} ${{caller_id_number}}"/>
-      </condition>
-    </extension>
-
-    <extension name="voicemail_deposit">
-      <condition field="destination_number" expression="^\\*99({EXT_RE})$">
-        <action application="answer"/>
-        <action application="sleep" data="500"/>
-        <action application="voicemail" data="default {dom} $1"/>
-      </condition>
-    </extension>
-
-    <extension name="park">
-      <condition field="destination_number" expression="^\\*70$">
-        <action application="answer"/>
-        <action application="valet_park" data="{lot} auto in 7001 7099"/>
-      </condition>
-    </extension>
-
-    <extension name="park_retrieve">
-      <condition field="destination_number" expression="^(70[0-9]{{2}})$">
-        <action application="answer"/>
-        <action application="valet_park" data="{lot} $1"/>
-      </condition>
-    </extension>
-
-    <extension name="directed_pickup">
-      <condition field="destination_number" expression="^\\*\\*({EXT_RE})$">
-        <action application="answer"/>
-        <action application="intercept" data="${{hash(select/{dom}-last_dial_ext/$1)}}"/>
-      </condition>
-    </extension>
+    </extension>{features.builtin_xml(t, lot)}
 
     <extension name="conference">
       <condition field="destination_number" expression="^(30[0-9]{{2}})$">
@@ -285,7 +250,7 @@ def dialplan_xml(t, ivr_ready=frozenset()):
     # departments, ring groups and paging groups (migrations 033/034, groups.py)
     parts.append(groups.groups_xml(t))
     parts.append(groups.pickup_legs_xml(t))
-    pk = "${zc_pk}" if groups.has_pickup(t) else ""
+    pk = features.extra_legs(t, groups.has_pickup(t))
 
     def local_ext(name, numbers, record):
         rec = (f"""
@@ -1091,7 +1056,7 @@ def ext_handling_xml(t, e, present, rec_path):
         <action application="set" data="zc_xcase=no_answer"/>
         <action application="transfer" data="zxd_{sid} XML {dom}"/>
       </condition>""")
-    pk = "${zc_pk}" if groups.has_pickup(t) else ""  # department pickup (*8) leg, groups.py
+    pk = features.extra_legs(t, groups.has_pickup(t))  # department pickup (*8) leg, groups.py
     if s.get("call_waiting") is False:
         out.append(f"""
       <condition field="${{limit_usage(hash zc_busy {busy_key})}}" expression="^[1-9]" break="on-true">
