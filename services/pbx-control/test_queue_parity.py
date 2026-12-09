@@ -67,8 +67,23 @@ class FakeJs:
         self.events.append((subject, json.loads(body)))
 
 
+def pin_paths(test):
+    """Point pbx_control's import-time paths at this file's TMP for one test. Another test module (feature codes,
+    CSAT) may import pbx_control first with its own ZEN_DIR, so the module constants cannot be trusted."""
+    from unittest import mock
+    for name, value in (
+        ("QUEUE_PROMPT_DIRS", ((Path(TMP) / "queue" / "prompts", "/etc/freeswitch/zen/queue/prompts"),
+                               (Path(TMP) / "ivr" / "prompts", "/etc/freeswitch/zen/ivr/prompts"))),
+        ("QUEUE_MEDIA_DELAY", 0.0),
+    ):
+        p = mock.patch.object(pc, name, value)
+        p.start()
+        test.addCleanup(p.stop)
+
+
 class Base(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        pin_paths(self)
         self.js = FakeJs()
         self.ctl = pc.Control(None, self.js)
         self.esl = FakeEsl()
