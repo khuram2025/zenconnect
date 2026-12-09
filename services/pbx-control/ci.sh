@@ -8,5 +8,5 @@ python3 -m venv .ci-venv
 . .ci-venv/bin/activate
 python -m pip install -q --upgrade pip
 python -m pip install -q nats-py==2.10.0   # the same version as the Dockerfile
-python -m py_compile pbx_control.py ivr.py extstatus.py
+python -m py_compile pbx_control.py ivr.py extstatus.py csat.py
 python -m unittest discover -v -p 'test_*.py'

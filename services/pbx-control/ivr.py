@@ -7,6 +7,8 @@ flow node by node with sendmsg/execute and waits for each CHANNEL_EXECUTE_COMPLE
 
 Events (stream ZC_IVR, CloudEvents): zc.<tid>.ivr.call.started | node | ended
   {call_id, flow_id, version, node_id, outcome?, did?, target?}
+Post-call CSAT (054, csat.py): when the flow has a switched-on survey (csat_surveys), the keys pressed on its
+questions are saved on the appliance's Postgres (csat_record), never in events or logs.
 No secrets, no caller input (digits) in any event or log line.
 """
 import asyncio
@@ -23,6 +25,8 @@ import urllib.parse
 from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+import csat
 
 log = logging.getLogger("pbx-control.ivr")
 ENV = os.environ.get
@@ -229,6 +233,8 @@ class Session:
         em = self.defn.get("emergency") or {}
         self.emergency = {str(n) for n in em.get("numbers") or [] if re.match(r"^[0-9]{2,6}$", str(n))}
         self.emergency_dest = str(em.get("destination") or "")
+        self.e = e              # the CUSTOM zc::ivr event (channel variables), for the CSAT survey (054)
+        self.survey = None      # csat.Run when this flow is a switched-on survey
 
     # --- helpers
     def get(self, name):
@@ -340,6 +346,7 @@ class Session:
         try:
             self.node_id = self.start
             await self.event("started")
+            await self.survey_begin()
             node = self.start
             for _ in range(MAX_STEPS):
                 n = self.nodes.get(node)
@@ -374,7 +381,27 @@ class Session:
                 await asyncio.shield(self.event("ended", **extra))
             except Exception as ex:  # noqa: BLE001
                 log.error("ivr.call.ended failed: %s", ex)
+            if self.survey:  # after ivr.call.ended: a CSAT failure never hides that event
+                try:
+                    await asyncio.shield(self.survey.finish(outcome))
+                except Exception as ex:  # noqa: BLE001
+                    log.error("csat finish failed: %s", type(ex).__name__)
         log.info("flow %s v%s on %s ended at %s: %s", self.flow_id, self.version, self.u, self.node_id, outcome)
+
+    async def survey_begin(self):
+        try:
+            call = getattr(self.ctl, "calls", {}).get(self.u)
+            self.survey = await self.rt.csat.begin(self, self.e, call, lambda x: self.ctl.is_user(self.dom, x))
+        except Exception as ex:  # noqa: BLE001
+            log.error("flow %s: csat survey not started: %s", self.flow_id, type(ex).__name__)
+            self.survey = None
+
+    def survey_answer(self, n, digits):
+        if self.survey:
+            try:
+                self.survey.answer(n, digits)
+            except Exception as ex:  # noqa: BLE001
+                log.error("csat answer not kept: %s", type(ex).__name__)
 
     async def step(self, n):
         t = n.get("type")
@@ -507,6 +534,7 @@ class Session:
             if digits and menu:
                 opt = options.get(digits)
                 if isinstance(opt, dict):
+                    self.survey_answer(n, digits)
                     await self.set_vars(opt.get("set"))
                     return opt.get("next")
                 if dd is not None and DIRECT_RE.match(digits):
@@ -516,6 +544,7 @@ class Session:
             elif digits and len(digits) >= min_d and (not n.get("pattern") or re.fullmatch(str(n["pattern"]), digits)):
                 if n.get("save_as") and re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", str(n["save_as"])):
                     self.vars[n["save_as"]] = digits
+                self.survey_answer(n, digits)
                 return n.get("next")
             # a key that is only the terminator counts as invalid: the caller did press something
             last = "invalid" if pressed else "no_input"
@@ -524,6 +553,8 @@ class Session:
                 break
         dest = (n.get("on_no_input") if last == "no_input" else n.get("on_invalid") if last == "invalid" else None)
         log.info("flow %s: %s attempts used up (last: %s)", self.flow_id, n.get("id"), last or "-")
+        if self.survey:
+            self.survey.used_up(n, last)
         return dest or n.get("on_failure")
 
     async def ring(self, ext, timeout_s):
@@ -659,6 +690,7 @@ class Runtime:
         self.tts_logged = set()
         self.tts_jobs = {}      # cache file -> render task (one at a time per text)
         self.prerendered = set()  # (flow_id, version) whose say texts were rendered by this process
+        self.csat = csat.Csat()   # post-call surveys (054); records nothing unless a survey is switched on
 
     async def publish(self, tid, kind, data, correlation):
         await self.ctl.publish_event(tid, f"ivr.call.{kind}", data, correlation, "ZC_IVR")
@@ -756,6 +788,8 @@ class Runtime:
             log.warning("call %s: flow %s has no node %s, starting at the top", u, flow_id, node)
             node = ""
         self.prerender(doc)
+        if self.csat.on:
+            self.csat.ensure_loop()  # writes survey runs kept during a database outage
         s = Session(self.ctl, self, u, tid, dom, doc, node or None, e)
         task = asyncio.ensure_future(s.run())
         self.runs[u] = (task, s)
