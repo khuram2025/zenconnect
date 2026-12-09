@@ -28,9 +28,15 @@ interface Customer { id: string; display_name: string; language?: string; identi
 interface Conversation {
   id: string; account_id: string; channel: Channel; customer_id: string; status: Status; subject?: string; language?: string;
   queue_name?: string; offer_attempt?: number; offer_user_id?: string; offer_expires_at?: string | null; user_id?: string;
+  /** First-responder offers (053): every agent listed may accept; the first one gets it. */
+  offer_candidates?: Array<{ agent_id: string; user_id?: string; attempt: number }>; link_id?: string;
   last_customer_message_at?: string | null; last_message_at?: string | null; assigned_at?: string | null; closed_at?: string | null;
   close_reason?: string; disposition?: string; created_at: string; customer?: Customer; reply_window_open?: boolean;
 }
+/** An offer waiting for this user: theirs alone, or one of a first-responder offer. */
+const offeredTo = (c: Conversation, uid?: string) =>
+  !!uid && c.status === "offered" && (c.offer_user_id === uid || !!c.offer_candidates?.some((o) => o.user_id === uid));
+
 interface Template { name: string; language: string; params?: string[] }
 interface Message {
   id: string; direction: "in" | "out"; author: "customer" | "agent" | "bot" | "system"; text?: string; html?: string;
@@ -87,7 +93,7 @@ export function InboxPage() {
   const items = useMemo(() => {
     const all = list.data?.items ?? [];
     // "Mine" for a supervisor: only what is offered or assigned to them.
-    return view === "mine" && isSup ? all.filter((c) => c.user_id === me?.user.id || c.offer_user_id === me?.user.id) : all;
+    return view === "mine" && isSup ? all.filter((c) => c.user_id === me?.user.id || offeredTo(c, me?.user.id)) : all;
   }, [list.data, view, isSup, me?.user.id]);
   const open = items.find((c) => c.id === openId) ?? null;
 
@@ -122,7 +128,7 @@ export function InboxPage() {
               <EmptyState icon={<Inbox />} title={view === "closed" ? "Nothing closed yet" : "All caught up"} description={view === "mine" ? "New chats, messages and emails are offered here when you are available." : undefined} />
             ) : (
               <ul>
-                {items.map((c) => <ConversationRow key={c.id} c={c} active={c.id === openId} mine={c.offer_user_id === me?.user.id && c.status === "offered"} onClick={() => setOpenId(c.id)} />)}
+                {items.map((c) => <ConversationRow key={c.id} c={c} active={c.id === openId} mine={offeredTo(c, me?.user.id)} onClick={() => setOpenId(c.id)} />)}
               </ul>
             )}
           </div>
@@ -212,7 +218,8 @@ function Thread({ tid, c, meId, onBack }: { tid: string; c: Conversation; meId: 
   const [closing, setClosing] = useState(false);
   const [transferring, setTransferring] = useState(false);
   const left = useCountdown(conv.status === "offered" ? conv.offer_expires_at : null);
-  const offeredToMe = conv.status === "offered" && conv.offer_user_id === meId;
+  const offeredToMe = offeredTo(conv, meId);
+  const shared = (conv.offer_candidates?.length ?? 0) > 1;
   const mineOpen = conv.status === "assigned" && conv.user_id === meId;
   const Icon = ICON[conv.channel];
 
@@ -240,7 +247,7 @@ function Thread({ tid, c, meId, onBack }: { tid: string; c: Conversation; meId: 
 
       {offeredToMe && (
         <div className="flex flex-wrap items-center gap-3 border-b border-primary/20 bg-primary/5 px-5 py-3">
-          <div className="flex-1 text-[13px]"><span className="font-semibold">New {LABEL[conv.channel].toLowerCase()} for you.</span>{left !== null && <span className="text-muted-fg"> Offer ends in {left >= 60 ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : `${left}s`}.</span>}</div>
+          <div className="flex-1 text-[13px]"><span className="font-semibold">{shared ? `New ${LABEL[conv.channel].toLowerCase()} for your team. First to accept gets it.` : `New ${LABEL[conv.channel].toLowerCase()} for you.`}</span>{left !== null && <span className="text-muted-fg"> Offer ends in {left >= 60 ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : `${left}s`}.</span>}</div>
           <Button size="sm" variant="secondary" loading={act.isPending && act.variables?.action === "decline"} onClick={() => act.mutate({ action: "decline" })}>Decline</Button>
           <Button size="sm" variant="success" data-testid="inbox-accept" loading={act.isPending && act.variables?.action === "accept"} onClick={() => act.mutate({ action: "accept" })}><Check className="h-3.5 w-3.5" />Accept</Button>
         </div>
