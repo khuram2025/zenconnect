@@ -541,7 +541,9 @@ services:
     environment:
       CHANNELS_ADDR: ":8100"
       CHANNELS_PUBLIC_URL: https://${SIP_IP}:9443
-      CHANNELS_TRUST_PROXY: "false"
+      # 8106 is bound to loopback; webphone's nginx (9443) sets X-Forwarded-For to the client's
+      # address, so per-visitor rate limits on /l/ chat links see the real client.
+      CHANNELS_TRUST_PROXY: "true"
       CHANNELS_DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
       NATS_URL: nats://nats:4222
       NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}

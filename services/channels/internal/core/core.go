@@ -304,6 +304,11 @@ type Inbound struct {
 	Attachments    []model.Attachment
 	// SkipRouting stores the message without starting routing (pre-chat form only).
 	SkipRouting bool
+	// Chat links (053): the link's queue overrides the account's, the conversation records
+	// the link, and the link's greeting replaces the account's.
+	QueueName string
+	LinkID    string
+	Greeting  *string
 }
 
 // InboundResult says what happened.
@@ -371,8 +376,8 @@ func (s *Service) Receive(ctx context.Context, tid string, in Inbound) (InboundR
 			conv = model.Conversation{
 				ID: events.UUIDv7(), TenantID: tid, AccountID: acct.ID, Channel: acct.Kind, CustomerID: custID,
 				Status: model.StatusQueued, Subject: subject, Language: firstNonEmpty(r.Language, lang),
-				Priority: r.Priority, RequiredSkills: append([]string{}, r.RequiredSkills...), QueueName: r.QueueName,
-				ExternalThread: in.ExternalThread, CreatedAt: now,
+				Priority: r.Priority, RequiredSkills: append([]string{}, r.RequiredSkills...), QueueName: firstNonEmpty(in.QueueName, r.QueueName),
+				ExternalThread: in.ExternalThread, LinkID: in.LinkID, CreatedAt: now,
 			}
 			if prev, err := s.lastAgentFor(ctx, tx, custID); err == nil {
 				conv.LastAgentID = prev
@@ -389,7 +394,7 @@ func (s *Service) Receive(ctx context.Context, tid string, in Inbound) (InboundR
 		if reopened {
 			conv.Status, conv.ClosedAt, conv.CloseReason, conv.Disposition, conv.Note = model.StatusQueued, nil, "", "", ""
 			conv.ContactID, conv.QueueID, conv.AgentID, conv.UserID = "", "", "", ""
-			conv.QueueName = r.QueueName
+			conv.QueueName = firstNonEmpty(in.QueueName, r.QueueName)
 			start = true
 		}
 		if in.SkipRouting {
@@ -456,6 +461,9 @@ func (s *Service) Receive(ctx context.Context, tid string, in Inbound) (InboundR
 		return res, nil
 	}
 	r := Routing(acct)
+	if in.Greeting != nil {
+		r.GreetingText = *in.Greeting
+	}
 	if c.Status == model.StatusBot {
 		if r.GreetingText != "" && res.Created {
 			_, _ = s.systemMessage(ctx, tid, c.ID, "bot", r.GreetingText)
@@ -717,7 +725,11 @@ type OfferCommand struct {
 	UserID              string `json:"user_id"`
 	OfferTimeoutSeconds int    `json:"offer_timeout_seconds"`
 	AutoAccept          bool   `json:"auto_accept"`
-	Target              *struct {
+	// Offers: a first_responder offer (052) to several agents at once, each with its own
+	// attempt; the first to accept wins. AgentID/UserID/Attempt then name the first leg
+	// and Attempt is the offer's base attempt.
+	Offers []model.OfferCandidate `json:"offers,omitempty"`
+	Target *struct {
 		Type  string `json:"type"`
 		Value string `json:"value"`
 	} `json:"target,omitempty"`
@@ -793,6 +805,12 @@ func (s *Service) offer(ctx context.Context, tid string, cmd OfferCommand) error
 		}
 		c.ContactID, c.QueueID = cmd.ContactID, firstNonEmpty(cmd.QueueID, c.QueueID)
 		c.OfferAttempt, c.OfferAgentID, c.OfferUserID = cmd.Attempt, cmd.AgentID, cmd.UserID
+		c.OfferCandidates = nil
+		if len(cmd.Offers) > 1 && !cmd.AutoAccept {
+			// Offered to several agents: nobody holds it until one of them accepts.
+			c.OfferAgentID, c.OfferUserID = "", ""
+			c.OfferCandidates = append([]model.OfferCandidate(nil), cmd.Offers...)
+		}
 		if cmd.AutoAccept {
 			c.Status, c.AgentID, c.UserID, c.LastAgentID = model.StatusAssigned, cmd.AgentID, cmd.UserID, cmd.AgentID
 			c.AssignedAt, c.OfferExpiresAt = tp(now), nil
@@ -818,11 +836,18 @@ func (s *Service) offer(ctx context.Context, tid string, cmd OfferCommand) error
 	if !preview_ && c.Subject != "" {
 		firstText = c.Subject
 	}
-	s.publish(ctx, tid, "offered", c, map[string]any{
-		"conversation_id": c.ID, "contact_id": c.ContactID, "queue_id": nullable(c.QueueID), "attempt": c.OfferAttempt,
-		"agent_id": c.OfferAgentID, "user_id": nullable(c.OfferUserID), "channel": c.Channel, "customer_id": c.CustomerID,
-		"expires_at": c.OfferExpiresAt, "preview": preview(firstText), "auto_accept": cmd.AutoAccept,
-	})
+	legs := c.OfferCandidates
+	if len(legs) == 0 {
+		legs = []model.OfferCandidate{{AgentID: c.OfferAgentID, UserID: c.OfferUserID, Attempt: c.OfferAttempt}}
+	}
+	for _, l := range legs { // one event per agent: each desktop shows its own offer
+		s.publish(ctx, tid, "offered", c, map[string]any{
+			"conversation_id": c.ID, "contact_id": c.ContactID, "queue_id": nullable(c.QueueID), "attempt": l.Attempt,
+			"agent_id": l.AgentID, "user_id": nullable(l.UserID), "channel": c.Channel, "customer_id": c.CustomerID,
+			"expires_at": c.OfferExpiresAt, "preview": preview(firstText), "auto_accept": cmd.AutoAccept,
+			"first_responder": len(c.OfferCandidates) > 0,
+		})
+	}
 	if cmd.AutoAccept {
 		s.acceptedEvent(ctx, c)
 	}
@@ -849,7 +874,7 @@ func (s *Service) cancelOffer(ctx context.Context, tid string, cmd OfferCommand)
 		if c.Status != model.StatusOffered || c.ContactID != cmd.ContactID || (cmd.Attempt != 0 && c.OfferAttempt != cmd.Attempt) {
 			return nil // already resolved: idempotent
 		}
-		c.Status, c.OfferExpiresAt = model.StatusQueued, nil
+		c.Status, c.OfferExpiresAt, c.OfferCandidates = model.StatusQueued, nil, nil
 		changed = true
 		return tx.SaveConversation(ctx, c)
 	})
@@ -886,7 +911,7 @@ func (s *Service) overflow(ctx context.Context, tid string, cmd OfferCommand) er
 		} else {
 			c.Status = model.StatusBacklog
 		}
-		c.ContactID, c.OfferExpiresAt = "", nil
+		c.ContactID, c.OfferExpiresAt, c.OfferCandidates = "", nil, nil
 		return tx.SaveConversation(ctx, c)
 	})
 	if err != nil || prev == c.Status {
@@ -931,7 +956,20 @@ func (s *Service) Accept(ctx context.Context, tid, convID string, attempt int, a
 		if c.Status == model.StatusAssigned && c.UserID == a.UserID && (attempt == 0 || attempt == c.OfferAttempt) {
 			return errAlready
 		}
-		if c.Status != model.StatusOffered || (attempt != 0 && attempt != c.OfferAttempt) {
+		if c.Status != model.StatusOffered {
+			return ErrState
+		}
+		if len(c.OfferCandidates) > 0 {
+			// First responder: the first candidate to accept takes it; the ACD withdraws the rest.
+			leg, ok := c.CandidateFor(a.UserID)
+			if !ok {
+				return ErrForbidden
+			}
+			if attempt != 0 && attempt != c.OfferAttempt && attempt != leg.Attempt {
+				return ErrState
+			}
+			c.OfferAttempt, c.OfferAgentID, c.OfferUserID, c.OfferCandidates = leg.Attempt, leg.AgentID, leg.UserID, nil
+		} else if attempt != 0 && attempt != c.OfferAttempt {
 			return ErrState
 		}
 		if c.OfferUserID == "" || c.OfferUserID != a.UserID {
@@ -962,33 +1000,67 @@ func (s *Service) Decline(ctx context.Context, tid, convID string, attempt int, 
 func (s *Service) declineOffer(ctx context.Context, tid, convID string, attempt int, cause string, a *Actor) error {
 	var c model.Conversation
 	var agentID, userID string
+	var evAttempt int
+	partial := false
 	err := s.Store.InTenant(ctx, tid, func(tx *store.Tx) error {
 		var err error
 		c, err = tx.LockConversation(ctx, convID)
 		if err != nil {
 			return err
 		}
-		if c.Status != model.StatusOffered || (attempt != 0 && attempt != c.OfferAttempt) {
+		if c.Status != model.StatusOffered {
 			return ErrState
-		}
-		if a != nil && !a.Supervisor && c.OfferUserID != a.UserID {
-			return ErrForbidden
 		}
 		if a == nil && c.OfferExpiresAt != nil && c.OfferExpiresAt.After(s.now()) {
 			return ErrState
 		}
-		agentID, userID = c.OfferAgentID, c.OfferUserID
-		c.Status, c.OfferExpiresAt = model.StatusQueued, nil
+		evAttempt = c.OfferAttempt
+		if len(c.OfferCandidates) > 0 && a != nil {
+			// One agent of a first-responder offer says no: only their leg ends. A supervisor
+			// declining (no leg of their own) ends the whole offer.
+			if leg, ok := c.CandidateFor(a.UserID); ok {
+				if attempt != 0 && attempt != c.OfferAttempt && attempt != leg.Attempt {
+					return ErrState
+				}
+				agentID, userID, evAttempt = leg.AgentID, leg.UserID, leg.Attempt
+				rest := make([]model.OfferCandidate, 0, len(c.OfferCandidates))
+				for _, o := range c.OfferCandidates {
+					if o.Attempt != leg.Attempt {
+						rest = append(rest, o)
+					}
+				}
+				c.OfferCandidates = rest
+				if len(rest) > 0 {
+					partial = true
+					return tx.SaveConversation(ctx, c)
+				}
+			} else if !a.Supervisor {
+				return ErrForbidden
+			}
+		} else {
+			if attempt != 0 && attempt != c.OfferAttempt {
+				return ErrState
+			}
+			if a != nil && !a.Supervisor && c.OfferUserID != a.UserID {
+				return ErrForbidden
+			}
+			agentID, userID = c.OfferAgentID, c.OfferUserID
+		}
+		c.Status, c.OfferExpiresAt, c.OfferCandidates = model.StatusQueued, nil, nil
 		return tx.SaveConversation(ctx, c)
 	})
 	if err != nil {
 		return err
 	}
+	// A whole first-responder offer that ran out (or a supervisor's decline) carries no
+	// agent_id and the base attempt: the ACD ends every leg (ADR 0005 section 13).
 	s.publish(ctx, tid, "offer_declined", c, map[string]any{
-		"conversation_id": c.ID, "contact_id": c.ContactID, "queue_id": nullable(c.QueueID), "attempt": c.OfferAttempt,
+		"conversation_id": c.ID, "contact_id": c.ContactID, "queue_id": nullable(c.QueueID), "attempt": evAttempt,
 		"agent_id": agentID, "user_id": nullable(userID), "cause": cause, "channel": c.Channel,
 	})
-	s.statusChanged(ctx, c, model.StatusOffered)
+	if !partial {
+		s.statusChanged(ctx, c, model.StatusOffered)
+	}
 	return nil
 }
 
