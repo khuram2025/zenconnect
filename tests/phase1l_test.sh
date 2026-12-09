@@ -176,7 +176,7 @@ cleanup_rows() {
 
 setup() {
   cleanup_rows
-  local wav; wav=$(silence_wav) p
+  local wav p; wav=$(silence_wav)
   for p in l1-language l1-main l1-noinput l1-invalid l1-sales; do
     api ivr PUT "/prompts/$p/ar" "{\"audio_base64\":\"$wav\",\"description\":\"phase1l silence\"}" >/dev/null
   done
