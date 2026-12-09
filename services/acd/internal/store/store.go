@@ -175,6 +175,9 @@ func mapPgErr(err error) error {
 		case "zc_dial_number_unique":
 			// 044 guard: the number is already an IVR, extension or group of the tenant.
 			return &ConflictError{"number_in_use", "this number is already used by an IVR, extension or group"}
+		case "zc_feature_code_number":
+			// 048 guard (feature codes branch): the number is a feature code of the tenant.
+			return &ConflictError{"number_in_use", "this number is a feature code of the company"}
 		case "acd_skills_tenant_id_name_key":
 			return &ConflictError{"skill_exists", "a skill with this name exists"}
 		case "acd_agents_tenant_id_sip_subscriber_id_key":
