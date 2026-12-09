@@ -57,10 +57,10 @@ EDGE = f"{SIP_IP}:5060"
 KAM_RPC = ENV("KAMAILIO_RPC_URL", "http://127.0.0.1:8088/RPC")
 TRIGGER_DURABLE = "pbx-provisioner-trunk-did"
 TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*", "zc.*.pbx.group.*", "zc.*.pbx.routing.*")
-# IVR flows a DID points at (ivr-studio owns ZC_IVR): published flow, shared schedules, recordings
+# IVR flows (ivr-studio owns ZC_IVR): published flows, shared schedules, recordings, dialable IVR numbers (044)
 IVR_STREAM = "ZC_IVR"
 IVR_DURABLE = "pbx-provisioner-ivr"
-IVR_FILTERS = ("zc.*.ivr.flow.*", "zc.*.ivr.schedule.*", "zc.*.ivr.prompt.*")
+IVR_FILTERS = ("zc.*.ivr.flow.*", "zc.*.ivr.schedule.*", "zc.*.ivr.prompt.*", "zc.*.ivr.number.*")
 PROMPT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 PROMPT_LANG_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -133,6 +133,7 @@ def read_db():
                                                        "emergency_caller_id"), row[1:]))
         read_call_policy(cur, tenants)
         read_groups(cur, tenants)
+        read_ivr_numbers(cur, tenants)
     for tr in trunks:
         tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
     for d in dids:
@@ -272,18 +273,32 @@ def read_groups(cur, tenants):
                 e["record_calls"] = True
 
 
-def read_ivr(dids):
-    """Published flows of DIDs with target ivr -> files for the IVR runtime (pbx-control):
-    ivr/<flow_id>.json = ivr_published_flow() (shared schedules inlined), and the recordings it uses at
+def read_ivr_numbers(cur, tenants):
+    """Dialable IVR numbers (044) -> t["ivr_numbers"], rendered by render.ivr_numbers_xml()."""
+    cur.execute("SELECT to_regclass('public.ivr_numbers') IS NOT NULL")
+    if not cur.fetchone()[0]:  # 044 not applied yet: no IVR numbers
+        return
+    cur.execute("SELECT tenant_id::text, number, flow_id::text, start_node, language, name, enabled, schedule_override "
+                "FROM ivr_numbers ORDER BY number")
+    cols = ("tenant_id", "number", "flow_id", "start_node", "language", "name", "enabled", "schedule_override")
+    for row in cur:
+        n = dict(zip(cols, row))
+        if n["tenant_id"] in tenants:
+            tenants[n["tenant_id"]].setdefault("ivr_numbers", []).append(n)
+
+
+def read_ivr():
+    """Every published flow -> files for the IVR runtime (pbx-control): ivr/<flow_id>.json =
+    ivr_published_flow() (shared schedules inlined), and the recordings it uses at
     ivr/prompts/<tid>/<lang>/<name>.wav, rewritten only when their sha256 changes. Returns the set of
-    (tenant_id, flow_id) that are ready; a DID of another tenant than its flow is never ready."""
-    want = {(d["tenant_id"], d["target_value"]) for d in dids
-            if d["target_type"] == "ivr" and d["enabled"] and UUID_RE.match(str(d["target_value"] or ""))}
+    (tenant_id, flow_id) that are ready. All published flows, not only those a DID points at: IVR numbers
+    (044), inbound rules, queue overflow {type: ivr}, transfers between flows and on_timeout returns
+    all start flows by id. A DID/number of another tenant than its flow is never ready."""
     ready, files, prompts = set(), {}, set()
-    if not want:
-        return ready, files, prompts
     with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
-        for tid, fid in sorted(want):
+        cur.execute("SELECT tenant_id::text, id::text FROM ivr_flows WHERE published_version IS NOT NULL ORDER BY id")
+        want = cur.fetchall()
+        for tid, fid in want:
             cur.execute("SELECT ivr_published_flow(%s::uuid)", (fid,))
             row = cur.fetchone()
             doc = row[0] if row else None
@@ -320,10 +335,10 @@ def write_atomic_bytes(path, data, mode=0o644):
     os.replace(tmp, path)
 
 
-def sync_ivr(dids):
-    """Write the IVR runtime files, drop the ones no DID needs. Not part of the FreeSWITCH config:
-    pbx-control reads them per call, so they never need a reloadxml."""
-    ready, files, prompts = read_ivr(dids)
+def sync_ivr():
+    """Write the IVR runtime files, drop the ones of flows no longer published. Not part of the
+    FreeSWITCH config: pbx-control reads them per call, so they never need a reloadxml."""
+    ready, files, prompts = read_ivr()
     for path, text in files.items():
         if not path.exists() or path.read_text() != text:
             write_atomic(path, text)
@@ -333,7 +348,7 @@ def sync_ivr(dids):
     for old in root.glob("*.json"):
         if old not in files:
             old.unlink()
-            log.info("IVR flow %s removed (unpublished or no DID)", old.stem)
+            log.info("IVR flow %s removed (unpublished)", old.stem)
     for old in (root / "prompts").glob("*/*/*.wav"):
         if old not in prompts:
             old.unlink()
@@ -484,7 +499,7 @@ def render_all():
     """Read DB, render every tenant. Returns True if any file changed."""
     tenants, trunks, trunk_secrets, dids = read_db()
     try:
-        ivr_ready = sync_ivr(dids)
+        ivr_ready = sync_ivr()
         STATE["ivr_ready"] = ivr_ready
     except Exception as e:  # noqa: BLE001  (keep the last known state; the DIDs still route)
         log.error("IVR flow sync failed: %s", e)
@@ -735,7 +750,7 @@ def validate(msg):
 
 
 async def on_ivr(m):
-    """ivr-studio events (flow published/deleted, shared schedule or recording changed) -> resync."""
+    """ivr-studio events (flow published/deleted, shared schedule, recording or IVR number changed) -> resync."""
     parts = m.subject.split(".")
     try:
         ev = json.loads(m.data)
@@ -743,7 +758,7 @@ async def on_ivr(m):
         ev = None
     await m.ack()
     if (ev and len(parts) == 5 and parts[2] == "ivr" and ev.get("tenantid") == parts[1] and UUID_RE.match(parts[1])
-            and parts[3] in ("flow", "schedule", "prompt")):
+            and parts[3] in ("flow", "schedule", "prompt", "number")):
         log.info("event zc.%s.ivr.%s.%s", parts[1], parts[3], parts[4])
         return "resync"
     return None

@@ -1,12 +1,12 @@
 // Business-hours evaluation shared by the simulator, the schedules API and
 // (by contract, docs/flow-format.md) the call runtime. In the schedule's own
 // time zone, first match wins:
-//   1. an active override (no `until`, or now < until)  -> its mode
+//   1. an active override (from <= now < until; either may be absent) -> its mode
 //   2. a holiday covering today -> "open" inside one of its hours, else "holiday"
 //   3. today in closed_dates    -> "holiday"
 //   4. a weekly window holds now -> "open", else "closed"
 
-import type { Holiday, Schedule, ScheduleState } from "./types.js";
+import type { Holiday, Schedule, ScheduleOverride, ScheduleState } from "./types.js";
 
 export const DAY_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
 
@@ -67,8 +67,16 @@ export interface StateDetail {
 }
 
 export function overrideActive(s: Schedule, now: Date): boolean {
-  const o = s.override;
+  return overrideOn(s.override, now);
+}
+
+/** An override is on in [from, until); either end may be absent. A time that does not parse switches it off. */
+export function overrideOn(o: ScheduleOverride | undefined | null, now: Date): boolean {
   if (!o) return false;
+  if (o.from !== undefined) {
+    const f = Date.parse(o.from);
+    if (!Number.isFinite(f) || now.getTime() < f) return false;
+  }
   if (!o.until) return true;
   const t = Date.parse(o.until);
   return Number.isFinite(t) && now.getTime() < t;

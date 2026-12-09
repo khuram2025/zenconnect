@@ -42,6 +42,9 @@ HTTP_MAX_BYTES = 65536
 TTS_ENGINES = {"en": ("flite", "mod_flite", "slt")}
 TTS_VOICES = {"flite": ("kal", "slt", "rms", "awb")}
 REFUSE_QUEUE = {"unknown_queue", "queue_disabled", "queue_full"}
+QUEUE_NUMBER_RE = re.compile(r"^80[0-9]{2}$")
+LANG_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
+MODES = ("open", "closed", "holiday")
 
 _flows = {}  # flow_id -> (mtime_ns, doc)
 
@@ -96,6 +99,27 @@ def _ts(s):
     return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
 
 
+def override_active(ov, now):
+    """An override {mode, from?, until?} is on when now is in [from, until); a bad time switches it off."""
+    if not isinstance(ov, dict) or ov.get("mode") not in MODES:
+        return False
+    try:
+        if ov.get("from") and now < _ts(ov["from"]):
+            return False
+        return not ov.get("until") or now < _ts(ov["until"])
+    except (ValueError, TypeError):
+        return False
+
+
+def parse_number_override(v):
+    """zc_ivr_override channel variable "<mode>|<from>|<until>" (render.ivr_override_value) -> dict or None."""
+    mode, _, rest = str(v or "").partition("|")
+    if mode not in MODES:
+        return None
+    frm, _, until = rest.partition("|")
+    return {"mode": mode, **({"from": frm} if frm else {}), **({"until": until} if until else {})}
+
+
 def schedule_state(sch, now=None):
     """open | closed | holiday, in the schedule's time zone; first match wins (flow-format.md)."""
     now = now or datetime.now(timezone.utc)
@@ -107,13 +131,8 @@ def schedule_state(sch, now=None):
     local = now.astimezone(tz)
     today, minutes = local.date(), local.hour * 60 + local.minute
     ov = sch.get("override")
-    if isinstance(ov, dict) and ov.get("mode") in ("open", "closed", "holiday"):
-        try:
-            active = not ov.get("until") or now < _ts(ov["until"])
-        except ValueError:
-            active = False
-        if active:
-            return ov["mode"]
+    if override_active(ov, now):
+        return ov["mode"]
     for h in sch.get("holidays") or []:
         try:
             if _covers(h, today):
@@ -194,6 +213,9 @@ class Session:
         self.nodes = {n.get("id"): n for n in self.defn.get("nodes") or [] if isinstance(n, dict)}
         self.start = start_node or self.defn.get("start")
         self.did = e.get("variable_zc_did")
+        self.number = e.get("variable_zc_ivr_number") if re.match(r"^[0-9]{4}$", e.get("variable_zc_ivr_number") or "") else None
+        # per-IVR-number override (044): beats every schedule of the flow while it is on
+        self.number_override = parse_number_override(e.get("variable_zc_ivr_override"))
         self.vars = {
             "caller_number": e.get("Caller-Caller-ID-Number"),
             "called_number": self.did or e.get("Caller-Destination-Number"),
@@ -227,6 +249,8 @@ class Session:
         data = {"call_id": self.u, "flow_id": self.flow_id, "version": self.version, "node_id": self.node_id}
         if self.did:
             data["did"] = self.did
+        if self.number:
+            data["number"] = self.number
         data.update(extra)
         await self.rt.publish(self.tid, kind, data, self.u)
 
@@ -236,6 +260,15 @@ class Session:
                 or e.get("Answer-State") == "hangup":
             raise Hangup()
         return e
+
+    async def set_vars(self, values):
+        """A menu option's `set`. A new language is also kept on the channel (zc_ivr_language), so the
+        caller's choice survives a transfer to another IVR number and a return from a queue (on_timeout)."""
+        for k, v in (values or {}).items():
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", str(k)):
+                self.vars[k] = v
+                if k == "language" and LANG_RE.match(str(v)):
+                    await self.ctl.esl.api(f"uuid_setvar {self.u} zc_ivr_language {v}")
 
     async def ensure_answered(self):
         if not self.answered:
@@ -387,7 +420,10 @@ class Session:
             return not self.cond(w["not"])
         if "schedule" in w:
             sch = (self.defn.get("schedules") or {}).get(w["schedule"])
-            st = schedule_state(sch) if isinstance(sch, dict) else "closed"
+            if self.number_override and override_active(self.number_override, datetime.now(timezone.utc)):
+                st = self.number_override["mode"]
+            else:
+                st = schedule_state(sch) if isinstance(sch, dict) else "closed"
             want = w.get("is")
             return st == "open" if want == "open" else st == "holiday" if want == "holiday" else st in ("closed", "holiday")
         if "var" in w:
@@ -419,6 +455,11 @@ class Session:
         await self.ctl.esl.api(f"uuid_transfer {self.u} {self.emergency_dest} XML {self.dom}")
 
     async def collect(self, n):
+        """A menu or an input. A failed attempt is "no_input" (no key before timeout_ms) or "invalid" (keys
+        that are not an option / do not fit the input rules). The next attempt starts with that kind's
+        prompt (no_input_prompt / invalid_prompt, else retry_prompt), then the main prompt. Attempts end
+        after max_attempts in all, or max_no_input / max_invalid of one kind; the call then goes to
+        on_no_input / on_invalid for the kind of the last failure, else on_failure."""
         menu = n.get("mode", "menu") == "menu"
         options = {str(k): v for k, v in (n.get("options") or {}).items()} if menu else {}
         dd = n.get("direct_dial") if menu and isinstance(n.get("direct_dial"), dict) else None
@@ -428,12 +469,18 @@ class Session:
         inter = int(n.get("inter_digit_timeout_ms") or 2000)
         term = str(n.get("terminator") or "#")[:1]
         tries = max(1, int(n.get("max_attempts") or 3))
+        limit = {"no_input": max(1, int(n.get("max_no_input") or tries)),
+                 "invalid": max(1, int(n.get("max_invalid") or tries))}
+        count = {"no_input": 0, "invalid": 0}
+        last = None
         for attempt in range(tries):
-            prompt = n.get("retry_prompt") if attempt and n.get("retry_prompt") else n.get("prompt")
-            files = await self.prompt_files(prompt, wait=TTS_WAIT)
-            if attempt and n.get("retry_prompt"):
-                files += await self.prompt_files(n.get("prompt"), wait=TTS_WAIT)
+            files = []
+            if attempt:
+                lead = n.get(f"{last}_prompt") or n.get("retry_prompt")
+                files = await self.prompt_files(lead, wait=TTS_WAIT)
+            files += await self.prompt_files(n.get("prompt"), wait=TTS_WAIT)
             digits = await self.read_digits(files, timeout, term)
+            pressed = bool(digits)
             if digits and digits != term:
                 # how many more keys can still matter: an emergency number this is the start of, a
                 # longer menu option, direct dial, or input up to max_digits
@@ -457,26 +504,27 @@ class Session:
             if digits in self.emergency:
                 await self.emergency_now()
                 return None
-            if not digits:
-                continue
-            if menu:
+            if digits and menu:
                 opt = options.get(digits)
                 if isinstance(opt, dict):
-                    for k, v in (opt.get("set") or {}).items():
-                        if re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", str(k)):
-                            self.vars[k] = v
+                    await self.set_vars(opt.get("set"))
                     return opt.get("next")
                 if dd is not None and DIRECT_RE.match(digits):
                     if await self.ring(digits, int(dd.get("timeout_s") or 20)):
                         return None
                     return dd.get("on_failure") or n.get("on_failure")
-                continue
-            if len(digits) < min_d or (n.get("pattern") and not re.fullmatch(str(n["pattern"]), digits)):
-                continue
-            if n.get("save_as") and re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", str(n["save_as"])):
-                self.vars[n["save_as"]] = digits
-            return n.get("next")
-        return n.get("on_failure")
+            elif digits and len(digits) >= min_d and (not n.get("pattern") or re.fullmatch(str(n["pattern"]), digits)):
+                if n.get("save_as") and re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", str(n["save_as"])):
+                    self.vars[n["save_as"]] = digits
+                return n.get("next")
+            # a key that is only the terminator counts as invalid: the caller did press something
+            last = "invalid" if pressed else "no_input"
+            count[last] += 1
+            if count[last] >= limit[last]:
+                break
+        dest = (n.get("on_no_input") if last == "no_input" else n.get("on_invalid") if last == "invalid" else None)
+        log.info("flow %s: %s attempts used up (last: %s)", self.flow_id, n.get("id"), last or "-")
+        return dest or n.get("on_failure")
 
     async def ring(self, ext, timeout_s):
         """Ring a tenant extension from inside the flow. True when it answered (the flow is over), False
@@ -504,8 +552,10 @@ class Session:
         fail = n.get("on_failure")
         if kind == "queue" and tg.get("queue"):
             await self.ensure_answered()
+            q = str(tg["queue"])[:64]
             lang = self.vars.get("language")
-            req = {"call_id": self.u, "queue_name": str(tg["queue"])[:64],
+            # a queue by its ACD name, or by its number (8000-8099) as on 3CX
+            req = {"call_id": self.u, ("queue_number" if QUEUE_NUMBER_RE.match(q) else "queue_name"): q,
                    "caller_number": self.vars.get("caller_number"), "language": lang,
                    "max_wait_seconds": int(n.get("timeout_s") or 300)}
             if self.caller_name:
@@ -516,20 +566,34 @@ class Session:
                 req["required_skills"] = [str(s)[:64] for s in n["required_skills"]][:16]
             if n.get("intent"):
                 req["intent"] = str(n["intent"])[:64]
-            if fail and NODE_RE.match(str(fail)):
+            # after timeout_s in the queue: timeout_target (an extension or a mailbox, e.g. the 3CX "destination
+            # if no answer"), else (unless use_queue_overflow) back into this flow at on_failure, else the
+            # queue's own overflow
+            tt = n.get("timeout_target") if isinstance(n.get("timeout_target"), dict) else {}
+            tt_ext = str(tt.get("extension") or "")
+            queue_decides = n.get("use_queue_overflow") is True
+            if tt.get("kind") in ("extension", "voicemail") and DIRECT_RE.match(tt_ext):
+                req["on_timeout"] = {"type": tt["kind"], "value": tt_ext}
+            elif fail and NODE_RE.match(str(fail)) and not queue_decides:
                 req["on_timeout"] = {"type": "ivr", "value": f"{self.flow_id}:{fail}"}
             rep = await self.ctl.request_enqueue(self.tid, self.u, req)
             if rep and rep.get("ok"):
-                self.outcome, self.target = "routed", f"queue:{tg['queue']}"
+                self.outcome, self.target = "routed", f"queue:{q}"
                 await self.ctl.set_queue_vars(self.u, rep)
                 await self.ctl.esl.api(f"uuid_transfer {self.u} zc_ivr_queued XML {self.dom}")
+                media = getattr(self.ctl, "queue_media", None)  # queue intro/comfort prompts (ACD parity work)
+                if media:
+                    await media(self.tid, self.u, rep)
                 return None
             code = (rep or {}).get("code", "no_reply")
-            if code not in REFUSE_QUEUE and (rep or {}).get("fallback"):
-                self.outcome, self.target = "routed", f"{rep['fallback'].get('type')}:{rep['fallback'].get('value')}"
-                await self.ctl.transfer(self.tid, self.u, rep["fallback"])
+            fb = (rep or {}).get("fallback")
+            # the queue's own overflow: for "nobody logged in", when the node lets the queue decide, or when the
+            # node has nowhere else to go (a full or switched-off queue would otherwise end the call)
+            if fb and (code not in REFUSE_QUEUE or queue_decides or not fail):
+                self.outcome, self.target = "routed", f"{fb.get('type')}:{fb.get('value')}"
+                await self.ctl.transfer(self.tid, self.u, fb)
                 return None
-            log.info("flow %s: queue %s refused (%s), on_failure", self.flow_id, tg["queue"], code)
+            log.info("flow %s: queue %s refused (%s), on_failure", self.flow_id, q, code)
             return fail
         ext = str(tg.get("extension") or "")
         if kind == "extension" and DIRECT_RE.match(ext):

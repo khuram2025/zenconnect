@@ -169,4 +169,29 @@ describe("PostgresFlowStore", { skip: !url || !adminUrl ? "TEST_DATABASE_URL / T
       await admin.query("ROLLBACK");
     }
   });
+  it("keeps IVR numbers and queues in one number space (044)", async () => {
+    const fl = await store.createFlow(t1, { name: "numbers" }, "u1");
+    await store.addVersion(t1, fl.id, v(menuFlow()), "u1");
+    await store.publish(t1, fl.id, 1, "u1");
+    await admin.query("INSERT INTO acd_queues (tenant_id, name, display_name, number) VALUES ($1, 'sales', 'Sales', '8001')", [t1]);
+    const input = { flow_id: fl.id, start_node: "menu", language: "ar", name: "Arabic menu", enabled: true };
+    const made = await store.putNumber(t1, "8000", input, "u1");
+    assert.equal(made.created, true);
+    assert.equal(made.record.start_node, "menu");
+    const again = await store.putNumber(t1, "8000", { ...input, enabled: false }, "u2");
+    assert.equal(again.created, false);
+    assert.equal(again.record.enabled, false);
+    await assert.rejects(store.putNumber(t1, "8001", input, "u1"), (e: ConflictError) => e.code === "number_in_use" && /queue/.test(e.message));
+    await assert.rejects(store.putNumber(t1, "3001", input, "u1"), (e: ConflictError) => e.code === "number_reserved");
+    await assert.rejects(admin.query("INSERT INTO acd_queues (tenant_id, name, display_name, number) VALUES ($1, 'support', 'Support', '8000')", [t1]), /already used by a ivr/);
+    const ov = await store.setNumberOverride(t1, "8000", { mode: "closed", from: "2030-01-01T00:00:00Z" }, "u1");
+    assert.deepEqual(ov!.schedule_override, { mode: "closed", from: "2030-01-01T00:00:00Z" });
+    assert.deepEqual((await store.listNumbers(t1)).map((n) => n.number), ["8000"]);
+    assert.deepEqual(await store.listNumbers(t2), []);
+    assert.equal(await store.getNumber(t2, "8000"), null);
+    assert.deepEqual(await store.flowNumbers(t1, fl.id), ["8000"]);
+    await assert.rejects(store.deleteFlow(t1, fl.id), (e: ConflictError) => e.code === "flow_has_numbers");
+    assert.equal(await store.deleteNumber(t1, "8000"), true);
+    assert.equal(await store.deleteFlow(t1, fl.id), true);
+  });
 });

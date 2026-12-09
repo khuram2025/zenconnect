@@ -164,6 +164,9 @@ jobs:
       # f (ufw) and g (unattended-upgrades) check the dev VM host, not the product.
       - name: phase 0 tests
         run: bash tests/phase0_test.sh a b c d e
+      - name: IVR numbers and the shared number space (migration 044)
+        if: success() || failure()
+        run: bash tests/ivr_numbers_db_test.sh
       - name: container logs
         if: failure()
         run: docker compose -f deploy/compose/docker-compose.yml logs --tail=200

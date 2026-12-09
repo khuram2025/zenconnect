@@ -120,6 +120,34 @@ export interface RuntimeFlow {
   prompts: Array<{ name: string; language: string; sha256: string }>;
 }
 
+/** A dialable IVR number (migration 044, docs/ivr-numbers.md). */
+export interface IvrNumberRecord {
+  id: string;
+  tenant_id: string;
+  /** Four digits; may be inside the queue range 8000-8099. */
+  number: string;
+  flow_id: string;
+  /** Node to start at (a submenu); null = the flow's start. */
+  start_node: string | null;
+  /** Language to start in; null = the caller's earlier choice, else the flow's default. */
+  language: string | null;
+  name: string | null;
+  enabled: boolean;
+  schedule_override: (ScheduleOverride & { set_by?: string; set_at?: string }) | null;
+  created_by: string;
+  updated_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IvrNumberInput {
+  flow_id: string;
+  start_node: string | null;
+  language: string | null;
+  name: string | null;
+  enabled: boolean;
+}
+
 /** A flow whose latest or published version points at a shared schedule. */
 export interface ScheduleUse {
   flow_id: string;
@@ -149,6 +177,15 @@ export interface FlowStore {
   deleteSchedule(tenant: string, id: string): Promise<boolean>;
   /** Flows whose latest or published version refers to the schedule. */
   scheduleUses(tenant: string, id: string): Promise<ScheduleUse[]>;
+
+  listNumbers(tenant: string): Promise<IvrNumberRecord[]>;
+  getNumber(tenant: string, number: string): Promise<IvrNumberRecord | null>;
+  /** Create or replace; the override is kept. ConflictError number_in_use / number_reserved. */
+  putNumber(tenant: string, number: string, input: IvrNumberInput, actor: string): Promise<{ record: IvrNumberRecord; created: boolean }>;
+  setNumberOverride(tenant: string, number: string, override: IvrNumberRecord["schedule_override"], actor: string): Promise<IvrNumberRecord | null>;
+  deleteNumber(tenant: string, number: string): Promise<boolean>;
+  /** Numbers that run this flow. */
+  flowNumbers(tenant: string, flowId: string): Promise<string[]>;
 
   listPrompts(tenant: string): Promise<PromptMeta[]>;
   getPromptAudio(tenant: string, name: string, language: string): Promise<{ meta: PromptMeta; audio: Buffer } | null>;

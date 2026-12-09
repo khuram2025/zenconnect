@@ -1161,7 +1161,11 @@ class Control:
             return False
 
     def is_number(self, dom, ext):
-        """A dial-plan number of the tenant that is not a phone (ring group, queue...)."""
+        """A dial-plan number of the tenant that is not a phone (ring group, IVR number, queue...). Queue
+        numbers are not listed one by one: the dial plan sends every 80xx that is not an IVR number to the
+        ACD (render.py acd_queue)."""
+        if QUEUE_RE.match(ext or ""):
+            return True
         try:
             return f'expression="^{ext}$"' in (DIRECTORY.parent / "dialplan" / f"{dom}.xml").read_text()
         except OSError:

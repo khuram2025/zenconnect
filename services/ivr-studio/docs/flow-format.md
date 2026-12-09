@@ -43,12 +43,12 @@ the TypeScript types are `src/flow/types.ts`.
 |------|--------|-------|
 | `answer` | | `next` |
 | `play` | `prompt` | `next` |
-| `collect_dtmf` | `mode` (`menu`/`input`), `prompt`, `retry_prompt?`, `min_digits`, `max_digits`, `timeout_ms`, `inter_digit_timeout_ms?` (default 2000), `terminator?`, `max_attempts`, `save_as?`, `pattern?`, `sensitive?`, `direct_dial?` (menu only) | menu: `options{digits: {next, set?}}`, `direct_dial.on_failure`; input: `next`; both: `on_failure` |
+| `collect_dtmf` | `mode` (`menu`/`input`), `prompt`, `retry_prompt?`, `no_input_prompt?`, `invalid_prompt?`, `min_digits`, `max_digits`, `timeout_ms` (1000-60000), `inter_digit_timeout_ms?` (default 2000), `terminator?`, `max_attempts`, `max_no_input?`, `max_invalid?` (1-5), `save_as?`, `pattern?`, `sensitive?`, `direct_dial?` (menu only) | menu: `options{digits: {next, set?}}`, `direct_dial.on_failure`; input: `next`; both: `on_no_input?`, `on_invalid?`, `on_failure` |
 | `condition` | `branches[{when}]` | `branches[].next`, `else` |
-| `route` | `target` (`{kind: queue, queue}`, `{kind: extension, extension}` or `{kind: voicemail, extension}`), `timeout_s`, `priority?` (0-9), `required_skills?` (e.g. `["lang_ar"]`, queues only), `intent?` | success leaves the flow; `on_failure` |
+| `route` | `target` (`{kind: queue, queue}` where `queue` is the queue name or its 80xx number, `{kind: extension, extension}` or `{kind: voicemail, extension}`), `timeout_s`, `priority?` (0-9), `required_skills?` (e.g. `["lang_ar"]`, queues only), `intent?`, `timeout_target?` (`{kind: extension\|voicemail, extension}`, queues only), `use_queue_overflow?` (queues only) | success leaves the flow; `on_failure` |
 | `ai_agent` | `agent` (profile id), `instructions?`, `language?`, `max_turns`, `timeout_s`, `inputs?`, `outputs?` | `outcomes{name: node}`, `on_error` |
 | `http_tool` | `method`, `url`, `headers?`, `body?`, `timeout_ms`, `save_as?` | `next` (2xx), `on_error` |
-| `transfer` | `to` (E.164 or `sip:`), `timeout_s` | success leaves the flow; `on_failure` |
+| `transfer` | `to` (E.164, an internal number such as another IVR number, or `sip:`), `timeout_s` | success leaves the flow; `on_failure` |
 | `hangup` | `reason?` | none |
 
 Every node may also carry `label` and `ui {x, y}` (canvas position; ignored by
@@ -57,9 +57,25 @@ everything except the builder and the diff).
 - **Prompts** are `{"say": {"en": "...", "ar": "..."}}` or `{"audio": {...}}`,
   with an entry for every flow language. Text may use `{{variable}}` or
   `{{variable.field}}`.
-- **Retries** are built into `collect_dtmf`: silence or invalid input
-  re-prompts (with `retry_prompt` first) up to `max_attempts`, then
-  `on_failure`. Flows never need hand-made retry loops.
+- **Retries** are built into `collect_dtmf`: silence for `timeout_ms` is a
+  no-input try, a key that is not an option (or only the terminator) is an
+  invalid try. Each re-prompt plays `no_input_prompt` / `invalid_prompt` (else
+  `retry_prompt`) first. Tries end at `max_attempts`, or earlier at
+  `max_no_input` / `max_invalid`; the call then goes to `on_no_input` or
+  `on_invalid` by the kind of the last try, else `on_failure`. Flows never need
+  hand-made retry loops.
+- **Announcement-only menus** (3CX IVRs without keys): a menu with no `options`
+  is allowed when it has `on_no_input`, e.g. `timeout_ms: 1000`,
+  `on_no_input` -> a hangup or a `transfer` to another IVR number, and
+  `on_invalid` -> the menu itself so any key replays the announcement.
+- **Queues**: by default the call comes back into the flow at `on_failure` when
+  `timeout_s` runs out in the queue. `timeout_target` sends it to an extension
+  or mailbox instead; `use_queue_overflow: true` leaves it to the queue's own
+  overflow (and a full or closed queue uses that overflow too).
+- **IVR numbers**: a flow can be dialled on 4-digit internal numbers, including
+  inside the queue range 8000-8099, see `docs/ivr-numbers.md` at the repository
+  root. Each number may start the flow at its own node and language; the
+  caller's language survives transfers between IVR numbers.
 - **Menu options** can set variables, e.g. `{"next": "welcome", "set": {"language": "ar"}}`
   switches the call's language.
 - **Conditions** are `{var, op, value}` (`eq`, `neq`, `in`, `exists`,
@@ -107,7 +123,9 @@ everything except the builder and the diff).
   (a half day). `recurring: "yearly"` repeats on the same month and day (a range may cross the new year).
 - `closed_dates`: older form of an all-day holiday.
 - `override`: a manual switch ("closed now", "open late", emergency) that beats
-  hours and holidays until `until` (RFC 3339), or until it is removed.
+  hours and holidays from `from` (optional) until `until` (RFC 3339), or until
+  it is removed. An IVR number can carry its own override with the same shape,
+  which wins for calls on that number.
 - `ref`: the id of a **shared schedule** (`/ivr/schedules`). Its hours, holidays
   and override are used at call time, so a holiday or the override switch takes
   effect without republishing. The other fields are a snapshot taken when the
@@ -115,7 +133,7 @@ everything except the builder and the diff).
 
 Evaluation, in the schedule's time zone, first match wins:
 
-1. an active override (no `until`, or now < `until`): its `mode`
+1. an active override (now >= `from` if given, and no `until` or now < `until`): its `mode`; an IVR number's own override is checked first
 2. a holiday covering today: `open` inside one of its `hours`, otherwise `holiday`
 3. today in `closed_dates`: `holiday`
 4. a weekly window containing now: `open`, otherwise `closed`

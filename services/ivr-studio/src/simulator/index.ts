@@ -130,23 +130,42 @@ export function simulate(flow: Flow, scenario: SimScenario, opts: SimOptions = {
         break;
 
       case "collect_dtmf": {
+        // Same rules as the runtime (pbx-control ivr.py): a failed attempt is "no_input" or "invalid"; the
+        // next attempt starts with that kind's prompt (else retry_prompt); attempts end after max_attempts,
+        // or max_no_input / max_invalid of one kind; then on_no_input / on_invalid, else on_failure.
         let chosen: { port: string; to: string | undefined } | undefined;
+        let last: "no_input" | "invalid" | undefined;
+        const count = { no_input: 0, invalid: 0 };
+        const limit = { no_input: node.max_no_input ?? node.max_attempts, invalid: node.max_invalid ?? node.max_attempts };
+        const fail = (kind: "no_input" | "invalid") => {
+          last = kind;
+          count[kind]++;
+          return count[kind] >= limit[kind];
+        };
         for (let attempt = 1; attempt <= node.max_attempts && !chosen; attempt++) {
-          const heard = [attempt > 1 ? say(node.retry_prompt) : undefined, say(node.prompt)].filter(Boolean).join(" ");
+          const lead = attempt > 1 ? say((last === "no_input" ? node.no_input_prompt : last === "invalid" ? node.invalid_prompt : undefined) ?? node.retry_prompt) : undefined;
+          const heard = [lead, say(node.prompt)].filter(Boolean).join(" ");
           const ev = peek();
           if (ev && !("dtmf" in ev) && !("no_input" in ev)) return mismatch("digits or no_input");
           events.shift();
           if (!ev || "no_input" in ev) {
             steps.push({ node_id: node.id, type: node.type, say: heard, input: "(no input)", note: `attempt ${attempt}/${node.max_attempts}` });
+            if (fail("no_input")) break;
             continue;
           }
           let digits = ev.dtmf;
+          const pressed = digits !== "";
           if (node.terminator && digits.endsWith(node.terminator)) digits = digits.slice(0, -1);
           if (isEmergency(digits)) {
             steps.push({ node_id: node.id, type: node.type, say: heard });
             return emergency(node.id, digits);
           }
           const shown = node.sensitive ? MASK : digits;
+          if (!digits) {
+            steps.push({ node_id: node.id, type: node.type, say: heard, input: pressed ? "(terminator only)" : "(no input)", note: `attempt ${attempt}/${node.max_attempts}` });
+            if (fail(pressed ? "invalid" : "no_input")) break;
+            continue;
+          }
           if (node.mode === "menu") {
             const opt = node.options?.[digits];
             if (!opt && node.direct_dial && DIRECT_DIAL_RE.test(digits)) {
@@ -171,7 +190,10 @@ export function simulate(flow: Flow, scenario: SimScenario, opts: SimOptions = {
               if (node.save_as) vars[node.save_as] = digits;
               steps.push({ node_id: node.id, type: node.type, say: heard, input: shown, port: `option:${digits}` });
               chosen = { port: `option:${digits}`, to: opt.next };
-            } else steps.push({ node_id: node.id, type: node.type, say: heard, input: shown, note: `invalid choice, attempt ${attempt}/${node.max_attempts}` });
+            } else {
+              steps.push({ node_id: node.id, type: node.type, say: heard, input: shown, note: `invalid choice, attempt ${attempt}/${node.max_attempts}` });
+              if (fail("invalid")) break;
+            }
           } else {
             const okLen = digits.length >= node.min_digits && digits.length <= node.max_digits;
             const okPat = !node.pattern || new RegExp(node.pattern).test(digits);
@@ -179,12 +201,16 @@ export function simulate(flow: Flow, scenario: SimScenario, opts: SimOptions = {
               if (node.save_as) vars[node.save_as] = digits;
               steps.push({ node_id: node.id, type: node.type, say: heard, input: shown, port: "next" });
               chosen = { port: "next", to: node.next };
-            } else steps.push({ node_id: node.id, type: node.type, say: heard, input: shown, note: `invalid input, attempt ${attempt}/${node.max_attempts}` });
+            } else {
+              steps.push({ node_id: node.id, type: node.type, say: heard, input: shown, note: `invalid input, attempt ${attempt}/${node.max_attempts}` });
+              if (fail("invalid")) break;
+            }
           }
         }
         if (!chosen) {
-          steps.push({ node_id: node.id, type: node.type, port: "on_failure", note: "attempts used up" });
-          chosen = { port: "on_failure", to: node.on_failure };
+          const port = last === "no_input" && node.on_no_input ? "on_no_input" : last === "invalid" && node.on_invalid ? "on_invalid" : "on_failure";
+          steps.push({ node_id: node.id, type: node.type, port, note: `attempts used up (last: ${last === "no_input" ? "no input" : "invalid"})` });
+          chosen = { port, to: port === "on_no_input" ? node.on_no_input : port === "on_invalid" ? node.on_invalid : node.on_failure };
         }
         current = go(chosen.port, chosen.to);
         break;
