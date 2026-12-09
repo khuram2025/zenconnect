@@ -340,6 +340,39 @@ def sync_ivr(dids):
     return ready
 
 
+def sync_queue_prompts():
+    """Recordings that ACD queues play (intro and comfort prompts, ADR 0005 section 12, acd_queue_prompts() from
+    migration 046) -> queue/prompts/<tid>/<lang>/<name>.wav for pbx-control, rewritten only when their sha256
+    changes; files no queue uses any more are removed. Before 046 is applied there is nothing to write."""
+    root = OUT / "queue" / "prompts"
+    want = set()
+    with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regprocedure('acd_queue_prompts()') IS NOT NULL")
+        if not cur.fetchone()[0]:
+            return 0
+        cur.execute("SELECT tenant_id::text, name, language, sha256 FROM acd_queue_prompts()")
+        for tid, name, lang, sha in cur.fetchall():
+            if not UUID_RE.match(tid) or not PROMPT_NAME_RE.match(name) or not PROMPT_LANG_RE.match(lang):
+                continue
+            path = root / tid / lang / f"{name}.wav"
+            want.add(path)
+            try:
+                if hashlib.sha256(path.read_bytes()).hexdigest() == sha:
+                    continue
+            except OSError:
+                pass
+            cur.execute("SELECT audio FROM ivr_prompts WHERE tenant_id = %s AND name = %s AND language = %s",
+                        (tid, name, lang))
+            r = cur.fetchone()
+            if r:
+                write_atomic_bytes(path, bytes(r[0]))
+                log.info("queue recording %s/%s/%s written", tid, lang, name)
+    for old in root.glob("*/*/*.wav"):
+        if old not in want:
+            old.unlink()
+    return len(want)
+
+
 def read_ext_settings(cur, by_sid):
     """Call handling (023-025) per extension: the settings row as stored (to_jsonb keeps this working
     across schema versions), the linked user's mobile/e-mail/team-chat status, greeting kinds, and the
@@ -489,6 +522,10 @@ def render_all():
     except Exception as e:  # noqa: BLE001  (keep the last known state; the DIDs still route)
         log.error("IVR flow sync failed: %s", e)
         ivr_ready = STATE.get("ivr_ready", set())
+    try:
+        sync_queue_prompts()
+    except Exception as e:  # noqa: BLE001  (queue prompts are optional: callers still hear the hold music)
+        log.error("queue recording sync failed: %s", e)
     features = load_features()
     pins = ensure_pins(tenants)
     try:
