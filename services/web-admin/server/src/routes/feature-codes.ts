@@ -17,7 +17,7 @@ import { makeEvent } from "../events/envelope.js";
 type P = { Params: { tid: string; desk: string } };
 const ADMIN = ["tenant_admin"] as const;
 const VIEW = ["tenant_admin", "supervisor"] as const;
-const STATUSES = ["auto", "available", "away", "dnd", "out_of_office"] as const;
+const STATUSES = ["auto", "available", "away", "dnd", "out_of_office", "lunch", "business_trip"] as const; // 063: last two
 
 export const PROFILES = ["zenconnect", "3cx"] as const;
 

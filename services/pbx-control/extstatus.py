@@ -3,7 +3,7 @@
 pbx-provisioner renders each extension's rules into the dial plan; what changes without a settings
 change is kept here and handed to FreeSWITCH as global variables the dial plan reads at call time:
 
-  zc_xs_<id>   available | away | dnd | out_of_office
+  zc_xs_<id>   available | away | dnd | out_of_office | lunch | business_trip (063)
   zc_xh_<id>   open | closed (office hours)
   zc_xrg_<id>  ring-group leg: user/<ext>@<domain>, or error/NO_ANSWER when the status takes no ring-group calls
   zc_sch_<schedule id without dashes>  open | closed | holiday, for inbound call rules (030) that follow
@@ -12,7 +12,7 @@ change is kept here and handed to FreeSWITCH as global variables the dial plan r
 (<id> = sip_subscribers.id), and as two FreeSWITCH hashes for other dial-plan rules (ring groups), keyed
 <ext>@<domain> (mod_hash splits its argument on "/", so the key cannot contain one):
 
-  hash zc_status  available | away | dnd | out_of_office
+  hash zc_status  available | away | dnd | out_of_office | lunch | business_trip
   hash zc_rg      "1" when the status takes ring-group calls (its forwarding.ring_groups), else "0"
 
 Extensions without a settings row have no entries (an empty lookup: ring as before).
@@ -43,7 +43,8 @@ import ivr
 log = logging.getLogger("pbx-control")
 ENV = os.environ.get
 STATUS_FILE = Path(ENV("ZEN_DIR", "/zen")) / "ext-status.json"
-STATUSES = ("available", "away", "dnd", "out_of_office")
+STATUSES = ("available", "away", "dnd", "out_of_office", "lunch", "business_trip")
+RINGS_GROUPS_BY_DEFAULT = ("available", "lunch")   # without a ring_groups entry (lunch acts as available)
 TICK_S = float(ENV("EXT_STATUS_TICK_S", "5"))
 FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemail")
 VOICEMAIL_DIR = ENV("VOICEMAIL_DIR", "/voicemail")
@@ -153,7 +154,7 @@ class ExtStatus:
             st, hours = compute(x, (c[0], c[1]) if c else None, now)
             out[f"zc_xs_{sid}"] = st
             out[f"zc_xh_{sid}"] = hours
-            rg = (x.get("ring_groups") or {}).get(st, st == "available")
+            rg = (x.get("ring_groups") or {}).get(st, st in RINGS_GROUPS_BY_DEFAULT)
             out[f"zc_xrg_{sid}"] = f"user/{x['extension']}@{x['domain']}" if rg else "error/NO_ANSWER"
             key = f"{x['extension']}@{x['domain']}"
             out[f"hash:zc_status:{key}"] = st

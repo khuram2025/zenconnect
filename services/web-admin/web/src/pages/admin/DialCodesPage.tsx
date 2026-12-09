@@ -51,18 +51,29 @@ export function DialCodesPage() {
   );
 }
 
+// Status digits after the status code (048 default; 063 adds lunch and business trip).
+const STATUS_DIGIT_DEFAULT: Record<string, string> = { "0": "available", "1": "away", "2": "dnd", "3": "away", "4": "out_of_office", "9": "auto" };
+const STATUS_CHOICES = [
+  { value: "", label: "Not used" }, { value: "available", label: "Available" }, { value: "away", label: "Away" },
+  { value: "dnd", label: "Do not disturb" }, { value: "out_of_office", label: "Out of office" },
+  { value: "lunch", label: "Lunch" }, { value: "business_trip", label: "Business trip" },
+  { value: "auto", label: "Automatic (team chat and office hours)" },
+];
+
 function CodesCard({ tid, admin }: { tid: string; admin: boolean }) {
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["feature-codes", tid], queryFn: () => api<FeatureCodes>(`/tenants/${tid}/feature-codes`) });
   const [profile, setProfile] = useState<"zenconnect" | "3cx">("zenconnect");
   const [codes, setCodes] = useState<Record<string, string>>({});
   const [operator, setOperator] = useState("");
+  const [smap, setSmap] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<FieldError[]>([]);
   useEffect(() => {
     if (!q.data) return;
     setProfile(q.data.profile);
     setCodes(Object.fromEntries(q.data.features.map((f) => [f.key, f.code ?? ""])));
     setOperator(q.data.operator_extension ?? "");
+    setSmap({ ...q.data.status_map });
     setErrors([]);
   }, [q.data]);
   const body = () => {
@@ -72,7 +83,9 @@ function CodesCard({ tid, admin }: { tid: string; admin: boolean }) {
       const def = f.defaults[profile] ?? "";
       if (want !== def) overrides[f.key] = want === "" ? null : want;
     }
-    return { profile, codes: overrides, operator_extension: operator.trim() || null, status_map: {}, version: q.data?.version };
+    // only digits that differ from the default map are stored (a default digit cannot be removed)
+    const status_map = Object.fromEntries(Object.entries(smap).filter(([d, v]) => v && v !== STATUS_DIGIT_DEFAULT[d]));
+    return { profile, codes: overrides, operator_extension: operator.trim() || null, status_map, version: q.data?.version };
   };
   const save = useMutation({
     mutationFn: () => api<FeatureCodes>(`/tenants/${tid}/feature-codes`, { method: "PUT", body: body() }),
@@ -116,6 +129,23 @@ function CodesCard({ tid, admin }: { tid: string; admin: boolean }) {
             ))}
           </tbody>
         </Table>
+        {(codes.status ?? "").trim() !== "" && (
+          <div>
+            <div className="text-[13px] font-medium">Status digits</div>
+            <p className="mb-2 text-[12.5px] text-muted-fg">
+              {`Dial ${codes.status.trim()} and a digit to change your status, e.g. ${codes.status.trim()}3. For 3CX phones and habits, set 3 to Lunch and 4 to Business trip. Lunch rings like Available and Business trip goes to voicemail like Out of office until a user gets rules of their own.`}
+            </p>
+            {errors.find((e) => e.field.startsWith("status_map")) && <p className="mb-2 text-[12px] text-danger">{errors.find((e) => e.field.startsWith("status_map"))!.message}</p>}
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+              {Array.from({ length: 10 }, (_, i) => String(i)).map((d) => (
+                <Field key={d} label={`${codes.status.trim()}${d}`}>
+                  <Select aria-label={`Status for digit ${d}`} value={smap[d] ?? ""} onValueChange={(v) => setSmap({ ...smap, [d]: v })}
+                    options={STATUS_CHOICES.filter((c) => c.value !== "" || !(d in STATUS_DIGIT_DEFAULT))} />
+                </Field>
+              ))}
+            </div>
+          </div>
+        )}
         {q.data.hotdesk_sessions.length > 0 && (
           <p className="text-[12.5px] text-muted-fg">Hot desks in use: {q.data.hotdesk_sessions.map((s) => `${s.extension} on ${s.desk}`).join(", ")}.</p>
         )}

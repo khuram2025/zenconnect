@@ -28,7 +28,7 @@ set -a; . "$COMPOSE_DIR/.env"; set +a
 IP=$SIP_IP; A=acme.local; G=globex.local
 
 ALL=(defaults vm_access vm_deposit operator park unpark_empty pickup status acd hide_cid billing hotdesk hotdesk_bad_pin
-     conf_collision conf_bad_pin conf_rooms vm_policy vm_operator vm_menu_operator vm_retention)
+     conf_collision conf_bad_pin conf_rooms vm_policy vm_operator vm_menu_operator vm_retention lunch_trip)
 CONF_ORG=582913; CONF_PART=7351; CONF_ROOM=100   # synthetic
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 declare -a SUMMARY=(); FAILED=0
@@ -470,6 +470,47 @@ check_vm_retention() {
      && [ "$rows" = 'report:0,purge:0' ]; then
     pass vm_retention "retention only reports until deletion is turned on; with it on, a new message is kept (only older ones go)"
   else fail vm_retention "msg=$VM_INJECTED left=$left rows=$rows"; fi
+  absorb_mwi 25072 2>/dev/null
+}
+
+check_lunch_trip() {
+  # 063: before the company maps any digit to them, neither status is in any dial plan
+  local before; before=$( (plan $A; plan $G) | grep -cE 'lunch|business_trip')
+  admin_sql "UPDATE pbx_feature_settings SET status_map = '{\"3\": \"lunch\", \"4\": \"business_trip\"}' WHERE tenant_id = '$TA'" >/dev/null
+  "${DC[@]}" kill -s HUP pbx-provisioner >/dev/null 2>&1
+  local i; for i in $(seq 1 30); do
+    plan $A | grep -q 'zc_feature_arg=business_trip' && fs "xml_locate dialplan" 2>/dev/null | grep -q 'zc_feature_arg=business_trip' && break
+    sleep 1
+  done
+  sleep 2
+  local g; g=$(plan $G | grep -cE 'lunch|business_trip')
+  reg_ready 1002 25072 || { fail lunch_trip "1002 could not register"; return; }
+  # *33: lunch, and calls still ring like available
+  uac_bye 1002 '*33' 25064 26200; local r1=$?
+  local s1; s1=$(wait_sql "SELECT x.manual_status FROM extension_settings x JOIN sip_subscribers s ON s.id = x.subscriber_id
+                           WHERE s.tenant_id = '$TA' AND s.username = '1002'" lunch 8)
+  local h1; for i in $(seq 1 10); do h1=$(hash_get "zc_status/1002@$A"); [ "$h1" = lunch ] && break; sleep 1; done
+  uas uas_answer.xml 25072 27020 lt_1002; local b=$!
+  sleep 0.5
+  uac 1000 1002 25062 26000 1500; local ra=$?
+  wait $b; local rb=$?
+  # *34: business trip, and calls go straight to voicemail like out of office (no ringing)
+  uac_bye 1002 '*34' 25064 26200; local r2=$?
+  local s2; s2=$(wait_sql "SELECT x.manual_status FROM extension_settings x JOIN sip_subscribers s ON s.id = x.subscriber_id
+                           WHERE s.tenant_id = '$TA' AND s.username = '1002'" business_trip 8)
+  local h2; for i in $(seq 1 10); do h2=$(hash_get "zc_status/1002@$A"); [ "$h2" = business_trip ] && break; sleep 1; done
+  local t0 t1; t0=$(date +%s%N)
+  local code; code=$(outcome 1000 1002 25062 26000 lt_vm)
+  t1=$(date +%s%N); local ms=$(( (t1 - t0) / 1000000 ))
+  uac_bye 1002 '*30' 25064 26200; local r3=$?
+  wait_sql "SELECT x.manual_status FROM extension_settings x JOIN sip_subscribers s ON s.id = x.subscriber_id
+            WHERE s.tenant_id = '$TA' AND s.username = '1002'" available 8 >/dev/null
+  info "before opt-in: lunch/business_trip in dial plans=$before; globex after=$g; *33 rc=$r1 -> $s1 (hash $h1), call rang 1002 rc=$ra/$rb"
+  info "*34 rc=$r2 -> $s2 (hash $h2), call answered $code after ${ms} ms (voicemail, no ring); *30 rc=$r3"
+  if [ "$before" = 0 ] && [ "$g" = 0 ] && [ $r1 -eq 0 ] && [ "$s1" = lunch ] && [ "$h1" = lunch ] && [ $ra -eq 0 ] && [ $rb -eq 0 ] \
+     && [ $r2 -eq 0 ] && [ "$s2" = business_trip ] && [ "$h2" = business_trip ] && [ "$code" = 200 ] && [ "$ms" -lt 6000 ] && [ $r3 -eq 0 ]; then
+    pass lunch_trip "status map 3 -> lunch, 4 -> business_trip: *33 rings like available, *34 goes to voicemail like out of office; other companies unchanged"
+  else fail lunch_trip "before=$before globex=$g lunch=$r1/$s1/$h1 call=$ra/$rb trip=$r2/$s2/$h2 code=$code ${ms}ms back=$r3"; fi
   absorb_mwi 25072 2>/dev/null
 }
 

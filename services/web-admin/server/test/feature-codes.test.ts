@@ -150,6 +150,22 @@ suite("feature codes (migrations 048/049)", () => {
     expect((await root.put(base(), { profile: "3cx", status_map: { "5": "party" } })).status).toBe(422);
   });
 
+  it("maps 3 to lunch and 4 to business trip when the company asks for it (063)", async () => {
+    const before = await root.get(base());
+    expect(before.body.status_map).toMatchObject({ "3": "away", "4": "out_of_office" });   // defaults unchanged
+    const ok = await root.put(base(), { profile: "3cx", codes: before.body.overrides, operator_extension: "1000",
+      status_map: { "5": "dnd", "3": "lunch", "4": "business_trip" }, version: before.body.version });
+    expect(ok.status).toBe(200);
+    expect(ok.body.status_map).toMatchObject({ "3": "lunch", "4": "business_trip", "1": "away", "0": "available" });
+    // the database refuses unknown statuses on its own too
+    await expect(dbi.admin.query(`UPDATE pbx_feature_settings SET status_map = '{"3": "siesta"}' WHERE tenant_id = $1`, [acme]))
+      .rejects.toMatchObject({ code: "23514" });
+    // put back what the next tests expect
+    const back = await root.put(base(), { profile: "3cx", codes: before.body.overrides, operator_extension: "1000",
+      status_map: { "5": "dnd" }, version: ok.body.version });
+    expect(back.status).toBe(200);
+  });
+
   it("lets the phone system set a status and keep hot-desk sessions, nothing more", async () => {
     const q = (sql: string, args: unknown[] = []) => dbi.admin.query(sql, args);
     await q("SET ROLE zen_pbx_provisioner");
@@ -158,6 +174,9 @@ suite("feature codes (migrations 048/049)", () => {
       expect((await q("SELECT pbx_feature_set_status($1, '1001', 'away') AS v", [acme])).rows[0].v).toBe(2);
       expect((await q("SELECT pbx_feature_set_status($1, '7777', 'away') AS v", [acme])).rows[0].v).toBeNull();
       await expect(q("SELECT pbx_feature_set_status($1, '1001', 'party')", [acme])).rejects.toMatchObject({ code: "22023" });
+      expect((await q("SELECT pbx_feature_set_status($1, '1001', 'lunch') AS v", [acme])).rows[0].v).toBe(3);
+      expect((await q("SELECT pbx_feature_set_status($1, '1001', 'business_trip') AS v", [acme])).rows[0].v).toBe(4);
+      expect((await q("SELECT pbx_feature_set_status($1, '1001', 'away') AS v", [acme])).rows[0].v).toBe(5);
       await expect(q("UPDATE extension_settings SET ring_seconds = 5")).rejects.toThrow(/permission denied/);
       await q(`INSERT INTO pbx_hotdesk_sessions (tenant_id, desk_subscriber_id, user_subscriber_id)
                SELECT $1, d.id, u.id FROM sip_subscribers d, sip_subscribers u
