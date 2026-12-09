@@ -22,6 +22,10 @@ import {
   type ScheduleInput,
   type ScheduleRecord,
   type ScheduleUse,
+  type SurveyInput,
+  type SurveyRecord,
+  type SurveyResponseDoc,
+  type SurveyResponseQuery,
 } from "./types.js";
 
 const now = () => new Date().toISOString();
@@ -36,6 +40,10 @@ export class MemoryFlowStore implements FlowStore {
   /** key tenant\u0000number. Only IVR numbers are known here: clashes with queues, extensions and groups
    * are checked by PostgreSQL (044 zc_dial_number_guard). */
   private numbers = new Map<string, IvrNumberRecord>();
+  /** key tenant\u0000flow_id (054) */
+  private surveys = new Map<string, SurveyRecord>();
+  /** Finished survey documents; only the phone system writes them (csat_record), tests add them here. */
+  readonly surveyResponses: Array<SurveyResponseDoc & { tenant_id: string; flow_id: string }> = [];
 
   async ping() {}
   async close() {}
@@ -100,6 +108,7 @@ export class MemoryFlowStore implements FlowStore {
     if ((await this.flowNumbers(tenant, id)).length) throw new ConflictError("IVR numbers still run this flow.", "flow_has_numbers");
     this.flows.delete(id);
     this.versions.delete(id);
+    this.surveys.delete(`${tenant}\u0000${id}`); // 054: ON DELETE CASCADE
     return true;
   }
 
@@ -251,6 +260,44 @@ export class MemoryFlowStore implements FlowStore {
 
   async flowNumbers(tenant: string, flowId: string) {
     return [...this.numbers.values()].filter((n) => n.tenant_id === tenant && n.flow_id === flowId).map((n) => n.number).sort();
+  }
+
+  // ---------- post-call CSAT surveys (054) ----------
+  async listSurveys(tenant: string) {
+    return clone([...this.surveys.values()].filter((v) => v.tenant_id === tenant).sort((a, b) => a.flow_id.localeCompare(b.flow_id)));
+  }
+
+  async getSurvey(tenant: string, flowId: string) {
+    const v = this.surveys.get(`${tenant}\u0000${flowId}`);
+    return v ? clone(v) : null;
+  }
+
+  async putSurvey(tenant: string, flowId: string, input: SurveyInput, actor: string) {
+    if (!this.own(tenant, flowId)) throw new ConflictError("No such flow in this company.", "flow_not_found");
+    if (input.transfer_alias && [...this.surveys.values()].some((v) => v.tenant_id === tenant && v.flow_id !== flowId && v.transfer_alias === input.transfer_alias))
+      throw new ConflictError("Another survey of this company already uses that transfer alias.", "alias_in_use");
+    const key = `${tenant}\u0000${flowId}`;
+    const old = this.surveys.get(key);
+    const t = now();
+    const r: SurveyRecord = { tenant_id: tenant, flow_id: flowId, ...clone(input), updated_by: actor, created_at: old?.created_at ?? t, updated_at: t };
+    this.surveys.set(key, r);
+    return { record: clone(r), created: !old };
+  }
+
+  async deleteSurvey(tenant: string, flowId: string) {
+    return this.surveys.delete(`${tenant}\u0000${flowId}`);
+  }
+
+  async listSurveyResponses(tenant: string, flowId: string, q: SurveyResponseQuery) {
+    const key = (d: SurveyResponseDoc) => `${d.started_at}\u0000${d.id}`;
+    return clone(
+      this.surveyResponses
+        .filter((d) => d.tenant_id === tenant && d.flow_id === flowId)
+        .filter((d) => (!q.from || d.started_at >= q.from) && (!q.to || d.started_at < q.to) && (!q.status || d.status === q.status))
+        .filter((d) => !q.after || key(d) > `${q.after[0]}\u0000${q.after[1]}`)
+        .sort((a, b) => key(a).localeCompare(key(b)))
+        .slice(0, q.limit),
+    );
   }
 
   async listPrompts(tenant: string) {
