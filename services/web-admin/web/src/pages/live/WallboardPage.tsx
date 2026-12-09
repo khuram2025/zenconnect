@@ -241,7 +241,7 @@ function AgentTile({ a, call, now, onOpen }: { a: LiveAgent; call?: LiveCall; no
   );
 }
 
-function MonitorDialog({ tid, uuid, call, agent, onClose, onEvent }: {
+export function MonitorDialog({ tid, uuid, call, agent, onClose, onEvent }: {
   tid: string;
   uuid: string | null;
   call?: LiveCall;

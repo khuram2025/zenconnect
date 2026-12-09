@@ -73,8 +73,16 @@ export function userHome(me: Me, tid: string): string {
 /** Top-level console paths that are not a company. */
 const NOT_COMPANY = new Set(["account", "login", "platform", "setup"]);
 
-/** Sections of a company that belong to the user view; every other one is an admin page. */
-const USER_SECTIONS = new Set(["agent", "phone", "team", "inbox"]);
+/**
+ * Sections of a company listed in the everyday (user) view; every other one is an admin page.
+ * Supervision and insight pages (supervisor dashboard, wallboard, analytics ...) belong here too, so
+ * opening them never flips a supervisor into the admin menu. Must equal USER_VIEW_SECTIONS in
+ * layout/nav.ts (a test checks).
+ */
+export const USER_SECTIONS: ReadonlySet<string> = new Set([
+  "agent", "phone", "meet", "team", "inbox", "quality",
+  "supervisor", "wallboard", "campaigns", "analytics", "reports", "calls",
+]);
 
 /** True for a page that only makes sense in the admin view (so opening one switches to it). */
 export function isAdminPath(path: string): boolean {

@@ -87,3 +87,65 @@ describe("user view and admin settings (web/src/lib/view.ts)", () => {
     }
   });
 });
+
+describe("role-aware navigation (web/src/layout/nav.ts)", () => {
+  beforeEach(() => {
+    const m = new Map<string, string>();
+    const g = globalThis as Record<string, unknown>;
+    g.localStorage = { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v) };
+    g.window = { dispatchEvent: () => true };
+    g.CustomEvent = class { constructor(public type: string) {} };
+    rememberTenants(me(["agent"]));
+  });
+  afterEach(() => {
+    const g = globalThis as Record<string, unknown>;
+    delete g.localStorage;
+    delete g.window;
+    delete g.CustomEvent;
+  });
+
+  const groups = (items: Array<{ group: string }>) => [...new Set(items.map((i) => i.group))];
+
+  it("lists supervision pages in the everyday view for supervisors, never for agents", async () => {
+    const { navFor, sidebarFor } = await import("../../web/src/layout/nav");
+    const agent = sidebarFor(navFor(me(["agent"]), T), "user");
+    expect(groups(agent)).toEqual(["Workspace", "Insights"]);
+    expect(agent.map((n) => n.label)).not.toContain("Supervisor dashboard");
+    const sup = sidebarFor(navFor(me(["supervisor"]), T), "user");
+    expect(groups(sup)).toEqual(["Workspace", "Supervise", "Insights"]);
+    expect(sup.find((n) => n.label === "Supervisor dashboard")?.to).toBe("/acme/supervisor");
+    // Admin view adds the admin groups; tenant-admin-only pages stay hidden from supervisors.
+    const supAdmin = navFor(me(["supervisor"]), T).map((n) => n.label);
+    expect(supAdmin).toContain("Queues");
+    expect(supAdmin).not.toContain("Audit log");
+    expect(supAdmin).not.toContain("AI models and keys");
+    const admin = groups(sidebarFor(navFor(me(["tenant_admin"]), T), "admin"));
+    expect(admin).toEqual(["Workspace", "Supervise", "Insights", "Organization", "Phone system", "Contact center", "Apps and AI", "Platform"].filter((g) => g !== "Platform"));
+  });
+
+  it("keeps the view rules and the menu in step, and supervision pages don't flip into the admin view", async () => {
+    const { USER_VIEW_SECTIONS } = await import("../../web/src/layout/nav");
+    const { USER_SECTIONS } = await import("../../web/src/lib/view");
+    expect([...USER_SECTIONS].sort()).toEqual([...USER_VIEW_SECTIONS].sort());
+    for (const s of ["supervisor", "wallboard", "analytics", "reports", "calls", "meet", "quality"]) {
+      expect(isAdminPath(`/acme/${s}`)).toBe(false);
+      expect(isAdminPath(`/${s}`)).toBe(false);
+    }
+    expect(isAdminPath("/recording")).toBe(true);
+    expect(isAdminPath("/acme/queues")).toBe(true);
+  });
+
+  it("finds the page being shown for the title and breadcrumb", async () => {
+    const { navFor, currentItem } = await import("../../web/src/layout/nav");
+    const nav = navFor(me(["tenant_admin"]), T);
+    expect(currentItem(nav, "/acme/users/123")?.label).toBe("Users");
+    expect(currentItem(nav, "/acme/supervisor")?.group).toBe("Supervise");
+    expect(currentItem(nav, "/account")).toBeUndefined();
+  });
+
+  it("supervisors in the admin view start on the supervisor dashboard", () => {
+    const s = me(["supervisor"]);
+    setViewMode(s, "admin");
+    expect(homePath(s)).toBe("/acme/supervisor");
+  });
+});

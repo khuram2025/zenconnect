@@ -3,7 +3,7 @@ import * as D from "@radix-ui/react-dialog";
 import { useNavigate } from "react-router-dom";
 import { Building2, CornerDownLeft, LogOut, Moon, Search } from "lucide-react";
 import type { Me } from "@/lib/types";
-import type { NavItem } from "./AppShell";
+import type { NavItem } from "./nav";
 import { Kbd } from "@/components/ui/misc";
 import { useSignOut, tenantPath } from "@/lib/session";
 import { useTheme } from "@/lib/theme";
@@ -36,7 +36,7 @@ export function CommandPalette({ open, onOpenChange, me, nav }: { open: boolean;
               <Command.Empty className="px-3 py-8 text-center text-[13px] text-muted-fg">Nothing found.</Command.Empty>
               <Command.Group heading="Go to" className="[&_[cmdk-group-heading]]:px-3 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-[11.5px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-muted-fg">
                 {nav.map((n) => (
-                  <Command.Item key={n.to} value={`${n.label} ${n.group}`} onSelect={() => go(() => navigate(n.to))} className={item}>
+                  <Command.Item key={n.to} value={`${n.label} ${n.group} ${n.hint ?? ""}`} onSelect={() => go(() => navigate(n.to))} className={item}>
                     <n.icon className="h-4 w-4 text-muted-fg" />
                     {n.label}
                     {n.shortcut && <span className="ml-auto flex gap-1">{n.shortcut.split(" ").map((k) => <Kbd key={k}>{k}</Kbd>)}</span>}

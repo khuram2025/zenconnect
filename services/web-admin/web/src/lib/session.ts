@@ -55,7 +55,7 @@ export const RESERVED_SLUGS = new Set([
 export const COMPANY_SECTIONS = [
   "overview", "extensions", "lines", "users", "queues", "ivr", "receptionist", "hours", "integrations", "ai",
   "phones", "calls", "audit", "wallboard", "reports", "inbox", "campaigns", "channels", "agent", "team", "phone",
-  "call-rules", "departments",
+  "call-rules", "departments", "supervisor", "analytics", "quality", "recording", "meet",
 ] as const;
 for (const s of COMPANY_SECTIONS) RESERVED_SLUGS.add(s);
 
@@ -122,6 +122,6 @@ export function tenantHome(me: Me, tid: string): string {
   const r = rolesIn(me);
   const t = me.tenants.find((x) => x.id === tid) ?? tid;
   if (r.has("tenant_admin") || r.has("developer")) return tenantPath(t, "overview");
-  if (r.has("supervisor")) return tenantPath(t, "wallboard");
+  if (r.has("supervisor")) return tenantPath(t, "supervisor");
   return userHome(me, tid);
 }

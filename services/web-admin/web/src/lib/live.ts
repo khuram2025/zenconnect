@@ -17,6 +17,8 @@ export function useLive(tid: string) {
   const [status, setStatus] = useState<"connecting" | "live" | "reconnecting">("connecting");
   const [simulated, setSimulated] = useState(false);
   const [lag, setLag] = useState<number | null>(null);
+  /** When this browser last heard from the server (snapshot or event), for freshness labels. */
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
   const listeners = useRef(new Set<(e: Envelope) => void>());
 
   useEffect(() => {
@@ -35,12 +37,14 @@ export function useLive(tid: string) {
       ref.current = TenantLive.fromSnapshot(s);
       setSimulated(s.simulated);
       setStatus("live");
+      setUpdatedAt(Date.now());
       bump();
     });
     es.onmessage = (m) => {
       const env = JSON.parse(m.data) as Envelope;
       ref.current?.apply(env);
       setLag(Math.max(0, Date.now() - Date.parse(env.time)));
+      setUpdatedAt(Date.now());
       listeners.current.forEach((fn) => fn(env));
       bump();
     };
@@ -55,6 +59,7 @@ export function useLive(tid: string) {
     status,
     simulated,
     lag,
+    updatedAt,
     onEvent: (fn: (e: Envelope) => void) => {
       listeners.current.add(fn);
       return () => listeners.current.delete(fn);
