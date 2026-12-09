@@ -169,6 +169,14 @@ class ThreeCX(unittest.TestCase):
         ext = next(e for e in ET.fromstring(x).iter("extension") if e.get("name") == "zc_fc_hide_cid_emergency")
         self.assertNotIn("privacy", ET.tostring(ext, encoding="unicode"))
 
+    def test_hide_cid_is_anonymous(self):
+        ext = next(e for e in ET.fromstring(self.x).iter("extension") if e.get("name") == "zc_fc_hide_cid")
+        data = [a.get("data") for a in ext.iter("action")]
+        self.assertIn("full", data)
+        self.assertIn("effective_caller_id_number=anonymous", data)
+        self.assertIn("effective_caller_id_name=Anonymous", data)
+        self.assertLess(data.index("effective_caller_id_number=anonymous"), len(data) - 1)  # before the transfer
+
     def test_actor_only_for_own_phones(self):
         root = ET.fromstring(self.x)
         for name in ("zc_fc_status", "zc_fc_acd_login", "zc_fc_acd_logout", "zc_fc_hotdesk_login", "zc_fc_hotdesk_logout"):

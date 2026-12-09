@@ -90,8 +90,9 @@ Status map default: `0` available, `1` away, `2` dnd, `3` away, `4` out_of_offic
 - Park slots use valet_park lot `zcslot_<domain>`, slots 0-9, with no timeout, so a parked call
   waits until someone takes it back or hangs up. Parking into a busy slot is refused with 486.
   Retrieving an empty slot plays the failure tone and hangs up.
-- `*5<number>` sets `privacy full` and `origination_privacy=hide_name:hide_number`, then continues
-  as a normal call. An emergency number dialled with `*5` goes out without the code and is never
+- `*5<number>` sets `privacy full`, `origination_privacy=hide_name:hide_number` and the caller ID
+  `Anonymous <anonymous>`, then continues as a normal call. Inside the company the From is anonymous;
+  a trunk call still carries the company number the route sets, with `Privacy: id` for the carrier. An emergency number dialled with `*5` goes out without the code and is never
   hidden.
 - `<number>**<code>` sets `zc_billing_code` (1-16 digits) and continues with `<number>`.
 - Status, ACD login and logout, and hot desk login and logout park the caller in `zc_feature` and
