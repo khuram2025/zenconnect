@@ -61,7 +61,7 @@ Trigger `zc_dial_number_guard` (BEFORE INSERT / UPDATE of the number) on `ivr_nu
 - IVR numbers only: `30xx`, `70xx`, `9196`, `9300` and the company's emergency numbers
   (`tenant_dialing.emergency_numbers`) are refused with SQLSTATE `23514`, constraint `zc_dial_number_reserved`.
 
-API mapping (ivr-studio, and the ACD for queues): `number_in_use` (409), `number_reserved` (409).
+API mapping (ivr-studio, and the ACD for queues): `number_in_use` (409), `number_reserved` (409). A clash with one of the company's dial feature codes (migration 048, SQLSTATE 23505, constraint `zc_feature_code_number`) is also `number_in_use`.
 
 ## 4. REST API (ivr-studio, `/api/v1/tenants/{tid}/ivr`)
 

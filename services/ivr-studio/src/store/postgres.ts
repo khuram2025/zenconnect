@@ -88,8 +88,9 @@ export class PostgresFlowStore implements FlowStore {
         throw new ConflictError("A flow with that name already exists.", "flow_exists");
       if (err.code === "23505" && err.constraint === "ivr_schedules_tenant_id_name_key")
         throw new ConflictError("A schedule with that name already exists.", "schedule_exists");
-      // 044: one number space per company (IVR numbers, queues, extensions, ring and paging groups)
-      if ((err.code === "23505" && (err.constraint === "zc_dial_number_unique" || err.constraint === "ivr_numbers_tenant_id_number_key")))
+      // 044: one number space per company (IVR numbers, queues, extensions, ring and paging groups);
+      // 048 (feature codes thread): a number equal to one of the company's dial feature codes
+      if (err.code === "23505" && ["zc_dial_number_unique", "ivr_numbers_tenant_id_number_key", "zc_feature_code_number"].includes(err.constraint ?? ""))
         throw new ConflictError(`${(e as Error).message[0]!.toUpperCase()}${(e as Error).message.slice(1)}.`, "number_in_use");
       if (err.code === "23514" && err.constraint === "zc_dial_number_reserved")
         throw new ConflictError(`${(e as Error).message[0]!.toUpperCase()}${(e as Error).message.slice(1)}.`, "number_reserved");
