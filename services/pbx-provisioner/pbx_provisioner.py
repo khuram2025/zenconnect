@@ -133,6 +133,7 @@ def read_db():
                                                        "emergency_caller_id"), row[1:]))
         read_call_policy(cur, tenants)
         read_groups(cur, tenants)
+        read_feature_codes(cur, tenants)
     for tr in trunks:
         tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
     for d in dids:
@@ -270,6 +271,22 @@ def read_groups(cur, tenants):
         for e in t["extensions"]:
             if e["ext"] in rec:
                 e["record_calls"] = True
+
+
+def read_feature_codes(cur, tenants):
+    """Feature codes per tenant (048, view pbx_feature_codes_v) -> tenant["feature_codes"] (features.py).
+    Tenants without settings and databases without 048 keep the ZenConnect codes."""
+    cur.execute("SELECT to_regclass('public.pbx_feature_codes_v') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return
+    cur.execute("SELECT tenant_id::text, profile, key, code, operator_extension, status_map, version FROM pbx_feature_codes_v")
+    for tid, profile, key, code, oper, smap, version in cur:
+        t = tenants.get(tid)
+        if t is None or not version:  # version 0 = no settings row: leave the defaults alone
+            continue
+        fc = t.setdefault("feature_codes", {"profile": profile, "codes": {}, "operator_extension": oper,
+                                            "status_map": smap or {}, "version": version})
+        fc["codes"][key] = code
 
 
 def read_ivr(dids):

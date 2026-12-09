@@ -27,7 +27,7 @@ On it, the phone system re-reads the extension's row and rebuilds its dial plan.
 | --- | --- | --- |
 | `ring_seconds` | 30 | 5-120, then the `no_answer` rule |
 | `call_waiting` | true | false = a second call follows the `busy` rule |
-| `manual_status` | `auto` | `auto` (team-chat status; DND there = DND for calls, else available), `available`, `away`, `dnd`, `out_of_office` |
+| `manual_status` | `auto` | `auto` (team-chat status; DND there = DND for calls, else available), `available`, `away`, `dnd`, `out_of_office`, `lunch`, `business_trip` (063) |
 | `status_until` | null | back to `auto` after this time |
 | `forwarding` | see below | rules per status |
 | `voicemail_enabled` | true | false = calls that would reach voicemail get a busy tone |
@@ -63,6 +63,12 @@ A missing status or case means voicemail.
 | `ivr` | IVR id |
 | `busy` | none; busy tone and hang up |
 
+`lunch` and `business_trip` (migration 063): without a rule of their own, `forwarding.lunch` is the
+extension's `available` rule and `forwarding.business_trip` its `out_of_office` rule (stored fields of
+their own are merged over it). `PUT` drops a lunch / business trip rule that adds nothing (`{}` means
+"same as"), and reads return `forwarding_own: {lunch, business_trip}`. Greetings fall back the same
+way (lunch -> available -> default). `after_hours_status` keeps its three values.
+
 Which status applies: `manual_status` if not `auto`, else the user's collab status (`dnd` -> dnd,
 `away` -> away, anything else -> available). Office-hours schedules come later (P1).
 
@@ -74,7 +80,7 @@ Which status applies: `manual_status` if not `auto`, else the user's collab stat
 - `GET .../extensions/{id}/greetings` lists `{kind, duration_ms, sample_rate, sha256, updated_at}`.
 - `PUT .../greetings/{kind}` with `{audio_base64}`: WAV, 16-bit PCM, mono, 8 or 16 kHz, up to 5 MB
   (the console converts any recording or upload to 16 kHz). `GET` returns `audio/wav`; `DELETE` removes it.
-- `kind`: `default` (any status without its own), `available`, `away`, `dnd`, `out_of_office`, `busy`
+- `kind`: `default` (any status without its own), `available`, `away`, `dnd`, `out_of_office`, `lunch`, `business_trip`, `busy`
   (caller reached voicemail because the extension was busy).
 - Every greeting change bumps `extension_settings.greetings_version`, and `pbx.extension.updated`
   carries `greetings_version` next to `settings_version`.

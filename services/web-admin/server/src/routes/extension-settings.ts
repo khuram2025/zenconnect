@@ -17,7 +17,18 @@ import { DAYS, evaluate, type ScheduleDoc } from "../lib/schedule.js";
 
 type P = { Params: { tid: string; id: string } };
 
-export const STATUSES = ["available", "away", "dnd", "out_of_office"] as const;
+export const STATUSES = ["available", "away", "dnd", "out_of_office", "lunch", "business_trip"] as const;
+type Status = (typeof STATUSES)[number];
+/**
+ * 063: lunch and business_trip. Without a rule (or greeting) of their own they act as the status they
+ * are based on: forwarding.lunch is merged over the extension's available rule, business_trip over
+ * out_of_office. A stored rule equal to what it would inherit is not kept, so a company that never
+ * gives anyone these statuses keeps the same stored settings and dial plan.
+ */
+export const STATUS_BASE = { lunch: "available", business_trip: "out_of_office" } as const;
+type ExtraStatus = keyof typeof STATUS_BASE;
+const EXTRA_STATUSES = Object.keys(STATUS_BASE) as ExtraStatus[];
+const BASE_STATUSES = STATUSES.filter((x) => !(x in STATUS_BASE)) as Status[];
 export const CASES = ["no_answer", "busy", "offline"] as const;
 export const DEST_TYPES = ["voicemail", "extension", "mobile", "external", "queue", "ivr", "busy"] as const;
 type DestType = (typeof DEST_TYPES)[number];
@@ -82,17 +93,20 @@ const EditSettings = z.object({
 type Edit = z.infer<typeof EditSettings>;
 type DestT = z.infer<typeof Dest>;
 
-/** What each status does when nobody has set it: available and away ring, DND and out of office go to voicemail. */
+/** What each status does when nobody has set it: available and away ring, DND and out of office go to
+ * voicemail; lunch as available, business trip as out of office. */
 export function defaultForwarding() {
   const vm = { type: "voicemail" as const };
-  return Object.fromEntries(
-    STATUSES.map((s) => [s, {
+  const out: Record<string, any> = Object.fromEntries(
+    BASE_STATUSES.map((s) => [s, {
       ring: s === "available" || s === "away",
       no_answer: vm, busy: vm, offline: vm,
       log_out_queues: s !== "available",
       ring_groups: s === "available",
     }]),
   );
+  for (const x of EXTRA_STATUSES) out[x] = { ...out[STATUS_BASE[x]] };
+  return out;
 }
 
 export const DEFAULTS = {
@@ -108,8 +122,34 @@ const HOURS_KEYS = ["hours_mode", "schedule_id", "own_hours", "own_timezone", "a
 /** Stored rules over the defaults, status by status and case by case. */
 export function mergeForwarding(stored: Record<string, any> | null | undefined) {
   const base = defaultForwarding() as Record<string, any>;
-  for (const s of STATUSES) if (stored?.[s]) base[s] = { ...base[s], ...stored[s] };
+  for (const s of BASE_STATUSES) if (stored?.[s]) base[s] = { ...base[s], ...stored[s] };
+  for (const x of EXTRA_STATUSES) base[x] = { ...base[STATUS_BASE[x]], ...(stored?.[x] ?? {}) };
   return base;
+}
+
+function canon(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canon).join(",")}]`;
+  if (v && typeof v === "object") {
+    return `{${Object.keys(v).filter((k) => (v as any)[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canon((v as any)[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
+/** Drops lunch / business_trip rules that add nothing to the rule they inherit (an empty object = "same as"). */
+export function pruneForwarding(f: Record<string, any>) {
+  const out = { ...f };
+  for (const x of EXTRA_STATUSES) {
+    if (!out[x]) continue;
+    const inherited = mergeForwarding({ ...out, [x]: undefined })[x];
+    if (canon({ ...inherited, ...out[x] }) === canon(inherited)) delete out[x];
+  }
+  return out;
+}
+
+/** Which of lunch / business_trip have a rule of their own (else they follow available / out of office). */
+export function ownRules(stored: Record<string, any> | null | undefined) {
+  const kept = pruneForwarding(stored ?? {});
+  return Object.fromEntries(EXTRA_STATUSES.map((x) => [x, !!kept[x]]));
 }
 
 /** Checks values and that targets exist; returns field errors with paths like forwarding.away.no_answer.value. */
@@ -229,6 +269,7 @@ function view(row: Record<string, any>) {
   const out: Record<string, unknown> = { extension_id: row.id, extension: row.extension, user_id: row.user_id ?? null, has_mobile: !!row.mobile };
   for (const [k, v] of Object.entries(DEFAULTS)) out[k] = row[k] ?? v;
   out.forwarding = mergeForwarding(row.forwarding);
+  out.forwarding_own = ownRules(row.forwarding);
   out.updated_at = row.updated_at ?? null;
   out.has_vm_pin = !!row.has_vm_pin;
   out.greetings_version = row.greetings_version ?? 0;
@@ -253,7 +294,7 @@ async function saveSettings(c: Tx, tid: string, actorId: string, id: string, b: 
   const next: Record<string, any> = {};
   for (const k of Object.keys(DEFAULTS)) if (k !== "version") next[k] = (b as any)[k] !== undefined ? (b as any)[k] : cur[k] ?? (DEFAULTS as any)[k];
   // Rules sent replace the stored ones status by status; statuses not sent stay.
-  const forwarding = { ...(cur.forwarding ?? {}), ...(b.forwarding ?? {}) };
+  const forwarding = pruneForwarding({ ...(cur.forwarding ?? {}), ...(b.forwarding ?? {}) });
   if (next.manual_status === "auto") next.status_until = null;
   await c.query(
     `INSERT INTO extension_settings (subscriber_id, tenant_id, ring_seconds, call_waiting, manual_status, status_until, forwarding,
@@ -474,7 +515,7 @@ export async function extensionSettingsRoutes(api: FastifyInstance, ctx: Ctx) {
   });
 }
 
-export const GREETING_KINDS = ["default", "available", "away", "dnd", "out_of_office", "busy"] as const;
+export const GREETING_KINDS = ["default", "available", "away", "dnd", "out_of_office", "lunch", "business_trip", "busy"] as const;
 
 /** Format of a WAV the phone system can play directly (16-bit PCM mono, 8 or 16 kHz), or null. */
 export function wavInfo(b: Buffer): { sampleRate: number; durationMs: number } | null {

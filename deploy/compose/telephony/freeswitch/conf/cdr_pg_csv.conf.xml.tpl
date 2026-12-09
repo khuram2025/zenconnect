@@ -35,5 +35,7 @@
     <field var="zc_cdr_mos" column="mos" quote="false"/>
     <field var="zc_cdr_jitter" column="jitter_ms" quote="false"/>
     <field var="zc_cdr_loss" column="loss_pct" quote="false"/>
+    <!-- 049: billing code dialled as <number>**<code> (feature codes); unset = NULL -->
+    <field var="zc_billing_code" column="billing_code"/>
   </schema>
 </configuration>

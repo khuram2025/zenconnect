@@ -27,6 +27,7 @@ import { phoneRoutes } from "./routes/phone.js";
 import { callHistoryRoutes } from "./routes/call-history.js";
 import { analyticsCallRoutes } from "./routes/analytics-calls.js";
 import { departmentRoutes } from "./routes/departments.js";
+import { featureCodeRoutes } from "./routes/feature-codes.js";
 import { meetingRoutes } from "./routes/meetings.js";
 import { callRuleRoutes } from "./routes/call-rules.js";
 import type { LiveHub } from "./live/hub.js";
@@ -170,6 +171,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site }): Prom
     await departmentRoutes(api, ctx);
     await meetingRoutes(api, ctx);
     await callRuleRoutes(api, ctx);
+    await featureCodeRoutes(api, ctx);
   }, { prefix: "/api/v1" });
 
   // Built single-page app, with history-API fallback.

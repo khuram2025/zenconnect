@@ -1,0 +1,286 @@
+"""Feature codes that change something (migrations 048/049, services/pbx-provisioner/docs/feature-codes.md).
+
+The dial plan (pbx-provisioner features.py) parks the caller in "zc_feature" with
+  zc_feature      status | acd_login | acd_logout | hotdesk_login | hotdesk_logout
+  zc_feature_arg  the new status (status), the extension to log in as (hotdesk_login)
+  zc_hd_pin       the PIN typed on the phone (hotdesk_login; removed from the channel once read)
+  zc_caller_ext   the calling extension (only the company's own phones get this far)
+and fires CUSTOM zc::feature. This module does the work and sends the call to zc_feature_ok or
+zc_feature_failed (a short tone, then hang up). Nothing is published for a refusal; it is logged.
+
+  status          pbx_feature_set_status() in 049 (extension_settings.manual_status, status_until cleared),
+                  pushed into ExtStatus at once, then zc.<tid>.pbx.extension.updated so the provisioner
+                  renders and writes ext-status.json again (an extension without settings gets a row).
+  acd_login/out   zc.<tid>.queue.cmd.agent_state {extension, state: available | logged_out, reason}.
+  hotdesk_login   the PIN must be the extension's voicemail PIN (FreeSWITCH directory vm-password, the
+                  same PIN the voicemail asks for); 5 wrong PINs for an extension in 15 minutes lock it for
+                  15 minutes. Row in pbx_hotdesk_sessions (one person per desk phone and one desk phone per
+                  person: older rows are replaced), then the FreeSWITCH hashes the dial plan reads:
+                    zchd/<person>@<domain>  = desk phone extension  (calls to the person also ring it)
+                    zchdr/<desk>@<domain>   = person's extension    (calls from it show the person)
+  hotdesk_logout  the calling desk phone's row and hashes are removed.
+The hashes are rebuilt from the table every RECONCILE_S seconds and after every event-socket
+(re)connect, so a FreeSWITCH restart, a pbx-control restart or a session ended in web-admin heal.
+"""
+import asyncio
+import hmac
+import json
+import logging
+import os
+import re
+import threading
+import time
+
+log = logging.getLogger("pbx-control")
+ENV = os.environ.get
+EXT_RE = re.compile(r"^[0-9]{3,6}$")
+PIN_RE = re.compile(r"^[0-9]{4,10}$")
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+STATUSES = ("auto", "available", "away", "dnd", "out_of_office", "lunch", "business_trip")  # 063: last two
+FEATURES = ("status", "acd_login", "acd_logout", "hotdesk_login", "hotdesk_logout")
+RECONCILE_S = float(ENV("HOTDESK_RECONCILE_S", "30"))
+PIN_MAX_FAILS = 5
+PIN_WINDOW_S = 15 * 60
+REALMS = ("zchd", "zchdr")
+
+
+class Db:
+    """pbx_feature_set_status() and pbx_hotdesk_sessions as zen_pbx_provisioner (PG* environment), one
+    connection used from worker threads. Without PGPASSWORD the database features answer "failed"."""
+
+    def __init__(self):
+        self.conn = None
+        self.lock = threading.Lock()
+        self.on = bool(ENV("PGPASSWORD"))
+
+    def _conn(self):
+        import psycopg  # only when a database is configured
+        if self.conn is None or self.conn.closed:
+            self.conn = psycopg.connect(
+                f"host={ENV('PGHOST', '127.0.0.1')} port={ENV('PGPORT', '5432')} dbname={ENV('PGDATABASE', 'zenconnect')} "
+                f"user={ENV('PGUSER', 'zen_pbx_provisioner')} password={ENV('PGPASSWORD', '')} connect_timeout=5",
+                autocommit=True)
+        return self.conn
+
+    def run(self, fn):
+        with self.lock:
+            try:
+                return fn(self._conn())
+            except Exception:
+                if self.conn is not None:
+                    try:
+                        self.conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.conn = None
+                raise
+
+    def set_status(self, tid, ext, status):
+        def q(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT pbx_feature_set_status(%s, %s, %s)", (tid, ext, status))
+                return cur.fetchone()[0]
+        return self.run(q)
+
+    def hotdesk_login(self, tid, desk, user):
+        """Replace any session of this desk phone or this person; True when the row was written."""
+        def q(conn):
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("SELECT username, id FROM sip_subscribers WHERE tenant_id = %s AND username IN (%s, %s)",
+                            (tid, desk, user))
+                ids = dict(cur.fetchall())
+                if desk not in ids or user not in ids:
+                    return False
+                cur.execute("DELETE FROM pbx_hotdesk_sessions WHERE tenant_id = %s AND "
+                            "(desk_subscriber_id IN (%s, %s) OR user_subscriber_id IN (%s, %s))",
+                            (tid, ids[desk], ids[user], ids[desk], ids[user]))
+                cur.execute("INSERT INTO pbx_hotdesk_sessions (tenant_id, desk_subscriber_id, user_subscriber_id) "
+                            "VALUES (%s, %s, %s)", (tid, ids[desk], ids[user]))
+                return True
+        return self.run(q)
+
+    def hotdesk_logout(self, tid, desk):
+        def q(conn):
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM pbx_hotdesk_sessions h USING sip_subscribers s WHERE h.tenant_id = %s "
+                            "AND s.id = h.desk_subscriber_id AND s.tenant_id = h.tenant_id AND s.username = %s", (tid, desk))
+                return cur.rowcount
+        return self.run(q)
+
+    def hotdesk_all(self):
+        """[(tenant_id, domain, desk extension, person's extension)]"""
+        def q(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT h.tenant_id::text, d.domain, d.username, u.username FROM pbx_hotdesk_sessions h "
+                            "JOIN sip_subscribers d ON d.id = h.desk_subscriber_id "
+                            "JOIN sip_subscribers u ON u.id = h.user_subscriber_id")
+                return list(cur.fetchall())
+        return self.run(q)
+
+
+def hash_entries(rows):
+    """{"zchd/<user>@<dom>": desk, "zchdr/<desk>@<dom>": user} for session rows."""
+    out = {}
+    for _tid, dom, desk, user in rows:
+        if EXT_RE.match(desk or "") and EXT_RE.match(user or "") and dom and "/" not in dom:
+            out[f"zchd/{user}@{dom}"] = desk
+            out[f"zchdr/{desk}@{dom}"] = user
+    return out
+
+
+class FeatureCodes:
+    def __init__(self, ctl, new_id, now, db=None):
+        self.ctl = ctl
+        self.new_id, self.now = new_id, now   # pbx_control.uuid7 / now_iso (CloudEvents id and time)
+        self.db = db or Db()
+        self.pushed = {}      # "realm/key" -> value FreeSWITCH has
+        self.fails = {}       # (tid, ext) -> [times of wrong PINs]
+        self.wake = asyncio.Event()
+        self.esl_seen = False
+
+    async def _db(self, fn, *args):
+        return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
+
+    # --- the event
+    async def on_event(self, e):
+        u = e.get("Unique-ID") or ""
+        tid = e.get("variable_zc_tenant_id") or e.get("variable_zen_tenant_id") or ""
+        feat = e.get("variable_zc_feature") or ""
+        arg = e.get("variable_zc_feature_arg") or ""
+        ext = e.get("variable_zc_caller_ext") or ""
+        if not UUID_RE.match(u) or not UUID_RE.match(tid) or feat not in FEATURES:
+            return
+        dom = self.ctl.domain(tid)
+        ok = False
+        try:
+            if not dom or not EXT_RE.match(ext):
+                log.info("feature %s on %s: no calling extension, refused", feat, u)
+            elif feat == "status":
+                ok = await self.set_status(tid, dom, ext, arg)
+            elif feat in ("acd_login", "acd_logout"):
+                ok = await self.agent_state(tid, ext, "available" if feat == "acd_login" else "logged_out")
+            elif feat == "hotdesk_login":
+                pin = e.get("variable_zc_hd_pin") or ""
+                await self.ctl.esl.api(f"uuid_setvar {u} zc_hd_pin")  # never keep the PIN on the channel
+                ok = await self.hotdesk_login(tid, dom, ext, arg, pin)
+            elif feat == "hotdesk_logout":
+                ok = await self.hotdesk_logout(tid, dom, ext)
+        except Exception as ex:  # noqa: BLE001
+            log.error("feature %s for %s failed: %s", feat, ext, ex)
+            ok = False
+        if dom:
+            await self.ctl.esl.api(f"uuid_transfer {u} {'zc_feature_ok' if ok else 'zc_feature_failed'} XML {dom}")
+
+    # --- status
+    async def set_status(self, tid, dom, ext, status):
+        if status not in STATUSES:
+            return False
+        version = await self._db(self.db.set_status, tid, ext, status)
+        if version is None:
+            return False
+        x = self.ctl.xs.entry(dom, ext)
+        if x is not None:  # takes effect now; the provisioner's next ext-status.json says the same
+            x["manual_status"], x["status_until"] = status, None
+            self.ctl.xs.wake.set()
+        try:
+            await self.ctl.publish_domain(tid, "pbx", "extension.updated",
+                                          {"extension": ext, "domain": dom, "settings_version": version,
+                                           "reason": "feature_code_status"}, ext)
+        except Exception as ex:  # noqa: BLE001  (the provisioner's resync catches up)
+            log.warning("extension.updated for %s@%s not published: %s", ext, dom, ex)
+        log.info("feature code: %s@%s status -> %s", ext, dom, status)
+        return True
+
+    # --- queues
+    async def agent_state(self, tid, ext, state):
+        body = {"specversion": "1.0", "id": self.new_id(), "type": "zc.queue.cmd.agent_state",
+                "source": "service/pbx-control", "time": self.now(), "tenantid": tid,
+                "datacontenttype": "application/json", "dataschema": "zc.queue.cmd.agent_state/v1",
+                "data": {"extension": ext, "state": state, "reason": "feature_code"}}
+        try:
+            m = await self.ctl.nc.request(f"zc.{tid}.queue.cmd.agent_state", json.dumps(body).encode(), timeout=2)
+            rep = json.loads(m.data)
+        except Exception:  # noqa: BLE001
+            rep = {"ok": False, "code": "no_acd"}
+        log.info("feature code: %s queue state %s -> %s", ext, state, "ok" if rep.get("ok") else rep.get("code"))
+        return bool(rep.get("ok"))
+
+    # --- hot desking
+    def locked(self, tid, user, now=None):
+        now = now or time.monotonic()
+        recent = [t for t in self.fails.get((tid, user), []) if now - t < PIN_WINDOW_S]
+        self.fails[(tid, user)] = recent
+        return len(recent) >= PIN_MAX_FAILS
+
+    async def pin_ok(self, dom, user, pin):
+        if not PIN_RE.match(pin or ""):
+            return False
+        want = (await self.ctl.esl.api(f"user_data {user}@{dom} param vm-password")).strip()
+        return bool(PIN_RE.match(want)) and hmac.compare_digest(want, pin)
+
+    async def hotdesk_login(self, tid, dom, desk, user, pin):
+        if not EXT_RE.match(user or "") or user == desk:
+            return False
+        if self.locked(tid, user):
+            log.warning("hot desk: %s@%s locked after wrong PINs (from %s)", user, dom, desk)
+            return False
+        if not await self.pin_ok(dom, user, pin):
+            self.fails.setdefault((tid, user), []).append(time.monotonic())
+            log.warning("hot desk: wrong PIN for %s@%s from %s", user, dom, desk)
+            return False
+        self.fails.pop((tid, user), None)
+        if not await self._db(self.db.hotdesk_login, tid, desk, user):
+            return False
+        await self.reconcile()
+        log.info("hot desk: %s logged in on %s@%s", user, desk, dom)
+        return True
+
+    async def hotdesk_logout(self, tid, dom, desk):
+        n = await self._db(self.db.hotdesk_logout, tid, desk)
+        await self.reconcile()
+        log.info("hot desk: %s@%s logged out (%d)", desk, dom, n)
+        return True
+
+    async def set(self, k, v):
+        realm, key = k.split("/", 1)
+        await self.ctl.esl.api(f"hash insert/{realm}/{key}/{v}" if v is not None else f"hash delete/{realm}/{key}")
+
+    async def adopt(self):
+        """Entries FreeSWITCH already has (an earlier pbx-control run), so stale ones get deleted."""
+        pushed = {}
+        for realm in REALMS:
+            for line in (await self.ctl.esl.api(f"hash_dump db {realm}")).splitlines():
+                parts = line.strip().split("/", 2)
+                if len(parts) == 3 and parts[0] == "D" and parts[1].startswith(realm + "_"):
+                    pushed[f"{realm}/{parts[1][len(realm) + 1:]}"] = None
+        self.pushed = pushed
+
+    async def reconcile(self):
+        if not self.db.on:
+            return
+        want = hash_entries(await self._db(self.db.hotdesk_all))
+        for k, v in want.items():
+            if self.pushed.get(k) != v:
+                await self.set(k, v)
+                self.pushed[k] = v
+        for k in [k for k in self.pushed if k not in want]:
+            await self.set(k, None)
+            del self.pushed[k]
+
+    async def run(self, state):
+        while True:
+            try:
+                await asyncio.wait_for(self.wake.wait(), RECONCILE_S)
+            except asyncio.TimeoutError:
+                pass
+            self.wake.clear()
+            if not state.get("esl"):
+                self.esl_seen = False
+                continue
+            try:
+                if not self.esl_seen:
+                    await self.adopt()
+                    self.esl_seen = True
+                await self.reconcile()
+            except Exception as ex:  # noqa: BLE001
+                log.warning("hot desk sync failed: %s", ex)

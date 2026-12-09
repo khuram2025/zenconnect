@@ -15,6 +15,7 @@ on:
       - tests/phase1g_test.sh
       - tests/sipp/**
       - tests/tools/**
+      - tests/phase1m_test.sh
       - .github/workflows/telephony.yml
       - .github/actions/telephony-stack/**
   schedule:
@@ -55,6 +56,9 @@ jobs:
       - name: dial plan render unit tests (call rules)
         working-directory: services/pbx-provisioner
         run: python3 -m unittest -v test_render_callrules
+      - name: dial plan render unit tests (feature codes)
+        working-directory: services/pbx-provisioner
+        run: python3 -m unittest discover -s tests -v
       - uses: ./.github/actions/telephony-stack
       - name: start stack (same order as make up, images already built)
         run: |
@@ -75,6 +79,11 @@ jobs:
           checks=${INPUT_CHECKS:-$P1_CHECKS}
           # shellcheck disable=SC2086
           bash tests/phase1_test.sh $checks
+      - name: phase 1m per-company feature codes
+        if: success() || failure()
+        env:
+          SIPP_DEBUG: '1'
+        run: bash tests/phase1m_test.sh
       - name: phase 1g departments, ring groups, paging
         if: success() || failure()
         env:
@@ -91,7 +100,7 @@ jobs:
         if: failure()
         run: |
           shopt -s nullglob
-          for f in tests/output/phase1-sipp/* tests/output/phase1g-sipp/*; do
+          for f in tests/output/phase1-sipp/* tests/output/phase1g-sipp/* tests/output/phase1m-sipp/*; do
             [ -f "$f" ] || continue
             echo "::group::$(basename "$f")"; tail -n 80 "$f"; echo "::endgroup::"
           done
