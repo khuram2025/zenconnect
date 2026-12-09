@@ -16,6 +16,9 @@ var (
 	nameRe   = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
 	numberRe = regexp.MustCompile(`^80[0-9]{2}$`)
 	extRe    = regexp.MustCompile(`^[0-9]{3,6}$`)
+	promptRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	langRe   = regexp.MustCompile(`^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$`)
+	digitRe  = regexp.MustCompile(`^[0-9]$`)
 	uuidRe   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
@@ -169,16 +172,24 @@ type QueueInput struct {
 	Overflow             json.RawMessage `json:"overflow"` // object, or null to clear
 	Enabled              *bool           `json:"enabled"`
 	Skills               *[]SkillRef     `json:"skills"`  // level = minimum level
-	Members              *[]string       `json:"members"` // agent ids
+	Members              *[]string       `json:"members"` // agent ids, in member order
+	// Prompts are recording names (ivr_prompts.name); "" clears one.
+	IntroPrompt            *string `json:"intro_prompt"`
+	ComfortPrompt          *string `json:"comfort_prompt"`
+	ComfortIntervalSeconds *int    `json:"comfort_interval_seconds"`
+	PromptLanguage         *string `json:"prompt_language"`
+	Recording              *string `json:"recording"`
+	OptOutDigit            *string `json:"opt_out_digit"`
 }
 
 const queueCols = `q.id::text, q.name, q.display_name, q.number, q.channels, q.auto_answer, q.strategy, q.default_priority, q.sla_seconds,
   q.short_abandon_seconds, q.ring_timeout_seconds, q.wrap_up_seconds, q.max_wait_seconds, q.max_waiting,
   q.bullseye_step_seconds, q.no_answer_away, q.overflow_when_no_agents, q.overflow_type, q.overflow_value,
-  q.enabled, q.created_at, q.updated_at,
+  q.enabled, q.created_at, q.updated_at, q.intro_prompt, q.comfort_prompt, q.comfort_interval_seconds,
+  q.prompt_language, q.recording, q.opt_out_digit,
   coalesce((SELECT json_agg(json_build_object('skill_id', s.id, 'name', s.name, 'level', qs.min_level) ORDER BY s.name)
               FROM acd_queue_skills qs JOIN acd_skills s ON s.id = qs.skill_id WHERE qs.queue_id = q.id), '[]'),
-  coalesce((SELECT json_agg(m.agent_id ORDER BY m.agent_id) FROM acd_queue_members m WHERE m.queue_id = q.id), '[]')`
+  coalesce((SELECT json_agg(m.agent_id ORDER BY m.position, m.agent_id) FROM acd_queue_members m WHERE m.queue_id = q.id), '[]')`
 
 func listQueues(ctx context.Context, tx pgx.Tx, id string) ([]Queue, error) {
 	sql := `SELECT ` + queueCols + ` FROM acd_queues q`
@@ -198,7 +209,8 @@ func listQueues(ctx context.Context, tx pgx.Tx, id string) ([]Queue, error) {
 		err := r.Scan(&q.ID, &q.Name, &q.DisplayName, &q.Number, &q.Channels, &q.AutoAnswer, &q.Strategy, &q.DefaultPriority, &q.SLASeconds,
 			&q.ShortAbandonSeconds, &q.RingTimeoutSeconds, &q.WrapUpSeconds, &q.MaxWaitSeconds, &q.MaxWaiting,
 			&q.BullseyeStepSeconds, &q.NoAnswerAway, &q.OverflowWhenNoAgents, &ot, &ov, &q.Enabled, &q.CreatedAt,
-			&q.UpdatedAt, &skills, &members)
+			&q.UpdatedAt, &q.IntroPrompt, &q.ComfortPrompt, &q.ComfortIntervalSeconds, &q.PromptLanguage,
+			&q.Recording, &q.OptOutDigit, &skills, &members)
 		if err != nil {
 			return q, err
 		}
@@ -244,6 +256,7 @@ func defaultQueue() Queue {
 	return Queue{
 		Strategy: string(engine.LongestIdle), SLASeconds: 20, ShortAbandonSeconds: 5, RingTimeoutSeconds: 20,
 		WrapUpSeconds: 10, NoAnswerAway: true, Enabled: true, Channels: []string{engine.ChannelVoice},
+		ComfortIntervalSeconds: 30, PromptLanguage: "en", Recording: engine.RecordingPolicy, OptOutDigit: "3",
 	}
 }
 
@@ -322,6 +335,28 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 			q.Overflow = &t
 		}
 	}
+	setPrompt := func(dst **string, src *string) {
+		if src != nil {
+			if *src == "" {
+				*dst = nil
+			} else {
+				v := *src
+				*dst = &v
+			}
+		}
+	}
+	setPrompt(&q.IntroPrompt, in.IntroPrompt)
+	setPrompt(&q.ComfortPrompt, in.ComfortPrompt)
+	set(&q.ComfortIntervalSeconds, in.ComfortIntervalSeconds)
+	if in.PromptLanguage != nil {
+		q.PromptLanguage = *in.PromptLanguage
+	}
+	if in.Recording != nil {
+		q.Recording = *in.Recording
+	}
+	if in.OptOutDigit != nil {
+		q.OptOutDigit = *in.OptOutDigit
+	}
 	if q.DisplayName == "" && q.Name != "" {
 		q.DisplayName = q.Name
 	}
@@ -341,13 +376,24 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 	case q.Number == nil && hasChannel(q.Channels, engine.ChannelVoice):
 		return &FieldError{"number", "required when the queue takes voice calls, 8000-8099"}
 	case !engine.ValidStrategy(engine.Strategy(q.Strategy)):
-		return &FieldError{"strategy", "one of longest_idle, fewest_answered, most_skilled"}
+		return &FieldError{"strategy", "one of longest_idle, fewest_answered, most_skilled, round_robin, hunt, ring_all"}
+	case q.IntroPrompt != nil && !promptRe.MatchString(*q.IntroPrompt):
+		return &FieldError{"intro_prompt", "a recording name: lower case letters, digits, - and _"}
+	case q.ComfortPrompt != nil && !promptRe.MatchString(*q.ComfortPrompt):
+		return &FieldError{"comfort_prompt", "a recording name: lower case letters, digits, - and _"}
+	case !langRe.MatchString(q.PromptLanguage):
+		return &FieldError{"prompt_language", "a language code such as en or ar"}
+	case !engine.ValidRecording(q.Recording):
+		return &FieldError{"recording", "one of policy, off, opt_out"}
+	case !digitRe.MatchString(q.OptOutDigit):
+		return &FieldError{"opt_out_digit", "one key, 0-9"}
 	}
 	for _, c := range []error{
-		rng("default_priority", q.DefaultPriority, 0, 9), rng("sla_seconds", q.SLASeconds, 1, 3600),
+		rng("default_priority", q.DefaultPriority, 0, 9), rng("sla_seconds", q.SLASeconds, 0, 3600),
 		rng("short_abandon_seconds", q.ShortAbandonSeconds, 0, 120), rng("ring_timeout_seconds", q.RingTimeoutSeconds, 5, 120),
 		rng("wrap_up_seconds", q.WrapUpSeconds, 0, 3600), rng("max_wait_seconds", q.MaxWaitSeconds, 0, 86400),
 		rng("max_waiting", q.MaxWaiting, 0, 10000), rng("bullseye_step_seconds", q.BullseyeStepSeconds, 0, 3600),
+		rng("comfort_interval_seconds", q.ComfortIntervalSeconds, 0, 3600),
 	} {
 		if c != nil {
 			return c
@@ -470,10 +516,12 @@ func writeQueue(ctx context.Context, tx pgx.Tx, q Queue, in QueueInput) error {
 	    default_priority = $6, sla_seconds = $7, short_abandon_seconds = $8, ring_timeout_seconds = $9,
 	    wrap_up_seconds = $10, max_wait_seconds = $11, max_waiting = $12, bullseye_step_seconds = $13,
 	    no_answer_away = $14, overflow_when_no_agents = $15, overflow_type = $16, overflow_value = $17,
-	    enabled = $18, channels = $19, auto_answer = $20, updated_at = now()
+	    enabled = $18, channels = $19, auto_answer = $20, intro_prompt = $21, comfort_prompt = $22,
+	    comfort_interval_seconds = $23, prompt_language = $24, recording = $25, opt_out_digit = $26, updated_at = now()
 	  WHERE id = $1`, q.ID, q.Name, q.DisplayName, q.Number, q.Strategy, q.DefaultPriority, q.SLASeconds,
 		q.ShortAbandonSeconds, q.RingTimeoutSeconds, q.WrapUpSeconds, q.MaxWaitSeconds, q.MaxWaiting,
-		q.BullseyeStepSeconds, q.NoAnswerAway, q.OverflowWhenNoAgents, ot, ov, q.Enabled, q.Channels, q.AutoAnswer)
+		q.BullseyeStepSeconds, q.NoAnswerAway, q.OverflowWhenNoAgents, ot, ov, q.Enabled, q.Channels, q.AutoAnswer,
+		q.IntroPrompt, q.ComfortPrompt, q.ComfortIntervalSeconds, q.PromptLanguage, q.Recording, q.OptOutDigit)
 	if err != nil {
 		return mapPgErr(err)
 	}
@@ -513,8 +561,10 @@ func writeQueue(ctx context.Context, tx pgx.Tx, q Queue, in QueueInput) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM acd_queue_members WHERE queue_id = $1`, q.ID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO acd_queue_members (tenant_id, queue_id, agent_id)
-		  SELECT app_current_tenant(), $1, unnest($2::uuid[])`, q.ID, *in.Members); err != nil {
+		// The list order is the member order (round_robin, hunt, ring_all).
+		if _, err := tx.Exec(ctx, `INSERT INTO acd_queue_members (tenant_id, queue_id, agent_id, position)
+		  SELECT app_current_tenant(), $1, m.agent_id, m.pos FROM unnest($2::uuid[]) WITH ORDINALITY AS m (agent_id, pos)`,
+			q.ID, *in.Members); err != nil {
 			return mapPgErr(err)
 		}
 	}

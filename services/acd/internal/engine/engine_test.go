@@ -468,6 +468,11 @@ func TestOverflowToQueueAndTransfer(t *testing.T) {
 	if len(snap.Contacts) != 1 || snap.Contacts[0].QueueID != "q2" {
 		t.Fatalf("contact not in backup: %+v", snap.Contacts)
 	}
+	// pbx-control learns the new queue's prompts and recording rule.
+	if cmds := s.takeCommands(); len(cmds) != 1 || cmds[0].Action != "queue_media" || cmds[0].Data.QueueID != "q2" ||
+		cmds[0].Data.Media == nil || cmds[0].Data.Media.Recording != RecordingPolicy {
+		t.Fatalf("queue_media = %+v", cmds)
+	}
 	// Nobody in backup either: after 30 s more the caller goes to voicemail.
 	clk.Add(30 * time.Second)
 	e.Tick()

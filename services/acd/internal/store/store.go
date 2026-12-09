@@ -109,10 +109,17 @@ type Queue struct {
 	OverflowWhenNoAgents bool           `json:"overflow_when_no_agents"`
 	Overflow             *engine.Target `json:"overflow"`
 	Enabled              bool           `json:"enabled"`
-	Skills               []SkillLevel   `json:"skills"` // Level = min_level
-	Members              []string       `json:"members"`
-	CreatedAt            time.Time      `json:"created_at"`
-	UpdatedAt            time.Time      `json:"updated_at"`
+	Skills               []SkillLevel   `json:"skills"`  // Level = min_level
+	Members              []string       `json:"members"` // agent ids in member order
+	// What waiting callers hear and the recording rule (ADR 0005 section 12).
+	IntroPrompt            *string   `json:"intro_prompt"`
+	ComfortPrompt          *string   `json:"comfort_prompt"`
+	ComfortIntervalSeconds int       `json:"comfort_interval_seconds"`
+	PromptLanguage         string    `json:"prompt_language"`
+	Recording              string    `json:"recording"`
+	OptOutDigit            string    `json:"opt_out_digit"`
+	CreatedAt              time.Time `json:"created_at"`
+	UpdatedAt              time.Time `json:"updated_at"`
 }
 
 // Agent is an agent as stored.
@@ -165,6 +172,9 @@ func mapPgErr(err error) error {
 			return &ConflictError{"queue_name_exists", "a queue with this name exists"}
 		case "acd_queues_tenant_id_number_key":
 			return &ConflictError{"queue_number_exists", "a queue with this number exists"}
+		case "zc_dial_number_unique":
+			// 044 guard: the number is already an IVR, extension or group of the tenant.
+			return &ConflictError{"number_in_use", "this number is already used by an IVR, extension or group"}
 		case "acd_skills_tenant_id_name_key":
 			return &ConflictError{"skill_exists", "a skill with this name exists"}
 		case "acd_agents_tenant_id_sip_subscriber_id_key":
@@ -217,6 +227,9 @@ func QueueToEngine(q Queue) engine.QueueConfig {
 		MaxWaiting: q.MaxWaiting, BullseyeStepSeconds: q.BullseyeStepSeconds, NoAnswerAway: q.NoAnswerAway,
 		OverflowWhenNoAgents: q.OverflowWhenNoAgents, Overflow: q.Overflow, Enabled: q.Enabled,
 		AutoAnswer: q.AutoAnswer, Skills: map[string]int{}, Members: map[string]bool{}, Channels: map[string]bool{},
+		MemberOrder: append([]string(nil), q.Members...), IntroPrompt: deref(q.IntroPrompt), ComfortPrompt: deref(q.ComfortPrompt),
+		ComfortIntervalSeconds: q.ComfortIntervalSeconds, PromptLanguage: q.PromptLanguage, Recording: q.Recording,
+		OptOutDigit: q.OptOutDigit,
 	}
 	for _, ch := range q.Channels {
 		ec.Channels[ch] = true

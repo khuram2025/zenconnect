@@ -14,11 +14,51 @@ const (
 	LongestIdle    Strategy = "longest_idle"
 	FewestAnswered Strategy = "fewest_answered"
 	MostSkilled    Strategy = "most_skilled"
+	// RoundRobin offers to the next member after the last one offered, in
+	// member order (ADR 0005 section 12).
+	RoundRobin Strategy = "round_robin"
+	// Hunt always offers to the first free member in member order.
+	Hunt Strategy = "hunt"
+	// RingAll rings every free member at once; the first to answer gets the
+	// call and the other legs are dropped. Voice only: a digital contact in a
+	// ring_all queue is routed as longest_idle.
+	RingAll Strategy = "ring_all"
 )
+
+// Strategies lists every strategy.
+var Strategies = []Strategy{LongestIdle, FewestAnswered, MostSkilled, RoundRobin, Hunt, RingAll}
 
 // ValidStrategy reports whether s is a known strategy.
 func ValidStrategy(s Strategy) bool {
-	return s == LongestIdle || s == FewestAnswered || s == MostSkilled
+	for _, x := range Strategies {
+		if s == x {
+			return true
+		}
+	}
+	return false
+}
+
+// Queue recording modes (acd_queues.recording).
+const (
+	RecordingPolicy = "policy"  // the recording policy (services/recordings) decides
+	RecordingOff    = "off"     // calls from this queue are never recorded
+	RecordingOptOut = "opt_out" // recorded by policy unless the caller presses the opt-out key
+)
+
+// ValidRecording reports whether m is a known recording mode.
+func ValidRecording(m string) bool {
+	return m == RecordingPolicy || m == RecordingOff || m == RecordingOptOut
+}
+
+// QueueMedia tells pbx-control what a waiting caller hears and whether the
+// call may be recorded (enqueue reply and call.cmd.queue_media).
+type QueueMedia struct {
+	IntroPrompt            string   `json:"intro_prompt,omitempty"`
+	ComfortPrompt          string   `json:"comfort_prompt,omitempty"`
+	ComfortIntervalSeconds int      `json:"comfort_interval_seconds,omitempty"`
+	Languages              []string `json:"languages,omitempty"` // prompt languages to try, in order
+	Recording              string   `json:"recording"`
+	OptOutDigit            string   `json:"opt_out_digit,omitempty"`
 }
 
 // AgentState is one of the ADR 0005 agent states.
@@ -91,7 +131,7 @@ type QueueConfig struct {
 	Number               string // 8000-8099
 	Strategy             Strategy
 	DefaultPriority      int // 0-9
-	SLASeconds           int
+	SLASeconds           int // 0 = no service level (within_sla null)
 	ShortAbandonSeconds  int
 	RingTimeoutSeconds   int
 	WrapUpSeconds        int
@@ -106,6 +146,15 @@ type QueueConfig struct {
 	AutoAnswer           bool            // voice bridges auto-answer; digital offers are assigned without a click
 	Skills               map[string]int  // skill name -> min level 1-5
 	Members              map[string]bool // agent ids
+	// MemberOrder is the member order for round_robin, hunt and ring_all;
+	// members missing from it come last, by id.
+	MemberOrder            []string
+	IntroPrompt            string // recording name, played once on entry
+	ComfortPrompt          string // recording name, played every ComfortIntervalSeconds
+	ComfortIntervalSeconds int
+	PromptLanguage         string // fallback prompt language (default en)
+	Recording              string // policy (default), off, opt_out
+	OptOutDigit            string // key for opt_out (default 3)
 }
 
 // AgentConfig is an agent as configured by a tenant admin.
@@ -158,6 +207,8 @@ type EnqueueResult struct {
 	Code      string  `json:"code,omitempty"`
 	Message   string  `json:"message,omitempty"`
 	Fallback  *Target `json:"fallback,omitempty"`
+	// Media is set for voice contacts: prompts and recording rules for pbx-control.
+	Media *QueueMedia `json:"media,omitempty"`
 }
 
 // StateResult is the reply to an agent state change.
@@ -194,7 +245,7 @@ type Event struct {
 }
 
 // Command is a request for pbx-control (zc.<tid>.call.cmd.<Action>: bridge,
-// cancel_bridge, transfer) or for the channels service
+// cancel_bridge, transfer, queue_media) or for the channels service
 // (zc.<tid>.conversation.cmd.<Action>: offer, cancel_offer, transfer).
 type Command struct {
 	Domain string // "call" or "conversation"
@@ -223,8 +274,20 @@ type CommandData struct {
 	QueueID             string  `json:"queue_id"`
 	Attempt             int     `json:"attempt"`
 	Target              *Target `json:"target,omitempty"`
-	RingTimeoutSeconds  int     `json:"ring_timeout_seconds,omitempty"`
-	CallerIDName        string  `json:"caller_id_name,omitempty"`
+	// Targets are the agents a ring_all bridge rings at once, each with its
+	// own attempt; Target is then the first of them and Attempt the first
+	// attempt (ADR 0005 section 12).
+	Targets            []BridgeTarget `json:"targets,omitempty"`
+	RingTimeoutSeconds int            `json:"ring_timeout_seconds,omitempty"`
+	CallerIDName       string         `json:"caller_id_name,omitempty"`
+	Media              *QueueMedia    `json:"media,omitempty"` // queue_media
+}
+
+// BridgeTarget is one agent leg of a ring_all bridge.
+type BridgeTarget struct {
+	Type    string `json:"type"`
+	Value   string `json:"value"`
+	Attempt int    `json:"attempt"`
 }
 
 // ContactRecord is the persisted form of a contact (acd_contacts row).
