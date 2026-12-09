@@ -9,7 +9,7 @@ export const LIMITS = {
   maxOptions: 12,
   maxBranches: 20,
   maxTests: 100,
-  dtmfTimeoutMs: [1000, 30000] as const,
+  dtmfTimeoutMs: [1000, 60000] as const,
   httpTimeoutMs: [100, 10000] as const,
   routeTimeoutS: [5, 3600] as const,
   transferTimeoutS: [5, 300] as const,
@@ -165,22 +165,34 @@ function checkNode(n: Obj, p: string, id: string, err: ErrFn) {
       if (n.mode !== "menu" && n.mode !== "input") err("invalid_value", `${p}.mode`, 'mode must be "menu" or "input".', id);
       prompt("prompt");
       prompt("retry_prompt", false);
+      prompt("no_input_prompt", false);
+      prompt("invalid_prompt", false);
       range("min_digits", LIMITS.digits, "digits");
       range("max_digits", LIMITS.digits, "digits");
       if (isInt(n.min_digits) && isInt(n.max_digits) && n.min_digits > n.max_digits)
         err("invalid_value", `${p}.min_digits`, "min_digits cannot exceed max_digits.", id);
       range("timeout_ms", LIMITS.dtmfTimeoutMs, "ms");
       range("max_attempts", LIMITS.maxAttempts, "attempts");
+      if (n.max_no_input !== undefined) range("max_no_input", LIMITS.maxAttempts, "attempts");
+      if (n.max_invalid !== undefined) range("max_invalid", LIMITS.maxAttempts, "attempts");
+      ref("on_no_input", false);
+      ref("on_invalid", false);
       if (n.terminator !== undefined && n.terminator !== "#" && n.terminator !== "*")
         err("invalid_value", `${p}.terminator`, 'terminator must be "#" or "*".', id);
       ref("on_failure");
       if (n.mode === "menu") {
-        if (!isObj(n.options) || Object.keys(n.options).length === 0)
-          err("dead_end", `${p}.options`, `Menu "${id}" has no options.`, id);
+        // A menu with no keys is an announcement (3CX IVR without options): it waits timeout_ms, then goes
+        // to on_no_input; any key is invalid (on_invalid may point back at the menu to repeat it).
+        const announcement = (n.options === undefined || (isObj(n.options) && Object.keys(n.options).length === 0)) && n.direct_dial === undefined;
+        if (announcement) {
+          if (!isStr(n.on_no_input) || n.on_no_input === "")
+            err("dead_end", `${p}.options`, `Menu "${id}" has no options. Give it options, or on_no_input to make it an announcement.`, id);
+        } else if (n.options !== undefined && !isObj(n.options)) err("invalid_type", `${p}.options`, "options must be an object.", id);
         else {
-          if (Object.keys(n.options).length > LIMITS.maxOptions)
+          const opts = isObj(n.options) ? n.options : {};
+          if (Object.keys(opts).length > LIMITS.maxOptions)
             err("out_of_range", `${p}.options`, `A menu can have at most ${LIMITS.maxOptions} options.`, id);
-          for (const [digits, o] of Object.entries(n.options)) {
+          for (const [digits, o] of Object.entries(opts)) {
             const op = `${p}.options.${digits}`;
             if (!DIGITS_RE.test(digits)) err("invalid_value", op, `Option key "${digits}" must be DTMF digits (0-9, *, #).`, id);
             else if (isInt(n.max_digits) && digits.length > n.max_digits)
@@ -254,6 +266,17 @@ function checkNode(n: Obj, p: string, id: string, err: ErrFn) {
         err("invalid_value", `${p}.required_skills`, "required_skills only applies to queue targets.", id);
       if (n.intent !== undefined && (!isStr(n.intent) || !/^[a-z][a-z0-9_]{0,63}$/.test(n.intent)))
         err("invalid_value", `${p}.intent`, "intent must be a snake_case name, e.g. lost_card.", id);
+      if (n.timeout_target !== undefined) {
+        const tt = n.timeout_target;
+        if (!isObj(t) || t.kind !== "queue") err("invalid_value", `${p}.timeout_target`, "timeout_target only applies to queue targets.", id);
+        if (!isObj(tt) || (tt.kind !== "extension" && tt.kind !== "voicemail") || !isStr(tt.extension) || !/^[0-9]{3,6}$/.test(tt.extension))
+          err("invalid_value", `${p}.timeout_target`, 'timeout_target must be {kind: "extension" or "voicemail", extension: 3-6 digits}.', id);
+      }
+      if (n.use_queue_overflow !== undefined) {
+        if (typeof n.use_queue_overflow !== "boolean") err("invalid_type", `${p}.use_queue_overflow`, "use_queue_overflow must be true or false.", id);
+        else if (n.use_queue_overflow && (!isObj(t) || t.kind !== "queue"))
+          err("invalid_value", `${p}.use_queue_overflow`, "use_queue_overflow only applies to queue targets.", id);
+      }
       ref("on_failure");
       break;
     }
@@ -382,6 +405,8 @@ export function checkScheduleExtras(s: Obj, p: string, err: (code: string, path:
       unknownFields(o, OVERRIDE_KEYS, `${p}.override`, err);
       if (o.mode !== "open" && o.mode !== "closed" && o.mode !== "holiday") err("invalid_value", `${p}.override.mode`, 'override.mode must be "open", "closed" or "holiday".');
       if (o.until !== undefined && (!isStr(o.until) || !Number.isFinite(Date.parse(o.until)))) err("invalid_value", `${p}.override.until`, "override.until must be an RFC 3339 time.");
+      if (o.from !== undefined && (!isStr(o.from) || !Number.isFinite(Date.parse(o.from)))) err("invalid_value", `${p}.override.from`, "override.from must be an RFC 3339 time.");
+      else if (isStr(o.from) && isStr(o.until) && Date.parse(o.from) >= Date.parse(o.until)) err("invalid_value", `${p}.override.from`, "override.from must be before override.until.");
       if (o.reason !== undefined && (!isStr(o.reason) || o.reason.length > 200)) err("invalid_value", `${p}.override.reason`, "override.reason must be up to 200 characters.");
     }
   }
@@ -394,7 +419,7 @@ export function checkScheduleExtras(s: Obj, p: string, err: (code: string, path:
 // set_by/set_at are stamped on a stored override.
 const WINDOW_KEYS = new Set(["days", "open", "close"]);
 const HOLIDAY_KEYS = new Set(["name", "date", "end_date", "recurring", "hours"]);
-const OVERRIDE_KEYS = new Set(["mode", "until", "reason", "set_by", "set_at"]);
+const OVERRIDE_KEYS = new Set(["mode", "from", "until", "reason", "set_by", "set_at"]);
 
 function unknownFields(o: Obj, allowed: Set<string>, p: string, err: (code: string, path: string, message: string) => void) {
   for (const k of Object.keys(o))

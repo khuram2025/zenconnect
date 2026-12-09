@@ -208,6 +208,8 @@ function checkLanguages(flow: Flow, nodes: NodeMap, add: AddFn, p: PathFn) {
     if (n.type === "collect_dtmf") {
       check(n.prompt, n.id, "prompt");
       check(n.retry_prompt, n.id, "retry_prompt");
+      check(n.no_input_prompt, n.id, "no_input_prompt");
+      check(n.invalid_prompt, n.id, "invalid_prompt");
       for (const [k, o] of Object.entries(n.options ?? {}))
         if (o.set?.language && !langs.includes(o.set.language))
           add("error", "invalid_value", `Option "${k}" switches to language "${o.set.language}", which is not in the flow's languages.`, n.id, `${p(n.id)}.options.${k}`);
@@ -253,7 +255,7 @@ function checkVariables(flow: Flow, nodes: NodeMap, add: AddFn, p: PathFn) {
     const uses: Array<{ v: string; where: string }> = [];
     const spoken: string[] = [];
     if (n.type === "play" || n.type === "collect_dtmf") {
-      for (const t of [...promptTexts(n.prompt), ...(n.type === "collect_dtmf" ? promptTexts(n.retry_prompt) : [])])
+      for (const t of [...promptTexts(n.prompt), ...(n.type === "collect_dtmf" ? [...promptTexts(n.retry_prompt), ...promptTexts(n.no_input_prompt), ...promptTexts(n.invalid_prompt)] : [])])
         for (const v of referencedVars(t)) (uses.push({ v, where: "prompt" }), spoken.push(v));
     }
     if (n.type === "condition") {

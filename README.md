@@ -119,7 +119,7 @@ field, is in `docs/adr/0004-pbx-events.md`; the ACD side is ADR 0005.
 
 | Number | Feature |
 |--------|---------|
-| 8000-8099 | ACD queue: answer, music on hold, enqueue with the ACD (no ACD answer → "not available", hang up) |
+| 8000-8099 | ACD queue: answer, music on hold, enqueue with the ACD (no ACD answer → "not available", hang up). An IVR number (`ivr_numbers`, migration 044) on one of these numbers wins over the queue range, see [docs/ivr-numbers.md](docs/ivr-numbers.md) |
 
 ### Install CA (TLS 5061, WSS 8443, web phone 8080)
 

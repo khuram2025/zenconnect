@@ -145,6 +145,7 @@ def dialplan_xml(t, ivr_ready=frozenset()):
       </condition>
     </extension>
 
+{ivr_numbers_xml(t, ivr_ready)}
     <!-- ACD queues (ADR 0005): answer, hold on music, pbx-control asks the ACD to enqueue (CUSTOM zc::queue).
          The ACD later bridges an agent (call.cmd.bridge) or moves the call (call.cmd.transfer). -->
     <extension name="acd_queue">
@@ -336,6 +337,79 @@ def dialplan_xml(t, ivr_ready=frozenset()):
   </context>{ring_group_defaults(t)}
 </include>
 """
+
+
+# ----------------------------------------------------------------------------- IVR numbers (044)
+# docs/ivr-numbers.md. A dialable four-digit number runs a published flow. Rendered as exact numbers
+# just above acd_queue (^80xx$), so an IVR number inside 8000-8099 answers before the queue catch-all
+# and every other 80xx still goes to the ACD. The database keeps one number space per company
+# (044 zc_dial_number_guard); numbers that clash anyway (rows older than 044, tenants.json) are left out
+# here: an extension keeps its number.
+IVR_NUMBER_RE = re.compile(r"^[0-9]{4}$")
+IVR_RESERVED_RE = re.compile(r"^(30[0-9]{2}|70[0-9]{2}|9196|9300)$")
+IVR_NODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+IVR_LANG_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
+ISO_TS_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9]{2}:[0-9]{2})$")
+
+
+def ivr_override_value(o):
+    """Per-number schedule override for the runtime: "<mode>|<from>|<until>" ("" = none)."""
+    if not isinstance(o, dict) or o.get("mode") not in ("open", "closed", "holiday"):
+        return ""
+    ts = [str(o.get(k) or "") for k in ("from", "until")]
+    return "|".join([o["mode"]] + [x if ISO_TS_RE.match(x) else "" for x in ts])
+
+
+def ivr_numbers_xml(t, ivr_ready=frozenset()):
+    dom = t["sip_domain"]
+    taken = {e["ext"] for e in t["extensions"]} | {str(g.get("number")) for g in t.get("ring_groups", [])} \
+        | {str(tc.get("number")) for tc in t.get("time_conditions", [])}
+    out = []
+    for n in sorted(t.get("ivr_numbers") or [], key=lambda x: x["number"]):
+        num, fid = str(n["number"]), str(n["flow_id"])
+        if not IVR_NUMBER_RE.match(num) or IVR_RESERVED_RE.match(num):
+            continue
+        if num in taken:
+            out.append(f"""
+    <!-- IVR number {num} left out: already used by an extension or group -->""")
+            continue
+        name = _note(n.get("name") or "")
+        head = f"""
+    <extension name={a('ivr_number_' + num)}>
+      <!-- IVR {num}{': ' + name if name else ''} -> flow {fid}{' at ' + n['start_node'] if n.get('start_node') else ''} -->
+      <condition field="destination_number" expression="^{num}$">
+        <action application="set" data="zen_route=ivr_number_{num}"/>
+        <action application="set" data="zc_ivr_number={num}"/>"""
+        if not n.get("enabled", True) or (t["id"], fid) not in ivr_ready:
+            # disabled, or its flow is not published: say so (never fall through to the queue catch-all)
+            out.append(head + f"""
+        <action application="transfer" data={a(f'zc_ivr_unavailable XML {dom}')}/>
+      </condition>
+    </extension>""")
+            continue
+        node, lang = n.get("start_node") or "", n.get("language") or ""
+        ovr = ivr_override_value(n.get("schedule_override"))
+        acts = [f"""
+        <action application="set" data={a('zc_ivr_flow=' + fid)}/>"""]
+        # no start node: the flow's start (also clears a node left by an earlier on_timeout return)
+        acts.append(f"""
+        <action application="set" data={a('zc_ivr_node=' + node)}/>""" if IVR_NODE_RE.match(node) else """
+        <action application="unset" data="zc_ivr_node"/>""")
+        # no language: keep the one the caller already chose in an earlier menu (zc_ivr_language)
+        if IVR_LANG_RE.match(lang):
+            acts.append(f"""
+        <action application="set" data={a('zc_ivr_language=' + lang)}/>""")
+        acts.append(f"""
+        <action application="set" data={a('zc_ivr_override=' + ovr)}/>""" if ovr else """
+        <action application="unset" data="zc_ivr_override"/>""")
+        out.append(head + "".join(acts) + f"""
+        <action application="transfer" data={a(f'zc_ivr XML {dom}')}/>
+      </condition>
+    </extension>""")
+    if not out:
+        return ""
+    return """
+    <!-- IVR numbers (044): exact numbers, above the queue range catch-all -->""" + "".join(out) + "\n"
 
 
 def public_xml(t):

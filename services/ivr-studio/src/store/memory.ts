@@ -11,6 +11,8 @@ import {
   type FlowStore,
   type FlowVersion,
   type FlowVersionMeta,
+  type IvrNumberInput,
+  type IvrNumberRecord,
   type ListQuery,
   type NewVersion,
   type Page,
@@ -31,6 +33,9 @@ export class MemoryFlowStore implements FlowStore {
   private versions = new Map<string, FlowVersion[]>();
   private schedules = new Map<string, ScheduleRecord>();
   private prompts = new Map<string, { meta: PromptMeta; audio: Buffer }>();
+  /** key tenant\u0000number. Only IVR numbers are known here: clashes with queues, extensions and groups
+   * are checked by PostgreSQL (044 zc_dial_number_guard). */
+  private numbers = new Map<string, IvrNumberRecord>();
 
   async ping() {}
   async close() {}
@@ -92,6 +97,7 @@ export class MemoryFlowStore implements FlowStore {
 
   async deleteFlow(tenant: string, id: string) {
     if (!this.own(tenant, id)) return false;
+    if ((await this.flowNumbers(tenant, id)).length) throw new ConflictError("IVR numbers still run this flow.", "flow_has_numbers");
     this.flows.delete(id);
     this.versions.delete(id);
     return true;
@@ -141,7 +147,7 @@ export class MemoryFlowStore implements FlowStore {
     });
     const used = new Set<string>();
     for (const n of (flow as Flow).nodes ?? [])
-      for (const p of ["prompt", "retry_prompt"] as const) {
+      for (const p of ["prompt", "retry_prompt", "no_input_prompt", "invalid_prompt"] as const) {
         const a = (n as unknown as Record<string, { audio?: Record<string, string> } | undefined>)[p]?.audio;
         if (a && typeof a === "object") for (const [lang, name] of Object.entries(a)) used.add(`${lang}\u0000${name}`);
       }
@@ -209,6 +215,44 @@ export class MemoryFlowStore implements FlowStore {
   }
 
   // ---------- prompts ----------
+  async listNumbers(tenant: string) {
+    return clone([...this.numbers.values()].filter((n) => n.tenant_id === tenant).sort((a, b) => a.number.localeCompare(b.number)));
+  }
+
+  async getNumber(tenant: string, number: string) {
+    const n = this.numbers.get(`${tenant}\u0000${number}`);
+    return n ? clone(n) : null;
+  }
+
+  async putNumber(tenant: string, number: string, input: IvrNumberInput, actor: string) {
+    if (/^(30[0-9]{2}|70[0-9]{2}|9196|9300)$/.test(number))
+      throw new ConflictError(`Number ${number} is reserved by the phone system (30xx conference, 70xx park, 9196, 9300).`, "number_reserved");
+    if (!this.own(tenant, input.flow_id)) throw new ConflictError("No such flow in this company.", "flow_not_found");
+    const key = `${tenant}\u0000${number}`;
+    const old = this.numbers.get(key);
+    const t = now();
+    const r: IvrNumberRecord = old
+      ? { ...old, ...clone(input), updated_by: actor, updated_at: t }
+      : { id: randomUUID(), tenant_id: tenant, number, ...clone(input), schedule_override: null, created_by: actor, updated_by: actor, created_at: t, updated_at: t };
+    this.numbers.set(key, r);
+    return { record: clone(r), created: !old };
+  }
+
+  async setNumberOverride(tenant: string, number: string, override: IvrNumberRecord["schedule_override"], actor: string) {
+    const r = this.numbers.get(`${tenant}\u0000${number}`);
+    if (!r) return null;
+    Object.assign(r, { schedule_override: clone(override), updated_by: actor, updated_at: now() });
+    return clone(r);
+  }
+
+  async deleteNumber(tenant: string, number: string) {
+    return this.numbers.delete(`${tenant}\u0000${number}`);
+  }
+
+  async flowNumbers(tenant: string, flowId: string) {
+    return [...this.numbers.values()].filter((n) => n.tenant_id === tenant && n.flow_id === flowId).map((n) => n.number).sort();
+  }
+
   async listPrompts(tenant: string) {
     return clone(
       [...this.prompts.values()]

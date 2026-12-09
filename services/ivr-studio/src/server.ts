@@ -13,7 +13,7 @@ import { MAX_PROMPT_BYTES, parseWav, WavError } from "./audio/wav.js";
 import type { EventPublisher } from "./events/index.js";
 import { diffFlows } from "./flow/diff.js";
 import { inlineSchedules } from "./flow/refs.js";
-import { nextChange, scheduleDetail } from "./flow/schedule.js";
+import { nextChange, overrideOn, scheduleDetail } from "./flow/schedule.js";
 import type { Flow, Holiday, Schedule, ScheduleOverride, ScheduleWindow, SimScenario } from "./flow/types.js";
 import { holidayPackList, suggestHolidays } from "./holidays/index.js";
 import { assistantTurn, normalizeSpec, SpecError, type AssistantModel, type ChatMessage } from "./receptionist/assistant.js";
@@ -21,7 +21,7 @@ import type { AssistantContext } from "./receptionist/parse.js";
 import { compileReceptionist, type ReceptionistSpec } from "./receptionist/spec.js";
 import { generateFlow, GatewayError, MAX_PROMPT_CHARS, type FlowGenerator, type GenerateContext } from "./generator/index.js";
 import { runTests, simulate } from "./simulator/index.js";
-import { ConflictError, type FlowStore, type ScheduleInput, type ScheduleRecord } from "./store/types.js";
+import { ConflictError, type FlowStore, type IvrNumberRecord, type ScheduleInput, type ScheduleRecord } from "./store/types.js";
 import { summarize, type ValidationResult } from "./validator/issues.js";
 import { validateFlow, type ValidationContext } from "./validator/index.js";
 import { checkSchedule } from "./validator/structure.js";
@@ -173,6 +173,9 @@ export function createApp(deps: AppDeps): Server {
 
   on("DELETE", "/flows/:id", ROLE.publish, async (c) => {
     const f = await mustFlow(c);
+    const numbers = await deps.store.flowNumbers(c.tenant, f.id);
+    if (numbers.length)
+      throw new HttpError(409, "flow_has_numbers", `IVR number${numbers.length > 1 ? "s" : ""} ${numbers.join(", ")} still run${numbers.length > 1 ? "" : "s"} this flow. Move or delete ${numbers.length > 1 ? "them" : "it"} first.`, { numbers });
     await deps.store.deleteFlow(c.tenant, f.id);
     await emit(c, "flow.deleted", { flow_id: f.id, name: f.name }, `flow/${f.id}`);
     c.res.statusCode = 204;
@@ -397,6 +400,79 @@ export function createApp(deps: AppDeps): Server {
     return withState(r, atParam(c)).current;
   });
 
+  // ---------- IVR numbers (migration 044, docs/ivr-numbers.md) ----------
+  // A dialable four-digit number runs a flow (from a node, in a language). Numbers inside 8000-8099
+  // that are not IVR numbers stay ACD queues; one number space per company is enforced by PostgreSQL.
+  on("GET", "/numbers", ROLE.read, async (c) => ({ items: await Promise.all((await deps.store.listNumbers(c.tenant)).map((n) => withNumberState(n))) }));
+
+  on("GET", "/numbers/:number", ROLE.read, async (c) => withNumberState(await mustNumber(c)));
+
+  on("PUT", "/numbers/:number", ROLE.publish, async (c) => {
+    const number = numberParam(c);
+    const b = await c.body();
+    const errors: string[] = [];
+    const flowId = typeof b.flow_id === "string" ? b.flow_id.toLowerCase() : "";
+    if (!UUID_RE.test(flowId)) errors.push("flow_id: the id of an IVR flow.");
+    const opt = (v: unknown) => (v === undefined || v === null || v === "" ? null : v);
+    const rawNode = opt(b.start_node);
+    const startNode = typeof rawNode === "string" && /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(rawNode) ? rawNode : null;
+    if (rawNode !== null && startNode === null) errors.push("start_node: a node id of the flow.");
+    const rawLang = opt(b.language);
+    const language = typeof rawLang === "string" && LANG_RE.test(rawLang) ? rawLang : null;
+    if (rawLang !== null && language === null) errors.push('language: a code such as "en" or "ar".');
+    const name = typeof b.name === "string" && b.name.trim() ? b.name.trim() : null;
+    if (name !== null && name.length > 120) errors.push("name: up to 120 characters.");
+    if (b.enabled !== undefined && typeof b.enabled !== "boolean") errors.push("enabled: true or false.");
+    if (errors.length) throw new HttpError(400, "bad_request", errors[0]!, { errors });
+    const flow = await deps.store.getFlow(c.tenant, flowId);
+    if (!flow) throw new HttpError(400, "bad_request", "flow_id: no such flow in this company.", { errors: ["flow_id: no such flow in this company."] });
+    // start node and language are checked against what will run: the published version (else the latest)
+    const ver = flow.published_version ?? flow.latest_version;
+    const def = ver ? ((await deps.store.getVersion(c.tenant, flow.id, ver))?.definition as Flow | undefined) : undefined;
+    if (startNode && def && !(def.nodes ?? []).some((n) => n.id === startNode))
+      throw new HttpError(400, "bad_request", `start_node: the flow has no node "${startNode}".`, { errors: [`start_node: the flow has no node "${startNode}".`] });
+    if (language && def && Array.isArray(def.languages) && !def.languages.includes(language))
+      throw new HttpError(400, "bad_request", `language: the flow speaks ${def.languages.join(", ")}.`, { errors: [`language: the flow speaks ${def.languages.join(", ")}.`] });
+    const { record, created } = await deps.store.putNumber(c.tenant, number, { flow_id: flow.id, start_node: startNode, language, name, enabled: b.enabled !== false }, c.principal.sub);
+    if (created) c.res.statusCode = 201;
+    await emit(c, created ? "number.created" : "number.updated", { number, flow_id: flow.id, enabled: record.enabled }, `number/${number}`);
+    log("ivr number saved", { tenant: c.tenant, number, flow_id: flow.id, by: c.principal.sub });
+    return withNumberState(record, flow.published_version === null ? ["The flow is not published yet: callers hear \"not available\" until it is."] : []);
+  });
+
+  on("DELETE", "/numbers/:number", ROLE.publish, async (c) => {
+    const n = await mustNumber(c);
+    await deps.store.deleteNumber(c.tenant, n.number);
+    await emit(c, "number.deleted", { number: n.number, flow_id: n.flow_id }, `number/${n.number}`);
+    c.res.statusCode = 204;
+    return undefined;
+  });
+
+  // Per-number schedule override: every schedule condition of calls on this number sees `mode` while it is on.
+  on("PUT", "/numbers/:number/override", ROLE.override, async (c) => {
+    const b = await c.body();
+    const o: ScheduleOverride = { mode: b.mode as ScheduleOverride["mode"] };
+    if (b.from !== undefined && b.from !== null) o.from = b.from as string;
+    if (b.until !== undefined && b.until !== null) o.until = b.until as string;
+    if (typeof b.reason === "string" && b.reason.trim()) o.reason = b.reason.trim();
+    const issues: string[] = [];
+    checkSchedule({ timezone: "UTC", weekly: [], override: o }, "schedule", (_c, path, message) => issues.push(`${path.replace("schedule.override.", "")}: ${message}`));
+    if (issues.length) throw new HttpError(400, "bad_request", issues[0]!, { errors: issues });
+    if (o.until && Date.parse(o.until) <= Date.now()) throw new HttpError(400, "bad_request", "until must be in the future.");
+    const r = await deps.store.setNumberOverride(c.tenant, numberParam(c), { ...o, set_by: c.principal.sub, set_at: new Date().toISOString() }, c.principal.sub);
+    if (!r) throw notFound("IVR number");
+    await emit(c, "number.updated", { number: r.number, flow_id: r.flow_id, change: "override", override: o }, `number/${r.number}`);
+    log("ivr number override set", { tenant: c.tenant, number: r.number, mode: o.mode, from: o.from ?? null, until: o.until ?? null, by: c.principal.sub });
+    return withNumberState(r);
+  });
+
+  on("DELETE", "/numbers/:number/override", ROLE.override, async (c) => {
+    const r = await deps.store.setNumberOverride(c.tenant, numberParam(c), null, c.principal.sub);
+    if (!r) throw notFound("IVR number");
+    await emit(c, "number.updated", { number: r.number, flow_id: r.flow_id, change: "override", override: null }, `number/${r.number}`);
+    return withNumberState(r);
+  });
+
   // Public-holiday suggestions (fixed dates exact, lunar dates estimated).
   on("GET", "/holiday-packs", ROLE.read, async () => ({ items: holidayPackList() }));
 
@@ -472,6 +548,24 @@ export function createApp(deps: AppDeps): Server {
     return r;
   }
 
+
+  async function mustNumber(c: Ctx) {
+    const n = await deps.store.getNumber(c.tenant, numberParam(c));
+    if (!n) throw notFound("IVR number");
+    return n;
+  }
+
+  async function withNumberState(n: IvrNumberRecord, warnings: string[] = []) {
+    const f = await deps.store.getFlow(c_tenant(n), n.flow_id);
+    const { set_by: _b, set_at: _a, ...o } = n.schedule_override ?? ({} as NonNullable<IvrNumberRecord["schedule_override"]>);
+    return {
+      ...n,
+      flow_name: f?.name ?? null,
+      published: f ? f.published_version !== null : false,
+      override_active: n.schedule_override ? overrideOn(o as ScheduleOverride, new Date()) : false,
+      ...(warnings.length ? { warnings } : {}),
+    };
+  }
 
   async function mustFlow(c: Ctx) {
     const f = await deps.store.getFlow(c.tenant, c.params[0]!);
@@ -601,6 +695,14 @@ function promptKey(c: Ctx): [string, string] {
   if (!PROMPT_NAME_RE.test(name)) throw new HttpError(400, "bad_request", "Prompt names use a-z, 0-9, _ and - (max 64), e.g. main-greeting.");
   if (!LANG_RE.test(lang)) throw new HttpError(400, "bad_request", 'The language must be a code such as "en" or "ar".');
   return [name, lang];
+}
+
+const c_tenant = (n: IvrNumberRecord) => n.tenant_id;
+
+function numberParam(c: Ctx): string {
+  const n = c.params[0]!;
+  if (!/^[0-9]{4}$/.test(n)) throw new HttpError(400, "bad_request", "IVR numbers are four digits, e.g. 8000.");
+  return n;
 }
 
 function atParam(c: Ctx, body?: unknown): Date {

@@ -12,6 +12,8 @@ import {
   type FlowStore,
   type FlowVersion,
   type FlowVersionMeta,
+  type IvrNumberInput,
+  type IvrNumberRecord,
   type ListQuery,
   type NewVersion,
   type Page,
@@ -44,6 +46,12 @@ const toSchedule = (r: Record<string, unknown>): ScheduleRecord => ({
 const toPrompt = (r: Record<string, unknown>): PromptMeta => ({
   ...(r as unknown as PromptMeta),
   size_bytes: Number(r.size_bytes),
+  created_at: iso(r.created_at)!,
+  updated_at: iso(r.updated_at)!,
+});
+const NUMBER_COLS = `id, tenant_id, number, flow_id, start_node, language, name, enabled, schedule_override, created_by, updated_by, created_at, updated_at`;
+const toNumber = (r: Record<string, unknown>): IvrNumberRecord => ({
+  ...(r as unknown as IvrNumberRecord),
   created_at: iso(r.created_at)!,
   updated_at: iso(r.updated_at)!,
 });
@@ -80,6 +88,14 @@ export class PostgresFlowStore implements FlowStore {
         throw new ConflictError("A flow with that name already exists.", "flow_exists");
       if (err.code === "23505" && err.constraint === "ivr_schedules_tenant_id_name_key")
         throw new ConflictError("A schedule with that name already exists.", "schedule_exists");
+      // 044: one number space per company (IVR numbers, queues, extensions, ring and paging groups);
+      // 048 (feature codes thread): a number equal to one of the company's dial feature codes
+      if (err.code === "23505" && ["zc_dial_number_unique", "ivr_numbers_tenant_id_number_key", "zc_feature_code_number"].includes(err.constraint ?? ""))
+        throw new ConflictError(`${(e as Error).message[0]!.toUpperCase()}${(e as Error).message.slice(1)}.`, "number_in_use");
+      if (err.code === "23514" && err.constraint === "zc_dial_number_reserved")
+        throw new ConflictError(`${(e as Error).message[0]!.toUpperCase()}${(e as Error).message.slice(1)}.`, "number_reserved");
+      if (err.code === "23503" && err.constraint === "ivr_numbers_tenant_id_flow_id_fkey")
+        throw new ConflictError("IVR numbers still run this flow.", "flow_has_numbers");
       throw e;
     } finally {
       c.release();
@@ -270,6 +286,54 @@ export class PostgresFlowStore implements FlowStore {
   }
 
   // ---------- prompts ----------
+  async listNumbers(tenant: string) {
+    return this.tx(tenant, async (c) => (await c.query(`SELECT ${NUMBER_COLS} FROM ivr_numbers ORDER BY number`)).rows.map(toNumber));
+  }
+
+  async getNumber(tenant: string, number: string) {
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(`SELECT ${NUMBER_COLS} FROM ivr_numbers WHERE number = $1`, [number]);
+      return r.rows[0] ? toNumber(r.rows[0]) : null;
+    });
+  }
+
+  async putNumber(tenant: string, number: string, input: IvrNumberInput, actor: string) {
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(
+        `INSERT INTO ivr_numbers (tenant_id, number, flow_id, start_node, language, name, enabled, created_by, updated_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+         ON CONFLICT (tenant_id, number) DO UPDATE SET flow_id = EXCLUDED.flow_id, start_node = EXCLUDED.start_node,
+           language = EXCLUDED.language, name = EXCLUDED.name, enabled = EXCLUDED.enabled, updated_by = EXCLUDED.updated_by,
+           updated_at = now()
+         RETURNING ${NUMBER_COLS}, (xmax = 0) AS created`,
+        [tenant, number, input.flow_id, input.start_node, input.language, input.name, input.enabled, actor],
+      );
+      const { created, ...row } = r.rows[0];
+      return { record: toNumber(row), created: Boolean(created) };
+    });
+  }
+
+  async setNumberOverride(tenant: string, number: string, override: IvrNumberRecord["schedule_override"], actor: string) {
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(
+        `UPDATE ivr_numbers SET schedule_override = $2, updated_by = $3, updated_at = now() WHERE number = $1 RETURNING ${NUMBER_COLS}`,
+        [number, override ? JSON.stringify(override) : null, actor],
+      );
+      return r.rows[0] ? toNumber(r.rows[0]) : null;
+    });
+  }
+
+  async deleteNumber(tenant: string, number: string) {
+    return this.tx(tenant, async (c) => ((await c.query(`DELETE FROM ivr_numbers WHERE number = $1`, [number])).rowCount ?? 0) > 0);
+  }
+
+  async flowNumbers(tenant: string, flowId: string) {
+    if (!UUID_RE.test(flowId)) return [];
+    return this.tx(tenant, async (c) =>
+      (await c.query(`SELECT number FROM ivr_numbers WHERE flow_id = $1 ORDER BY number`, [flowId])).rows.map((r) => r.number as string),
+    );
+  }
+
   async listPrompts(tenant: string) {
     return this.tx(tenant, async (c) => (await c.query(`SELECT ${PROMPT_COLS} FROM ivr_prompts ORDER BY name, language`)).rows.map(toPrompt));
   }

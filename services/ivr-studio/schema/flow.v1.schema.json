@@ -196,6 +196,10 @@
               "reason": {
                 "type": "string",
                 "maxLength": 200
+              },
+              "from": {
+                "type": "string",
+                "format": "date-time"
               }
             },
             "additionalProperties": false
@@ -624,7 +628,7 @@
         "timeout_ms": {
           "type": "integer",
           "minimum": 1000,
-          "maximum": 30000
+          "maximum": 60000
         },
         "terminator": {
           "enum": [
@@ -700,6 +704,28 @@
           "type": "integer",
           "minimum": 500,
           "maximum": 10000
+        },
+        "no_input_prompt": {
+          "$ref": "#/$defs/prompt"
+        },
+        "invalid_prompt": {
+          "$ref": "#/$defs/prompt"
+        },
+        "max_no_input": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "max_invalid": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "on_no_input": {
+          "$ref": "#/$defs/node_ref"
+        },
+        "on_invalid": {
+          "$ref": "#/$defs/node_ref"
         }
       },
       "additionalProperties": false
@@ -855,6 +881,29 @@
         "intent": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        },
+        "timeout_target": {
+          "type": "object",
+          "required": [
+            "kind",
+            "extension"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "extension",
+                "voicemail"
+              ]
+            },
+            "extension": {
+              "type": "string",
+              "pattern": "^[0-9]{3,6}$"
+            }
+          },
+          "additionalProperties": false
+        },
+        "use_queue_overflow": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false

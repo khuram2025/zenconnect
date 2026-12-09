@@ -405,6 +405,47 @@ paths:
       summary: The recording itself
       responses: { "200": { description: WAV, content: { audio/wav: {} } }, default: { $ref: "#/components/responses/Problem" } }
 
+  /api/v1/tenants/{tenant_id}/ivr/numbers:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: IVR numbers (migration 044, docs/ivr-numbers.md), with flow_name, published and override_active
+      responses:
+        "200": { description: Numbers, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/IvrNumber" } } } } } } }
+  /api/v1/tenants/{tenant_id}/ivr/numbers/{number}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/IvrNumber" }]
+    get:
+      summary: One IVR number
+      responses:
+        "200": { description: Number, content: { application/json: { schema: { $ref: "#/components/schemas/IvrNumber" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+    put:
+      summary: >-
+        Create or replace (roles tenant_admin, platform_admin). The number may sit inside the queue range 8000-8099; 409
+        number_in_use when an extension, queue, ring group, paging group or another IVR of the company has it, 409
+        number_reserved for 30xx, 70xx, 9196, 9300 and emergency numbers. The override is kept. Emits
+        ivr.number.created or ivr.number.updated.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/IvrNumberInput" } } } }
+      responses:
+        "200": { description: Replaced, content: { application/json: { schema: { $ref: "#/components/schemas/IvrNumber" } } } }
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/IvrNumber" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete the number (emits ivr.number.deleted)
+      responses: { "204": { description: Deleted }, default: { $ref: "#/components/responses/Problem" } }
+  /api/v1/tenants/{tenant_id}/ivr/numbers/{number}/override:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/IvrNumber" }]
+    put:
+      summary: Schedule override for calls on this number only (roles tenant_admin, platform_admin, supervisor). Emits ivr.number.updated.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/Override" } } } }
+      responses:
+        "200": { description: Number, content: { application/json: { schema: { $ref: "#/components/schemas/IvrNumber" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Remove the number's override
+      responses:
+        "200": { description: Number, content: { application/json: { schema: { $ref: "#/components/schemas/IvrNumber" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+
 components:
   securitySchemes:
     serviceJWT:
@@ -416,6 +457,7 @@ components:
     TenantId: { name: tenant_id, in: path, required: true, schema: { type: string, format: uuid } }
     FlowId: { name: flow_id, in: path, required: true, schema: { type: string, format: uuid } }
     Version: { name: version, in: path, required: true, schema: { type: integer, minimum: 1 } }
+    IvrNumber: { name: number, in: path, required: true, schema: { type: string, pattern: "^[0-9]{4}$", example: "8000" } }
   responses:
     Problem:
       description: RFC 9457 problem
@@ -432,11 +474,34 @@ components:
               validation: { $ref: "#/components/schemas/ValidationResult" }
               test_run: { $ref: "#/components/schemas/TestRun" }
   schemas:
+    IvrNumberInput:
+      type: object
+      required: [flow_id]
+      properties:
+        flow_id: { type: string, format: uuid }
+        start_node: { type: string, nullable: true, description: "node id to start at; null = the flow's start" }
+        language: { type: string, nullable: true, description: "null = keep the caller's language (else the flow default)" }
+        name: { type: string, maxLength: 120 }
+        enabled: { type: boolean, default: true }
+    IvrNumber:
+      allOf:
+        - $ref: "#/components/schemas/IvrNumberInput"
+        - type: object
+          properties:
+            number: { type: string, pattern: "^[0-9]{4}$" }
+            schedule_override: { type: object, nullable: true }
+            flow_name: { type: string }
+            published: { type: boolean }
+            override_active: { type: boolean }
+            warnings: { type: array, items: { type: string } }
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
     Override:
       type: object
       required: [mode]
       properties:
         mode: { enum: [open, closed, holiday] }
+        from: { type: string, format: date-time, description: "optional start; the override is off before it" }
         until: { type: string, format: date-time }
         reason: { type: string, maxLength: 200 }
     ScheduleInput:

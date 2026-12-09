@@ -13,6 +13,9 @@ on:
       - services/pbx-control/**
       - tests/phase1_test.sh
       - tests/phase1g_test.sh
+      - tests/phase1l_test.sh
+      - services/ivr-studio/**
+      - deploy/compose/migrations/044_ivr_numbers.sql
       - tests/sipp/**
       - tests/tools/**
       - .github/workflows/telephony.yml
@@ -80,10 +83,15 @@ jobs:
         env:
           SIPP_DEBUG: '1'
         run: bash tests/phase1g_test.sh
+      - name: phase 1l IVR numbers next to queues in 8000-8099
+        if: success() || failure()
+        env:
+          SIPP_DEBUG: '1'
+        run: bash tests/phase1l_test.sh
       - name: container logs
         if: failure()
         run: |
-          for svc in kamailio freeswitch rtpengine pbx-provisioner pbx-control acd; do
+          for svc in kamailio freeswitch rtpengine pbx-provisioner pbx-control acd ivr-studio; do
             echo "::group::$svc"; $COMPOSE logs --no-color --tail=200 "$svc"; echo "::endgroup::"
           done
           $COMPOSE logs --no-color --tail=100 postgres nats webphone

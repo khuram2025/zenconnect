@@ -80,6 +80,10 @@ export interface CollectDtmfNode extends NodeBase {
   prompt: Prompt;
   /** Played before the prompt on the second and later attempts. */
   retry_prompt?: Prompt;
+  /** Played (instead of retry_prompt) before the next attempt after an attempt with no key. */
+  no_input_prompt?: Prompt;
+  /** Played (instead of retry_prompt) before the next attempt after keys that were not valid. */
+  invalid_prompt?: Prompt;
   min_digits: number;
   max_digits: number;
   /** Wait for the first digit, in milliseconds. */
@@ -87,7 +91,15 @@ export interface CollectDtmfNode extends NodeBase {
   /** Ends input early, usually "#". */
   terminator?: string;
   max_attempts: number;
+  /** Stop after this many attempts with no key (default max_attempts). */
+  max_no_input?: number;
+  /** Stop after this many invalid attempts (default max_attempts). */
+  max_invalid?: number;
   on_failure: string;
+  /** Where to go when the attempts end and the last one had no key (default on_failure). */
+  on_no_input?: string;
+  /** Where to go when the attempts end and the last one was invalid (default on_failure). */
+  on_invalid?: string;
   options?: Record<string, MenuOption>;
   save_as?: string;
   /** Regular expression the input must match (input mode). */
@@ -156,6 +168,18 @@ export interface RouteNode extends NodeBase {
   required_skills?: string[];
   /** Caller intent passed to the ACD and shown to the agent, e.g. "lost_card". */
   intent?: string;
+  /**
+   * Queue targets: after timeout_s in the queue, ring this extension (or leave a
+   * message in its mailbox) instead of coming back to on_failure. The 3CX
+   * "destination if no answer".
+   */
+  timeout_target?: { kind: "extension" | "voicemail"; extension: string };
+  /**
+   * Queue targets: let the queue's own overflow (set on the queue in the ACD)
+   * decide when the queue is full, switched off or has nobody logged in, and
+   * after timeout_s. on_failure is then used only when the queue has no overflow.
+   */
+  use_queue_overflow?: boolean;
   on_failure: string;
 }
 
@@ -254,6 +278,8 @@ export interface Holiday {
 /** A manual switch that beats the weekly hours and holidays until `until` (or until removed). */
 export interface ScheduleOverride {
   mode: "open" | "closed" | "holiday";
+  /** RFC 3339. Absent: on from now. A future time schedules the override. */
+  from?: string;
   /** RFC 3339. Absent: stays on until someone turns it off. */
   until?: string;
   reason?: string;
