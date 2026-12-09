@@ -48,8 +48,14 @@ export function AppShell({ me }: { me: Me }) {
   const mainRef = useRef<HTMLElement>(null);
   const [announce, setAnnounce] = useState("");
   const firstPage = useRef(true);
+  const openNavRef = useRef<HTMLButtonElement>(null);
+  /** Set when a page was picked in the mobile menu, so focus goes to the page, not back to the menu button. */
+  const pickedInMenu = useRef(false);
 
-  useEffect(() => setMobileNav(false), [loc.pathname]);
+  useEffect(() => {
+    if (mobileNav) pickedInMenu.current = true;
+    setMobileNav(false);
+  }, [loc.pathname]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Every page gets its own browser tab title (WCAG 2.4.2), and screen readers hear which page opened.
   // After a page change from the menu, focus moves to the page itself so keyboard users start there.
@@ -230,7 +236,17 @@ export function AppShell({ me }: { me: Me }) {
       <D.Root open={mobileNav} onOpenChange={setMobileNav}>
         <D.Portal>
           <D.Overlay className="fixed inset-0 z-40 bg-slate-950/50 lg:hidden" />
-          <D.Content className="fixed inset-y-0 left-0 z-40 w-[280px] max-w-[85vw] animate-slide-up focus:outline-none lg:hidden" aria-describedby={undefined}>
+          <D.Content
+            className="fixed inset-y-0 left-0 z-40 w-[280px] max-w-[85vw] animate-slide-up focus:outline-none lg:hidden"
+            aria-describedby={undefined}
+            onCloseAutoFocus={(e) => {
+              // The menu button sits outside the dialog, so return focus by hand: to the page that was
+              // picked, or to the button when the menu was dismissed.
+              e.preventDefault();
+              (pickedInMenu.current ? mainRef.current : openNavRef.current)?.focus();
+              pickedInMenu.current = false;
+            }}
+          >
             <D.Title className="sr-only">Navigation</D.Title>
             {sidebar}
             <D.Close className="absolute right-2 top-3 rounded-md p-2 text-sidebar-muted hover:bg-sidebar-active hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label="Close navigation">
@@ -241,7 +257,7 @@ export function AppShell({ me }: { me: Me }) {
       </D.Root>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-card/80 px-3 backdrop-blur sm:px-4 lg:px-6">
-          <button className="rounded-md p-2 text-muted-fg hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:hidden" onClick={() => setMobileNav(true)} aria-label="Open navigation" aria-expanded={mobileNav} data-testid="open-nav">
+          <button ref={openNavRef} className="rounded-md p-2 text-muted-fg hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:hidden" onClick={() => setMobileNav(true)} aria-label="Open navigation" aria-expanded={mobileNav} data-testid="open-nav">
             <MenuIcon className="h-5 w-5" />
           </button>
           <nav aria-label="Breadcrumb" className="min-w-0 truncate text-[13px] text-muted-fg" data-testid="breadcrumb">

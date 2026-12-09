@@ -10,7 +10,7 @@ import { useMe, rolesIn, tenantPath, useTenantId } from "@/lib/session";
 import { useLive, useNow, type AgentState, type LiveAgent, type LiveCall } from "@/lib/live";
 import { svc, useServiceAvailable } from "@/lib/svc";
 import {
-  AGENT_SORTS, RULES, SL_TARGET_PCT, agentRows, attention, clock, membership, queueRows, totals,
+  AGENT_SORTS, RULES, SL_TARGET_PCT, agentRows, attention, clock, membership, queueAnalyticsQuery, queueLabels, queueReportQuery, queueRows, totals,
   type AgentSort, type Attention, type QueueRow,
 } from "@/lib/supervisor";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
@@ -33,7 +33,7 @@ import { phone, shortDuration, time } from "@/lib/format";
  * (?queue=&state=&q=&sort=) so any view can be bookmarked or shared.
  */
 
-interface AcdQueue { id: string; display_name: string; name: string; sla_seconds: number; members?: string[] }
+interface AcdQueue { id: string; display_name: string; name: string; number: string | null; sla_seconds: number; members?: string[] }
 interface AcdAgent { id: string; extension: string | null; display_name: string }
 type Page<T> = { items: T[] };
 
@@ -104,7 +104,10 @@ function Dashboard() {
   }
 
   const allAgents = [...live.agents.values()];
+  // Queues that share a display name get their number (or id) added, so every row and link is unambiguous.
   const rows = queueRows(live.queues, allAgents, now, members);
+  const labels = queueLabels(rows, new Map((acdQueues.data?.items ?? []).map((x) => [x.id, x.number])));
+  for (const r of rows) r.name = labels.get(r.key) ?? r.name;
   const selected = queueKey ? rows.filter((r) => r.key === queueKey || r.id === queueKey) : rows;
   const queueFilter = queueKey ? selected[0] : undefined;
   const tot = totals(selected, live.queues);
@@ -131,9 +134,9 @@ function Dashboard() {
   // Agents: each person once. Members: one per queue a person belongs to (a person in 3 queues = 3).
   const memberships = members ? [...members.values()].reduce((n, m) => n + m.size, 0) : null;
 
-  const analyticsQueue = (r: QueueRow) => tenantPath(tid, `analytics?section=queues&time_period=today${r.id ? `&queue=${r.id}` : ""}`);
+  const analyticsQueue = (r: QueueRow) => tenantPath(tid, queueAnalyticsQuery(r));
   // Historical queue report (owned by the Reports page): one click from a live queue row.
-  const reportQueue = (r: QueueRow) => tenantPath(tid, `reports?tab=reports&report=queue_performance&filter.queue=${encodeURIComponent(r.name)}`);
+  const reportQueue = (r: QueueRow) => tenantPath(tid, queueReportQuery(r));
   const analyticsAgent = (ext: string) => {
     const id = agentIdByExt.get(ext);
     return id ? tenantPath(tid, `analytics?section=agents&time_period=today&agent=${id}`) : null;
@@ -193,10 +196,6 @@ function Dashboard() {
             <Input id="sv-q" type="search" value={q} placeholder="Name or extension" className="h-9 pl-8" onChange={(e) => set({ q: e.target.value })} />
           </div>
         </div>
-        <div className="w-full sm:w-44">
-          <label htmlFor="sv-sort" className="mb-1 block text-[12px] font-medium text-muted-fg">Sort agents by</label>
-          <Select id="sv-sort" value={sort} onValueChange={(v) => set({ sort: v === "attention" ? null : v })} options={Object.entries(AGENT_SORTS).map(([value, label]) => ({ value, label }))} />
-        </div>
         {filtersOn && <Button variant="ghost" size="sm" className="ml-auto" onClick={() => setParams(new URLSearchParams(), { replace: true })}><X className="h-4 w-4" />Clear filters</Button>}
       </section>
 
@@ -211,13 +210,14 @@ function Dashboard() {
           sub={tot.abandonPct === null ? "No calls offered yet, so no rate" : `${tot.abandonPct.toFixed(1)}% of offered`} def="Callers who hung up in the queue before an agent answered, today. The rate is abandoned ÷ offered." />
         <Kpi label="Answered" icon={<PhoneIncoming />} value={dash(tot.answered)} tone="none" sub={noData ? "No queue data yet" : `of ${tot.offered} offered`} def="Queue calls an agent answered today, out of all calls that entered the queue (offered)." />
         <Kpi label="Avg talk time" icon={<Ear />} value={tot.avgTalkSec === null ? "–" : shortDuration(tot.avgTalkSec)} tone="none" sub="Per answered call" def="Talk time ÷ answered calls, today. Wrap-up time is not included." />
-        <Kpi label={queueFilter && scopedMembers ? "Members available" : "Agents available"} icon={<Users />} value={scopeAgents.length === 0 ? "–" : `${counts.available}/${staffed}`} tone={staffed === 0 ? "none" : counts.available === 0 && tot.waiting > 0 ? "bad" : "ok"}
+        <Kpi label={queueFilter && scopedMembers ? "Members free" : "Available"} icon={<Users />} value={scopeAgents.length === 0 ? "–" : `${counts.available}/${staffed}`} tone={staffed === 0 ? "none" : counts.available === 0 && tot.waiting > 0 ? "bad" : "ok"}
           sub={scopeAgents.length === 0 ? "No agents yet" : `${counts.busy} on calls · ${counts.wrap_up} wrap-up`}
           def={`Available ÷ staffed (signed in and not away)${queueFilter ? (scopedMembers ? ", counting members of this queue" : ", counting agents on this queue's calls") : ", counting each agent once even if they belong to several queues"}.`} />
       </section>
 
-      <div className="mt-5 grid gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
-        <div className="min-w-0 space-y-5">
+      {/* Wide screens: tables left, attention right. Narrower: attention and waiting callers first, side by side. */}
+      <div className="mt-5 grid gap-5 2xl:grid-cols-[minmax(0,1fr)_380px]">
+        <div className="min-w-0 space-y-5 2xl:order-1">
           <Card>
             <CardHeader title="Queues" description="Most urgent first. Select a queue to focus the page on it." />
             <div className="mt-3">
@@ -288,6 +288,12 @@ function Dashboard() {
             <CardHeader
               title={`Agents${queueFilter ? ` · ${queueFilter.name}` : ""}`}
               description={queueFilter && !scopedMembers ? "Queue membership isn't available, so this shows agents on this queue's calls." : "Time in state is since the agent's last change. Open a live call to listen, whisper or barge."}
+              action={
+                <div className="flex shrink-0 items-center gap-2">
+                  <label htmlFor="sv-sort" className="hidden text-[12px] font-medium text-muted-fg sm:block">Sort by</label>
+                  <Select id="sv-sort" className="h-8 w-40 text-[13px]" value={sort} onValueChange={(v) => set({ sort: v === "attention" ? null : v })} options={Object.entries(AGENT_SORTS).map(([value, label]) => ({ value, label }))} />
+                </div>
+              }
             />
             <div className="mt-3">
               {agents.length === 0 ? (
@@ -311,7 +317,7 @@ function Dashboard() {
           </Card>
         </div>
 
-        <div className="min-w-0 space-y-5">
+        <div className="order-first grid min-w-0 content-start gap-5 md:grid-cols-2 2xl:order-2 2xl:grid-cols-1">
           <Card>
             <CardHeader title="Needs attention" description="Raised by the rules under Definitions, most severe first." action={items.length ? <span className="rounded-full bg-danger/10 px-2 py-0.5 text-[12px] font-semibold text-danger tabular">{items.length}</span> : undefined} />
             <CardBody className="space-y-2">
@@ -455,7 +461,7 @@ function AgentRow({ a, call, now, onMonitor, history }: { a: LiveAgent; call?: L
       <Td className="text-right">
         <div className="flex justify-end gap-1">
           {live && (live.state === "talking" || live.state === "held") && (
-            <Button variant="ghost" size="sm" onClick={() => onMonitor(live.call_uuid)} aria-label={`Open ${a.name}'s live call`}><Ear className="h-4 w-4" /><span className="hidden xl:inline">Monitor</span></Button>
+            <Button variant="ghost" size="sm" onClick={() => onMonitor(live.call_uuid)} aria-label={`Monitor ${a.name}'s live call`}><Ear className="h-4 w-4" /><span className="hidden xl:inline">Monitor</span></Button>
           )}
           {history && (
             <Link to={history} className="inline-flex h-8 items-center rounded-lg px-2 text-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={`${a.name} in Analytics, today`}>

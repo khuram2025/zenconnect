@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { LiveAgent, LiveCall, QueueStat } from "../src/live/projection";
-import { agentRows, attention, clock, membership, queueRows, RULES, SL_TARGET_PCT, totals } from "../../web/src/lib/supervisor";
+import { agentRows, attention, clock, membership, queueAnalyticsQuery, queueLabels, queueReportQuery, queueRows, RULES, SL_TARGET_PCT, totals } from "../../web/src/lib/supervisor";
 import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, makeApp } from "./helpers.js";
 
 const NOW = Date.parse("2026-12-09T12:00:00Z");
@@ -74,6 +74,21 @@ describe("supervisor dashboard figures (web/src/lib/supervisor.ts)", () => {
     const firstWarning = items.findIndex((i) => i.severity === "warning");
     expect(items.slice(firstWarning).every((i) => i.severity !== "critical")).toBe(true);
     expect(SL_TARGET_PCT).toBe(80);
+  });
+
+  it("links queues that share a display name to their own report and analytics, by queue id", () => {
+    const a = { key: "11111111-aaaa-4000-8000-000000000001", id: "11111111-aaaa-4000-8000-000000000001", name: "Sales" };
+    const b = { key: "22222222-bbbb-4000-8000-000000000002", id: "22222222-bbbb-4000-8000-000000000002", name: "Sales" };
+    expect(queueReportQuery(a)).toBe(`reports?tab=reports&report=queue_performance&filter.queue=${a.id}`);
+    expect(queueReportQuery(b)).not.toBe(queueReportQuery(a));
+    expect(queueAnalyticsQuery(b)).toBe(`analytics?section=queues&time_period=today&queue=${b.id}`);
+    // Simulated queues have no id: the report link falls back to the (encoded) name, analytics to all queues.
+    expect(queueReportQuery({ name: "Billing & Collections" })).toBe("reports?tab=reports&report=queue_performance&filter.queue=Billing%20%26%20Collections");
+    expect(queueAnalyticsQuery({})).toBe("analytics?section=queues&time_period=today");
+    const labels = queueLabels([a, b, { key: "Support", name: "Support" }], new Map([[a.id, "8001"], [b.id, null]]));
+    expect(labels.get(a.key)).toBe("Sales (8001)");
+    expect(labels.get(b.key)).toBe("Sales (22222222)");
+    expect(labels.get("Support")).toBe("Support");
   });
 
   it("filters and sorts agents", () => {

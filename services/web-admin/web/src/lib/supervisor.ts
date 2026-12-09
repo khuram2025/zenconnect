@@ -217,3 +217,33 @@ export function agentRows(agents: LiveAgent[], f: { states: AgentState[]; q: str
   };
   return rows.sort(by[f.sort]);
 }
+
+/**
+ * Query string for the queue performance report of one queue. Reporting filters by ACD queue id, so
+ * two queues with the same display name still open their own report; the name is used only when no
+ * id is known (simulated queues).
+ */
+export function queueReportQuery(r: Pick<QueueRow, "id" | "name">): string {
+  return `reports?tab=reports&report=queue_performance&filter.queue=${encodeURIComponent(r.id ?? r.name)}`;
+}
+
+/** Analytics (today) for one queue, by id; all queues when the id is unknown. */
+export function queueAnalyticsQuery(r: Pick<QueueRow, "id">): string {
+  return `analytics?section=queues&time_period=today${r.id ? `&queue=${encodeURIComponent(r.id)}` : ""}`;
+}
+
+/**
+ * Names to show for queues, telling apart queues that share a display name: "Sales (8001)" with the
+ * queue's number when the ACD gives one, else the first characters of its id.
+ */
+export function queueLabels(rows: Array<Pick<QueueRow, "key" | "id" | "name">>, numbers: Map<string, string | null> = new Map()): Map<string, string> {
+  const count = new Map<string, number>();
+  for (const r of rows) count.set(r.name, (count.get(r.name) ?? 0) + 1);
+  const out = new Map<string, string>();
+  for (const r of rows) {
+    const dup = (count.get(r.name) ?? 0) > 1;
+    const tag = dup ? (r.id && numbers.get(r.id)) || (r.id ? r.id.slice(0, 8) : r.key.slice(0, 8)) : null;
+    out.set(r.key, tag ? `${r.name} (${tag})` : r.name);
+  }
+  return out;
+}
