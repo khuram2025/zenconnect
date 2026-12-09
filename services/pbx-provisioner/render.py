@@ -7,6 +7,7 @@ Pure functions, no I/O. Input:
   pins   = {"1001": "123456", ...}                               # voicemail PINs (secret, from the 600 file)
 No SIP passwords or HA1 hashes are rendered: the edge authenticates against PostgreSQL.
 """
+import ipaddress
 import re
 from xml.sax.saxutils import escape, quoteattr
 
@@ -386,6 +387,17 @@ def trunk_opts(tr):
     transport = tr.get("transport") or "udp"
     dflt = 5061 if transport == "tls" else 5060
     o = [f"zt={tr['id']}"]
+    if tr.get("local_bind"):
+        # dedicated carrier interface (050): zb local address for signalling and RTP, zh the first static
+        # peer (never a name to look up), za the other peers in order (tried when one does not answer)
+        peers = list(tr.get("peer_addresses") or [])
+        o += [f"zb={tr['local_bind']}", f"zh={peers[0]}~{tr['port']}~{transport}"]
+        if len(peers) > 1:
+            o.append("za=" + "~".join(peers[1:]))
+        if transport == "tls" and tr.get("tls_verify", True):
+            o.append("zv=1")
+        o.append(f"zs={tr.get('srtp') or 'off'}")
+        return ";".join(o)
     if tr.get("outbound_proxy"):
         o.append(f"zh={tr['outbound_proxy']}~{tr.get('outbound_proxy_port') or dflt}~{transport}")
     elif tr.get("sip_domain") and tr["sip_domain"] != tr["host"]:
@@ -396,6 +408,33 @@ def trunk_opts(tr):
     if tr.get("public_address"):
         o.append(f"zp={tr['public_address']}")
     return ";".join(o)
+
+
+def carrier_ips(value, sip_ip=None):
+    """ZC_CARRIER_IPS: the appliance's carrier interface addresses, comma or space separated IPv4.
+    Anything that is not a plain unicast IPv4 address, or is the phone system's own SIP_IP, is an error:
+    the feature must never quietly bind to the wrong interface."""
+    out = []
+    for v in (value or "").replace(",", " ").split():
+        try:
+            ip = ipaddress.IPv4Address(v)
+        except ValueError:
+            raise ValueError(f"ZC_CARRIER_IPS: {v!r} is not an IPv4 address") from None
+        if ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip.is_link_local or str(ip) == sip_ip:
+            raise ValueError(f"ZC_CARRIER_IPS: {v} cannot be a carrier interface")
+        if str(ip) not in out:
+            out.append(str(ip))
+    return tuple(out)
+
+
+def carrier_state(tr, carrier_ips_):
+    """None for a trunk on the phone system address; "ready" when its local_bind is a carrier interface of
+    this appliance and it has a peer; "missing" otherwise (the trunk is then never used)."""
+    if not tr.get("local_bind"):
+        return None
+    if tr["local_bind"] in carrier_ips_ and tr.get("peer_addresses"):
+        return "ready"
+    return "missing"
 
 
 def gateway_xml(tr, password, edge):

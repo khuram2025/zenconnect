@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- Carrier SBC (static peer) taking an outbound call: Via, Contact, Record-Route and SDP must all name the
+     carrier interface 100.64.50.2 and nothing of the inside. Answers with media on 198.51.100.10, then hangs up. -->
+<scenario name="lab carrier uas">
+  <recv request="INVITE" rrs="true">
+    <action>
+      <ereg regexp="^ ?SIP/2\.0/UDP 100\.64\.50\.2(:5060)?;" search_in="hdr" header="Via:" check_it="true" assign_to="v"/>
+      <ereg regexp="sip:[^>]*100\.64\.50\.2[;:>]" search_in="hdr" header="Contact:" check_it="true" assign_to="c"/>
+      <ereg regexp="100\.64\.50\.2" search_in="hdr" header="Record-Route:" check_it="true" assign_to="rr"/>
+      <ereg regexp="c=IN IP4 100\.64\.50\.2" search_in="body" check_it="true" assign_to="sc"/>
+      <ereg regexp="o=[^\r\n]* IN IP4 100\.64\.50\.2" search_in="body" check_it="true" assign_to="so"/>
+      <ereg regexp="10\.20\.0\.10|127\.0\.0\.1|;z[tbhasvp]=" search_in="msg" check_it_inverse="true" assign_to="leak"/>
+      <ereg regexp=";tag=([^;> \r\n]+)" search_in="hdr" header="From:" check_it="true" assign_to="ftall,ftag"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+      SIP/2.0 180 Ringing
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=car[pid]x[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      [last_Record-Route:]
+      Contact: <sip:[local_ip]:[local_port]>
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <send retrans="500">
+    <![CDATA[
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=car[pid]x[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      [last_Record-Route:]
+      Contact: <sip:[local_ip]:[local_port]>
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=carrier 1 1 IN IP4 [local_ip]
+      s=-
+      c=IN IP4 [local_ip]
+      t=0 0
+      m=audio 40000 RTP/AVP 8 101
+      a=rtpmap:8 PCMA/8000
+      a=rtpmap:101 telephone-event/8000
+      a=sendrecv
+    ]]>
+  </send>
+  <recv request="ACK"/>
+  <pause milliseconds="1500"/>
+  <send retrans="500">
+    <![CDATA[
+      BYE [next_url] SIP/2.0
+      Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch]
+      [routes]
+      Max-Forwards: 70
+      From: <sip:+97145550123@sip.carrier.example>;tag=car[pid]x[call_number]
+      To: <sip:+97145550000@sip.carrier.example>;tag=[$ftag]
+      Call-ID: [call_id]
+      CSeq: 1 BYE
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <recv response="200"/>
+  <Reference variables="v,c,rr,sc,so,leak,ftall,ftag"/>
+</scenario>

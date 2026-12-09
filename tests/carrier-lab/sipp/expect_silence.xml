@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- Sends __METHOD__ to __TARGET__ and passes only if NOTHING answers within 6 s (no 100, 403, 407...).
+     Any reply is an unexpected message and fails the run. -->
+<scenario name="lab expect silence">
+  <send>
+    <![CDATA[
+      __METHOD__ sip:+97145551001@__TARGET__ SIP/2.0
+      Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch];rport
+      Max-Forwards: 70
+      From: <sip:probe@[local_ip]>;tag=p[pid]x[call_number]
+      To: <sip:+97145551001@__TARGET__>
+      Call-ID: [call_id]
+      CSeq: 1 __METHOD__
+      Contact: <sip:probe@[local_ip]:[local_port]>
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <!-- any message during the pause is unexpected and fails the call -->
+  <pause milliseconds="6000"/>
+</scenario>

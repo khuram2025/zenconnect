@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- Carrier (static peer) calling a DID on the carrier interface, media from __MEDIA_IP__:40002. The answer
+     must name only the carrier interface; the call stays up __HOLD__ ms (RTP check), then the carrier hangs up. -->
+<scenario name="lab carrier uac">
+  <send retrans="500">
+    <![CDATA[
+      INVITE sip:+97145551001@100.64.50.2 SIP/2.0
+      Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch];rport
+      Max-Forwards: 70
+      From: <sip:+97150111222@sip.carrier.example>;tag=ci[pid]x[call_number]
+      To: <sip:+97145551001@sip.carrier.example>
+      Call-ID: [call_id]
+      CSeq: 1 INVITE
+      Contact: <sip:carrier@[local_ip]:[local_port]>
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=carrier 2 2 IN IP4 [local_ip]
+      s=-
+      c=IN IP4 __MEDIA_IP__
+      t=0 0
+      m=audio 40002 RTP/AVP 8 101
+      a=rtpmap:8 PCMA/8000
+      a=rtpmap:101 telephone-event/8000
+      a=sendrecv
+    ]]>
+  </send>
+  <recv response="100" optional="true"/>
+  <recv response="180" optional="true"/>
+  <recv response="200" rrs="true">
+    <action>
+      <ereg regexp="^ ?SIP/2\.0/UDP [0-9.]+:[0-9]+;" search_in="hdr" header="Via:" check_it="true" assign_to="v"/>
+      <ereg regexp="sip:[^>]*100\.64\.50\.2[;:>]" search_in="hdr" header="Contact:" check_it="true" assign_to="c"/>
+      <ereg regexp="c=IN IP4 100\.64\.50\.2" search_in="body" check_it="true" assign_to="sc"/>
+      <ereg regexp="10\.20\.0\.10|127\.0\.0\.1|X-Zen-|FreeSWITCH" search_in="msg" check_it_inverse="true" assign_to="leak"/>
+      <ereg regexp="m=audio ([0-9]+)" search_in="body" check_it="true" assign_to="mall,mport"/>
+      <exec command="echo [$mport] > /work/car_rtp_port"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+      ACK [next_url] SIP/2.0
+      Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch];rport
+      [routes]
+      Max-Forwards: 70
+      From: <sip:+97150111222@sip.carrier.example>;tag=ci[pid]x[call_number]
+      [last_To:]
+      Call-ID: [call_id]
+      CSeq: 1 ACK
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <pause milliseconds="__HOLD__"/>
+  <send retrans="500">
+    <![CDATA[
+      BYE [next_url] SIP/2.0
+      Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch];rport
+      [routes]
+      Max-Forwards: 70
+      From: <sip:+97150111222@sip.carrier.example>;tag=ci[pid]x[call_number]
+      [last_To:]
+      Call-ID: [call_id]
+      CSeq: 2 BYE
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <recv response="200"/>
+  <Reference variables="v,c,sc,leak,mall,mport"/>
+</scenario>

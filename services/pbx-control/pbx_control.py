@@ -178,8 +178,10 @@ class TrunkEvents:
         return self._run(f"DELETE FROM trunk_events WHERE at < now() - interval '{TRUNK_EVENT_KEEP_DAYS} days'", ())
 
 
-def sip_options(host, port, transport, verify, timeout):
-    """One OPTIONS to the carrier (blocking, run in a thread): (rtt_ms, status line) or (None, error)."""
+def sip_options(host, port, transport, verify, timeout, source=None, addr=None):
+    """One OPTIONS to the carrier (blocking, run in a thread): (rtt_ms, status line) or (None, error).
+    source: local address to send from (a trunk bound to a carrier interface, 050); addr: the address to
+    connect to instead of resolving host (static peers; host still names the TLS certificate and URI)."""
     branch = "z9hG4bK" + uuid.uuid4().hex[:16]
     tag, callid = uuid.uuid4().hex[:10], uuid.uuid4().hex
     proto = {"udp": "UDP", "tcp": "TCP", "tls": "TLS"}[transport]
@@ -190,16 +192,20 @@ def sip_options(host, port, transport, verify, timeout):
                 f"Call-ID: {callid}\r\nCSeq: 1 OPTIONS\r\nUser-Agent: ZenConnect\r\nContent-Length: 0\r\n\r\n").encode()
     t0 = time.monotonic()
     try:
+        dest = addr or host
         if transport == "udp":
-            with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM) as so:
+            with socket.socket(socket.AF_INET6 if ":" in dest else socket.AF_INET, socket.SOCK_DGRAM) as so:
                 so.settimeout(timeout)
-                so.connect((host, port))
+                if source:
+                    so.bind((source, 0))
+                so.connect((dest, port))
                 a = so.getsockname()
                 so.send(msg(f"{a[0]}:{a[1]}"))
                 t0 = time.monotonic()
                 data = so.recv(4096)
         else:
-            raw = socket.create_connection((host, port), timeout=timeout)
+            raw = socket.create_connection((dest, port), timeout=timeout,
+                                           source_address=(source, 0) if source else None)
             try:
                 so = raw
                 if transport == "tls":
@@ -889,6 +895,12 @@ class Control:
         tr = self.trunks().get(trunk_id)
         if not tr or tr.get("tenant_id") != tid:
             return {"ok": False, "code": "not_found", "message": "no such trunk"}
+        if tr.get("local_bind") and (not tr.get("enabled") or tr.get("carrier") != "ready"):
+            # a trunk on a carrier interface sends nothing while it is disabled or its address is missing
+            why = ("the trunk is disabled" if not tr.get("enabled")
+                   else f"local address {tr['local_bind']} is not a carrier interface on this appliance")
+            return {"ok": False, "dns": {"ok": False, "addresses": [], "static": True}, "options_rtt_ms": None,
+                    "register": None, "message": f"{why}: nothing was sent"}
         try:
             return await asyncio.wait_for(self._trunk_check(trunk_id, tr), TRUNK_CHECK_S)
         except asyncio.TimeoutError:
@@ -903,6 +915,21 @@ class Control:
             or (5061 if transport == "tls" else 5060)
         reg = tr.get("auth_mode") == "register" and tr.get("register") and tr.get("enabled")
         reg_task = asyncio.create_task(self._register_check(tr["gateway"])) if reg else None
+        if tr.get("local_bind"):
+            # carrier interface (050): static peers instead of DNS, sent from the bound address, first peer
+            peers = list(tr.get("peer_addresses") or [])
+            port = tr.get("port") or (5061 if transport == "tls" else 5060)
+            dns = {"ok": bool(peers), "addresses": peers, "static": True}
+            rtt, opt = await loop.run_in_executor(None, sip_options, tr["host"], int(port), transport,
+                                                  bool(tr.get("tls_verify", True)), 4.0, tr["local_bind"], peers[0])
+            register = await reg_task if reg_task else None
+            parts = [f"OPTIONS from {tr['local_bind']} to {peers[0]} answered in {rtt} ms ({opt})" if rtt is not None
+                     else f"OPTIONS from {tr['local_bind']} to {peers[0]}: {opt}"]
+            if register is not None:
+                parts.append("registered" if register["ok"] else f"registration failed: {register['reason']}")
+            ok = register["ok"] if register is not None else rtt is not None
+            return {"ok": ok, "dns": dns, "options_rtt_ms": rtt, "register": register,
+                    "message": "; ".join(parts)[:300]}
         dns = {"ok": False, "addresses": []}
         try:
             infos = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), 3)

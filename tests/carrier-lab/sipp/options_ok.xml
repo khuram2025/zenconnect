@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- Positive control for the silence checks: a configured peer's OPTIONS on the carrier interface is answered 200. -->
+<scenario name="lab options ok">
+  <send retrans="500">
+    <![CDATA[
+      OPTIONS sip:__TARGET__ SIP/2.0
+      Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch];rport
+      Max-Forwards: 70
+      From: <sip:probe@[local_ip]>;tag=o[pid]x[call_number]
+      To: <sip:__TARGET__>
+      Call-ID: [call_id]
+      CSeq: 1 OPTIONS
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <recv response="200"/>
+</scenario>

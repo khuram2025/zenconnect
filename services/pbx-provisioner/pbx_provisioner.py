@@ -83,6 +83,15 @@ TRUNK_V2 = ("kind", "template_id", "auth_username", "sip_domain", "outbound_prox
             "max_inbound", "max_outbound", "max_cps", "max_call_s", "inbound_e164")
 
 
+# dedicated carrier interface (050, docs/carrier-interface.md): local bind address, static peers, media networks
+TRUNK_CARRIER = ("local_bind", "peer_addresses", "media_cidrs")
+TRUNK_CARRIER_SQL = ("host(local_bind), ARRAY(SELECT host(p) FROM unnest(peer_addresses) WITH ORDINALITY AS u(p, n) "
+                     "ORDER BY n), media_cidrs::text[]")
+# The appliance's carrier interface addresses (comma separated IPv4; empty = the feature is off). A trunk
+# bound to an address that is not listed here is never used: no gateway, no edge rows, status failed.
+CARRIER_IPS = render.carrier_ips(ENV("ZC_CARRIER_IPS", ""), SIP_IP)
+
+
 def warn_unsupported(trunks):
     """Trunk options the phone system does not have: said once per trunk and option."""
     seen = STATE.setdefault("warned", set())
@@ -110,11 +119,12 @@ def read_db():
         read_ext_settings(cur, by_sid)
         cols = ("id", "tenant_id", "name", "host", "port", "transport", "auth_mode", "username", "register",
                 "inbound_cidrs", "codecs", "caller_id_mode", "caller_id_number", "is_default_outbound",
-                "outbound_prefix", "max_channels", "enabled", "failover_order", "caller_id_name") + TRUNK_V2
+                "outbound_prefix", "max_channels", "enabled", "failover_order", "caller_id_name") + TRUNK_V2 \
+            + TRUNK_CARRIER
         cur.execute("SELECT id::text, tenant_id::text, name, host, port, transport, auth_mode, username, register, "
                     "inbound_cidrs::text[], codecs, caller_id_mode, caller_id_number, is_default_outbound, "
                     "outbound_prefix, max_channels, enabled, failover_order, caller_id_name, "
-                    + ", ".join(TRUNK_V2) + " FROM sip_trunks ORDER BY name, id")
+                    + ", ".join(TRUNK_V2) + ", " + TRUNK_CARRIER_SQL + " FROM sip_trunks ORDER BY name, id")
         trunks = [dict(zip(cols, row)) for row in cur if row[1] in tenants]
         cur.execute("SELECT trunk_id::text, password FROM sip_trunk_secrets")
         secrets_ = dict(cur.fetchall())
@@ -507,7 +517,8 @@ def render_all():
     wanted[OUT / "dialplan" / "000_zen_trunk_in.xml"] = render.trunk_in_xml(dids, tenants, trunks, ivr_ready)
     gateways = {}
     for tr in trunks:
-        if tr["enabled"]:
+        # a trunk bound to an address that is not a carrier interface here gets no gateway: nothing is sent
+        if tr["enabled"] and render.carrier_state(tr, CARRIER_IPS) != "missing":
             path = OUT / "gateways" / f"{render.gateway_name(tr)}.xml"
             wanted[path] = render.gateway_xml(tr, trunk_secrets.get(tr["id"]), EDGE)
             gateways[path] = render.gateway_name(tr)
@@ -520,7 +531,9 @@ def render_all():
         "caller_id_number": tr["caller_id_number"], "max_channels": tr["max_channels"],
         "failover_order": tr["failover_order"], "transport": tr["transport"], "host": tr["host"], "port": tr["port"],
         **{k: tr[k] for k in ("kind", "sip_domain", "outbound_proxy", "outbound_proxy_port", "tls_verify",
-                              "allow_inbound", "allow_outbound", "max_inbound", "max_outbound", "max_cps")}}
+                              "allow_inbound", "allow_outbound", "max_inbound", "max_outbound", "max_cps")},
+        "local_bind": tr["local_bind"], "peer_addresses": tr["peer_addresses"],
+        "carrier": render.carrier_state(tr, CARRIER_IPS)}
         for tr in trunks}, indent=1, sort_keys=True) + "\n"
     # for pbx-control: inputs of each extension's status (manual, team chat, office hours)
     doc = ext_status_doc(tenants)
@@ -530,7 +543,10 @@ def render_all():
         STATE["ext_status"] = (doc["extensions"], doc["schedules"])
     STATE["edge_rows"] = edge_rows(trunks)
     STATE["gw_info"] = {render.gateway_name(tr): (tr["tenant_id"], tr["id"])
-                        for tr in trunks if tr["enabled"] and tr["auth_mode"] == "register" and tr["register"]}
+                        for tr in trunks if tr["enabled"] and tr["auth_mode"] == "register" and tr["register"]
+                        and render.carrier_state(tr, CARRIER_IPS) != "missing"}
+    STATE["bind_missing"] = {(tr["tenant_id"], tr["id"], tr["local_bind"]) for tr in trunks
+                             if tr["enabled"] and render.carrier_state(tr, CARRIER_IPS) == "missing"}
     gw_changed = set()
     changed = False
     for path, text in wanted.items():
@@ -555,18 +571,41 @@ def render_all():
     return changed
 
 
-def edge_rows(trunks):
-    """(ip, mask, port, tag) rows of kamailio_trunk_address: ip-mode trunks' inbound_cidrs (any port)
-    plus every trunk's resolved host at its SIP port (a registered trunk's carrier sends calls from
-    its registrar). Disabled trunks are tagged disabled:<id> so the edge refuses them instead of
-    challenging them like a phone, trunks that take no incoming calls noinbound:<id>, others
-    <id>[|flags] (edge_tag)."""
+def edge_rows(trunks, carrier_ips_=None):
+    """(grp, ip, mask, port, tag) rows of kamailio_trunk_address.
+
+    grp 1, signalling sources: ip-mode trunks' inbound_cidrs (any port) plus every trunk's resolved host
+    at its SIP port (a registered trunk's carrier sends calls from its registrar). Disabled trunks are
+    tagged disabled:<id> so the edge refuses them instead of challenging them like a phone, trunks that
+    take no incoming calls noinbound:<id>, others <id>[|flags] (edge_tag).
+    A disabled trunk's host name is never looked up (no DNS for disabled trunks).
+
+    Trunks bound to a carrier interface (050) add @<local address> to the tag and use only their static
+    peer addresses and inbound_cidrs, never DNS; grp 2 holds their media networks (media_cidrs, or the
+    peers). A bound trunk that is disabled, or whose address is not a carrier interface here, gets no rows
+    at all: the edge drops whatever it sends on the carrier interface without an answer."""
+    carrier_ips_ = CARRIER_IPS if carrier_ips_ is None else carrier_ips_
     rows = set()
     for tr in trunks:
         tag = edge_tag(tr)
+        state = render.carrier_state(tr, carrier_ips_)
+        if state is not None:
+            if state != "ready" or not tr["enabled"]:
+                continue
+            tag = f"{tag}@{tr['local_bind']}"
+            port = tr["port"] if (tr.get("transport") or "udp") == "udp" else 0
+            for ip in tr["peer_addresses"]:
+                rows.add((1, ip, 32, port, tag))
+            for c in tr["inbound_cidrs"] or []:
+                net = ipaddress.ip_network(c, strict=False)
+                rows.add((1, str(net.network_address), net.prefixlen, 0, tag))
+            for c in (tr.get("media_cidrs") or [f"{ip}/32" for ip in tr["peer_addresses"]]):
+                net = ipaddress.ip_network(c, strict=False)
+                rows.add((2, str(net.network_address), net.prefixlen, 0, tr["id"]))
+            continue
         for c in tr["inbound_cidrs"] or []:
             net = ipaddress.ip_network(c, strict=False)
-            rows.add((str(net.network_address), net.prefixlen, 0, tag))
+            rows.add((1, str(net.network_address), net.prefixlen, 0, tag))
         # over TCP/TLS the carrier's calls come from any source port (a new connection), so any port
         port = tr["port"] if (tr.get("transport") or "udp") == "udp" else 0
         hosts = [(tr["host"], port)]
@@ -574,13 +613,22 @@ def edge_rows(trunks):
             hosts.append((tr["outbound_proxy"], 0))
         for host, hport in hosts:
             try:
+                literal = ipaddress.ip_address(host)
+            except ValueError:
+                literal = None
+            if literal is not None:
+                rows.add((1, str(literal), 128 if literal.version == 6 else 32, hport, tag))
+                continue
+            if not tr["enabled"]:
+                continue
+            try:
                 infos = socket.getaddrinfo(host, None, type=socket.SOCK_DGRAM)
             except OSError as e:
                 log.warning("trunk %s: cannot resolve %s (%s)", tr["id"], host, e)
                 continue
             for info in infos:
                 ip = info[4][0]
-                rows.add((ip, 128 if ":" in ip else 32, hport, tag))
+                rows.add((1, ip, 128 if ":" in ip else 32, hport, tag))
     return sorted(rows)
 
 
@@ -600,13 +648,13 @@ def edge_tag(tr):
 def write_edge(rows):
     """Replace the edge's trunk address table; True if it changed."""
     with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
-        cur.execute("SELECT ip_addr, mask, port, tag FROM kamailio_trunk_address ORDER BY 1, 2, 3, 4")
+        cur.execute("SELECT grp, ip_addr, mask, port, tag FROM kamailio_trunk_address ORDER BY 1, 2, 3, 4, 5")
         if sorted(tuple(r) for r in cur.fetchall()) == rows:
             return False
         cur.execute("DELETE FROM kamailio_trunk_address")
-        for ip, mask, port, tag in rows:
-            cur.execute("INSERT INTO kamailio_trunk_address (grp, ip_addr, mask, port, tag) VALUES (1, %s, %s, %s, %s)",
-                        (ip, mask, port, tag))
+        for grp, ip, mask, port, tag in rows:
+            cur.execute("INSERT INTO kamailio_trunk_address (grp, ip_addr, mask, port, tag) VALUES (%s, %s, %s, %s, %s)",
+                        (grp, ip, mask, port, tag))
         conn.commit()
     return True
 
@@ -697,6 +745,15 @@ async def apply(deleted=()):
                 except Exception as e:  # noqa: BLE001
                     log.warning("trunk status write failed: %s", e)
         STATE["gw_changed"] = set()
+    # bound trunks whose address is not a carrier interface here: say why nothing is sent (once per change)
+    for tid, trunk_id, bind in sorted(STATE.get("bind_missing", set()) - STATE.get("bind_reported", set())):
+        try:
+            await loop.run_in_executor(None, write_trunk_status, tid, trunk_id, "failed",
+                                       f"local address {bind} is not a carrier interface on this appliance")
+            log.warning("trunk %s: local address %s is not in ZC_CARRIER_IPS; the trunk is not used", trunk_id, bind)
+        except Exception as e:  # noqa: BLE001
+            log.warning("trunk status write failed: %s", e)
+    STATE["bind_reported"] = set(STATE.get("bind_missing", set()))
     if STATE.get("edge_rows") is not None and (await loop.run_in_executor(None, write_edge, STATE["edge_rows"])
                                                or STATE.get("edge_reload_pending")):
         STATE["edge_reload_pending"] = True
