@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 # test_queue_parity sets ZEN_DIR and QUEUE_MEDIA_DELAY_S before pbx_control is first imported.
-from test_queue_parity import CALL, TID, FakeEsl, FakeJs, wav  # noqa: E402
+from test_queue_parity import CALL, TID, TMP, FakeEsl, FakeJs, pin_paths, wav  # noqa: E402
 
 import pbx_control as pc  # noqa: E402
 import queuenotify as qn  # noqa: E402
@@ -83,6 +83,7 @@ class Env:
 
 class Base(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        pin_paths(self)
         self.tmp = Path(tempfile.mkdtemp(prefix="zc-qn-"))
         self.js = FakeJs()
         self.nc = FakeNc({"ok": True, "contact_id": CONTACT, "prompt": "cb-ok"})
@@ -120,7 +121,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
 
 class CallbackKey(Base):
     async def test_key_requests_callback_confirms_and_hangs_up(self):
-        wav(Path(os.environ["ZEN_DIR"]) / "queue" / "prompts" / TID / "en" / "cb-ok.wav", 0.01)
+        wav(Path(TMP) / "queue" / "prompts" / TID / "en" / "cb-ok.wav", 0.01)
         await self.ctl.queue_media(TID, CALL, {"media": {"recording": "opt_out", "opt_out_digit": "3",
                                                          "callback_digit": "2", "callback_prompt": "cb-ok"}})
         await self.ctl.on_queue_dtmf(CALL, "2")
