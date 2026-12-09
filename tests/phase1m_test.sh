@@ -136,7 +136,7 @@ keys_hold_call() {  # name from number port mport hold_ms key...: dial, press ke
     echo '  <pause milliseconds="450"/>' >> "$x"
   done
   echo "  <pause milliseconds=\"$hold\"/>" >> "$x"
-  sed -n '/<send retrans="500">/,$p' "$SC/uac_auth.xml" >> "$x"
+  sed '1,/<pause\/>/d' "$SC/uac_auth.xml" >> "$x"   # the BYE after uac_auth.xml's own <pause/>
   sudo timeout 90 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$x" -s "$num" -au "$from" -ap "$(pw $A "$from")" \
     -key from_user "$from" -key domain "$A" -m 1 -p "$port" -mp "$mport" -timeout 60s -timeout_error \
     -trace_msg -message_file "$WORK/$name.msg" >/dev/null 2>&1
@@ -426,7 +426,7 @@ check_conf_rooms() {
 check_vm_policy() {
   local q m; q=$(fs "user_data 1001@$A param vm-disk-quota" | tr -d '[:space:]')
   m=$("${DC[@]}" exec -T freeswitch grep -o 'name="min-record-len" value="[0-9]*"' /etc/freeswitch/autoload_configs/voicemail.conf.xml </dev/null)
-  local gq; gq=$(fs "user_data 1001@$G param vm-disk-quota" | tr -d '[:space:]')
+  local gq; gq=$(fs "user_data 1001@$G param vm-disk-quota" | tr -d '[:space:]'); [ "$gq" = "-ERRnoreply" ] && gq=""
   info "acme quota=$q s (5 GB at 16 kB/s = 335544); globex quota='$gq'; $m"
   if [ "$q" = 335544 ] && [ -z "$gq" ] && grep -q 'value="2"' <<<"$m"; then
     pass vm_policy "5 GB mailbox limit on acme mailboxes only, messages under 2 seconds are not kept"
