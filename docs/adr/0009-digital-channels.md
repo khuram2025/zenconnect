@@ -108,7 +108,7 @@ idempotency and attempt rules as `call.cmd.*`:
 
 | Subject | Data |
 |---------|------|
-| `zc.<tid>.conversation.cmd.offer` | `conversation_id`, `contact_id`, `queue_id`, `attempt`, `agent_id`, `user_id`, `offer_timeout_seconds` (the queue's ring timeout), `auto_accept` (when set) |
+| `zc.<tid>.conversation.cmd.offer` | `conversation_id`, `contact_id`, `queue_id`, `attempt`, `agent_id`, `user_id`, `offer_timeout_seconds` (the queue's ring timeout), `auto_accept` (when set), `offers[]` for a first-responder offer (section 9) |
 | `zc.<tid>.conversation.cmd.cancel_offer` | `conversation_id`, `contact_id`, `attempt` |
 | `zc.<tid>.conversation.cmd.transfer` | `conversation_id`, `contact_id`, `queue_id`, `attempt`, `target` (overflow to a non-queue target) |
 
@@ -205,6 +205,21 @@ from `.env`), never returned by the API (write-only), never in events or logs.
   its health shows `down`.
 - WhatsApp voice calls (Business Calling API over SIP) are a separate,
   later task on the telephony side; they enter queues as `voice` contacts.
+
+### 9. First-responder offers (2026-12-09, migration 053)
+
+A queue with `chat_assignment = first_responder` (ADR 0005 section 13) offers a conversation to every free agent
+at once: `conversation.cmd.offer` carries `offers: [{agent_id, user_id, attempt}]`, stored as
+`chn_conversations.offer_candidates`. One `offered` event per candidate; the first accept wins (`accepted` with
+that leg's attempt); a candidate's decline ends only their leg; expiry ends the whole offer (`offer_declined`
+without `agent_id`, base attempt). Details: `docs/acd-queue-followups.md` section 4.
+
+### 10. Chat links (2026-12-09, migration 053)
+
+Branded hosted chat pages at `/l/<alias>` for one queue or department (`chn_chat_links`), private until an admin
+publishes them, optionally expiring. Visitors give a name and an e-mail before the first message; the page and its
+API (`/public/v1/links/<alias>/...`) are same-origin only, under a strict CSP, `noindex` and `no-referrer`.
+Unknown, unpublished and expired links answer the same 404. Details: `docs/acd-queue-followups.md` section 5.
 
 ## Consequences
 

@@ -254,6 +254,20 @@ components:
         prompt_language: {type: string, default: en, description: "recording language used when the caller's language has none"}
         recording: {type: string, enum: [policy, "off", opt_out], default: policy, description: "policy = the recording policy decides; off = never record calls from this queue; opt_out = record by policy unless the caller presses opt_out_digit while waiting"}
         opt_out_digit: {type: string, pattern: "^[0-9]$", default: "3"}
+        # Migration 052, ADR 0005 section 13, docs/acd-queue-followups.md
+        supervisor_extensions: {type: array, maxItems: 20, items: {type: string, pattern: "^[0-9]{2,8}$"}, description: "queue supervisors; notices go to the e-mail of the web user linked to each extension"}
+        notify_emails: {type: array, maxItems: 20, items: {type: string, format: email}}
+        notify_supervisors: {type: boolean, default: true}
+        notify_lost_calls: {type: boolean, default: false, description: "voice callers who hang up while waiting (short abandons excluded)"}
+        notify_sla_breach: {type: boolean, default: false, description: "once per contact that waits past sla_seconds; never when sla_seconds is 0"}
+        notify_callbacks: {type: string, enum: ["off", failed, all], default: "off"}
+        notify_voicemail: {type: string, enum: ["off", notify, attach, attach_delete], default: "off", description: "voicemail left in the overflow box; attach_delete deletes it only after every recipient accepted the mail"}
+        callback_enabled: {type: boolean, default: false}
+        callback_digit: {type: string, pattern: "^[0-9]$", default: "2", description: "must differ from opt_out_digit when recording is opt_out"}
+        callback_prompt: {type: [string, "null"], pattern: "^[a-z0-9][a-z0-9_-]{0,63}$", description: "recording played after the key; \"\" clears it"}
+        callback_max_attempts: {type: integer, minimum: 1, maximum: 10, default: 3}
+        callback_retry_seconds: {type: integer, minimum: 30, maximum: 3600, default: 120}
+        chat_assignment: {type: string, enum: [acd, first_responder], default: acd, description: "first_responder offers a chat or message to every free agent at once; the first to accept gets it"}
     Queue:
       allOf:
         - $ref: "#/components/schemas/QueueInput"

@@ -494,6 +494,18 @@ queue uses. `pbx-provisioner` copies those recordings to
 `/zen/queue/prompts/<tid>/<lang>/<name>.wav` on each render, only when the
 hash changes, and removes files no queue uses.
 
+### 13. Supervisors, notifications, callbacks, first-responder chat (2026-12-09, migration 052)
+
+Review branch only. Full contract: `docs/acd-queue-followups.md`. In short:
+
+- Queues gain `supervisor_extensions`, `notify_*` settings, callback settings and `chat_assignment`.
+- New subjects: `zc.<tid>.queue.cmd.callback {call_id}` (pbx-control -> ACD), `zc.<tid>.call.cmd.callback`
+  (ACD -> pbx-control, agent first, then the caller), `zc.<tid>.call.callback_result` (pbx-control -> ACD, in the
+  call stream), `zc.<tid>.queue.notification` (core only, no caller numbers) and `zc.<tid>.call.cmd.queue_notify`
+  (ACD -> pbx-control, which owns e-mail and sends nothing unless `SMTP_HOST` and `QUEUE_NOTIFY_EMAIL=on`).
+- `conversation.cmd.offer` may carry `offers[]` for a first-responder offer; `offer_declined` without `agent_id`
+  and with the base attempt ends every leg.
+
 ## Consequences
 
 - Routing logic is plain Go code with a fake clock, so the plan's acceptance

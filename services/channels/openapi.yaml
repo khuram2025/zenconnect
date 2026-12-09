@@ -380,6 +380,69 @@ paths:
     parameters: [{ name: key, in: path, required: true, schema: { type: string } }]
     post: { summary: Delivery reports, security: [], responses: { "200": { description: Accepted }, "403": { description: Bad signature } } }
 
+  # ---------------------------------------------------------------- chat links (053)
+  /api/v1/tenants/{tenant_id}/chat_links:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: List branded chat links (supervisor)
+      responses:
+        "200":
+          description: Links
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/ChatLink" } }
+                  next_cursor: { type: "null" }
+    post:
+      summary: Create a chat link (tenant_admin). Private (published false) unless the request says otherwise.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ChatLinkInput" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/ChatLink" } } } }
+        "409": { description: "alias_taken: aliases are unique on the whole appliance", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/chat_links/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: One chat link (supervisor)
+      responses:
+        "200": { description: Link, content: { application/json: { schema: { $ref: "#/components/schemas/ChatLink" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+    patch:
+      summary: Update (tenant_admin); absent fields keep their value
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ChatLinkInput" } } }
+      responses:
+        "200": { description: Link, content: { application/json: { schema: { $ref: "#/components/schemas/ChatLink" } } } }
+        "409": { description: alias_taken }
+        "422": { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete (tenant_admin). Conversations started from it keep their history.
+      responses: { "204": { description: Deleted }, "404": { $ref: "#/components/responses/Problem" } }
+  /l/{alias}:
+    get:
+      summary: >-
+        Hosted chat page (same HTML for every alias; branding comes from the config call). Strict CSP, noindex,
+        no-referrer, no framing. Unknown, unpublished and expired links and links of a disabled account answer the same 404.
+      security: []
+      parameters: [{ name: alias, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$" } }]
+      responses: { "200": { description: HTML }, "404": { description: Not found } }
+  /public/v1/links/{alias}/{rest}:
+    get:
+      summary: >-
+        The web chat visitor API (config, sessions, messages, conversations/{cid}/messages|stream|typing|close) for a
+        chat link, same origin only (a foreign Origin gets 403; no CORS). Visitor tokens are bound to the link. The first
+        message needs name and a valid email (400 name_required / email_required). Same 404 rules as /l/{alias}.
+      security: []
+      parameters:
+        - { name: alias, in: path, required: true, schema: { type: string } }
+        - { name: rest, in: path, required: true, schema: { type: string } }
+      responses: { "200": { description: As the widget API }, "404": { description: Not found } }
+
   # ---------------------------------------------------------------- web chat visitor API
   /widget.js:
     get:
@@ -494,6 +557,35 @@ components:
       description: RFC 9457 problem
       content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
   schemas:
+    ChatLinkInput:
+      type: object
+      additionalProperties: false
+      properties:
+        account_id: { type: string, format: uuid, description: "a web chat account (offline text, history)" }
+        alias: { type: string, pattern: "^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$", description: "no '--'; reserved words (admin, api, login, widget...) refused" }
+        target_type: { type: string, enum: [queue, department], default: queue }
+        queue_name: { type: string, pattern: "^[a-z][a-z0-9_]{0,39}$", description: "ACD queue the chats go to" }
+        department_id: { type: string, format: uuid, description: "required when target_type is department" }
+        title: { type: string, minLength: 1, maxLength: 80, description: "plain text; control characters, < and > refused" }
+        subtitle: { type: string, maxLength: 160 }
+        greeting_text: { type: string, maxLength: 500, description: "shown on the page and as the chat's first message (replaces the account greeting)" }
+        color: { type: string, pattern: "^#[0-9a-fA-F]{6}$", default: "#2563eb" }
+        language: { type: string, pattern: "^([a-z]{2,3})?$" }
+        published: { type: boolean, default: false }
+        expires_at: { type: string, format: date-time, description: "a published link must expire in the future" }
+        clear_expiry: { type: boolean, description: "remove expires_at" }
+    ChatLink:
+      allOf:
+        - $ref: "#/components/schemas/ChatLinkInput"
+        - type: object
+          properties:
+            id: { type: string, format: uuid }
+            published_at: { type: [string, "null"], format: date-time }
+            url: { type: string, description: "CHANNELS_PUBLIC_URL/l/<alias>" }
+            live: { type: boolean, description: "published and not expired" }
+            created_by: { type: string, format: uuid }
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
     Problem:
       type: object
       properties:

@@ -91,7 +91,7 @@ const NOTIFY_VOICEMAIL = [
   { value: "off", label: "Don't send voicemails" },
   { value: "notify", label: "Send a notice without the recording" },
   { value: "attach", label: "Send the recording, keep it in the box" },
-  { value: "attach_delete", label: "Send the recording, delete it once every recipient has it" },
+  { value: "attach_delete", label: "Send the recording, then delete it" },
 ];
 const CHAT_ASSIGNMENT = [
   { value: "acd", label: "One agent at a time, by the queue's strategy" },
