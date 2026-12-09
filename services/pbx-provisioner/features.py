@@ -430,6 +430,10 @@ def features_xml(t, emergency=()):
       <condition field="destination_number" expression="^{code}([+0-9][0-9*]{{1,40}})$">
         <action application="set" data="zc_cid_hidden=true"/>
         <action application="privacy" data="full"/>
+        <!-- inside the company the From itself is anonymous; trunks still get the company number with
+             Privacy: id (the carrier hides it, and emergency calls never get here) -->
+        <action application="set" data="effective_caller_id_name=Anonymous"/>
+        <action application="set" data="effective_caller_id_number=anonymous"/>
         <action application="set" data="origination_privacy=hide_name:hide_number"/>
         <action application="export" data="origination_privacy=hide_name:hide_number"/>
         <action application="transfer" data="$1 XML {dom}"/>

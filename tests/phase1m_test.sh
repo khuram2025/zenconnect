@@ -156,8 +156,11 @@ asyncio.run(m())' "$1" "$2" </dev/null
 }
 conf_count() { fs "conference zcc-$CONF_ROOM-$A count" | tr -d '[:space:]'; }
 plan() { sudo cat "$GEN/dialplan/$1.xml" 2>/dev/null; }
-wait_sql() {  # sql expected seconds
-  local i v; for i in $(seq 1 "$3"); do v=$(admin_sql "$1"); [ "$v" = "$2" ] && return 0; sleep 1; done; echo "$v"; return 1
+wait_sql() {  # sql expected seconds -> prints the last value (the expected one on success)
+  local i v; for i in $(seq 1 "$3"); do v=$(admin_sql "$1"); [ "$v" = "$2" ] && { echo "$v"; return 0; }; sleep 1; done; echo "$v"; return 1
+}
+hash_get() {  # realm/key -> value, empty when unset (fs_cli prints "-ERR no reply" for an empty answer)
+  local v; v=$(fs "hash select/$1"); [ "$v" = "-ERR no reply" ] && v=""; echo "$v"
 }
 status_of() {
   admin_sql "SELECT coalesce(x.manual_status, 'none') FROM sip_subscribers s LEFT JOIN extension_settings x ON x.subscriber_id = s.id
@@ -249,7 +252,8 @@ check_operator() {
 
 check_park() {
   # 1000 parks itself in slot 3 (as a blind transfer to *03 would park the other party)
-  uac 1000 '*03' 25062 26000 12000 & local a=$!
+  # the parked caller is hung up by the appliance when the one who took the call back hangs up
+  uac_bye 1000 '*03' 25062 26000 & local a=$!
   sleep 3
   local held; held=$(fs "valet_info zcslot_$A" | grep -c '>3</extension>')
   local busy; busy=$(outcome 1001 '*03' 25063 26100 pk_busy)
@@ -340,12 +344,11 @@ check_billing() {
 check_hotdesk() {
   reg_ready 1001 25071 && reg_ready 1004 25074 && reg_ready 1002 25072 || { fail hotdesk "registration failed"; return; }
   keys_call hd_in 1004 '*77*1001' 25074 27040 1 1 1 1 '#'; local r1=$?
-  local row; row=$(wait_sql "SELECT d.username || '>' || u.username FROM pbx_hotdesk_sessions h JOIN sip_subscribers d ON d.id = h.desk_subscriber_id
-                             JOIN sip_subscribers u ON u.id = h.user_subscriber_id WHERE h.tenant_id = '$TA'" '1004>1001' 8; admin_sql \
-               "SELECT coalesce(string_agg(d.username || '>' || u.username, ','), '') FROM pbx_hotdesk_sessions h JOIN sip_subscribers d ON d.id = h.desk_subscriber_id
-                JOIN sip_subscribers u ON u.id = h.user_subscriber_id WHERE h.tenant_id = '$TA'")
+  local row; row=$(wait_sql "SELECT coalesce(string_agg(d.username || '>' || u.username, ','), '') FROM pbx_hotdesk_sessions h
+                             JOIN sip_subscribers d ON d.id = h.desk_subscriber_id
+                             JOIN sip_subscribers u ON u.id = h.user_subscriber_id WHERE h.tenant_id = '$TA'" '1004>1001' 8)
   sleep 1
-  local hv; hv=$(fs "hash select/zchd/1001@$A")
+  local hv; hv=$(hash_get "zchd/1001@$A")
   # a call to 1001 rings the desk phone too; 1004 answers it
   uas uas_ring.xml 25071 27010 hd_1001; local b=$!
   uas uas_answer.xml 25074 27040 hd_1004; local c=$!
@@ -358,10 +361,10 @@ check_hotdesk() {
   uac 1004 1002 25064 26200 1500; local rd=$?
   wait $d; local re=$?
   local from; from=$(sudo grep -m1 -i '^From:' "$WORK/hd_1002.msg" 2>/dev/null)
-  keys_call hd_out 1004 '*77*' 25074 27040; local r2=$?
+  uac_bye 1004 '*77*' 25074 27040; local r2=$?     # answered, OK tone, hung up by the appliance
   local left; left=$(wait_sql "SELECT count(*) FROM pbx_hotdesk_sessions WHERE tenant_id = '$TA'" 0 8)
   sleep 1
-  local hv2; hv2=$(fs "hash select/zchd/1001@$A")
+  local hv2; hv2=$(hash_get "zchd/1001@$A")
   info "login rc=$r1 session=$row hash=$hv; call to 1001 answered on 1004 rc=$ra/$rc; 1004 -> 1002 From $from (rc $rd/$re); logout rc=$r2 sessions=$left hash='$hv2'"
   if [ $r1 -eq 0 ] && [ "$row" = '1004>1001' ] && [ "$hv" = 1004 ] && [ $ra -eq 0 ] && [ $rc -eq 0 ] && [ $rd -eq 0 ] \
      && grep -q 'sip:1001@' <<<"$from" && [ $r2 -eq 0 ] && [ "$left" = 0 ] && [ -z "$hv2" ]; then
@@ -405,7 +408,7 @@ check_conf_bad_pin() {
 
 check_conf_rooms() {
   # a participant first: in the room, waiting for the organizer
-  keys_hold_call cf_part 1001 7000 25061 26050 12000 $(digits $CONF_ROOM) '#' $(digits $CONF_PART) '#' & local p=$!
+  keys_hold_call cf_part 1001 7000 25061 26050 16000 $(digits $CONF_ROOM) '#' $(digits $CONF_PART) '#' & local p=$!
   sleep 7
   local n1 l1; n1=$(conf_count); l1=$(fs "conference zcc-$CONF_ROOM-$A list" | tr '\n' ' ')
   keys_hold_call cf_org 1002 7000 25064 26200 5000 $(digits $CONF_ROOM) '#' $(digits $CONF_ORG) '#' & local o=$!
