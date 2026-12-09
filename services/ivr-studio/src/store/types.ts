@@ -140,6 +140,49 @@ export interface IvrNumberRecord {
   updated_at: string;
 }
 
+/** Post-call CSAT survey settings of one flow (migration 054, docs/csat-and-cdr-export.md). */
+export interface SurveyQuestion {
+  node: string;
+  tag: string;
+}
+
+export interface SurveyInput {
+  enabled: boolean;
+  campaign_slug: string;
+  transfer_alias: string | null;
+  questions: SurveyQuestion[];
+  store_abandoned: boolean;
+  webhook_enabled: boolean;
+  webhook_url: string | null;
+}
+
+export interface SurveyRecord extends SurveyInput {
+  tenant_id: string;
+  flow_id: string;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** A finished survey as exported (schema zenconnect.csat/v1, csat_export_doc() in 054). */
+export interface SurveyResponseDoc {
+  schema: "zenconnect.csat/v1";
+  id: string;
+  call_id: string;
+  status: "completed" | "abandoned";
+  started_at: string;
+  [k: string]: unknown;
+}
+
+export interface SurveyResponseQuery {
+  from?: string;
+  to?: string;
+  status?: "completed" | "abandoned";
+  limit: number;
+  /** cursor: [started_at, id] of the last row of the previous page */
+  after?: [string, string];
+}
+
 export interface IvrNumberInput {
   flow_id: string;
   start_node: string | null;
@@ -186,6 +229,14 @@ export interface FlowStore {
   deleteNumber(tenant: string, number: string): Promise<boolean>;
   /** Numbers that run this flow. */
   flowNumbers(tenant: string, flowId: string): Promise<string[]>;
+
+  listSurveys(tenant: string): Promise<SurveyRecord[]>;
+  getSurvey(tenant: string, flowId: string): Promise<SurveyRecord | null>;
+  /** Create or replace. ConflictError alias_in_use when another survey of the company has the alias. */
+  putSurvey(tenant: string, flowId: string, input: SurveyInput, actor: string): Promise<{ record: SurveyRecord; created: boolean }>;
+  deleteSurvey(tenant: string, flowId: string): Promise<boolean>;
+  /** Finished surveys of a flow (completed / abandoned), oldest first. */
+  listSurveyResponses(tenant: string, flowId: string, q: SurveyResponseQuery): Promise<SurveyResponseDoc[]>;
 
   listPrompts(tenant: string): Promise<PromptMeta[]>;
   getPromptAudio(tenant: string, name: string, language: string): Promise<{ meta: PromptMeta; audio: Buffer } | null>;

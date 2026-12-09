@@ -446,6 +446,47 @@ paths:
         "200": { description: Number, content: { application/json: { schema: { $ref: "#/components/schemas/IvrNumber" } } } }
         default: { $ref: "#/components/responses/Problem" }
 
+  /api/v1/tenants/{tenant_id}/ivr/surveys:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Post-call CSAT survey settings (migration 054, docs/csat-and-cdr-export.md)
+      responses:
+        "200": { description: Surveys, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Survey" } } } } } } }
+  /api/v1/tenants/{tenant_id}/ivr/surveys/{flow_id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/FlowId" }]
+    get:
+      summary: One flow's survey settings
+      responses:
+        "200": { description: Survey, content: { application/json: { schema: { $ref: "#/components/schemas/Survey" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+    put:
+      summary: >-
+        Create or replace (roles tenant_admin, platform_admin). Omitted fields take the defaults (enabled false,
+        campaign_slug post-call-csat, store_abandoned true, webhook off). Questions must be collect_dtmf nodes of the
+        flow not marked sensitive. 409 alias_in_use. Emits ivr.survey.created or ivr.survey.updated (the dial plan
+        re-renders the transfer alias).
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/SurveyInput" } } } }
+      responses:
+        "200": { description: Replaced, content: { application/json: { schema: { $ref: "#/components/schemas/Survey" } } } }
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Survey" } } } }
+        default: { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete the settings; recorded answers stay (emits ivr.survey.deleted)
+      responses: { "204": { description: Deleted }, default: { $ref: "#/components/responses/Problem" } }
+  /api/v1/tenants/{tenant_id}/ivr/surveys/{flow_id}/responses:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/FlowId" }]
+    get:
+      summary: Finished surveys (completed / abandoned) as zenconnect.csat/v1 documents, oldest first
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time }, description: "started_at >= from" }
+        - { name: to, in: query, schema: { type: string, format: date-time }, description: "started_at < to" }
+        - { name: status, in: query, schema: { type: string, enum: [completed, abandoned] } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 200 } }
+        - { name: cursor, in: query, schema: { type: string }, description: next_cursor of the previous page }
+      responses:
+        "200": { description: Page, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/SurveyResponse" } }, next_cursor: { type: string, nullable: true } } } } } }
+        default: { $ref: "#/components/responses/Problem" }
+
 components:
   securitySchemes:
     serviceJWT:
@@ -474,6 +515,50 @@ components:
               validation: { $ref: "#/components/schemas/ValidationResult" }
               test_run: { $ref: "#/components/schemas/TestRun" }
   schemas:
+    SurveyInput:
+      type: object
+      properties:
+        enabled: { type: boolean, default: false, description: "opt-in: nothing is recorded while false" }
+        campaign_slug: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$", default: post-call-csat }
+        transfer_alias: { type: string, nullable: true, pattern: "^[a-z][a-z0-9_.-]{1,31}$", example: calleva, description: "non-numeric name agents transfer callers to; zc_ / zen_ reserved" }
+        questions: { type: array, maxItems: 10, items: { type: object, required: [node], properties: { node: { type: string }, tag: { type: string, pattern: "^[a-z][a-z0-9_]{0,31}$", description: "default: the node id" } } }, description: "empty = every collect_dtmf node, tag = save_as or node id" }
+        store_abandoned: { type: boolean, default: true }
+        webhook_enabled: { type: boolean, default: false }
+        webhook_url: { type: string, nullable: true, maxLength: 500, description: "http(s), no user name or password; also needs the call-export worker's allow-list" }
+    Survey:
+      allOf:
+        - $ref: "#/components/schemas/SurveyInput"
+        - type: object
+          properties:
+            flow_id: { type: string, format: uuid }
+            flow_name: { type: string }
+            published: { type: boolean }
+            ivr_numbers: { type: array, items: { type: string } }
+            warnings: { type: array, items: { type: string } }
+            updated_by: { type: string }
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
+    SurveyResponse:
+      type: object
+      description: "zenconnect.csat/v1 (csat_export_doc() in migration 054)"
+      properties:
+        schema: { type: string, enum: [zenconnect.csat/v1] }
+        id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        campaign_slug: { type: string, example: post-call-csat }
+        flow_id: { type: string, format: uuid }
+        flow_version: { type: integer, nullable: true }
+        ivr_number: { type: string, nullable: true, example: "8252" }
+        transfer_alias: { type: string, nullable: true, example: calleva }
+        call_id: { type: string, format: uuid }
+        caller_number: { type: string, nullable: true }
+        transferring_extension: { type: string, nullable: true }
+        status: { type: string, enum: [completed, abandoned] }
+        end_reason: { type: string, enum: [finished, caller_hangup, no_input, invalid, transferred, error, lost] }
+        started_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time, nullable: true }
+        ended_at: { type: string, format: date-time }
+        answers: { type: array, items: { type: object, properties: { tag: { type: string }, value: { type: string, pattern: "^[0-9*#]{1,16}$" } } } }
     IvrNumberInput:
       type: object
       required: [flow_id]

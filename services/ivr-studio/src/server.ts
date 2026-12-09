@@ -21,7 +21,7 @@ import type { AssistantContext } from "./receptionist/parse.js";
 import { compileReceptionist, type ReceptionistSpec } from "./receptionist/spec.js";
 import { generateFlow, GatewayError, MAX_PROMPT_CHARS, type FlowGenerator, type GenerateContext } from "./generator/index.js";
 import { runTests, simulate } from "./simulator/index.js";
-import { ConflictError, type FlowStore, type IvrNumberRecord, type ScheduleInput, type ScheduleRecord } from "./store/types.js";
+import { ConflictError, decodeCursor, encodeCursor, type FlowStore, type IvrNumberRecord, type ScheduleInput, type ScheduleRecord, type SurveyInput, type SurveyRecord } from "./store/types.js";
 import { summarize, type ValidationResult } from "./validator/issues.js";
 import { validateFlow, type ValidationContext } from "./validator/index.js";
 import { checkSchedule } from "./validator/structure.js";
@@ -473,6 +473,69 @@ export function createApp(deps: AppDeps): Server {
     return withNumberState(r);
   });
 
+  // ---------- post-call CSAT surveys (migration 054, docs/csat-and-cdr-export.md) ----------
+  // Opt-in per flow: the phone system records the keys pressed on the survey's questions only while
+  // enabled is true. Answers stay on the appliance; the webhook is a second switch (and the call-export
+  // worker a third), all off by default.
+  on("GET", "/surveys", ROLE.read, async (c) => ({ items: await Promise.all((await deps.store.listSurveys(c.tenant)).map((v) => withSurveyState(v))) }));
+
+  on("GET", "/surveys/:flowId", ROLE.read, async (c) => withSurveyState(await mustSurvey(c)));
+
+  on("PUT", "/surveys/:flowId", ROLE.publish, async (c) => {
+    const flow = await mustFlow(c);
+    const b = await c.body();
+    const ver = flow.published_version ?? flow.latest_version;
+    const def = ver ? ((await deps.store.getVersion(c.tenant, flow.id, ver))?.definition as Flow | undefined) : undefined;
+    const input = surveyInput(b, def);
+    const { record, created } = await deps.store.putSurvey(c.tenant, flow.id, input, c.principal.sub);
+    if (created) c.res.statusCode = 201;
+    await emit(c, created ? "survey.created" : "survey.updated", { flow_id: flow.id, enabled: record.enabled, transfer_alias: record.transfer_alias }, `survey/${flow.id}`);
+    log("csat survey saved", { tenant: c.tenant, flow_id: flow.id, enabled: record.enabled, webhook: record.webhook_enabled, by: c.principal.sub });
+    const warnings: string[] = [];
+    if (flow.published_version === null) warnings.push("The flow is not published yet: nothing runs until it is.");
+    const numbers = await deps.store.flowNumbers(c.tenant, flow.id);
+    if (record.enabled && !numbers.length && !record.transfer_alias)
+      warnings.push("No IVR number and no transfer alias reach this survey: give it a number (PUT /numbers/{n}) or a transfer_alias.");
+    if (record.webhook_enabled)
+      warnings.push("The webhook also needs the call-export worker switched on with this URL on its allow-list (CALL_EXPORT_CSAT_WEBHOOK=on, CALL_EXPORT_WEBHOOK_ALLOW).");
+    return withSurveyState(record, warnings);
+  });
+
+  on("DELETE", "/surveys/:flowId", ROLE.publish, async (c) => {
+    const v = await mustSurvey(c);
+    await deps.store.deleteSurvey(c.tenant, v.flow_id);
+    await emit(c, "survey.deleted", { flow_id: v.flow_id, transfer_alias: v.transfer_alias }, `survey/${v.flow_id}`);
+    c.res.statusCode = 204;
+    return undefined;
+  });
+
+  // Finished surveys (completed / abandoned) as zenconnect.csat/v1 documents, oldest first; ?from, ?to (RFC 3339,
+  // on started_at), ?status, ?limit (1-1000, default 200), ?cursor (next_cursor of the previous page).
+  on("GET", "/surveys/:flowId/responses", ROLE.read, async (c) => {
+    const flowId = c.params[0]!.toLowerCase();
+    if (!UUID_RE.test(flowId)) throw notFound("survey");
+    const sp = c.url.searchParams;
+    const time = (k: string) => {
+      const v = sp.get(k);
+      if (v === null || v === "") return undefined;
+      if (Number.isNaN(Date.parse(v))) throw new HttpError(400, "bad_request", `${k}: an RFC 3339 time.`);
+      return new Date(v).toISOString();
+    };
+    const status = sp.get("status") || undefined;
+    if (status !== undefined && status !== "completed" && status !== "abandoned") throw new HttpError(400, "bad_request", "status: completed or abandoned.");
+    const limit = Number(sp.get("limit") ?? 200);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new HttpError(400, "bad_request", "limit: 1 to 1000.");
+    let after: [string, string] | undefined;
+    try {
+      after = decodeCursor(sp.get("cursor") ?? undefined);
+    } catch {
+      throw new HttpError(400, "bad_request", "cursor: use next_cursor from the previous page.");
+    }
+    const items = await deps.store.listSurveyResponses(c.tenant, flowId, { from: time("from"), to: time("to"), status: status as "completed" | "abandoned" | undefined, limit, after });
+    const last = items[items.length - 1];
+    return { items, next_cursor: items.length === limit && last ? encodeCursor(last.started_at, last.id) : null };
+  });
+
   // Public-holiday suggestions (fixed dates exact, lunar dates estimated).
   on("GET", "/holiday-packs", ROLE.read, async () => ({ items: holidayPackList() }));
 
@@ -563,6 +626,23 @@ export function createApp(deps: AppDeps): Server {
       flow_name: f?.name ?? null,
       published: f ? f.published_version !== null : false,
       override_active: n.schedule_override ? overrideOn(o as ScheduleOverride, new Date()) : false,
+      ...(warnings.length ? { warnings } : {}),
+    };
+  }
+
+  async function mustSurvey(c: Ctx) {
+    const v = await deps.store.getSurvey(c.tenant, c.params[0]!.toLowerCase());
+    if (!v) throw notFound("survey");
+    return v;
+  }
+
+  async function withSurveyState(v: SurveyRecord, warnings: string[] = []) {
+    const f = await deps.store.getFlow(v.tenant_id, v.flow_id);
+    return {
+      ...v,
+      flow_name: f?.name ?? null,
+      published: f ? f.published_version !== null : false,
+      ivr_numbers: await deps.store.flowNumbers(v.tenant_id, v.flow_id),
       ...(warnings.length ? { warnings } : {}),
     };
   }
@@ -698,6 +778,68 @@ function promptKey(c: Ctx): [string, string] {
 }
 
 const c_tenant = (n: IvrNumberRecord) => n.tenant_id;
+
+const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const ALIAS_RE = /^[a-z][a-z0-9_.-]{1,31}$/;
+const TAG_RE = /^[a-z][a-z0-9_]{0,31}$/;
+
+/** PUT /surveys/{flowId} body -> SurveyInput (omitted fields take the 054 defaults). Questions must be
+ * key-collecting nodes of the flow that are not marked sensitive. */
+function surveyInput(b: Record<string, unknown>, def: Flow | undefined): SurveyInput {
+  const errors: string[] = [];
+  const bool = (k: string, dflt: boolean) => {
+    if (b[k] === undefined || b[k] === null) return dflt;
+    if (typeof b[k] !== "boolean") errors.push(`${k}: true or false.`);
+    return b[k] === true;
+  };
+  const opt = (v: unknown) => (v === undefined || v === null || v === "" ? null : v);
+  const slug = opt(b.campaign_slug) ?? "post-call-csat";
+  if (typeof slug !== "string" || !SLUG_RE.test(slug)) errors.push('campaign_slug: lower-case letters, digits and "-", e.g. post-call-csat.');
+  const alias = opt(b.transfer_alias);
+  if (alias !== null && (typeof alias !== "string" || !ALIAS_RE.test(alias) || /^(zc_|zen_)/.test(alias)))
+    errors.push('transfer_alias: a name agents transfer to, starting with a letter, e.g. "calleva" (not a number; zc_ and zen_ are reserved).');
+  const url = opt(b.webhook_url);
+  if (url !== null) {
+    let ok = typeof url === "string" && url.length <= 500;
+    try {
+      const u = new URL(String(url));
+      ok = ok && (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password && /^https?:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?(\/\S*)?$/.test(String(url));
+    } catch {
+      ok = false;
+    }
+    if (!ok) errors.push("webhook_url: an http(s) URL without user name or password (up to 500 characters).");
+  }
+  const questions: Array<{ node: string; tag: string }> = [];
+  const nodes = new Map((def?.nodes ?? []).map((n) => [n.id, n as unknown as Record<string, unknown>]));
+  if (b.questions !== undefined && b.questions !== null) {
+    if (!Array.isArray(b.questions) || b.questions.length > 10) errors.push("questions: up to 10 items {node, tag}.");
+    else
+      for (const [i, q] of (b.questions as unknown[]).entries()) {
+        const o = (q ?? {}) as Record<string, unknown>;
+        const node = typeof o.node === "string" ? o.node : "";
+        const tag = typeof o.tag === "string" ? o.tag : node.toLowerCase();
+        const n = nodes.get(node);
+        if (!n) errors.push(`questions[${i}].node: the flow has no node "${node}".`);
+        else if (n.type !== "collect_dtmf") errors.push(`questions[${i}].node: "${node}" does not collect keys.`);
+        else if (n.sensitive === true) errors.push(`questions[${i}].node: "${node}" is marked sensitive and is never recorded.`);
+        if (!TAG_RE.test(tag)) errors.push(`questions[${i}].tag: lower-case letters, digits and _, starting with a letter.`);
+        if (questions.some((x) => x.tag === tag || x.node === node)) errors.push(`questions[${i}]: each node and tag once.`);
+        questions.push({ node, tag });
+      }
+  }
+  const input: SurveyInput = {
+    enabled: bool("enabled", false),
+    campaign_slug: String(slug),
+    transfer_alias: alias === null ? null : String(alias),
+    questions,
+    store_abandoned: bool("store_abandoned", true),
+    webhook_enabled: bool("webhook_enabled", false),
+    webhook_url: url === null ? null : String(url),
+  };
+  if (input.webhook_enabled && !input.webhook_url) errors.push("webhook_url: needed when webhook_enabled is true.");
+  if (errors.length) throw new HttpError(400, "bad_request", errors[0]!, { errors });
+  return input;
+}
 
 function numberParam(c: Ctx): string {
   const n = c.params[0]!;

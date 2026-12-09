@@ -60,7 +60,7 @@ TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*", "
 # IVR flows (ivr-studio owns ZC_IVR): published flows, shared schedules, recordings, dialable IVR numbers (044)
 IVR_STREAM = "ZC_IVR"
 IVR_DURABLE = "pbx-provisioner-ivr"
-IVR_FILTERS = ("zc.*.ivr.flow.*", "zc.*.ivr.schedule.*", "zc.*.ivr.prompt.*", "zc.*.ivr.number.*")
+IVR_FILTERS = ("zc.*.ivr.flow.*", "zc.*.ivr.schedule.*", "zc.*.ivr.prompt.*", "zc.*.ivr.number.*", "zc.*.ivr.survey.*")
 PROMPT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 PROMPT_LANG_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -134,6 +134,7 @@ def read_db():
         read_call_policy(cur, tenants)
         read_groups(cur, tenants)
         read_ivr_numbers(cur, tenants)
+        read_csat_surveys(cur, tenants)
     for tr in trunks:
         tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
     for d in dids:
@@ -285,6 +286,19 @@ def read_ivr_numbers(cur, tenants):
         n = dict(zip(cols, row))
         if n["tenant_id"] in tenants:
             tenants[n["tenant_id"]].setdefault("ivr_numbers", []).append(n)
+
+
+def read_csat_surveys(cur, tenants):
+    """Switched-on post-call surveys with a transfer alias (054) -> t["csat_surveys"], rendered by
+    render.csat_aliases_xml()."""
+    cur.execute("SELECT to_regclass('public.csat_surveys') IS NOT NULL")
+    if not cur.fetchone()[0]:  # 054 not applied yet
+        return
+    cur.execute("SELECT tenant_id::text, flow_id::text, transfer_alias FROM csat_surveys "
+                "WHERE enabled AND transfer_alias IS NOT NULL ORDER BY transfer_alias")
+    for tid, fid, alias in cur.fetchall():
+        if tid in tenants:
+            tenants[tid].setdefault("csat_surveys", []).append({"flow_id": fid, "transfer_alias": alias})
 
 
 def read_ivr():

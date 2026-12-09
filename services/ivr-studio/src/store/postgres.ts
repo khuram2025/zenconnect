@@ -23,6 +23,10 @@ import {
   type ScheduleInput,
   type ScheduleRecord,
   type ScheduleUse,
+  type SurveyInput,
+  type SurveyRecord,
+  type SurveyResponseDoc,
+  type SurveyResponseQuery,
 } from "./types.js";
 
 const FLOW_COLS = `id, tenant_id, name, description, latest_version, published_version, published_at, published_by, created_by, created_at, updated_at`;
@@ -52,6 +56,12 @@ const toPrompt = (r: Record<string, unknown>): PromptMeta => ({
 const NUMBER_COLS = `id, tenant_id, number, flow_id, start_node, language, name, enabled, schedule_override, created_by, updated_by, created_at, updated_at`;
 const toNumber = (r: Record<string, unknown>): IvrNumberRecord => ({
   ...(r as unknown as IvrNumberRecord),
+  created_at: iso(r.created_at)!,
+  updated_at: iso(r.updated_at)!,
+});
+const SURVEY_COLS = `tenant_id, flow_id, enabled, campaign_slug, transfer_alias, questions, store_abandoned, webhook_enabled, webhook_url, updated_by, created_at, updated_at`;
+const toSurvey = (r: Record<string, unknown>): SurveyRecord => ({
+  ...(r as unknown as SurveyRecord),
   created_at: iso(r.created_at)!,
   updated_at: iso(r.updated_at)!,
 });
@@ -94,6 +104,9 @@ export class PostgresFlowStore implements FlowStore {
         throw new ConflictError(`${(e as Error).message[0]!.toUpperCase()}${(e as Error).message.slice(1)}.`, "number_in_use");
       if (err.code === "23514" && err.constraint === "zc_dial_number_reserved")
         throw new ConflictError(`${(e as Error).message[0]!.toUpperCase()}${(e as Error).message.slice(1)}.`, "number_reserved");
+      // 054: one survey per transfer alias in a company
+      if (err.code === "23505" && err.constraint === "csat_surveys_tenant_id_transfer_alias_key")
+        throw new ConflictError("Another survey of this company already uses that transfer alias.", "alias_in_use");
       if (err.code === "23503" && err.constraint === "ivr_numbers_tenant_id_flow_id_fkey")
         throw new ConflictError("IVR numbers still run this flow.", "flow_has_numbers");
       throw e;
@@ -332,6 +345,58 @@ export class PostgresFlowStore implements FlowStore {
     return this.tx(tenant, async (c) =>
       (await c.query(`SELECT number FROM ivr_numbers WHERE flow_id = $1 ORDER BY number`, [flowId])).rows.map((r) => r.number as string),
     );
+  }
+
+  // ---------- post-call CSAT surveys (054) ----------
+  async listSurveys(tenant: string) {
+    return this.tx(tenant, async (c) => (await c.query(`SELECT ${SURVEY_COLS} FROM csat_surveys ORDER BY flow_id`)).rows.map(toSurvey));
+  }
+
+  async getSurvey(tenant: string, flowId: string) {
+    if (!UUID_RE.test(flowId)) return null;
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(`SELECT ${SURVEY_COLS} FROM csat_surveys WHERE flow_id = $1`, [flowId]);
+      return r.rows[0] ? toSurvey(r.rows[0]) : null;
+    });
+  }
+
+  async putSurvey(tenant: string, flowId: string, input: SurveyInput, actor: string) {
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(
+        `INSERT INTO csat_surveys (tenant_id, flow_id, enabled, campaign_slug, transfer_alias, questions, store_abandoned,
+                                   webhook_enabled, webhook_url, updated_by)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)
+         ON CONFLICT (tenant_id, flow_id) DO UPDATE SET enabled = EXCLUDED.enabled, campaign_slug = EXCLUDED.campaign_slug,
+           transfer_alias = EXCLUDED.transfer_alias, questions = EXCLUDED.questions, store_abandoned = EXCLUDED.store_abandoned,
+           webhook_enabled = EXCLUDED.webhook_enabled, webhook_url = EXCLUDED.webhook_url, updated_by = EXCLUDED.updated_by,
+           updated_at = now()
+         RETURNING ${SURVEY_COLS}, (xmax = 0) AS created`,
+        [tenant, flowId, input.enabled, input.campaign_slug, input.transfer_alias, JSON.stringify(input.questions),
+         input.store_abandoned, input.webhook_enabled, input.webhook_url, actor],
+      );
+      const { created, ...row } = r.rows[0];
+      return { record: toSurvey(row), created: Boolean(created) };
+    });
+  }
+
+  async deleteSurvey(tenant: string, flowId: string) {
+    if (!UUID_RE.test(flowId)) return false;
+    return this.tx(tenant, async (c) => ((await c.query(`DELETE FROM csat_surveys WHERE flow_id = $1`, [flowId])).rowCount ?? 0) > 0);
+  }
+
+  async listSurveyResponses(tenant: string, flowId: string, q: SurveyResponseQuery) {
+    if (!UUID_RE.test(flowId)) return [];
+    return this.tx(tenant, async (c) => {
+      const r = await c.query(
+        `SELECT doc FROM csat_responses_export
+          WHERE flow_id = $1 AND ($2::timestamptz IS NULL OR started_at >= $2) AND ($3::timestamptz IS NULL OR started_at < $3)
+            AND ($4::text IS NULL OR status = $4)
+            AND ($5::timestamptz IS NULL OR (started_at, (doc->>'id')::uuid) > ($5, $6::uuid))
+          ORDER BY started_at, (doc->>'id')::uuid LIMIT $7`,
+        [flowId, q.from ?? null, q.to ?? null, q.status ?? null, q.after?.[0] ?? null, q.after?.[1] ?? null, q.limit],
+      );
+      return r.rows.map((x) => x.doc as SurveyResponseDoc);
+    });
   }
 
   async listPrompts(tenant: string) {
