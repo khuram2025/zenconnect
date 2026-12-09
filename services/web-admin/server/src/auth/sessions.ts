@@ -4,6 +4,11 @@ import { Redis } from "ioredis";
 export interface SessionData {
   user_id: string;
   created_at: number;
+  /** Native clients (Chrome extension, Android, desktop) that sign in with a bearer token. */
+  client?: string;
+  device_name?: string;
+  /** Idle lifetime in seconds for this session; the store's default when absent. */
+  ttl?: number;
 }
 
 export interface SessionStore {
@@ -26,15 +31,16 @@ export class ValkeySessions implements SessionStore {
   }
   async create(data: SessionData) {
     const t = newToken();
-    await this.r.set(keyOf(t), JSON.stringify(data), "EX", this.ttl);
+    await this.r.set(keyOf(t), JSON.stringify(data), "EX", data.ttl ?? this.ttl);
     return t;
   }
   async get(token: string) {
     const k = keyOf(token);
     const v = await this.r.get(k);
     if (!v) return null;
-    await this.r.expire(k, this.ttl);
-    return JSON.parse(v) as SessionData;
+    const d = JSON.parse(v) as SessionData;
+    await this.r.expire(k, d.ttl ?? this.ttl);
+    return d;
   }
   async destroy(token: string) {
     await this.r.del(keyOf(token));
@@ -57,7 +63,7 @@ export class MemorySessions implements SessionStore {
   constructor(private ttl: number) {}
   async create(data: SessionData) {
     const t = newToken();
-    this.m.set(keyOf(t), { d: data, exp: Date.now() + this.ttl * 1000 });
+    this.m.set(keyOf(t), { d: data, exp: Date.now() + (data.ttl ?? this.ttl) * 1000 });
     return t;
   }
   async get(token: string) {
@@ -67,7 +73,7 @@ export class MemorySessions implements SessionStore {
       this.m.delete(k);
       return null;
     }
-    v.exp = Date.now() + this.ttl * 1000;
+    v.exp = Date.now() + (v.d.ttl ?? this.ttl) * 1000;
     return v.d;
   }
   async destroy(token: string) {

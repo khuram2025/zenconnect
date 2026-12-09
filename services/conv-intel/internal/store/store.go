@@ -345,8 +345,14 @@ func (s *Store) ListConversations(ctx context.Context, tid string, f Conversatio
 
 // EndConversation marks a conversation ended and queues its post-call job
 // (summary and QA) unless the tenant has the feature off.
-func (s *Store) EndConversation(ctx context.Context, tid, id string, endedAt time.Time, sentiment *float64, redactions map[string]int, queuePostCall bool) error {
+// EndConversation closes a conversation and, with queuePostCall, queues its
+// post-call job for runAt (zero: now).
+func (s *Store) EndConversation(ctx context.Context, tid, id string, endedAt time.Time, sentiment *float64, redactions map[string]int, queuePostCall bool, runAt time.Time) error {
 	red, _ := json.Marshal(redactions)
+	var at *time.Time
+	if !runAt.IsZero() {
+		at = &runAt
+	}
 	status := "none"
 	if queuePostCall {
 		status = "pending"
@@ -354,9 +360,11 @@ func (s *Store) EndConversation(ctx context.Context, tid, id string, endedAt tim
 	return mapErr(s.Tx(ctx, tid, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE insight_conversations SET status = 'ended', ended_at = COALESCE(ended_at, $2),
 			customer_sentiment = COALESCE($3, customer_sentiment), redactions = $4,
-			post_call_status = CASE WHEN post_call_status IN ('done') THEN post_call_status ELSE $5 END,
-			post_call_next_at = now(), post_call_attempts = 0, updated_at = now() WHERE id = $1`,
-			id, endedAt, sentiment, red, status)
+			post_call_status = CASE WHEN post_call_status = 'done' OR ($5 = 'none' AND post_call_status = 'pending')
+			                        THEN post_call_status ELSE $5 END,
+			post_call_next_at = CASE WHEN $5 = 'none' THEN post_call_next_at ELSE COALESCE($6::timestamptz, now()) END,
+			post_call_attempts = 0, updated_at = now() WHERE id = $1`,
+			id, endedAt, sentiment, red, status, at)
 		return err
 	}))
 }

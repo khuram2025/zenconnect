@@ -17,6 +17,8 @@ export const LIMITS = {
   agentMaxTurns: [1, 100] as const,
   maxAttempts: [1, 5] as const,
   digits: [1, 32] as const,
+  interDigitMs: [500, 10000] as const,
+  maxHolidays: 200,
 };
 
 export const NODE_ID_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
@@ -27,6 +29,7 @@ const TIME_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$|^24:00$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAYS = new Set(["mon", "tue", "wed", "thu", "fri", "sat", "sun"]);
 const OPS = new Set(["eq", "neq", "in", "exists", "not_exists", "gt", "lt", "matches"]);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 
 type Obj = Record<string, unknown>;
@@ -75,27 +78,12 @@ export function checkStructure(input: unknown): Issue[] {
     else
       for (const [name, s] of Object.entries(f.schedules)) {
         const p = `schedules.${name}`;
-        if (!isObj(s)) {
-          err("invalid_type", p, "A schedule must be an object.");
-          continue;
-        }
-        if (!isStr(s.timezone) || !validTimezone(s.timezone)) err("invalid_value", `${p}.timezone`, "timezone must be an IANA zone such as Asia/Dubai.");
-        if (!Array.isArray(s.weekly)) err("invalid_type", `${p}.weekly`, "weekly must be a list of opening windows.");
-        else
-          s.weekly.forEach((w, i) => {
-            const wp = `${p}.weekly[${i}]`;
-            if (!isObj(w)) return err("invalid_type", wp, "An opening window must be an object.");
-            if (!Array.isArray(w.days) || w.days.length === 0 || !w.days.every((d) => isStr(d) && DAYS.has(d)))
-              err("invalid_value", `${wp}.days`, "days must list mon..sun.");
-            if (!isStr(w.open) || !TIME_RE.test(w.open)) err("invalid_value", `${wp}.open`, 'open must be "HH:MM".');
-            if (!isStr(w.close) || !TIME_RE.test(w.close)) err("invalid_value", `${wp}.close`, 'close must be "HH:MM".');
-            if (isStr(w.open) && isStr(w.close) && w.open >= w.close)
-              err("invalid_value", wp, "close must be after open (split overnight hours into two windows).");
-          });
-        if (s.closed_dates !== undefined && (!Array.isArray(s.closed_dates) || !s.closed_dates.every((d) => isStr(d) && DATE_RE.test(d))))
-          err("invalid_value", `${p}.closed_dates`, 'closed_dates must be "YYYY-MM-DD" strings.');
+        checkSchedule(s, p, err);
       }
   }
+
+  if (f.voice !== undefined && (!isObj(f.voice) || !Object.values(f.voice).every((v) => isStr(v) && v.length > 0 && v.length <= 64)))
+    err("invalid_value", "voice", "voice must map languages to voice names (up to 64 characters).");
 
   if (f.variables !== undefined) {
     if (!isObj(f.variables)) err("invalid_type", "variables", "variables must be an object.");
@@ -220,6 +208,19 @@ function checkNode(n: Obj, p: string, id: string, err: ErrFn) {
         }
       }
       if (n.sensitive !== undefined && typeof n.sensitive !== "boolean") err("invalid_type", `${p}.sensitive`, "sensitive must be true or false.", id);
+      if (n.inter_digit_timeout_ms !== undefined) range("inter_digit_timeout_ms", LIMITS.interDigitMs, "ms");
+      if (n.direct_dial !== undefined) {
+        const d = n.direct_dial;
+        if (n.mode !== "menu") err("invalid_value", `${p}.direct_dial`, "direct_dial is only for menus.", id);
+        if (!isObj(d)) err("invalid_type", `${p}.direct_dial`, "direct_dial must be {timeout_s, on_failure}.", id);
+        else {
+          if (!isInt(d.timeout_s) || d.timeout_s < LIMITS.routeTimeoutS[0] || d.timeout_s > LIMITS.routeTimeoutS[1])
+            err("out_of_range", `${p}.direct_dial.timeout_s`, `direct_dial.timeout_s must be ${LIMITS.routeTimeoutS[0]}-${LIMITS.routeTimeoutS[1]} seconds.`, id);
+          if (!isStr(d.on_failure) || d.on_failure === "") err("dead_end", `${p}.direct_dial.on_failure`, `Menu "${id}" has no path for an extension that does not answer.`, id);
+          if (isInt(n.max_digits) && n.max_digits < 3)
+            err("invalid_value", `${p}.max_digits`, "With direct_dial, max_digits must be at least 3 so callers can dial an extension.", id);
+        }
+      }
       break;
     }
     case "condition":
@@ -241,9 +242,9 @@ function checkNode(n: Obj, p: string, id: string, err: ErrFn) {
       if (!isObj(t)) err("missing_field", `${p}.target`, `Route "${id}" needs a target.`, id);
       else if (t.kind === "queue") {
         if (!isStr(t.queue) || t.queue === "") err("invalid_value", `${p}.target.queue`, "target.queue is required.", id);
-      } else if (t.kind === "extension") {
+      } else if (t.kind === "extension" || t.kind === "voicemail") {
         if (!isStr(t.extension) || !/^[0-9]{2,8}$/.test(t.extension)) err("invalid_value", `${p}.target.extension`, "target.extension must be 2-8 digits.", id);
-      } else err("invalid_value", `${p}.target.kind`, 'target.kind must be "queue" or "extension".', id);
+      } else err("invalid_value", `${p}.target.kind`, 'target.kind must be "queue", "extension" or "voicemail".', id);
       range("timeout_s", LIMITS.routeTimeoutS, "seconds");
       if (n.priority !== undefined && (!isInt(n.priority) || n.priority < 0 || n.priority > 9))
         err("out_of_range", `${p}.priority`, "priority must be 0-9.", id);
@@ -306,7 +307,7 @@ function checkCondition(c: unknown, path: string, id: string, err: ErrFn, depth:
   } else if ("not" in c) checkCondition(c.not, `${path}.not`, id, err, depth + 1);
   else if ("schedule" in c) {
     if (!isStr(c.schedule)) err("invalid_value", `${path}.schedule`, "schedule must name a schedule.", id);
-    if (c.is !== "open" && c.is !== "closed") err("invalid_value", `${path}.is`, 'is must be "open" or "closed".', id);
+    if (c.is !== "open" && c.is !== "closed" && c.is !== "holiday") err("invalid_value", `${path}.is`, 'is must be "open", "closed" or "holiday".', id);
   } else if ("var" in c) {
     if (!isStr(c.var) || !/^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)*$/.test(c.var)) err("invalid_value", `${path}.var`, "var must be a variable name.", id);
     if (!isStr(c.op) || !OPS.has(c.op)) err("invalid_value", `${path}.op`, `op must be one of ${[...OPS].join(", ")}.`, id);
@@ -322,7 +323,93 @@ function checkCondition(c: unknown, path: string, id: string, err: ErrFn, depth:
   } else err("invalid_value", path, "A condition is {var, op, value}, {schedule, is}, {all}, {any} or {not}.", id);
 }
 
-function validTimezone(tz: string): boolean {
+/** One schedule object (flow `schedules.<name>` or a shared schedule). */
+export function checkSchedule(s: unknown, p: string, err: (code: string, path: string, message: string) => void) {
+  if (!isObj(s)) return err("invalid_type", p, "A schedule must be an object.");
+  if (!isStr(s.timezone) || !validTimezone(s.timezone)) err("invalid_value", `${p}.timezone`, "timezone must be an IANA zone such as Asia/Dubai.");
+  if (!Array.isArray(s.weekly)) err("invalid_type", `${p}.weekly`, "weekly must be a list of opening windows.");
+  else {
+    if (s.weekly.length > 50) err("invalid_value", `${p}.weekly`, "At most 50 opening windows.");
+    s.weekly.forEach((w, i) => {
+      const wp = `${p}.weekly[${i}]`;
+      if (!isObj(w)) return err("invalid_type", wp, "An opening window must be an object.");
+      unknownFields(w, WINDOW_KEYS, wp, err);
+      if (!Array.isArray(w.days) || w.days.length === 0 || !w.days.every((d) => isStr(d) && DAYS.has(d)))
+        err("invalid_value", `${wp}.days`, "days must list mon..sun.");
+      if (!isStr(w.open) || !TIME_RE.test(w.open)) err("invalid_value", `${wp}.open`, 'open must be "HH:MM".');
+      if (!isStr(w.close) || !TIME_RE.test(w.close)) err("invalid_value", `${wp}.close`, 'close must be "HH:MM".');
+      if (isStr(w.open) && isStr(w.close) && w.open >= w.close)
+        err("invalid_value", wp, "close must be after open (split overnight hours into two windows).");
+    });
+  }
+  if (s.closed_dates !== undefined && (!Array.isArray(s.closed_dates) || !s.closed_dates.every((d) => isStr(d) && DATE_RE.test(d))))
+    err("invalid_value", `${p}.closed_dates`, 'closed_dates must be "YYYY-MM-DD" strings.');
+  checkScheduleExtras(s, p, err);
+}
+
+/** holidays, override and ref (shared with the schedules API). */
+export function checkScheduleExtras(s: Obj, p: string, err: (code: string, path: string, message: string) => void) {
+  const range = (r: unknown, rp: string) => {
+    if (!isObj(r) || !isStr(r.open) || !TIME_RE.test(r.open) || !isStr(r.close) || !TIME_RE.test(r.close))
+      return err("invalid_value", rp, 'Hours are {"open": "HH:MM", "close": "HH:MM"}.');
+    if (r.open >= r.close) err("invalid_value", rp, "close must be after open.");
+  };
+  if (s.holidays !== undefined) {
+    if (!Array.isArray(s.holidays) || s.holidays.length > LIMITS.maxHolidays) err("invalid_value", `${p}.holidays`, `holidays must be a list of at most ${LIMITS.maxHolidays}.`);
+    else
+      s.holidays.forEach((h, i) => {
+        const hp = `${p}.holidays[${i}]`;
+        if (!isObj(h)) return err("invalid_type", hp, "A holiday must be an object.");
+        unknownFields(h, HOLIDAY_KEYS, hp, err);
+        if (!isStr(h.name) || !h.name.trim() || h.name.length > 120) err("invalid_value", `${hp}.name`, "A holiday needs a name (up to 120 characters).");
+        if (!isStr(h.date) || !validDate(h.date)) err("invalid_value", `${hp}.date`, 'date must be a real "YYYY-MM-DD" date.');
+        if (h.end_date !== undefined) {
+          if (!isStr(h.end_date) || !validDate(h.end_date)) err("invalid_value", `${hp}.end_date`, 'end_date must be a real "YYYY-MM-DD" date.');
+          else if (isStr(h.date) && h.recurring !== "yearly" && h.end_date < h.date) err("invalid_value", `${hp}.end_date`, "end_date cannot be before date.");
+          else if (isStr(h.date) && h.recurring !== "yearly" && daysBetween(h.date, h.end_date) > 366) err("invalid_value", `${hp}.end_date`, "A holiday can last at most a year.");
+        }
+        if (h.recurring !== undefined && h.recurring !== "yearly") err("invalid_value", `${hp}.recurring`, 'recurring must be "yearly".');
+        if (h.hours !== undefined) {
+          if (!Array.isArray(h.hours) || h.hours.length > 4) err("invalid_value", `${hp}.hours`, "hours must be a list of up to 4 opening ranges.");
+          else h.hours.forEach((r, j) => range(r, `${hp}.hours[${j}]`));
+        }
+      });
+  }
+  if (s.override !== undefined && s.override !== null) {
+    const o = s.override;
+    if (!isObj(o)) err("invalid_type", `${p}.override`, "override must be an object.");
+    else {
+      unknownFields(o, OVERRIDE_KEYS, `${p}.override`, err);
+      if (o.mode !== "open" && o.mode !== "closed" && o.mode !== "holiday") err("invalid_value", `${p}.override.mode`, 'override.mode must be "open", "closed" or "holiday".');
+      if (o.until !== undefined && (!isStr(o.until) || !Number.isFinite(Date.parse(o.until)))) err("invalid_value", `${p}.override.until`, "override.until must be an RFC 3339 time.");
+      if (o.reason !== undefined && (!isStr(o.reason) || o.reason.length > 200)) err("invalid_value", `${p}.override.reason`, "override.reason must be up to 200 characters.");
+    }
+  }
+  if (s.ref !== undefined && (!isStr(s.ref) || !UUID_RE.test(s.ref))) err("invalid_value", `${p}.ref`, "ref must be the id of a shared schedule.");
+}
+
+// Unknown fields are refused, not dropped: a typo such as "repeat" for "recurring" would
+// otherwise save a holiday that silently never repeats (the flow schema is strict too).
+// Holiday-pack suggestions carry "estimated"; clients drop it before saving.
+// set_by/set_at are stamped on a stored override.
+const WINDOW_KEYS = new Set(["days", "open", "close"]);
+const HOLIDAY_KEYS = new Set(["name", "date", "end_date", "recurring", "hours"]);
+const OVERRIDE_KEYS = new Set(["mode", "until", "reason", "set_by", "set_at"]);
+
+function unknownFields(o: Obj, allowed: Set<string>, p: string, err: (code: string, path: string, message: string) => void) {
+  for (const k of Object.keys(o))
+    if (!allowed.has(k)) err("unknown_field", `${p}.${k}`, `Unknown field "${k}". Allowed: ${[...allowed].filter((x) => x !== "set_by" && x !== "set_at").join(", ")}.`);
+}
+
+function validDate(d: string): boolean {
+  if (!DATE_RE.test(d)) return false;
+  const t = new Date(`${d}T00:00:00Z`);
+  return !Number.isNaN(t.getTime()) && t.toISOString().slice(0, 10) === d;
+}
+
+const daysBetween = (a: string, b: string) => (Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000;
+
+export function validTimezone(tz: string): boolean {
   try {
     new Intl.DateTimeFormat("en", { timeZone: tz });
     return true;

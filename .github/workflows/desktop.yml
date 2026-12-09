@@ -1,0 +1,189 @@
+# ZenConnect desktop app (clients/desktop): unit tests, end-to-end tests against a fake appliance
+# (real console, SIP digest registrar over WSS, WebRTC media to a second phone) on Linux and
+# Windows, and installers for Windows, macOS and Linux. The e2e runs twice on Linux and once on
+# Windows: from source and against the packaged app.
+#
+# Releases: push a tag desktop-vX.Y.Z. The job publishes the installers on a GitHub release of
+# that name and refreshes the rolling "desktop-latest" release the app's auto-updater reads.
+# The gate to require in branch protection is "desktop-ok".
+name: desktop
+
+on:
+  pull_request:
+    paths:
+      - clients/desktop/**
+      - services/web-admin/web/**
+      - .github/workflows/desktop.yml
+  push:
+    branches: [main]
+    paths:
+      - clients/desktop/**
+      - services/web-admin/web/**
+      - .github/workflows/desktop.yml
+    tags: ["desktop-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: "true"
+  # No code-signing certificates yet: build unsigned (see clients/desktop/README.md).
+  CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux (unit, e2e, AppImage + deb)
+            os: ubuntu-24.04
+            target: --linux
+            exe: release/linux-unpacked/zenconnect
+            e2e: true
+          - name: windows (e2e, NSIS + MSI)
+            os: windows-2025
+            target: --win
+            exe: release/win-unpacked/ZenConnect.exe
+            e2e: true
+          - name: macos (DMG + ZIP)
+            os: macos-15
+            target: --mac
+            exe: ""
+            e2e: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            clients/desktop/package-lock.json
+            services/web-admin/package-lock.json
+
+      - name: allow Chromium's sandbox (Ubuntu 24.04 restricts unprivileged user namespaces)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: version from the release tag
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        working-directory: clients/desktop
+        run: npm version --no-git-tag-version --allow-same-version "${GITHUB_REF_NAME#desktop-v}"
+
+      - name: build the console the app shows (services/web-admin web app)
+        if: matrix.e2e
+        working-directory: services/web-admin
+        run: |
+          npm ci --no-audit --no-fund
+          npx vite build --config web/vite.config.ts
+
+      - name: install
+        working-directory: clients/desktop
+        run: npm ci --no-audit --no-fund
+
+      - name: typecheck and unit tests
+        if: runner.os == 'Linux'
+        working-directory: clients/desktop
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: build
+        working-directory: clients/desktop
+        run: npm run build
+
+      - name: e2e from source
+        if: runner.os == 'Linux'
+        working-directory: clients/desktop
+        run: xvfb-run -a -s "-screen 0 1440x900x24" npm run e2e
+
+      - name: installers
+        working-directory: clients/desktop
+        run: npx electron-builder ${{ matrix.target }} --publish never
+
+      - name: e2e against the packaged app
+        if: matrix.e2e
+        working-directory: clients/desktop
+        env:
+          ZC_E2E_EXECUTABLE: ${{ github.workspace }}/clients/desktop/${{ matrix.exe }}
+          ZC_E2E_SHOTS: ${{ github.workspace }}/clients/desktop/e2e-shots
+        run: |
+          mkdir -p e2e-shots
+          if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1440x900x24" npm run e2e; else npm run e2e; fi
+
+      - name: upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: zenconnect-desktop-${{ runner.os }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            clients/desktop/release/*.exe
+            clients/desktop/release/*.msi
+            clients/desktop/release/*.dmg
+            clients/desktop/release/*.zip
+            clients/desktop/release/*.AppImage
+            clients/desktop/release/*.deb
+            clients/desktop/release/*.blockmap
+            clients/desktop/release/latest*.yml
+
+      - name: upload e2e report and screenshots
+        if: ${{ always() && matrix.e2e }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-e2e-${{ runner.os }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            clients/desktop/e2e-report/
+            clients/desktop/e2e-results/
+            clients/desktop/e2e-shots/
+
+  release:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: zenconnect-desktop-*
+          merge-multiple: true
+          path: out
+      - name: release for this tag, and the rolling feed the updater reads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          ls -la out
+          gh release create "$GITHUB_REF_NAME" out/* --repo "$REPO" --title "ZenConnect desktop ${GITHUB_REF_NAME#desktop-v}" \
+            --notes "Desktop app for agents. Windows: ZenConnect-Setup (per user) or the MSI (per machine). macOS: DMG. Linux: AppImage or .deb."
+          gh release view desktop-latest --repo "$REPO" >/dev/null 2>&1 \
+            || gh release create desktop-latest --repo "$REPO" --title "ZenConnect desktop (latest, update feed)" --notes "Update feed for the desktop app. Download installers from the versioned desktop-v* releases." --latest=false
+          gh release upload desktop-latest out/* --repo "$REPO" --clobber
+
+  desktop-ok:
+    name: desktop-ok
+    needs: [build]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: all desktop jobs passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' >/dev/null

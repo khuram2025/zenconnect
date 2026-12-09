@@ -105,6 +105,7 @@ paths:
                       score: { type: number }
                       label: { type: string, enum: [negative, neutral, positive] }
                   summary: { oneOf: [{ $ref: "#/components/schemas/Summary" }, { type: "null" }] }
+                  insights: { oneOf: [{ $ref: "#/components/schemas/Insights" }, { type: "null" }] }
                   evaluations:
                     type: array
                     items:
@@ -396,6 +397,123 @@ paths:
                         source_url: { type: [string, "null"] }
                         lang: { type: string }
 
+  /api/v1/tenants/{tenant_id}/transcripts/search:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Find calls and chats by what was said (all words must appear)
+      description: >
+        Agents see only their own conversations (by the token's ext claim); supervisors and admins see all.
+        Matches are wrapped in « » in the snippet text. Uses the 'simple' text configuration, so English and Arabic both work.
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
+        - { name: speaker, in: query, schema: { type: string, enum: [customer, agent, unknown] } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+      responses:
+        "200":
+          description: Conversations, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        conversation_id: { type: string }
+                        call_id: { type: string }
+                        channel: { type: string }
+                        agent_extension: { type: [string, "null"] }
+                        queue_id: { type: [string, "null"] }
+                        direction: { type: [string, "null"] }
+                        started_at: { type: string, format: date-time }
+                        matches: { type: integer }
+                        snippets:
+                          type: array
+                          maxItems: 3
+                          items:
+                            type: object
+                            properties:
+                              seq: { type: integer }
+                              speaker: { type: string }
+                              start_ms: { type: integer }
+                              text: { type: string }
+        "400": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/quality/agents:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Agent scorecards (QA per agent over a period; agents get only their own row)
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time }, description: Default 30 days before to }
+        - { name: to, in: query, schema: { type: string, format: date-time }, description: Default now }
+        - { name: agent_extension, in: query, schema: { type: string }, description: Supervisors only }
+      responses:
+        "200":
+          description: One row per agent extension
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  from: { type: string, format: date-time }
+                  to: { type: string, format: date-time }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        agent_extension: { type: string }
+                        evaluations: { type: integer }
+                        avg_score_pct: { type: number }
+                        pass_rate: { type: number }
+                        auto_fails: { type: integer }
+                        needs_review: { type: integer }
+                        disputed: { type: integer }
+                        avg_customer_sentiment: { type: [number, "null"] }
+                        avg_agent_talk_ratio: { type: [number, "null"] }
+                        sections: { type: object, additionalProperties: { type: number }, description: Section name to average score % }
+                        prev_avg_score_pct: { type: [number, "null"], description: The same length of time just before from }
+        "400": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/insights/overview:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Why customers call, topics, trackers, dispositions and quality over a period (supervisors)
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: Overview
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  from: { type: string, format: date-time }
+                  to: { type: string, format: date-time }
+                  overview:
+                    type: object
+                    properties:
+                      calls: { type: integer }
+                      with_transcript: { type: integer }
+                      avg_agent_talk_ratio: { type: [number, "null"] }
+                      avg_silence_pct: { type: [number, "null"] }
+                      avg_customer_sentiment: { type: [number, "null"] }
+                      negative_calls: { type: integer }
+                      avg_score_pct: { type: [number, "null"] }
+                      evaluations: { type: integer }
+                      needs_review: { type: integer }
+                      topics: { $ref: "#/components/schemas/Counts" }
+                      reasons: { $ref: "#/components/schemas/Counts" }
+                      trackers: { $ref: "#/components/schemas/Counts" }
+                      dispositions: { $ref: "#/components/schemas/Counts" }
+        "400": { $ref: "#/components/responses/Problem" }
+
 components:
   securitySchemes:
     serviceJWT:
@@ -453,6 +571,69 @@ components:
         qa_requires_review: { type: boolean, description: Keep AI answers provisional until a person reviews (EU tenants) }
         negative_sentiment_at: { type: number, default: -0.5 }
         silence_alert_seconds: { type: integer, default: 30 }
+        recording_transcripts:
+          type: string
+          enum: [replace_mono, always, never]
+          default: replace_mono
+          description: >
+            In live mode, whether a stereo call recording replaces the live transcript after the call.
+            replace_mono (default) does it only when live lines have no speaker (mono listen audio).
+        trackers:
+          type: array
+          description: Phrases counted per call (English and Arabic defaults). At most 50 trackers of 1-100 phrases each.
+          items:
+            type: object
+            required: [id, name, kind, phrases]
+            properties:
+              id: { type: string, minLength: 1, maxLength: 60 }
+              name: { type: string, minLength: 1, maxLength: 80 }
+              kind: { type: string, description: "topic, risk, competitor, compliance or sales; topic, risk and sales hits become topics" }
+              speaker: { type: string, enum: [any, customer, agent], default: any }
+              phrases: { type: array, minItems: 1, maxItems: 100, items: { type: string } }
+    Insights:
+      type: object
+      description: Analytics of one call, computed after the summary (talk statistics need speaker labels).
+      properties:
+        customer_talk_ms: { type: integer }
+        agent_talk_ms: { type: integer }
+        silence_ms: { type: integer }
+        overtalk_ms: { type: integer }
+        longest_silence_ms: { type: integer }
+        longest_agent_monologue_ms: { type: integer }
+        agent_talk_ratio: { type: [number, "null"] }
+        interruptions: { type: integer }
+        reason: { type: string, description: Why the customer called }
+        topics: { type: array, items: { type: string } }
+        action_items:
+          type: array
+          items:
+            type: object
+            properties:
+              owner: { type: string, enum: [agent, customer, company] }
+              text: { type: string }
+              due: { type: string }
+        tracker_hits:
+          type: array
+          items:
+            type: object
+            properties:
+              tracker_id: { type: string }
+              name: { type: string }
+              kind: { type: string }
+              count: { type: integer }
+              first_ms: { type: integer }
+              speakers: { type: array, items: { type: string } }
+              seqs: { type: array, items: { type: integer } }
+        method: { type: string, enum: [model, rules] }
+        model: { type: [string, "null"] }
+        computed_at: { type: string, format: date-time }
+    Counts:
+      type: array
+      items:
+        type: object
+        properties:
+          label: { type: string }
+          count: { type: integer }
     NewConversation:
       type: object
       properties:

@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -75,6 +76,7 @@ func (s *Server) Handler() http.Handler {
 	h("GET "+t+"/standard", read, s.listStandard)
 	h("GET "+t+"/standard/{key}", read, s.runStandard)
 	h("POST "+t+"/query", read, s.query)
+	h("POST "+t+"/query/batch", read, s.queryBatch)
 
 	h("GET "+t+"/saved", read, s.listSaved)
 	h("POST "+t+"/saved", read, s.createSaved)
@@ -420,6 +422,125 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request) {
 		}
 		return s.fileFromResult(r.Context(), "Report", res, fmtName)
 	})
+}
+
+// MaxBatch is the most queries one batch may hold.
+const MaxBatch = 24
+
+// BatchParallel is how many of a batch's queries run at once.
+const BatchParallel = 4
+
+type batchItem struct {
+	Key   string          `json:"key"`
+	Query json.RawMessage `json:"query"`
+}
+
+type batchResult struct {
+	Key    string           `json:"key"`
+	Result *semantic.Result `json:"result,omitempty"`
+	Error  *batchError      `json:"error,omitempty"`
+}
+
+type batchError struct {
+	Status int                   `json:"status"`
+	Detail string                `json:"detail"`
+	Errors []semantic.FieldError `json:"errors,omitempty"`
+}
+
+var batchKeyRe = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
+
+// queryBatch runs several report specs in one request, for analytics screens that show many
+// charts for the same period. A query without a period takes the batch's period; the batch's
+// time zone applies to every query. One query failing does not fail the others.
+func (s *Server) queryBatch(w http.ResponseWriter, r *http.Request) {
+	tid := r.PathValue("tenant_id")
+	var in struct {
+		Period   *semantic.Period `json:"period"`
+		TimeZone string           `json:"time_zone"`
+		Queries  []batchItem      `json:"queries"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil {
+		invalid(w, "body", "expected {\"period\", \"time_zone\", \"queries\": [{\"key\", \"query\"}]}: "+err.Error())
+		return
+	}
+	if len(in.Queries) == 0 || len(in.Queries) > MaxBatch {
+		invalid(w, "queries", fmt.Sprintf("between 1 and %d queries", MaxBatch))
+		return
+	}
+	if in.TimeZone != "" {
+		if _, err := time.LoadLocation(in.TimeZone); err != nil || in.TimeZone == "Local" {
+			invalid(w, "time_zone", "unknown time zone")
+			return
+		}
+	}
+	seen := map[string]bool{}
+	specs := make([]semantic.Spec, len(in.Queries))
+	for i, q := range in.Queries {
+		field := fmt.Sprintf("queries[%d]", i)
+		if !batchKeyRe.MatchString(q.Key) || seen[q.Key] {
+			invalid(w, field+".key", "a unique key of letters, digits, _ . : or -")
+			return
+		}
+		seen[q.Key] = true
+		spec, err := semantic.ParseSpec(q.Query)
+		if err != nil {
+			writeValidation(w, &semantic.ValidationError{Problems: []semantic.FieldError{{Field: field + ".query", Message: err.Error()}}})
+			return
+		}
+		if in.Period != nil && spec.Period.Preset == "" && spec.Period.From == "" && spec.Period.To == "" {
+			spec.Period = *in.Period
+		}
+		if in.TimeZone != "" {
+			spec.TimeZone = in.TimeZone
+		}
+		specs[i] = spec
+	}
+	out := make([]batchResult, len(specs))
+	// A screen's queries run side by side (the engine's query slots still cap the database load).
+	var wg sync.WaitGroup
+	next := make(chan int)
+	for range min(BatchParallel, len(specs)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range next {
+				s.runBatchQuery(r.Context(), tid, specs[i], in.Queries[i].Key, &out[i])
+			}
+		}()
+	}
+	for i := range specs {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+	if r.Context().Err() != nil {
+		return // the client went away
+	}
+	writeJSON(w, 200, map[string]any{"results": out})
+}
+
+func (s *Server) runBatchQuery(ctx context.Context, tid string, spec semantic.Spec, key string, out *batchResult) {
+	out.Key = key
+	res, err := s.Engine.Run(ctx, tid, spec, report.RunOptions{Wait: 30 * time.Second})
+	if err == nil {
+		out.Result = res
+		return
+	}
+	var ve *semantic.ValidationError
+	switch {
+	case errors.As(err, &ve):
+		out.Error = &batchError{Status: 422, Detail: ve.Error(), Errors: ve.Problems}
+	case errors.Is(err, report.ErrBusy):
+		out.Error = &batchError{Status: 429, Detail: err.Error()}
+	case errors.Is(err, report.ErrTimeout):
+		out.Error = &batchError{Status: 504, Detail: err.Error()}
+	case errors.Is(err, context.Canceled):
+	default:
+		s.Log.Error("batch query failed", "key", key, "err", err)
+		out.Error = &batchError{Status: 500, Detail: "internal error"}
+	}
 }
 
 func (s *Server) fileFromResult(_ context.Context, title string, res *semantic.Result, fmtName string) (*schedule.File, error) {

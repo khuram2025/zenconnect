@@ -55,13 +55,27 @@ That separation is what makes the guarantee hold.
 | `{"amount": 50, "approved": true}` or `{"amount": 5000, "amount": 1}` | deny (schema / ambiguous JSON) |
 | `take_payment` | deny: card payments go through the PCI DTMF-masked flow |
 
+## Keys and models from the admin console (ADR 0016)
+
+Company admins (`/<company short name>/ai`, e.g. `/acme/ai` in the web console) and site admins (`/platform/ai`) add provider
+keys (OpenRouter, OpenAI, Anthropic, Gemini, Azure OpenAI, Mistral, Groq, DeepSeek, xAI, any
+OpenAI-compatible server, Deepgram, ElevenLabs), test them, and pick a model per task. Tasks are
+the route names callers already send (`voice-fast`, `copilot`, `call-summary`, ...), so no caller
+changes. Order for a call: the company's picks, then the site's defaults (unless the company turned
+that off), then this policy file's chain. Keys are AES-256-GCM encrypted in PostgreSQL
+(`ai_credentials`, migration 019) with `AI_GATEWAY_SECRETS_KEYS`, never returned or logged.
+`internal/catalog/catalog.json` holds the researched model recommendations per task (with
+sources and the date); refresh it when models change.
+
+Without `DATABASE_URL` all of this is off and the policy file decides, as before.
+
 ## Run it
 
 ```sh
 cd services/ai-gateway
 go test ./...                                   # unit + end-to-end tests (mock providers)
 go run ./cmd/devtoken -init dev-keys            # dev signing key + jwks.json (git-ignored)
-AUTH_JWKS_FILE=dev-keys/jwks.json go run ./cmd/ai-gateway
+AUTH_JWKS_FILE=dev-keys/jwks.json AI_GATEWAY_ENABLE_MOCK_PROVIDER=1 go run ./cmd/ai-gateway
 
 TID=6f1c0b8e-2d3a-4b5c-8d9e-0a1b2c3d4e5f
 TOK=$(go run ./cmd/devtoken -keys dev-keys -tid $TID -sub service:agent-runtime)
@@ -71,8 +85,14 @@ curl -s localhost:8091/api/v1/tenants/$TID/ai/chat -H "Authorization: Bearer $TO
 
 With no API keys set, Claude/OpenAI/Gemini are disabled, the local vLLM
 target is tried (and fails if nothing listens on :8000) and the local mock
-answers. The `attempts` array in every response shows that chain. Add keys to
+answers. The mock gives fake answers, so it only runs with
+`AI_GATEWAY_ENABLE_MOCK_PROVIDER=1` (dev and CI). Without that flag, and with no
+working provider, chat answers 503 `providers_unavailable` with its `fallback`,
+so an installation never serves fake AI text. The `attempts` array in every response shows that chain. Add keys to
 `.env` (see `.env.example`) when they are issued; nothing else changes.
+
+Settings tests start a throwaway PostgreSQL from the server binaries on the machine (or use
+`AI_GATEWAY_TEST_PG_ADMIN_URL`) and skip when there are none.
 
 Real-NATS test: `NATS_TEST_URL=nats://127.0.0.1:4222 NATS_TEST_USER=... NATS_TEST_PASSWORD=... go test ./internal/events/`.
 

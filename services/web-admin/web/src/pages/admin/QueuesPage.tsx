@@ -19,9 +19,17 @@ import { StateChip } from "@/components/live";
 import { agentState } from "@server/live/projection";
 import { cn } from "@/lib/cn";
 import { ConfirmDelete, TableCard, Tabs, fe } from "@/components/admin";
+import { ALL_CHANNELS, CHANNEL_LABEL, DEFAULT_CAPACITY, type AnyChannel } from "@/lib/channels";
+
+/** "1 call · 3 chats · 2 SMS" for the agents table. */
+function capacityText(c: Partial<Capacity>): string {
+  const parts = ALL_CHANNELS.filter((k) => (c[k] ?? 0) > 0).map((k) =>
+    k === "voice" ? "1 call" : k === "chat" ? `${c[k]} chats` : k === "email" ? `${c[k]} emails` : `${c[k]} ${CHANNEL_LABEL[k]}`);
+  return parts.join(" · ") || "Nothing";
+}
 
 // ---- ACD shapes (services/acd/openapi.yaml) ----
-type Channel = "voice" | "chat" | "whatsapp" | "email";
+type Channel = AnyChannel;
 interface SkillLevel { skill_id?: string; name: string; level: number }
 interface Skill { id: string; name: string; description: string | null }
 interface Queue {
@@ -29,15 +37,13 @@ interface Queue {
   sla_seconds: number; ring_timeout_seconds: number; wrap_up_seconds: number; max_wait_seconds: number; max_waiting: number;
   auto_answer: boolean; no_answer_away: boolean; enabled: boolean; skills: SkillLevel[]; members?: string[];
 }
-interface Capacity { voice: number; chat: number; whatsapp: number; email: number }
+type Capacity = Record<AnyChannel, number>;
 interface Agent {
-  id: string; extension: string | null; sip_subscriber_id: number | null; user_id: string | null; display_name: string; enabled: boolean;
+  id: string; extension: string | null; sip_subscriber_id: number | null; user_id: string | null; user_from_extension?: boolean; display_name: string; enabled: boolean;
   skills: SkillLevel[]; capacity: Capacity; live: { state: string; reason: string | null; answered_today?: number } | null;
 }
 
-const CHANNELS: Array<{ id: Channel; label: string }> = [
-  { id: "voice", label: "Voice" }, { id: "chat", label: "Web chat" }, { id: "whatsapp", label: "WhatsApp" }, { id: "email", label: "Email" },
-];
+const CHANNELS: Array<{ id: Channel; label: string }> = ALL_CHANNELS.map((id) => ({ id, label: CHANNEL_LABEL[id] }));
 const STRATEGIES = [
   { value: "longest_idle", label: "Longest idle agent" },
   { value: "fewest_answered", label: "Fewest calls answered today" },
@@ -302,7 +308,7 @@ function AgentsTab({ tid, canEdit }: { tid: string; canEdit: boolean }) {
         loading={agents.isLoading}
         toolbar={<><span className="text-[13px] text-muted-fg">{items.length} agents</span>{canEdit && <Button className="ml-auto" size="sm" onClick={() => setEditing("new")}><Plus className="h-4 w-4" />Add agent</Button>}</>}
         empty={items.length === 0 ? (
-          <EmptyState icon={<Headset />} title="No agents yet" description="An agent is a person who answers queue calls or chats. Link their extension and their console login." action={canEdit && <Button onClick={() => setEditing("new")}><Plus className="h-4 w-4" />Add agent</Button>} />
+          <EmptyState icon={<Headset />} title="No agents yet" description="An agent is a person who answers queue calls or chats. Pick their extension and they are ready." action={canEdit && <Button onClick={() => setEditing("new")}><Plus className="h-4 w-4" />Add agent</Button>} />
         ) : null}
       >
         <Table>
@@ -313,7 +319,7 @@ function AgentsTab({ tid, canEdit }: { tid: string; canEdit: boolean }) {
                 <Td><span className="inline-flex items-center gap-2"><Avatar name={a.display_name} size={26} /><span className="font-medium">{a.display_name}</span>{!a.enabled && <Badge>Disabled</Badge>}</span></Td>
                 <Td className="font-mono">{a.extension ?? <span className="font-sans text-muted-fg">No phone</span>}</Td>
                 <Td className="text-[12.5px]">{a.skills.length ? a.skills.map((s) => `${s.name} ${s.level}`).join(", ") : <span className="text-muted-fg">None</span>}</Td>
-                <Td className="text-[12.5px] text-muted-fg">{[a.capacity.voice ? "1 call" : null, a.capacity.chat ? `${a.capacity.chat} chats` : null, a.capacity.whatsapp ? `${a.capacity.whatsapp} WhatsApp` : null, a.capacity.email ? `${a.capacity.email} emails` : null].filter(Boolean).join(" · ") || "Nothing"}</Td>
+                <Td className="text-[12.5px] text-muted-fg">{capacityText(a.capacity)}</Td>
                 <Td>{a.live ? <StateChip state={agentState(a.live.state)} /> : <span className="text-muted-fg">–</span>}</Td>
                 {canEdit && <Td><RowMenu label={a.display_name} onEdit={() => setEditing(a)} onDelete={() => setDeleting(a)} /></Td>}
               </tr>
@@ -334,36 +340,63 @@ function AgentsTab({ tid, canEdit }: { tid: string; canEdit: boolean }) {
   );
 }
 
+const NOBODY = "__nobody";
+
 function AgentDialog({ tid, agent, taken, onClose }: { tid: string; agent: Agent | null; taken: string[]; onClose: () => void }) {
   const qc = useQueryClient();
   const skills = useAcd<Skill>(tid, "skills");
   const exts = useQuery({ queryKey: ["extensions", tid], queryFn: () => api<Page<Extension>>(`/tenants/${tid}/extensions`) });
   const users = useQuery({ queryKey: ["users", tid], queryFn: () => api<Page<WebUser>>(`/tenants/${tid}/users`) });
+  // An agent with a phone is set up by its extension alone: whoever is linked
+  // to that extension signs in as the agent. Only agents without a phone
+  // (chat, WhatsApp and email) are given a user directly.
+  const [noPhone, setNoPhone] = useState(() => !!agent && !agent.extension);
   const [f, setF] = useState(() => ({
     extension: agent?.extension ?? "",
     user_id: agent?.user_id ?? "",
+    link_user: NOBODY, // user to link to a free extension, on save
     display_name: agent?.display_name ?? "",
     enabled: agent?.enabled ?? true,
     skills: (agent?.skills ?? []).map((s) => ({ name: s.name, level: s.level })),
-    capacity: agent?.capacity ?? { voice: 1, chat: 3, whatsapp: 3, email: 2 },
+    capacity: { ...DEFAULT_CAPACITY, ...agent?.capacity },
   }));
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }));
+  const allUsers = (users.data?.items ?? []).filter((u) => !u.disabled);
+  const ext = exts.data?.items.find((x) => x.extension === f.extension);
   const extOptions = useMemo(
-    () => [{ value: "", label: "No phone (chat, WhatsApp and email only)" }, ...(exts.data?.items ?? []).filter((e) => e.extension === agent?.extension || !taken.includes(e.extension)).map((e) => ({ value: e.extension, label: `${e.extension}${e.display_name ? ` · ${e.display_name}` : ""}` }))],
-    [exts.data, taken, agent],
+    () => (exts.data?.items ?? []).filter((e) => !taken.includes(e.extension)).map((e) => ({
+      value: e.extension,
+      label: `${e.extension} · ${e.display_name || e.user_name || "No name"}${e.user_name ? "" : " (no user)"}`,
+    })),
+    [exts.data, taken],
   );
-  const userOptions = [{ value: "", label: "Nobody yet" }, ...(users.data?.items ?? []).filter((u) => !u.disabled).map((u) => ({ value: u.id, label: `${u.display_name} · ${u.email}` }))];
+  const userName = (id: string | null | undefined) => {
+    const u = allUsers.find((x) => x.id === id);
+    return u ? `${u.display_name} (${u.email})` : null;
+  };
 
-  // Default the name and login from the chosen extension.
   function pickExtension(v: string) {
     const e = exts.data?.items.find((x) => x.extension === v);
-    setF((p) => ({ ...p, extension: v, display_name: p.display_name || e?.display_name || e?.user_name || "", user_id: p.user_id || e?.user_id || "" }));
+    setF((p) => ({ ...p, extension: v, link_user: NOBODY, display_name: e?.display_name || e?.user_name || "" }));
+  }
+  function pickUser(v: string) {
+    const u = allUsers.find((x) => x.id === v);
+    setF((p) => ({ ...p, user_id: v, display_name: p.display_name || u?.display_name || "" }));
   }
 
   const save = useMutation({
-    mutationFn: () => {
-      const body: Record<string, unknown> = { display_name: f.display_name || undefined, enabled: f.enabled, skills: f.skills, capacity: f.capacity, user_id: f.user_id || null };
-      if (!agent) body.extension = f.extension || undefined;
+    mutationFn: async () => {
+      if (!agent && !noPhone && !f.extension) throw new ApiError(422, "invalid", "Pick an extension", undefined, [{ field: "extension", message: "Pick the agent's extension" }]);
+      if (noPhone && !f.user_id) throw new ApiError(422, "invalid", "Pick a user", undefined, [{ field: "user_id", message: "Pick who signs in as this agent" }]);
+      // Link the chosen user to a free extension first, so the agent picks it up.
+      if (!agent && !noPhone && ext && !ext.user_id && f.link_user !== NOBODY) {
+        await api(`/tenants/${tid}/users/${f.link_user}`, { method: "PATCH", body: { sip_subscriber_id: ext.id } });
+        qc.invalidateQueries({ queryKey: ["users", tid] });
+        qc.invalidateQueries({ queryKey: ["extensions", tid] });
+      }
+      const body: Record<string, unknown> = { display_name: f.display_name || undefined, enabled: f.enabled, skills: f.skills, capacity: f.capacity };
+      if (noPhone) body.user_id = f.user_id;
+      if (!agent && !noPhone) body.extension = f.extension;
       return agent
         ? svc("acd", `tenants/${tid}/agents/${agent.id}`, { method: "PATCH", body })
         : svc("acd", `tenants/${tid}/agents`, { method: "POST", body });
@@ -374,6 +407,9 @@ function AgentDialog({ tid, agent, taken, onClose }: { tid: string; agent: Agent
   const cap = (k: keyof Capacity, label: string, max: number) => (
     <NumberField label={label} value={f.capacity[k]} onChange={(n) => set("capacity", { ...f.capacity, [k]: n })} min={0} max={max} error={fe(err, `capacity.${k}`)} />
   );
+  // Who signs in as this agent, for a phone agent.
+  const signsInAs = agent ? userName(agent.user_id) : ext?.user_id ? `${ext.user_name ?? "A user"}${ext.user_email ? ` (${ext.user_email})` : ""}` : null;
+  const freeUsers = allUsers.filter((u) => !u.extension);
 
   return (
     <Dialog
@@ -385,27 +421,47 @@ function AgentDialog({ tid, agent, taken, onClose }: { tid: string; agent: Agent
     >
       <form id="agent-form" className="space-y-5" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
         {err && !(err instanceof ApiError && err.errors.length) && <p className="rounded-lg bg-danger/10 px-3 py-2 text-[13px] text-danger">{errorText(err)}</p>}
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Extension" hint={agent ? "To change the phone, remove the agent and add them again." : undefined} error={fe(err, "extension")}>
-            {agent ? <Input value={agent.extension ?? "No phone"} disabled className="font-mono" /> : <Select value={f.extension} onValueChange={pickExtension} options={extOptions} />}
+        {noPhone ? (
+          <Field label="User" hint="The person who signs in and takes chats, WhatsApp and email as this agent." error={fe(err, "user_id")}>
+            <Select value={f.user_id} onValueChange={pickUser} placeholder="Pick a user" options={allUsers.map((u) => ({ value: u.id, label: `${u.display_name} · ${u.email}` }))} />
           </Field>
-          <Field label="Console login" hint="The user who signs in to the agent desktop as this agent." error={fe(err, "user_id")}>
-            <Select value={f.user_id} onValueChange={(v) => set("user_id", v)} options={userOptions} />
-          </Field>
-        </div>
-        <Field label="Name" hint={f.extension ? "Leave empty to use the extension's name." : "Required for agents without a phone."} error={fe(err, "display_name")}>
+        ) : (
+          <div className="space-y-2">
+            <Field label="Extension" hint={agent ? "To change the phone, remove the agent and add them again." : undefined} error={fe(err, "extension")}>
+              {agent ? <Input value={agent.extension ?? ""} disabled className="font-mono" /> : <Select value={f.extension} onValueChange={pickExtension} placeholder="Pick an extension" options={extOptions} />}
+            </Field>
+            {signsInAs && <p className="text-[12.5px] text-muted-fg">Signs in to the agent desktop as <span className="font-medium text-fg">{signsInAs}</span>, the user of this extension.</p>}
+            {!signsInAs && (agent || ext) && (
+              <div className="space-y-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-[12.5px]">
+                <p>Nobody uses extension {agent?.extension ?? ext?.extension} yet. The agent can answer queue calls on its phone, but needs a user to sign in to the agent desktop and take chats.</p>
+                {!agent && (
+                  <Field label="Link a user to this extension">
+                    <Select value={f.link_user} onValueChange={(v) => set("link_user", v)} options={[{ value: NOBODY, label: "Not now" }, ...freeUsers.map((u) => ({ value: u.id, label: `${u.display_name} · ${u.email}` }))]} />
+                  </Field>
+                )}
+                {agent && <p className="text-muted-fg">Link a user to the extension on the Users page.</p>}
+              </div>
+            )}
+          </div>
+        )}
+        <Field label="Name" hint={noPhone ? "Shown to supervisors and in reports." : "Filled from the extension. Change it if you like."} error={fe(err, "display_name")}>
           <Input value={f.display_name} onChange={(e) => set("display_name", e.target.value)} />
         </Field>
         <Field label="Skills"><SkillRows value={f.skills} onChange={(v) => set("skills", v)} skills={skills.data?.items ?? []} hint="Levels from 1 (basic) to 5 (expert). Queues can require a minimum level." /></Field>
         <div>
           <div className="mb-2 text-[13px] font-medium">Contacts at the same time</div>
-          <div className="grid gap-4 sm:grid-cols-4">{cap("voice", "Calls", 1)}{cap("chat", "Web chats", 50)}{cap("whatsapp", "WhatsApp", 50)}{cap("email", "Emails", 50)}</div>
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">{!noPhone && cap("voice", "Calls", 1)}{ALL_CHANNELS.filter((k) => k !== "voice").map((k) => <div key={k}>{cap(k, k === "chat" ? "Web chats" : k === "email" ? "Emails" : CHANNEL_LABEL[k], 50)}</div>)}</div>
           <p className="mt-1.5 text-[12px] text-muted-fg">0 means this agent never gets that channel.</p>
         </div>
         <label className="flex items-center justify-between rounded-lg border border-border p-4">
           <span><span className="block text-[13px] font-medium">Active</span><span className="block text-[12px] text-muted-fg">Disabled agents get no queue calls or chats.</span></span>
           <Switch checked={f.enabled} onCheckedChange={(v) => set("enabled", v)} />
         </label>
+        {!agent && (
+          <button type="button" className="text-[12.5px] font-medium text-primary hover:underline" onClick={() => { setNoPhone(!noPhone); setF((p) => ({ ...p, extension: "", user_id: "", link_user: NOBODY, display_name: "" })); }}>
+            {noPhone ? "Back to an agent with a phone" : "Agent without a phone (messaging and email only)"}
+          </button>
+        )}
       </form>
     </Dialog>
   );

@@ -79,7 +79,8 @@ func (s *Store) ReadReport(ctx context.Context, tenantID string, timeout time.Du
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true),
-	        set_config('statement_timeout', $2, true), set_config('work_mem', '32MB', true)`,
+	        set_config('statement_timeout', $2, true), set_config('work_mem', '32MB', true),
+	        set_config('jit', 'off', true)`, // JIT compiling costs more than it saves at report sizes
 		tenantID, fmt.Sprint(timeout.Milliseconds())); err != nil {
 		return err
 	}

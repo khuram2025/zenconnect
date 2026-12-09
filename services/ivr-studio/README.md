@@ -6,8 +6,9 @@ runs simulated calls, and publishes a version only after the validator and the
 flow's own tests pass. Versions are immutable; rolling back is publishing an
 older one.
 
-This service does **not** run calls. The telephony build binds the flow format
-to FreeSWITCH later; here the flow is data, a validator, and a simulator.
+This service does **not** run calls. The phone system's IVR runtime
+(pbx-control) runs published flows; it reads them through
+`ivr_published_flow()` (see [`docs/flow-format.md`](docs/flow-format.md#running-a-flow-call-runtime)).
 
 | Part | Where |
 |------|-------|
@@ -19,6 +20,10 @@ to FreeSWITCH later; here the flow is data, a validator, and a simulator.
 | Storage | `src/store/` (memory, PostgreSQL), `deploy/compose/migrations/004_ivr_flows.sql` |
 | HTTP API | `src/server.ts`, [`openapi.yaml`](openapi.yaml) |
 | Visual builder | `web/` (served at `/studio/`) |
+| Shared business hours, holidays, override switch | `src/flow/schedule.ts`, `/ivr/schedules`, migration `018_ivr_schedules.sql` |
+| Public-holiday suggestions (AE, SA, QA, KW, BH, OM, PK, EG, US, GB) | `src/holidays/` |
+| Recorded prompts (WAV) | `/ivr/prompts`, `src/audio/wav.ts` |
+| What the call runtime runs | `ivr_published_flow()` (SQL) and `GET .../flows/{id}/runtime` |
 
 ## What the validator blocks
 
@@ -35,6 +40,38 @@ A version with any error cannot be published.
 Warnings (shown, not blocking): unreachable nodes, unknown queues/extensions/agent profiles (when the tenant's lists are passed), undefined variables, audio before answer, and menu keys that start an emergency number.
 
 Publishing also runs the flow's stored `tests` through the simulator; any failure blocks it.
+
+## Digital receptionist by chat
+
+`POST .../ivr/assistant {messages, spec?, flow_id?, context?}` sets up a
+front-door IVR through conversation ("We are Acme. Press 1 for sales, 2 for
+support at extension 1002, 0 for the receptionist. Open Sunday to Thursday 8
+to 5. After hours voicemail 1000. Use +971 4 234 5678.") and edits it later
+("remove option 2", "send sales to Sara", "closed on 2-3 December for National
+Day", "add the UAE public holidays", "close now because of the storm").
+
+- The assistant edits a small **receptionist spec** (`src/receptionist/spec.ts`:
+  greeting, languages, menu options and their targets, dial-by-extension,
+  repeat key, no-input and no-answer handling, hours (always, a shared schedule,
+  or the flow's own), after-hours and holiday handling, numbers). The spec is
+  compiled into a full `zenconnect.ivr/v1` flow with failure paths and test
+  calls, validated and tested on every turn, so every draft can be published.
+  The spec rides in the flow as `meta.receptionist`; pass `flow_id` to edit a
+  saved receptionist by chat (canvas-built flows answer 409 `not_receptionist`).
+- Stateless: nothing is saved by this endpoint. The reply carries `reply`,
+  `spec`, `flow`, `validation`, `test_run`, `summary`, `suggestions` and
+  `actions` for the admin to confirm (`publish`, `assign_number` through
+  web-admin's DID API, `add_holidays` / `set_override` / `clear_override` on a
+  shared schedule).
+- `context` passes what the tenant has (queues, extensions, DID numbers,
+  agents, country) so the assistant uses real names and refuses numbers the
+  tenant does not own. Shared schedules are read here.
+- Understanding: rule-based (`src/receptionist/parse.ts`, English) by default;
+  with `IVR_GENERATOR=gateway` a model behind the AI gateway reads each message
+  and returns the spec (`src/receptionist/gateway.ts`), and the rules answer if
+  the gateway fails.
+- Flow tests use `scenario.schedules` (forced open/closed/holiday), so they keep
+  passing when the shared hours change.
 
 ## Prompt-to-flow
 

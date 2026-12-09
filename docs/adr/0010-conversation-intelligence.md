@@ -101,13 +101,15 @@ All use the ADR 0003 envelope, `correlationid` = `call_id`, `subject` = `call/<c
 | `summary_generated` / `summary_confirmed` | `summary`, `disposition`, `fields`, `status`, `method`, `contact_id` (`confirmed_by` on confirmed) |
 | `evaluation_completed` | `evaluation_id`, `contact_id`, `agent_id` (acd_agents.id), `extension`, `scorecard_id`, `scorecard_name`, `scorecard_version`, `score_pct`, `passed`, `auto_fail`, `evaluator` (ai, human), `status` (auto, reviewed, disputed, resolved), `needs_review`, `evaluated_at`, `sections [{name, score_pct}]`, `customer_sentiment` (positive, neutral, negative, null). Re-published with the same id after reviews; consumers keep the latest. |
 
+| `insights_generated` | `contact_id`, `reason`, `topics`, `trackers` (names), `action_items` (count), `agent_talk_ratio`, `silence_ms`, `overtalk_ms`, `method` (model, rules). Full detail at `GET .../conversations/{call_id}` (`insights`). |
+
 `insight` joins the ADR 0003 list of domains allowed to carry personal data;
 its retention is the tenant's `retention_days` (default 90).
 
 ### 6. Models
 
 Every model call goes through `services/ai-gateway` with routes `copilot`,
-`call-summary` and `qa-score` (tenants without those routes use `default`).
+`call-summary`, `qa-score` and `call-insights` (tenants without those routes use `default`).
 Prompts mark transcripts and articles as data, not instructions. Outputs are
 validated: suggestion kinds whitelisted, citations limited to the articles
 offered, dispositions limited to the tenant's codes, QA quotes checked against
@@ -129,6 +131,25 @@ Migration `011_insight.sql` (tables `insight_*`, all `FORCE` RLS). Scorecard
 versions and the oversight trail are append-only for the app. Cross-tenant work
 (due post-call jobs, live-call recovery, retention) uses `SECURITY DEFINER`
 functions owned by `zen_definer` that return ids only.
+
+### 9. Transcripts from recordings (added 2026-12-05 with ADR 0021)
+
+Recorded calls are stereo and `call.recording_ready` carries `channel_roles`
+(`customer,agent`; `agent,customer` when an extension called out). conv-intel
+transcribes each channel separately, so speakers are labelled without
+diarisation. In live mode a recording that arrives before `call.ended` is
+retried until the call ends; `call.ended` with `recording: true` queues the
+post-call job 3 minutes later when the live transcript is empty or unlabelled
+(or the tenant chose `recording_transcripts: always`), the stereo transcript
+then replaces the live lines (`conversation.source` = `recording`) and the job
+runs at once. conv-intel also follows `call.answered` (with
+`answered_by_extension`) so calls without ACD are analysed. Transcript search
+uses a GIN index on `to_tsvector('simple', text)` (migration 021); call
+insights live in `insight_call_insights` (migration 021).
+
+Speech provider keys chosen in the console (ADR 0016) are read from the AI
+gateway per tenant and task (`stt-live`, `stt-batch`), cached for 60 s and
+never logged; without picks the service's own `SPEECH_PROVIDERS` apply.
 
 ## Consequences
 

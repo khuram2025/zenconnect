@@ -19,22 +19,38 @@
     --primary: 243 75% 59%;
     --primary-fg: 0 0% 100%;
     --accent: 199 89% 48%;
-    --danger: 0 72% 51%;
-    --success: 152 60% 38%;
-    --warning: 35 92% 45%;
-    --info: 217 91% 55%;
+    /* Status colours are text on white and on their own 10% tint: these keep 4.5:1 (WCAG AA). */
+    --danger: 0 72% 44%;
+    --success: 152 70% 28%;
+    --warning: 30 95% 31%;
+    --info: 217 91% 45%;
     --sidebar: 224 32% 10%;
     --sidebar-fg: 220 20% 92%;
     --sidebar-muted: 220 12% 62%;
     --sidebar-active: 224 26% 18%;
+    /* Agent states are text on their own 10% tint too (state chips): AA contrast in light mode. */
+    --st-available: 152 62% 27%;
+    --st-ringing: 199 89% 31%;
+    --st-busy: 350 75% 43%;
+    --st-wrap: 38 92% 28%;
+    --st-away: 262 52% 53%;
+    --st-offline: 220 9% 41%;
+    /* Chart series, in fixed order (validated for colour-blind separation; see components/charts). */
+    --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600; --series-5: #ee7fac; --series-6: #008a17;
+  }
+  .dark {
+    /* The dark surfaces keep the brighter originals. */
+    --danger: 0 72% 51%;
+    --success: 152 60% 38%;
+    --warning: 35 92% 45%;
+    --info: 217 91% 55%;
     --st-available: 152 62% 40%;
     --st-ringing: 199 89% 48%;
     --st-busy: 350 75% 54%;
     --st-wrap: 38 92% 50%;
     --st-away: 262 52% 60%;
     --st-offline: 220 9% 60%;
-  }
-  .dark {
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05; --series-5: #e24d8b; --series-6: #0aac23;
     --bg: 224 28% 7%;
     --fg: 220 20% 93%;
     --card: 224 24% 10%;

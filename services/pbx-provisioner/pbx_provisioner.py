@@ -12,13 +12,17 @@
 * Full resync every RESYNC_S seconds as a safety net. GET /healthz, /readyz on 127.0.0.1:HEALTH_PORT.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
 import secrets
 import signal
+import ipaddress
+import socket
 import tempfile
+import urllib.request
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,9 +30,10 @@ from pathlib import Path
 
 import nats
 import psycopg
-from nats.js.api import AckPolicy, ConsumerConfig, StorageType, StreamConfig
+from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType, StreamConfig
 from nats.js.errors import NotFoundError
 
+import groups
 import render
 
 log = logging.getLogger("pbx-provisioner")
@@ -46,6 +51,18 @@ SPEC = Path(ENV("SPEC_FILE", "/config/tenants.json"))
 DEBOUNCE_S = float(ENV("DEBOUNCE_S", "2"))
 MAX_DELAY_S = float(ENV("MAX_DELAY_S", "5"))
 RESYNC_S = float(ENV("RESYNC_S", "60"))
+# trunks and DIDs (ADR 0014): FreeSWITCH gateways go through the SIP edge (Kamailio) on SIP_IP:5060
+SIP_IP = ENV("SIP_IP", "127.0.0.1")
+EDGE = f"{SIP_IP}:5060"
+KAM_RPC = ENV("KAMAILIO_RPC_URL", "http://127.0.0.1:8088/RPC")
+TRIGGER_DURABLE = "pbx-provisioner-trunk-did"
+TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*", "zc.*.pbx.group.*", "zc.*.pbx.routing.*")
+# IVR flows a DID points at (ivr-studio owns ZC_IVR): published flow, shared schedules, recordings
+IVR_STREAM = "ZC_IVR"
+IVR_DURABLE = "pbx-provisioner-ivr"
+IVR_FILTERS = ("zc.*.ivr.flow.*", "zc.*.ivr.schedule.*", "zc.*.ivr.prompt.*")
+PROMPT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+PROMPT_LANG_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(rf"^{render.EXT_RE}$")
 
@@ -59,16 +76,373 @@ def db_conninfo():
             f"user={ENV('PGUSER', 'zen_pbx_provisioner')} password={ENV('PGPASSWORD', '')} connect_timeout=5")
 
 
+# trunk model v2 (027): connection kind, SIP options, limits
+TRUNK_V2 = ("kind", "template_id", "auth_username", "sip_domain", "outbound_proxy", "outbound_proxy_port",
+            "register_expiry_s", "tls_verify", "srtp", "dtmf_mode", "t38", "allow_refer", "allow_replaces",
+            "send_diversion", "identity_header", "privacy", "public_address", "allow_inbound", "allow_outbound",
+            "max_inbound", "max_outbound", "max_cps", "max_call_s", "inbound_e164")
+
+
+def warn_unsupported(trunks):
+    """Trunk options the phone system does not have: said once per trunk and option."""
+    seen = STATE.setdefault("warned", set())
+    for tr in trunks:
+        for key, on, what in (("t38", tr.get("t38"), "T.38 fax is not available (fax goes as G.711 audio)"),
+                              ("inband", tr.get("dtmf_mode") == "inband",
+                               "in-band DTMF is not available (sending RFC 2833 instead)")):
+            if on and (tr["id"], key) not in seen:
+                log.warning("trunk %s: %s", tr["id"], what)
+            (seen.add if on else seen.discard)((tr["id"], key))
+
+
 def read_db():
     with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
         cur.execute("SELECT id::text, slug, sip_domain FROM tenants WHERE sip_domain IS NOT NULL ORDER BY sip_domain")
         tenants = {tid: {"id": tid, "slug": slug, "sip_domain": dom, "extensions": []} for tid, slug, dom in cur}
-        cur.execute("SELECT tenant_id::text, username, coalesce(display_name, ''), record_calls "
+        cur.execute("SELECT tenant_id::text, username, coalesce(display_name, ''), record_calls, id "
                     "FROM sip_subscribers ORDER BY username")
-        for tid, user, name, rec in cur:
+        by_sid = {}
+        for tid, user, name, rec, sid in cur:
             if tid in tenants:
-                tenants[tid]["extensions"].append({"ext": user, "name": name, "record_calls": rec})
-    return tenants
+                e = {"ext": user, "name": name, "record_calls": rec, "sid": sid, "settings": None}
+                tenants[tid]["extensions"].append(e)
+                by_sid[sid] = e
+        read_ext_settings(cur, by_sid)
+        cols = ("id", "tenant_id", "name", "host", "port", "transport", "auth_mode", "username", "register",
+                "inbound_cidrs", "codecs", "caller_id_mode", "caller_id_number", "is_default_outbound",
+                "outbound_prefix", "max_channels", "enabled", "failover_order", "caller_id_name") + TRUNK_V2
+        cur.execute("SELECT id::text, tenant_id::text, name, host, port, transport, auth_mode, username, register, "
+                    "inbound_cidrs::text[], codecs, caller_id_mode, caller_id_number, is_default_outbound, "
+                    "outbound_prefix, max_channels, enabled, failover_order, caller_id_name, "
+                    + ", ".join(TRUNK_V2) + " FROM sip_trunks ORDER BY name, id")
+        trunks = [dict(zip(cols, row)) for row in cur if row[1] in tenants]
+        cur.execute("SELECT trunk_id::text, password FROM sip_trunk_secrets")
+        secrets_ = dict(cur.fetchall())
+        cur.execute("SELECT id::text, tenant_id::text, e164, trunk_id::text, target_type, target_value, enabled, "
+                    "description, use_as_caller_id FROM did_numbers ORDER BY e164")
+        dcols = ("id", "tenant_id", "e164", "trunk_id", "target_type", "target_value", "enabled", "description",
+                 "use_as_caller_id")
+        dids = [dict(zip(dcols, row)) for row in cur if row[1] in tenants]
+        # dialling rules (020): country code, prefixes, emergency numbers/trunk/caller ID
+        cur.execute("SELECT tenant_id::text, country_code, national_prefix, international_prefix, emergency_numbers, "
+                    "emergency_trunk_id::text, emergency_caller_id FROM tenant_dialing")
+        for row in cur:
+            if row[0] in tenants:
+                tenants[row[0]]["dialing"] = dict(zip(("country_code", "national_prefix", "international_prefix",
+                                                       "emergency_numbers", "emergency_trunk_id",
+                                                       "emergency_caller_id"), row[1:]))
+        read_call_policy(cur, tenants)
+        read_groups(cur, tenants)
+    for tr in trunks:
+        tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
+    for d in dids:
+        tenants[d["tenant_id"]].setdefault("dids", []).append(d)
+    return tenants, trunks, secrets_, dids
+
+
+def read_call_policy(cur, tenants):
+    """Call rules (030-032, 040) per tenant -> tenant["call_policy"] (render.py, "call rules")."""
+    cp = {tid: {"rules": [], "rewrites": [], "inbound": [], "lists": [], "classes": [], "profiles": {},
+                "ext_profile": {}, "dept_exts": {}, "blocks": [], "settings": {}, "schedules": {}} for tid in tenants}
+    try:
+        cur.execute("SELECT tenant_id::text, reject_anonymous, max_concurrent_external FROM tenant_call_settings")
+    except psycopg.errors.UndefinedTable:
+        cur.connection.rollback()
+        return  # before 030: no call rules
+    for tid, anon, maxc in cur:
+        if tid in cp:
+            cp[tid]["settings"] = {"reject_anonymous": anon, "max_concurrent_external": maxc}
+    cur.execute("SELECT r.tenant_id::text, r.id::text, r.name, r.match_on, r.prefixes, r.lengths, r.from_extensions, "
+                "r.from_department_ids::text[], r.action, r.block_message, coalesce((SELECT json_agg(json_build_object("
+                "'position', x.position, 'trunk_id', x.trunk_id::text, 'strip', x.strip, 'prepend', x.prepend, "
+                "'caller_id', x.caller_id) ORDER BY x.position) FROM outbound_rule_routes x WHERE x.rule_id = r.id), '[]') "
+                "FROM outbound_rules r WHERE r.enabled ORDER BY r.priority, r.name")
+    cols = ("id", "name", "match_on", "prefixes", "lengths", "from_extensions", "from_department_ids", "action",
+            "block_message", "routes")
+    for row in cur:
+        if row[0] in cp:
+            cp[row[0]]["rules"].append(dict(zip(cols, row[1:])))
+    cur.execute("SELECT tenant_id::text, direction, trunk_id::text, pattern, replacement FROM number_rewrite_rules "
+                "WHERE enabled ORDER BY priority, name")
+    for tid, dr, tr, pat, rep_ in cur:
+        if tid in cp:
+            cp[tid]["rewrites"].append({"direction": dr, "trunk_id": tr, "pattern": pat, "replacement": rep_})
+    cur.execute("SELECT tenant_id::text, id::text, name, did_ids::text[], caller_match, caller_patterns, schedule_id::text, "
+                "schedule_state, target_type, target_value FROM inbound_rules WHERE enabled ORDER BY priority, name")
+    icols = ("id", "name", "did_ids", "caller_match", "caller_patterns", "schedule_id", "schedule_state", "target_type", "target_value")
+    for row in cur:
+        if row[0] in cp:
+            cp[row[0]]["inbound"].append(dict(zip(icols, row[1:])))
+    cur.execute("SELECT tenant_id::text, direction, kind, pattern FROM call_number_lists "
+                "WHERE expires_at IS NULL OR expires_at > now() ORDER BY pattern")
+    for tid, dr, kind, pat in cur:
+        if tid in cp:
+            cp[tid]["lists"].append({"direction": dr, "kind": kind, "pattern": pat})
+    cur.execute("SELECT tenant_id::text, prefix, class FROM dial_class_prefixes ORDER BY prefix")
+    for tid, pre, cls in cur:
+        if tid in cp:
+            cp[tid]["classes"].append((pre, cls))
+    cur.execute("SELECT tenant_id::text, id::text, name, allowed_classes, max_call_seconds, max_concurrent, is_default "
+                "FROM call_permission_profiles")
+    for tid, pid, name, cls, mx, mc, dflt in cur:
+        if tid in cp:
+            cp[tid]["profiles"][pid] = {"name": name, "allowed_classes": list(cls or []), "max_call_seconds": mx,
+                                        "max_concurrent": mc}
+            if dflt:
+                cp[tid]["default_profile"] = pid
+    # who is in which department (033); an extension's own profile, else its departments' by priority
+    try:
+        cur.execute("SELECT m.tenant_id::text, m.department_id::text, s.username FROM department_members m "
+                    "JOIN web_users u ON u.id = m.user_id AND u.tenant_id = m.tenant_id "
+                    "JOIN sip_subscribers s ON s.id = u.sip_subscriber_id AND s.tenant_id = m.tenant_id")
+        for tid, dep, ext in cur:
+            if tid in cp:
+                cp[tid]["dept_exts"].setdefault(dep, []).append(ext)
+    except psycopg.errors.UndefinedTable:
+        cur.connection.rollback()
+    cur.execute("SELECT tenant_id::text, department_id::text, profile_id::text FROM department_call_policy "
+                "ORDER BY priority, department_id")
+    for tid, dep, pid in cur:
+        if tid in cp:
+            for ext in cp[tid]["dept_exts"].get(dep, []):
+                cp[tid]["ext_profile"].setdefault(ext, pid)
+    cur.execute("SELECT s.tenant_id::text, s.username, e.profile_id::text FROM extension_call_policy e "
+                "JOIN sip_subscribers s ON s.id = e.subscriber_id")
+    for tid, ext, pid in cur:
+        if tid in cp:
+            cp[tid]["ext_profile"][ext] = pid  # its own profile wins
+    cur.execute("SELECT tenant_id::text, id::text, subject_type, subject_id, classes, reason, message FROM call_policy_blocks "
+                "WHERE lifted_at IS NULL AND (until IS NULL OR until > now()) ORDER BY created_at")
+    for tid, bid, st, sid, cls, reason, msg in cur:
+        if tid in cp:
+            cp[tid]["blocks"].append({"id": bid, "subject_type": st, "subject_id": sid, "classes": list(cls or []),
+                                      "reason": reason, "message": msg})
+    sched = sorted({r["schedule_id"] for c in cp.values() for r in c["inbound"] if r.get("schedule_id")})
+    if sched:
+        cur.execute("SELECT s.tenant_id::text, s.id::text, ivr_schedule_doc(s) FROM ivr_schedules s WHERE s.id::text = ANY(%s)", (sched,))
+        for tid, sid, doc in cur:
+            if tid in cp:
+                cp[tid]["schedules"][sid] = doc
+    for tid, c in cp.items():
+        tenants[tid]["call_policy"] = c
+
+
+def read_groups(cur, tenants):
+    """Departments, ring groups and paging groups (033/034) -> groups.resolve() per tenant. Members of
+    a department that records calls are recorded like extensions with record_calls."""
+    import datetime as dt
+    cur.execute("SELECT id::text, tenant_id::text, timezone, weekly, holidays, override FROM ivr_schedules")
+    schedules = {r[0]: {"tenant_id": r[1], "timezone": r[2], "weekly": r[3], "holidays": r[4], "override": r[5]} for r in cur}
+    cur.execute("SELECT id::text, tenant_id::text, name, parent_id::text, hours_mode, schedule_id::text, operator_extension, "
+                "closed_dest, holiday_dest, pickup_enabled, record_calls FROM departments")
+    dcols = ("id", "tenant_id", "name", "parent_id", "hours_mode", "schedule_id", "operator_extension", "closed_dest",
+             "holiday_dest", "pickup_enabled", "record_calls")
+    depts = [dict(zip(dcols, r)) for r in cur]
+    cur.execute("SELECT tenant_id::text, department_id::text, extension FROM department_extensions")
+    dmembers = list(cur.fetchall())
+    cur.execute("SELECT id::text, tenant_id::text, department_id::text, name, number, strategy, ring_seconds, rounds, "
+                "caller_id_prefix, ringback, hours_mode, schedule_id::text, no_answer_dest, closed_dest, holiday_dest, enabled "
+                "FROM ring_groups")
+    gcols = ("id", "tenant_id", "department_id", "name", "number", "strategy", "ring_seconds", "rounds", "caller_id_prefix",
+             "ringback", "hours_mode", "schedule_id", "no_answer_dest", "closed_dest", "holiday_dest", "enabled")
+    rgs = [dict(zip(gcols, r)) for r in cur]
+    cur.execute("SELECT m.ring_group_id::text, s.username, m.external_number FROM ring_group_members m "
+                "LEFT JOIN sip_subscribers s ON s.id = m.subscriber_id ORDER BY m.ring_group_id, m.position")
+    rg_members = {}
+    for gid, ext, num in cur:
+        rg_members.setdefault(gid, []).append({"ext": ext} if ext else {"external": num})
+    cur.execute("SELECT id::text, tenant_id::text, department_id::text, name, number, mode, allowed_callers, max_seconds, enabled "
+                "FROM paging_groups")
+    pcols = ("id", "tenant_id", "department_id", "name", "number", "mode", "allowed_callers", "max_seconds", "enabled")
+    pgs = [dict(zip(pcols, r)) for r in cur]
+    cur.execute("SELECT m.paging_group_id::text, s.username FROM paging_group_members m JOIN sip_subscribers s ON s.id = m.subscriber_id")
+    pg_members = {}
+    for pid, ext in cur:
+        pg_members.setdefault(pid, []).append(ext)
+    now = dt.datetime.now(dt.timezone.utc)
+    for tid, t in tenants.items():
+        groups.resolve(t, {d["id"]: d for d in depts if d["tenant_id"] == tid},
+                       [(d, e) for (ti, d, e) in dmembers if ti == tid],
+                       [g for g in rgs if g["tenant_id"] == tid], rg_members,
+                       [p for p in pgs if p["tenant_id"] == tid], pg_members,
+                       {k: v for k, v in schedules.items() if v["tenant_id"] == tid}, now)
+        rec = {e for d in t["departments"] if d["record_calls"] for e in d["members"]}
+        for e in t["extensions"]:
+            if e["ext"] in rec:
+                e["record_calls"] = True
+
+
+def read_ivr(dids):
+    """Published flows of DIDs with target ivr -> files for the IVR runtime (pbx-control):
+    ivr/<flow_id>.json = ivr_published_flow() (shared schedules inlined), and the recordings it uses at
+    ivr/prompts/<tid>/<lang>/<name>.wav, rewritten only when their sha256 changes. Returns the set of
+    (tenant_id, flow_id) that are ready; a DID of another tenant than its flow is never ready."""
+    want = {(d["tenant_id"], d["target_value"]) for d in dids
+            if d["target_type"] == "ivr" and d["enabled"] and UUID_RE.match(str(d["target_value"] or ""))}
+    ready, files, prompts = set(), {}, set()
+    if not want:
+        return ready, files, prompts
+    with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+        for tid, fid in sorted(want):
+            cur.execute("SELECT ivr_published_flow(%s::uuid)", (fid,))
+            row = cur.fetchone()
+            doc = row[0] if row else None
+            if not isinstance(doc, dict) or doc.get("tenant_id") != tid or not isinstance(doc.get("definition"), dict):
+                continue
+            ready.add((tid, fid))
+            files[OUT / "ivr" / f"{fid}.json"] = json.dumps(doc, indent=1, sort_keys=True) + "\n"
+            for p in doc.get("prompts") or []:
+                name, lang, sha = str(p.get("name", "")), str(p.get("language", "")), str(p.get("sha256", ""))
+                if not PROMPT_NAME_RE.match(name) or not PROMPT_LANG_RE.match(lang):
+                    continue
+                path = OUT / "ivr" / "prompts" / tid / lang / f"{name}.wav"
+                prompts.add(path)
+                try:
+                    if hashlib.sha256(path.read_bytes()).hexdigest() == sha:
+                        continue
+                except OSError:
+                    pass
+                cur.execute("SELECT audio FROM ivr_prompts WHERE tenant_id = %s AND name = %s AND language = %s",
+                            (tid, name, lang))
+                r = cur.fetchone()
+                if r:
+                    write_atomic_bytes(path, bytes(r[0]))
+                    log.info("IVR recording %s/%s/%s written", tid, lang, name)
+    return ready, files, prompts
+
+
+def write_atomic_bytes(path, data, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def sync_ivr(dids):
+    """Write the IVR runtime files, drop the ones no DID needs. Not part of the FreeSWITCH config:
+    pbx-control reads them per call, so they never need a reloadxml."""
+    ready, files, prompts = read_ivr(dids)
+    for path, text in files.items():
+        if not path.exists() or path.read_text() != text:
+            write_atomic(path, text)
+            log.info("IVR flow %s written", path.stem)
+    root = OUT / "ivr"
+    root.mkdir(parents=True, exist_ok=True)
+    for old in root.glob("*.json"):
+        if old not in files:
+            old.unlink()
+            log.info("IVR flow %s removed (unpublished or no DID)", old.stem)
+    for old in (root / "prompts").glob("*/*/*.wav"):
+        if old not in prompts:
+            old.unlink()
+    return ready
+
+
+def read_ext_settings(cur, by_sid):
+    """Call handling (023-025) per extension: the settings row as stored (to_jsonb keeps this working
+    across schema versions), the linked user's mobile/e-mail/team-chat status, greeting kinds, and the
+    company schedule its office hours follow."""
+    cur.execute("SELECT subscriber_id, to_jsonb(e) FROM extension_settings e")
+    for sid, row in cur:
+        if sid in by_sid:
+            by_sid[sid]["settings"] = row
+    cur.execute("SELECT sip_subscriber_id, id::text, mobile, email FROM web_users WHERE sip_subscriber_id IS NOT NULL")
+    for sid, uid, mobile, email in cur:
+        if sid in by_sid:
+            by_sid[sid].update(user_id=uid, mobile=mobile, email=email)
+    try:
+        cur.execute("SELECT user_id::text, status, status_until FROM collab_profiles")
+        chat = {uid: (st, until.isoformat() if until else None) for uid, st, until in cur}
+    except psycopg.errors.InsufficientPrivilege:
+        cur.connection.rollback()
+        chat = {}
+        log.warning("no read access to collab_profiles (migration 036); team-chat status comes from events only")
+    for e in by_sid.values():
+        if e.get("user_id") in chat:
+            e["chat"] = chat[e["user_id"]]
+    cur.execute("SELECT subscriber_id, kind, sha256 FROM voicemail_greetings")
+    for sid, kind, sha in cur:
+        if sid in by_sid:
+            by_sid[sid].setdefault("greeting_sha", {})[kind] = sha
+            by_sid[sid].setdefault("greetings", set()).add(kind)
+    sched_ids = {str(e["settings"].get("schedule_id")) for e in by_sid.values()
+                 if e.get("settings") and e["settings"].get("hours_mode") == "company" and e["settings"].get("schedule_id")}
+    docs = {}
+    if sched_ids:
+        cur.execute("SELECT s.id::text, ivr_schedule_doc(s) FROM ivr_schedules s WHERE s.id::text = ANY(%s)", (sorted(sched_ids),))
+        docs = dict(cur.fetchall())
+    for e in by_sid.values():
+        st = e.get("settings")
+        if st and st.get("hours_mode") == "company":
+            e["schedule"] = docs.get(str(st.get("schedule_id")))
+
+
+def sync_greetings(tenants):
+    """Recorded voicemail greetings (024) -> /zen-generated/vm-greetings/<id>/<kind>.wav, written only
+    when the stored sha256 differs from the file; files of removed greetings are deleted."""
+    root = OUT / "vm-greetings"
+    want = {}
+    for t in tenants.values():
+        for e in t["extensions"]:
+            for kind, sha in (e.get("greeting_sha") or {}).items():
+                want[(e["sid"], kind)] = sha
+    todo = []
+    for (sid, kind), sha in want.items():
+        f = root / str(sid) / f"{kind}.wav"
+        if not f.exists() or hashlib.sha256(f.read_bytes()).hexdigest() != sha:
+            todo.append((sid, kind, sha))
+    if todo:
+        with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+            for sid, kind, sha in todo:
+                cur.execute("SELECT audio FROM voicemail_greetings WHERE subscriber_id = %s AND kind = %s", (sid, kind))
+                row = cur.fetchone()
+                if row and hashlib.sha256(bytes(row[0])).hexdigest() == sha:
+                    write_atomic_bytes(root / str(sid) / f"{kind}.wav", bytes(row[0]))
+                    log.info("voicemail greeting %s/%s written", sid, kind)
+    if root.exists():
+        for d in root.iterdir():
+            for f in d.glob("*.wav"):
+                if (int(d.name) if d.name.isdigit() else None, f.stem) not in want:
+                    f.unlink()
+                    log.info("voicemail greeting %s/%s removed", d.name, f.stem)
+            if d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+
+
+def ext_status_doc(tenants):
+    """What pbx-control needs to keep each handled extension's status in FreeSWITCH (no secrets: no
+    PIN). E-mail only for extensions that send voicemail by e-mail."""
+    exts = {}
+    for t in tenants.values():
+        for e in t["extensions"]:
+            s = e.get("settings")
+            if s is None:
+                continue
+            fwd = render.merge_forwarding(s.get("forwarding"))
+            hours = None
+            if s.get("hours_mode") == "company":
+                hours = e.get("schedule")  # None: schedule gone -> always in hours
+            elif s.get("hours_mode") == "own":
+                hours = {"timezone": s.get("own_timezone") or "UTC", "weekly": s.get("own_hours") or []}
+            mail = s.get("voicemail_email") if s.get("voicemail_email") in ("notify", "attach", "attach_delete") else None
+            exts[str(e["sid"])] = {
+                "tenant_id": t["id"], "domain": t["sip_domain"], "extension": e["ext"], "user_id": e.get("user_id"),
+                "manual_status": s.get("manual_status") or "auto", "status_until": s.get("status_until"),
+                "hours": hours, "after_hours_status": s.get("after_hours_status") or "out_of_office",
+                "ring_groups": {st: bool(fwd[st].get("ring_groups")) for st in render.STATUSES},
+                "chat": e.get("chat"),
+                "voicemail_email": mail, "email": e.get("email") if mail else None,
+            }
+    # business-hours schedules that inbound rules follow (call rules, 030): pbx-control keeps
+    # zc_sch_<id without dashes> = open | closed | holiday
+    scheds = {}
+    for t in tenants.values():
+        for sid, d in ((t.get("call_policy") or {}).get("schedules") or {}).items():
+            if d:
+                scheds[render.sched_var(sid)] = d
+    return {"generated_at": time.time(), "extensions": exts, "schedules": scheds}
 
 
 def load_features():
@@ -108,31 +482,155 @@ def ensure_pins(tenants):
 
 def render_all():
     """Read DB, render every tenant. Returns True if any file changed."""
-    tenants = read_db()
+    tenants, trunks, trunk_secrets, dids = read_db()
+    try:
+        ivr_ready = sync_ivr(dids)
+        STATE["ivr_ready"] = ivr_ready
+    except Exception as e:  # noqa: BLE001  (keep the last known state; the DIDs still route)
+        log.error("IVR flow sync failed: %s", e)
+        ivr_ready = STATE.get("ivr_ready", set())
     features = load_features()
     pins = ensure_pins(tenants)
+    try:
+        sync_greetings(tenants)
+    except Exception as e:  # noqa: BLE001  (greetings are optional: the default prompt plays)
+        log.error("voicemail greeting sync failed: %s", e)
     wanted = {}
     for t in tenants.values():
         t.update(features.get(t["sip_domain"], {"ring_groups": [], "time_conditions": []}))
         dom = t["sip_domain"]
         wanted[OUT / "directory" / f"{dom}.xml"] = render.directory_xml(t, pins.get(dom, {}))
-        wanted[OUT / "dialplan" / f"{dom}.xml"] = render.dialplan_xml(t)
+        wanted[OUT / "dialplan" / f"{dom}.xml"] = render.dialplan_xml(t, ivr_ready)
         wanted[OUT / "public" / f"{dom}.xml"] = render.public_xml(t)
+    # ADR 0014: carrier calls first in public, then by DID in zen_trunk_in; one gateway per enabled trunk
+    wanted[OUT / "public" / "000_zen_carrier.xml"] = render.carrier_public_xml()
+    wanted[OUT / "dialplan" / "000_zen_trunk_in.xml"] = render.trunk_in_xml(dids, tenants, trunks, ivr_ready)
+    gateways = {}
+    for tr in trunks:
+        if tr["enabled"]:
+            path = OUT / "gateways" / f"{render.gateway_name(tr)}.xml"
+            wanted[path] = render.gateway_xml(tr, trunk_secrets.get(tr["id"]), EDGE)
+            gateways[path] = render.gateway_name(tr)
+    # for pbx-control (no secrets): trunk choice for call.cmd.dial, tenant of a gateway for status events
+    warn_unsupported(trunks)
+    wanted[OUT / "trunks.json"] = json.dumps({tr["id"]: {
+        "tenant_id": tr["tenant_id"], "name": tr["name"], "gateway": render.gateway_name(tr), "enabled": tr["enabled"],
+        "auth_mode": tr["auth_mode"], "register": tr["register"], "outbound_prefix": tr["outbound_prefix"],
+        "is_default_outbound": tr["is_default_outbound"], "caller_id_mode": tr["caller_id_mode"],
+        "caller_id_number": tr["caller_id_number"], "max_channels": tr["max_channels"],
+        "failover_order": tr["failover_order"], "transport": tr["transport"], "host": tr["host"], "port": tr["port"],
+        **{k: tr[k] for k in ("kind", "sip_domain", "outbound_proxy", "outbound_proxy_port", "tls_verify",
+                              "allow_inbound", "allow_outbound", "max_inbound", "max_outbound", "max_cps")}}
+        for tr in trunks}, indent=1, sort_keys=True) + "\n"
+    # for pbx-control: inputs of each extension's status (manual, team chat, office hours)
+    doc = ext_status_doc(tenants)
+    old = STATE.get("ext_status")
+    if old is None or old != (doc["extensions"], doc["schedules"]) or not (OUT / "ext-status.json").exists():
+        write_atomic(OUT / "ext-status.json", json.dumps(doc, indent=1, sort_keys=True, default=str) + "\n")
+        STATE["ext_status"] = (doc["extensions"], doc["schedules"])
+    STATE["edge_rows"] = edge_rows(trunks)
+    STATE["gw_info"] = {render.gateway_name(tr): (tr["tenant_id"], tr["id"])
+                        for tr in trunks if tr["enabled"] and tr["auth_mode"] == "register" and tr["register"]}
+    gw_changed = set()
     changed = False
     for path, text in wanted.items():
         if not path.exists() or path.read_text() != text:
             write_atomic(path, text)
             changed = True
-    for sub in ("directory", "dialplan", "public"):
+            if path in gateways:
+                gw_changed.add(gateways[path])
+    for sub in ("directory", "dialplan", "public", "gateways"):
         (OUT / sub).mkdir(parents=True, exist_ok=True)
         for old in (OUT / sub).glob("*.xml"):
             if old not in wanted:
                 old.unlink()
                 changed = True
+                if sub == "gateways":
+                    gw_changed.add(old.stem)
+    STATE["gw_changed"] = STATE.get("gw_changed", set()) | gw_changed
     STATE["tenants"] = {tid: t["sip_domain"] for tid, t in tenants.items()}
     n = sum(len(t["extensions"]) for t in tenants.values())
-    log.info("rendered %d tenants / %d extensions (changed=%s)", len(tenants), n, changed)
+    log.info("rendered %d tenants / %d extensions / %d trunks / %d DIDs (changed=%s)",
+             len(tenants), n, len(trunks), len(dids), changed)
     return changed
+
+
+def edge_rows(trunks):
+    """(ip, mask, port, tag) rows of kamailio_trunk_address: ip-mode trunks' inbound_cidrs (any port)
+    plus every trunk's resolved host at its SIP port (a registered trunk's carrier sends calls from
+    its registrar). Disabled trunks are tagged disabled:<id> so the edge refuses them instead of
+    challenging them like a phone, trunks that take no incoming calls noinbound:<id>, others
+    <id>[|flags] (edge_tag)."""
+    rows = set()
+    for tr in trunks:
+        tag = edge_tag(tr)
+        for c in tr["inbound_cidrs"] or []:
+            net = ipaddress.ip_network(c, strict=False)
+            rows.add((str(net.network_address), net.prefixlen, 0, tag))
+        # over TCP/TLS the carrier's calls come from any source port (a new connection), so any port
+        port = tr["port"] if (tr.get("transport") or "udp") == "udp" else 0
+        hosts = [(tr["host"], port)]
+        if tr.get("outbound_proxy"):  # calls may come back from the carrier's proxy, from any port
+            hosts.append((tr["outbound_proxy"], 0))
+        for host, hport in hosts:
+            try:
+                infos = socket.getaddrinfo(host, None, type=socket.SOCK_DGRAM)
+            except OSError as e:
+                log.warning("trunk %s: cannot resolve %s (%s)", tr["id"], host, e)
+                continue
+            for info in infos:
+                ip = info[4][0]
+                rows.add((ip, 128 if ":" in ip else 32, hport, tag))
+    return sorted(rows)
+
+
+def edge_tag(tr):
+    """The edge's tag of a trunk's addresses (kamailio_trunk_address.tag, 64 chars): disabled:<id>,
+    noinbound:<id> (allow_inbound off: OPTIONS answered, calls refused), else <id> with |flags when
+    any: R the carrier may transfer (REFER), N refuse INVITE with Replaces, S calls must offer SRTP."""
+    if not tr["enabled"]:
+        return f"disabled:{tr['id']}"
+    if not tr.get("allow_inbound", True):
+        return f"noinbound:{tr['id']}"
+    flags = ("R" if tr.get("allow_refer") else "") + ("" if tr.get("allow_replaces", True) else "N") \
+        + ("S" if tr.get("srtp") == "required" else "")
+    return f"{tr['id']}|{flags}" if flags else tr["id"]
+
+
+def write_edge(rows):
+    """Replace the edge's trunk address table; True if it changed."""
+    with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+        cur.execute("SELECT ip_addr, mask, port, tag FROM kamailio_trunk_address ORDER BY 1, 2, 3, 4")
+        if sorted(tuple(r) for r in cur.fetchall()) == rows:
+            return False
+        cur.execute("DELETE FROM kamailio_trunk_address")
+        for ip, mask, port, tag in rows:
+            cur.execute("INSERT INTO kamailio_trunk_address (grp, ip_addr, mask, port, tag) VALUES (1, %s, %s, %s, %s)",
+                        (ip, mask, port, tag))
+        conn.commit()
+    return True
+
+
+def kamailio_reload():
+    req = urllib.request.Request(KAM_RPC, data=json.dumps({"jsonrpc": "2.0", "method": "permissions.addressReload",
+                                                          "id": 1}).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        body = json.loads(r.read() or b"{}")
+    if "error" in body:
+        raise RuntimeError(f"kamailio addressReload: {body['error']}")
+
+
+TRUNK_STATES = {"up", "down", "registering", "failed", "unknown"}
+
+
+def write_trunk_status(tid, trunk_id, state, last_error):
+    with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+        cur.execute("""INSERT INTO sip_trunk_status (trunk_id, tenant_id, state, last_error, updated_at)
+                       SELECT %s, %s, %s, %s, now() WHERE EXISTS (SELECT 1 FROM sip_trunks WHERE id = %s AND tenant_id = %s)
+                       ON CONFLICT (trunk_id) DO UPDATE SET state = EXCLUDED.state, last_error = EXCLUDED.last_error,
+                                                            updated_at = now()""",
+                    (trunk_id, tid, state, (last_error or None) and str(last_error)[:500], trunk_id, tid))
+        conn.commit()
 
 
 # ----------------------------------------------------------------------------- FreeSWITCH ESL
@@ -182,6 +680,29 @@ async def apply(deleted=()):
             raise RuntimeError(f"reloadxml: {out[:200]}")
         STATE["reload_pending"] = False
         log.info("FreeSWITCH reloadxml ok")
+    # gateways: drop changed/removed ones, then rescan loads the current files (new or changed)
+    if STATE.get("gw_changed"):
+        for gw in sorted(STATE["gw_changed"]):
+            await esl_api(f"sofia profile internal killgw {gw}")
+        await asyncio.sleep(0.5)
+        await esl_api("sofia profile internal rescan")
+        log.info("gateways reloaded: %s", ", ".join(sorted(STATE["gw_changed"])))
+        # a (re)loaded registering trunk shows "registering" until FreeSWITCH reports it up or failed
+        for gw in sorted(STATE["gw_changed"]):
+            if gw in STATE.get("gw_info", {}):
+                tid, trunk_id = STATE["gw_info"][gw]
+                try:
+                    await asyncio.get_running_loop().run_in_executor(None, write_trunk_status, tid, trunk_id,
+                                                                     "registering", None)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("trunk status write failed: %s", e)
+        STATE["gw_changed"] = set()
+    if STATE.get("edge_rows") is not None and (await loop.run_in_executor(None, write_edge, STATE["edge_rows"])
+                                               or STATE.get("edge_reload_pending")):
+        STATE["edge_reload_pending"] = True
+        await loop.run_in_executor(None, kamailio_reload)
+        STATE["edge_reload_pending"] = False
+        log.info("edge trusts %d carrier address rows", len(STATE["edge_rows"]))
     for tid, ext in deleted:
         dom = STATE["tenants"].get(tid)
         if dom:
@@ -213,6 +734,54 @@ def validate(msg):
     return ev, None
 
 
+async def on_ivr(m):
+    """ivr-studio events (flow published/deleted, shared schedule or recording changed) -> resync."""
+    parts = m.subject.split(".")
+    try:
+        ev = json.loads(m.data)
+    except ValueError:
+        ev = None
+    await m.ack()
+    if (ev and len(parts) == 5 and parts[2] == "ivr" and ev.get("tenantid") == parts[1] and UUID_RE.match(parts[1])
+            and parts[3] in ("flow", "schedule", "prompt")):
+        log.info("event zc.%s.ivr.%s.%s", parts[1], parts[3], parts[4])
+        return "resync"
+    return None
+
+
+async def on_trunk_did(m):
+    """trunk/DID/dialling configuration events -> resync (ack now: the periodic resync covers a failed apply);
+    trunk.status (pbx-control) -> sip_trunk_status row. Returns "resync", "status" or None."""
+    parts = m.subject.split(".")
+    try:
+        ev = json.loads(m.data)
+    except ValueError:
+        ev = None
+    ok = (ev and len(parts) == 5 and parts[0] == "zc" and parts[2] == "pbx" and ev.get("specversion") == "1.0"
+          and ev.get("tenantid") == parts[1] and UUID_RE.match(parts[1])
+          and ev.get("type") == f"zc.pbx.{parts[3]}.{parts[4]}")
+    if not ok:
+        log.warning("rejecting message on %s", m.subject)
+        await m.term()
+        return None
+    if parts[3] == "trunk" and parts[4] == "status":
+        d = ev.get("data") or {}
+        if UUID_RE.match(str(d.get("trunk_id", ""))) and d.get("state") in TRUNK_STATES:
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, write_trunk_status, parts[1], d["trunk_id"], d["state"], d.get("last_error"))
+            except Exception as e:  # noqa: BLE001
+                log.error("trunk status write failed: %s", e)
+        await m.ack()
+        return "status"
+    if parts[4] in ("created", "updated", "deleted"):
+        log.info("event %s %s", ev["type"], parts[1])
+        await m.ack()
+        return "resync"
+    await m.ack()
+    return None
+
+
 class Health(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/healthz":
@@ -233,7 +802,19 @@ class Health(BaseHTTPRequestHandler):
         pass
 
 
+def watchdog():
+    """Exit (Docker restarts the container) when the event loop stops making progress: the periodic
+    resync renders every RESYNC_S, so no render for 5 minutes means the service is stuck."""
+    while True:
+        time.sleep(15)
+        last = STATE["last_render"]
+        if last is not None and time.time() - last > max(300, 5 * RESYNC_S):
+            log.error("no render for %.0f s: event loop stuck, exiting for a restart", time.time() - last)
+            os._exit(1)
+
+
 async def main():
+    threading.Thread(target=watchdog, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", int(ENV("HEALTH_PORT", "8098"))), Health)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
@@ -252,7 +833,9 @@ async def main():
     js = nc.jetstream()
     # Only event subjects: zc.*.pbx.cmd.* (e.g. device_check_sync) must stay out of every stream,
     # or JetStream would answer those requests with a PubAck (ADR 0005 §8).
-    subjects = ["zc.*.pbx.extension.*"]
+    # telephony owns ZC_PBX: extension, trunk, DID and dialling-rule events (ADR 0004); never pbx.cmd.*
+    subjects = ["zc.*.pbx.dialing.*", "zc.*.pbx.did.*", "zc.*.pbx.extension.*", "zc.*.pbx.group.*", "zc.*.pbx.routing.*",
+                "zc.*.pbx.trunk.*"]
     try:
         info = await js.stream_info(STREAM)
         if sorted(info.config.subjects or []) != subjects:
@@ -266,6 +849,20 @@ async def main():
     sub = await js.pull_subscribe(FILTER, durable=DURABLE, stream=STREAM,
                                   config=ConsumerConfig(ack_policy=AckPolicy.EXPLICIT, ack_wait=30, max_deliver=10))
     log.info("consuming %s as %s", FILTER, DURABLE)
+    trig = []
+    for i, f in enumerate(TRIGGER_FILTERS):
+        trig.append(await js.pull_subscribe(f, durable=f"{TRIGGER_DURABLE}-{i}", stream=STREAM,
+                                            config=ConsumerConfig(ack_policy=AckPolicy.EXPLICIT, ack_wait=30, max_deliver=10)))
+    log.info("consuming %s (trunks, DIDs, trunk status)", ", ".join(TRIGGER_FILTERS))
+    ivr_subs = []
+
+    async def subscribe_ivr():
+        # ZC_IVR belongs to ivr-studio: wait for it (the periodic resync covers the gap)
+        for i, f in enumerate(IVR_FILTERS):
+            ivr_subs.append(await js.pull_subscribe(f, durable=f"{IVR_DURABLE}-{i}", stream=IVR_STREAM,
+                                                    config=ConsumerConfig(ack_policy=AckPolicy.EXPLICIT, ack_wait=30, max_deliver=5,
+                                                                          deliver_policy=DeliverPolicy.NEW)))
+        log.info("consuming %s", ", ".join(IVR_FILTERS))
 
     while True:  # initial full render (FreeSWITCH may still be starting)
         try:
@@ -279,6 +876,14 @@ async def main():
     force = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, force.set)
 
+    ivr_try = {"at": 0.0}
+
+    def now_ivr_retry():
+        if time.monotonic() - ivr_try["at"] < 60:
+            return False
+        ivr_try["at"] = time.monotonic()
+        return True
+
     pending, deleted = [], []
     first = last = 0.0
     last_resync = time.monotonic()
@@ -287,9 +892,43 @@ async def main():
             force.clear()
             last_resync = -RESYNC_S  # resync now (below)
         try:
-            msgs = await sub.fetch(20, timeout=0.5)
+            # bounded: after a NATS restart a pull request can be lost and fetch would wait forever
+            msgs = await asyncio.wait_for(sub.fetch(20, timeout=0.5), 5)
         except (asyncio.TimeoutError, nats.errors.TimeoutError):
             msgs = []
+        except Exception as e:  # noqa: BLE001  (disconnected, consumer recreated, ...)
+            log.warning("fetch failed (%s); retrying", type(e).__name__)
+            await asyncio.sleep(1)
+            msgs = []
+        if not ivr_subs and now_ivr_retry():
+            try:
+                await subscribe_ivr()
+            except Exception as e:  # noqa: BLE001
+                ivr_subs.clear()
+                log.info("IVR events not available yet (%s)", type(e).__name__)
+        for isub in ivr_subs:
+            try:
+                imsgs = await asyncio.wait_for(isub.fetch(20, timeout=0.05), 5)
+            except (asyncio.TimeoutError, nats.errors.TimeoutError):
+                imsgs = []
+            except Exception as e:  # noqa: BLE001
+                log.warning("IVR fetch failed (%s)", type(e).__name__)
+                imsgs = []
+            for m in imsgs:
+                if await on_ivr(m) == "resync":
+                    force.set()
+        for tsub in trig:
+            try:
+                tmsgs = await asyncio.wait_for(tsub.fetch(20, timeout=0.05), 5)
+            except (asyncio.TimeoutError, nats.errors.TimeoutError):
+                tmsgs = []
+            except Exception as e:  # noqa: BLE001
+                log.warning("trunk/DID fetch failed (%s)", type(e).__name__)
+                tmsgs = []
+            for m in tmsgs:
+                kind = await on_trunk_did(m)
+                if kind == "resync":
+                    force.set()
         now = time.monotonic()
         for m in msgs:
             ev, reason = validate(m)

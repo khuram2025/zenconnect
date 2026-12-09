@@ -14,10 +14,13 @@ export const SERVICE_LABEL: Record<string, string> = {
   "ivr-studio": "IVR studio",
   "device-provisioning": "Desk phones",
   integrations: "Integrations",
-  channels: "Chat, WhatsApp and email",
+  channels: "Messaging channels",
   "conv-intel": "Copilot and quality",
   reporting: "Reporting",
   dialer: "Outbound dialer",
+  "ai-gateway": "AI gateway",
+  collab: "Team chat and presence",
+  recordings: "Call recording",
 };
 
 export function useServices() {

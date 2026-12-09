@@ -1,6 +1,9 @@
 #!KAMAILIO
 # ZenConnect SIP edge (Phase 1, dev).
 #  - Only SIP entry point: UDP/TCP 5060, TLS 5061, WSS 8443 (WebRTC) on the host address.
+#  - Plain WS on 127.0.0.1:8088 for the web console's TLS proxy (nginx, https://SIP_IP:9443/sip/ws).
+#    Loopback is exempt from pike/IP bans, so wrong passwords over it lock the account (htable
+#    acctban, 10 failures -> 10 minutes) instead of banning the shared proxy address.
 #  - Authenticates every REGISTER and new request against PostgreSQL (sip_subscribers, HA1 only).
 #  - Tenant boundary: a caller may only reach its own SIP domain.
 #  - Floods, scanners and password guessing are banned for 5 minutes (htable ipban).
@@ -21,6 +24,7 @@ listen=udp:__SIP_IP__:5060
 listen=tcp:__SIP_IP__:5060
 listen=tls:__SIP_IP__:5061
 listen=tls:__SIP_IP__:8443
+listen=tcp:127.0.0.1:8088
 enable_tls=yes
 tcp_accept_no_cl=yes
 tcp_connection_lifetime=3605
@@ -57,13 +61,20 @@ loadmodule "sdpops.so"
 loadmodule "xhttp.so"
 loadmodule "websocket.so"
 loadmodule "topoh.so"
+loadmodule "permissions.so"
+loadmodule "jsonrpcs.so"
 
 modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio_ctl")
 modparam("tls", "config", "/etc/kamailio/tls.cfg")
+# per-connection TLS client settings ($xavp(tls=>server_id), $xavp(tls=>server_name) = SNI)
+modparam("tls", "xavp_cfg", "tls")
 modparam("tm", "fr_timer", 5000)
 modparam("tm", "fr_inv_timer", 60000)
 modparam("rr", "append_fromtag", 0)
 modparam("path", "use_received", 1)
+# received=IP~port~proto: no ';transport=ws' inside the Path URI. FreeSWITCH unescapes fs_path, and the
+# default format turned that into a transport=ws parameter of the route itself (calls to WS clients failed 503).
+modparam("path", "received_format", 1)
 
 # Flood detection: more than 30 requests per 2 s from one IP => banned.
 modparam("pike", "sampling_time_unit", 2)
@@ -71,6 +82,7 @@ modparam("pike", "reqs_density_per_unit", 30)
 modparam("pike", "remove_latency", 4)
 modparam("htable", "htable", "ipban=>size=8;autoexpire=300;")
 modparam("htable", "htable", "authfail=>size=8;autoexpire=600;")
+modparam("htable", "htable", "acctban=>size=8;autoexpire=600;")
 
 # Digest auth against PostgreSQL (role zen_kamailio, read-only, RLS policy edge_auth_read).
 modparam("auth", "secret", "__AUTH_SECRET__")
@@ -89,6 +101,14 @@ modparam("auth_db", "load_credentials", "")
 modparam("rtpengine", "rtpengine_sock", "udp:127.0.0.1:2223")
 
 # WebRTC signalling.
+# SIP trunks (ADR 0014): carrier addresses from kamailio_trunk_address (pbx-provisioner writes it and
+# calls permissions.addressReload over JSON-RPC on 127.0.0.1:8088/RPC). tag = trunk id.
+modparam("permissions", "db_url", "__DB_URL__")
+modparam("permissions", "address_table", "kamailio_trunk_address")
+modparam("permissions", "peer_tag_avp", "$avp(trunk_tag)")
+modparam("permissions", "load_backends", 1)
+modparam("jsonrpcs", "transport", 1)
+
 modparam("websocket", "keepalive_mechanism", 1)
 modparam("websocket", "keepalive_timeout", 30)
 
@@ -133,6 +153,8 @@ request_route {
 	# FreeSWITCH -> endpoint: follow the Route built from the Path header.
 	if (route(FROM_PBX)) {
 		loose_route();
+		route(TRUNK_OPTS);
+		if (is_method("REGISTER")) route(PBX_REGISTER);
 		if (is_method("INVITE")) route(RTP_FROM_PBX);
 		route(RELAY);
 		exit;
@@ -143,6 +165,13 @@ request_route {
 	remove_hf("Route");
 	force_rport();
 
+	# Carrier (SIP trunk, ADR 0014): trusted by source address, never challenged like a phone, and only
+	# ever routed to FreeSWITCH's DID lookup (X-Zen-Trunk), never to a tenant's internal numbers.
+	if (allow_source_address("1")) {
+		route(CARRIER);
+		exit;
+	}
+
 	if (is_method("OPTIONS") && uri == myself && $rU == $null) {
 		sl_send_reply("200", "Keepalive");
 		exit;
@@ -151,6 +180,12 @@ request_route {
 	route(AUTH);
 
 	if (is_method("REGISTER")) {
+		# WebSocket clients register Contacts like sip:x@y.invalid;transport=ws. FreeSWITCH cannot send to a
+		# ws Contact itself (it fails the call at once), so it gets the Contact without the transport and
+		# reaches the client through the Path; Kamailio then uses the received ws connection.
+		if (proto == WS || proto == WSS) {
+			subst_hf("Contact", "/;transport=wss?//ig", "a");
+		}
 		add_path_received();
 		$du = "sip:__SIP_IP__:__FS_PORT__";
 		route(RELAY);
@@ -165,8 +200,147 @@ request_route {
 	}
 
 	if (is_method("INVITE")) route(RTP_TO_PBX);
+	if ((proto == WS || proto == WSS) && is_method("INVITE|SUBSCRIBE|REFER")) add_contact_alias();
 	$du = "sip:__SIP_IP__:__FS_PORT__";
 	route(RELAY);
+}
+
+# WebSocket client relayed by the web console's TLS proxy (nginx on the host, 127.0.0.1 -> :8088)
+route[VIA_PROXY] {
+	if (src_ip == 127.0.0.1 && proto == WS) return 1;
+	return -1;
+}
+
+# The trunk's tag (pbx-provisioner edge_tag): disabled:<id>, noinbound:<id>, or <id>[|flags]
+# with R = the carrier may transfer (REFER), N = no INVITE with Replaces, S = calls must offer SRTP.
+route[TRUNK_TAG] {
+	$var(tid) = $avp(trunk_tag);
+	$var(tfl) = "";
+	if ($avp(trunk_tag) =~ "\|") {
+		$var(tid) = $(avp(trunk_tag){s.select,0,|});
+		$var(tfl) = $(avp(trunk_tag){s.select,1,|});
+	}
+}
+
+route[CARRIER] {
+	if ($avp(trunk_tag) =~ "^disabled:") {
+		sl_send_reply("403", "Trunk disabled");
+		exit;
+	}
+	if (is_method("OPTIONS")) {
+		sl_send_reply("200", "OK");
+		exit;
+	}
+	if (!is_method("INVITE")) {
+		sl_send_reply("405", "Method Not Allowed");
+		exit;
+	}
+	if ($avp(trunk_tag) =~ "^noinbound:") {
+		sl_send_reply("403", "Incoming calls not allowed on this trunk");
+		exit;
+	}
+	route(TRUNK_TAG);
+	if ($var(tfl) =~ "N" && is_present_hf("Replaces")) {
+		sl_send_reply("403", "Replaces not allowed on this trunk");
+		exit;
+	}
+	if ($var(tfl) =~ "S" && !(has_body("application/sdp") && sdp_with_transport("RTP/SAVP"))) {
+		sl_send_reply("488", "SRTP required");
+		exit;
+	}
+	append_hf("X-Zen-Trunk: $var(tid)\r\n");
+	# the first Diversion number, for the DID lookup when neither the request URI nor To holds the DID
+	if (is_present_hf("Diversion")) {
+		$var(dv) = $(hdr(Diversion){re.subst,/^[^<]*<?(sips?|tel):([^@;>]+).*$/\2/});
+		if ($var(dv) =~ "^\+?[0-9]{3,16}$") append_hf("X-Zen-Diversion: $var(dv)\r\n");
+	}
+	route(RTP_TO_PBX);
+	$du = "sip:__SIP_IP__:__FS_PORT__";
+	route(RELAY);
+}
+
+# A trunk's REGISTER (FreeSWITCH gateway -> carrier, ADR 0014): the carrier must send calls to this
+# edge, never to FreeSWITCH, so the Contact becomes SIP_IP:5060 (5061 for TLS) with the transport the
+# carrier is reached over; the gw parameter and user (the trunk's username) stay, and the edge
+# recognises the calls by the carrier's address. The transport to the carrier comes from the
+# request URI (the trunk's realm carries ;transport=tcp|tls).
+route[PBX_REGISTER] {
+	$var(t) = $(ru{uri.transport});
+	if ($var(t) == $null || $var(t) == "" || $var(t) == "0") $var(t) = "udp";
+	$var(p) = "5060";
+	if ($var(t) == "tls") $var(p) = "5061";
+	$var(cu) = $(ct{nameaddr.uri});
+	# the trunk's public address (027 public_address: host or host:port) when the edge sits behind NAT
+	$var(hp) = "__SIP_IP__:" + $var(p);
+	if ($avp(zt_pub) != $null && $avp(zt_pub) != "") {
+		$var(hp) = $avp(zt_pub);
+		if (!($var(hp) =~ ":")) $var(hp) = $var(hp) + ":" + $var(p);
+	}
+	if ($var(cu) != $null && $var(cu) != "" && $ct != "*") {
+		$var(gw) = $(var(cu){uri.param,gw});
+		remove_hf("Contact");
+		if ($var(gw) != "") {
+			append_hf("Contact: <sip:$(var(cu){uri.user})@$var(hp);transport=$var(t);gw=$var(gw)>\r\n");
+		} else {
+			append_hf("Contact: <sip:$(var(cu){uri.user})@$var(hp);transport=$var(t)>\r\n");
+		}
+	}
+	$avp(reg_transport) = $var(t);
+	t_on_failure("PBX_REGISTER_FAILED");
+}
+
+# No reply from the carrier: say so (FreeSWITCH reports the reason; pbx-control adds the host).
+# t_reply does not expand variables in the reason, hence fixed words.
+failure_route[PBX_REGISTER_FAILED] {
+	# a reply from the carrier (401, 403...) goes to FreeSWITCH as it is
+	if (t_check_status("477|478")) {
+		if ($avp(reg_transport) == "tls") {
+			t_reply("503", "TLS connection failed: cannot connect");
+		} else if (t_check_status("478")) {
+			t_reply("503", "cannot resolve host");
+		} else {
+			t_reply("503", "cannot connect");
+		}
+		exit;
+	}
+	if (t_branch_timeout() && !t_any_replied()) {
+		if ($avp(reg_transport) == "tls") {
+			t_reply("503", "TLS connection failed: no TLS handshake");
+		} else {
+			t_reply("408", "No response from carrier (timeout)");
+		}
+	}
+}
+
+# FreeSWITCH -> carrier (a trunk gateway's REGISTER or call): the gateway's Contact carries the edge's
+# per-trunk options (pbx-provisioner render.trunk_opts): zt trunk, zh next hop host~port~transport,
+# zv=1 verify the carrier's TLS certificate, zs SRTP off|offer|required, zp public address.
+route[TRUNK_OPTS] {
+	$avp(zt_srtp) = $null;
+	$avp(zt_pub) = $null;
+	if (!is_method("INVITE|REGISTER|OPTIONS")) return;
+	$var(cu) = $(ct{nameaddr.uri});
+	if ($var(cu) == $null || $var(cu) == "" || $(var(cu){uri.param,zt}) == "") return;
+	$avp(zt_srtp) = $(var(cu){uri.param,zs});
+	$avp(zt_pub) = $(var(cu){uri.param,zp});
+	$var(zh) = $(var(cu){uri.param,zh});
+	$var(sni) = $rd;
+	if ($var(zh) != "") {
+		$var(sni) = $(var(zh){s.select,0,~});
+		$du = "sip:" + $var(sni) + ":" + $(var(zh){s.select,1,~}) + ";transport=" + $(var(zh){s.select,2,~});
+	}
+	if ($(var(cu){uri.param,zv}) == "1") {
+		# TLS client profile zc-verify (tls.cfg): the carrier's certificate must chain to a public CA;
+		# SNI is the carrier's host name
+		$xavp(tls=>server_id) = "zc-verify";
+		$xavp(tls[0]=>server_name) = $var(sni);
+	}
+	if (is_method("INVITE")) {
+		# the options are for the edge only: the carrier gets the gateway's Contact without them
+		$var(cc) = $(var(cu){re.subst,/;z[thvsp]=[^;>]*//g});
+		remove_hf("Contact");
+		append_hf("Contact: <$var(cc)>\r\n");
+	}
 }
 
 route[FROM_PBX] {
@@ -181,7 +355,7 @@ route[REQINIT] {
 	}
 
 	# The host itself (FreeSWITCH, tests) is trusted; everyone else is rate limited.
-	if (src_ip != __SIP_IP__ && src_ip != 127.0.0.1) {
+	if (src_ip != __SIP_IP__ && src_ip != 127.0.0.1 && !allow_source_address("1")) {
 		if (!pike_check_req()) {
 			xlog("L_ALERT", "ZEN-BAN flood from $si:$sp method=$rm ua=$ua\n");
 			$sht(ipban=>$si) = 1;
@@ -207,6 +381,11 @@ route[REQINIT] {
 }
 
 route[AUTH] {
+	# behind the console proxy every browser shares 127.0.0.1: throttle per account instead of per IP
+	if (route(VIA_PROXY) && $sht(acctban=>$fu) != $null) {
+		sl_send_reply("403", "Too many failed sign-ins, try later");
+		exit;
+	}
 	$var(rc) = auth_check("$fd", "sip_subscribers", "1");
 	if ($var(rc) == 1) {
 		consume_credentials();
@@ -214,9 +393,21 @@ route[AUTH] {
 	}
 	if ($var(rc) == -2) {
 		# wrong password: 10 failures from one IP within 10 minutes => ban
+		if (route(VIA_PROXY)) {
+			$sht(authfail=>$fu) = $sht(authfail=>$fu) + 1;
+			xlog("L_NOTICE", "ZEN-AUTHFAIL $fu via console proxy ($sht(authfail=>$fu))\n");
+			if ($sht(authfail=>$fu) >= 10) {
+				xlog("L_ALERT", "ZEN-LOCK $fu: password guessing via console proxy\n");
+				$sht(acctban=>$fu) = 1;
+				sl_send_reply("403", "Too many failed sign-ins, try later");
+				exit;
+			}
+			auth_challenge("$fd", "1");
+			exit;
+		}
 		$sht(authfail=>$si) = $sht(authfail=>$si) + 1;
 		xlog("L_NOTICE", "ZEN-AUTHFAIL $fu from $si ($sht(authfail=>$si))\n");
-		if ($sht(authfail=>$si) >= 10 && src_ip != __SIP_IP__) {
+		if ($sht(authfail=>$si) >= 10 && src_ip != __SIP_IP__ && src_ip != 127.0.0.1) {
 			xlog("L_ALERT", "ZEN-BAN password guessing from $si\n");
 			$sht(ipban=>$si) = 1;
 			exit;
@@ -227,7 +418,28 @@ route[AUTH] {
 }
 
 route[WITHINDLG] {
+	# A WebSocket client's in-dialog target refresh (REFER, re-INVITE, UPDATE...) replaces its Contact in
+	# FreeSWITCH's dialog: alias it too, or FreeSWITCH's NOTIFY/BYE afterwards go to a .invalid host
+	# (blind transfer from a browser left the browser "in call").
+	if ((proto == WS || proto == WSS) && is_method("INVITE|UPDATE|REFER|SUBSCRIBE|NOTIFY") && is_present_hf("Contact")) {
+		add_contact_alias();
+	}
+	if (is_method("REFER") && !route(FROM_PBX) && allow_source_address("1")) {
+		route(TRUNK_TAG);
+		if (!($var(tfl) =~ "R")) {
+			sl_send_reply("403", "Transfer not allowed on this trunk");
+			exit;
+		}
+	}
 	if (loose_route()) {
+		# FreeSWITCH -> WebSocket client (ACK, BYE, re-INVITE): the client's Contact is a .invalid host;
+		# the alias Kamailio added to it holds the ws connection (ip~port~proto)
+		if (route(FROM_PBX) && $ru =~ ";alias=") {
+			handle_ruri_alias();
+			# the console proxy's ws connections live on the loopback listener; the double Record-Route
+			# names the host address, which would make Kamailio look for the connection on the wrong socket
+			if ($du =~ "^sip:127\.0\.0\.1:") force_send_socket(tcp:127.0.0.1:8088);
+		}
 		if (is_method("BYE")) {
 			rtpengine_delete();
 		} else if (is_method("INVITE|UPDATE") && has_body("application/sdp")) {
@@ -252,6 +464,8 @@ route[RTP_TO_PBX] {
 	if (!has_body("application/sdp")) return;
 	$avp(rtpcommon) = "trust-address replace-origin replace-session-connection";
 	$avp(rtpanswer) = "direction=priv direction=pub " + $avp(rtpcommon);
+	# browsers: one telephone-event (8000) per call; see RTP_FROM_PBX
+	if (proto == WS || proto == WSS) $avp(rtpcommon) = $avp(rtpcommon) + " codec-strip=telephone-event/48000";
 	rtpengine_offer("direction=pub direction=priv $avp(rtpcommon) ICE=remove rtcp-mux-demux transport-protocol=RTP/AVP");
 	t_on_reply("RTP_REPLY");
 }
@@ -261,8 +475,21 @@ route[RTP_FROM_PBX] {
 	if (!has_body("application/sdp")) return;
 	$avp(rtpcommon) = "trust-address replace-origin replace-session-connection";
 	$avp(rtpanswer) = "direction=pub direction=priv " + $avp(rtpcommon);
-	if ($ru =~ "transport=wss?") {
-		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=UDP/TLS/RTP/SAVPF ICE=force rtcp-mux-offer generate-mid SDES-off");
+	if ($avp(zt_srtp) != $null && $avp(zt_srtp) != "") {
+		# a call out a trunk: off = RTP, offer = SRTP if the carrier takes it (OSRTP), required = SRTP
+		if ($avp(zt_pub) =~ "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$") $avp(rtpcommon) = $avp(rtpcommon) + " media-address=" + $avp(zt_pub);
+		if ($avp(zt_srtp) == "required") {
+			rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/SAVP");
+		} else if ($avp(zt_srtp) == "offer") {
+			rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/AVP OSRTP-offer");
+		} else {
+			rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/AVP");
+		}
+	} else if ($ru =~ "transport=wss?" || $du =~ "transport=wss?") {
+		# Browsers get one telephone-event (8000). With telephone-event/48000 too, FreeSWITCH's re-offer for
+		# a stream change (audio call -> video) renumbers the two, and the browser refuses the changed
+		# payload type (JsSIP 500).
+		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=UDP/TLS/RTP/SAVPF ICE=force rtcp-mux-offer generate-mid SDES-off codec-strip=telephone-event/48000");
 	} else if ($ru =~ "transport=tls") {
 		rtpengine_offer("direction=priv direction=pub $avp(rtpcommon) transport-protocol=RTP/SAVP");
 	} else {
@@ -280,6 +507,7 @@ route[HIDE_SDP] {
 }
 
 onreply_route[RTP_REPLY] {
+	if ((proto == WS || proto == WSS) && status =~ "^(18[0-9]|2[0-9][0-9])$") add_contact_alias();
 	if (has_body("application/sdp") && status =~ "^(18[0-9]|2[0-9][0-9])$") {
 		rtpengine_answer("$avp(rtpanswer)");
 		# replies coming from FreeSWITCH go to an endpoint
@@ -291,7 +519,12 @@ onreply_route[RTP_REPLY] {
 
 route[RELAY] {
 	if (!t_relay()) {
-		sl_reply_error();
+		# a trunk's REGISTER that cannot even be sent (TLS connection refused...): say why
+		if (is_method("REGISTER") && $avp(reg_transport) == "tls") {
+			t_reply("503", "TLS connection failed: cannot connect");
+		} else {
+			sl_reply_error();
+		}
 	}
 	exit;
 }
@@ -303,11 +536,15 @@ event_route[topoh:msg-outgoing] {
 	}
 }
 
-# WebSocket upgrade for WebRTC clients (WSS on 8443 only).
+# WebSocket upgrade for WebRTC clients: WSS on 8443, and plain WS on 127.0.0.1:8088 from the console proxy.
 event_route[xhttp:request] {
 	set_reply_close();
 	set_reply_no_connect();
-	if ($Rp != 8443) {
+	if ($Rp == 8088 && $si == "127.0.0.1" && $hu =~ "^/RPC") {
+		jsonrpc_dispatch();
+		exit;
+	}
+	if ($Rp != 8443 && !($Rp == 8088 && $si == "127.0.0.1")) {
 		xhttp_reply("403", "Forbidden", "", "");
 		exit;
 	}

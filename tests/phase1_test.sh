@@ -37,7 +37,7 @@ IP=$SIP_IP
 A=acme.local
 G=globex.local
 
-ALL=(edge tls tenant xtenant register echo rtpengine topo srtp webrtc ext blindxfer attxfer park pickup
+ALL=(edge tls tenant xtenant register echo rtpengine topo srtp webrtc webrtc_console console_phone ext blindxfer attxfer park pickup
      ringgroup hunt timecond recording conf voicemail mwi cdr load flood)
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 
@@ -195,7 +195,8 @@ check_rtpengine() {
   uac 1000 9196 25062 26000 5000 & local p=$!
   sleep 3.5
   local cid st pub_in priv_in pub_ep priv_ep
-  cid=$(python3 "$TOOLS/rtpengine_ng.py" list | head -1)
+  # the phone call (SIPp Call-IDs are N-pid@IP); other sessions may linger (rtpengine --final-timeout)
+  cid=$(python3 "$TOOLS/rtpengine_ng.py" list | grep "@$IP" | tail -1)
   st=$(python3 "$TOOLS/rtpengine_ng.py" stats "$cid")
   wait $p; local rc=$?
   pub_in=$(jq '[.legs[] | select(.rtcp|not) | select(.endpoint != "127.0.0.1") | .packets] | add // 0' <<<"$st")
@@ -244,6 +245,45 @@ check_webrtc() {
             and .stats.inboundPackets > 100 and .stats.outboundPackets > 100' <<<"$out" >/dev/null 2>&1; then
     pass webrtc "Chromium web phone: WSS register + call to 9196 in $(jq -r .setupMs <<<"$out") ms, DTLS $(jq -r .stats.dtlsState <<<"$out") ($(jq -r '.stats.srtpCipher // "SRTP"' <<<"$out")), $(jq -r .stats.codec <<<"$out"), packets in $(jq -r .stats.inboundPackets <<<"$out") / out $(jq -r .stats.outboundPackets <<<"$out")"
   else fail webrtc "web phone: $out"; fi
+}
+
+# the web console's browser softphone: SIP over wss://SIP_IP:9443/sip/ws (nginx -> Kamailio 127.0.0.1:8088)
+check_webrtc_console() {
+  docker image inspect "$WEBRTC_IMAGE" >/dev/null 2>&1 || docker build -q -t "$WEBRTC_IMAGE" "$ROOT/tests/webrtc" >/dev/null
+  local out
+  out=$(docker run --rm --network host --shm-size=256m -e URL="https://$IP:8080/" -e WSS="wss://$IP:9443/sip/ws" -e EXT=1003 \
+          -e DOMAIN="$A" -e PASSWORD="$(pw $A 1003)" -e DEST=9196 -e HOLD_MS=4000 "$WEBRTC_IMAGE" 2>&1 | tail -1)
+  info "$out"
+  if jq -e '.registered and .callState == "confirmed" and .stats.dtlsState == "connected"
+            and .stats.inboundPackets > 80 and .stats.outboundPackets > 80' <<<"$out" >/dev/null 2>&1; then
+    pass webrtc_console "browser softphone through the console: wss://$IP:9443/sip/ws register + call to 9196 in $(jq -r .setupMs <<<"$out") ms, DTLS $(jq -r .stats.dtlsState <<<"$out"), packets in $(jq -r .stats.inboundPackets <<<"$out") / out $(jq -r .stats.outboundPackets <<<"$out")"
+  else fail webrtc_console "console softphone: $out"; fi
+}
+
+# The web console's own softphone (agent desktop, JsSIP with HA1) in headless Chromium: sign in as the agent
+# linked to 1001, call 9196 from the browser, then extension 1000 calls 1001 and the browser answers.
+check_console_phone() {
+  local logins="$COMPOSE_DIR/secrets/web-admin-logins.txt" out
+  [ -s "$logins" ] || { fail console_phone "no web console logins (web-admin-seed.sh)"; return; }
+  docker build -q -t "$WEBRTC_IMAGE" "$ROOT/tests/webrtc" >/dev/null
+  local apw; apw=$(awk '$0 ~ " alice@acme.local " {for (i=1;i<=NF;i++) if ($i=="alice@acme.local") print $(i+1)}' "$logins")
+  local tid; tid=$(tenant_id "$A")
+  docker run --rm --network host --shm-size=256m --entrypoint node -e BASE="https://$IP:9443" -e TID="$tid" \
+    -e EMAIL=alice@acme.local -e PASSWORD="$apw" -e DEST=9196 -e HOLD_MS=4000 -e WAIT_INCOMING_MS=20000 \
+    "$WEBRTC_IMAGE" console_phone.mjs > "$WORK/console_phone.out" 2>&1 &
+  local b=$! i
+  for i in $(seq 1 90); do grep -q ready_for_queue "$WORK/console_phone.out" && break; sleep 1; done
+  cdr_mark
+  uac 1000 1001 25062 26000 8000 >/dev/null 2>&1   # extension 1000 (SIPp) calls 1001, rings the browser
+  local rc=$?
+  wait $b
+  out=$(tail -1 "$WORK/console_phone.out")
+  local cdr; cdr=$(cdr_since_mark | head -3 | tr '\n' ' ')
+  info "$out"
+  info "CDRs: $cdr; caller 1000 rc=$rc"
+  if jq -e '.signedIn and .phoneReady and .outbound.ended and .incoming.rang and .incoming.ended' <<<"$out" >/dev/null 2>&1; then
+    pass console_phone "console softphone (wss://$IP:9443/sip/ws, HA1 login): calls 9196 and answers a call from 1000"
+  else fail console_phone "console softphone: $out"; fi
 }
 
 check_ext() {

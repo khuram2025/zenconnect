@@ -85,6 +85,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH "+t+"/scorecards/{id}", s.authed(sup, s.patchScorecard))
 	mux.HandleFunc("GET "+t+"/scorecards/{id}/calibration", s.authed(sup, s.calibration))
 
+	mux.HandleFunc("GET "+t+"/transcripts/search", s.authed(people, s.searchTranscripts))
+	mux.HandleFunc("GET "+t+"/quality/agents", s.authed(people, s.agentScores))
+	mux.HandleFunc("GET "+t+"/insights/overview", s.authed(sup, s.insightsOverview))
+
 	mux.HandleFunc("GET "+t+"/knowledge/articles", s.authed(people, s.listArticles))
 	mux.HandleFunc("POST "+t+"/knowledge/articles", s.authed(admin, s.createArticle))
 	mux.HandleFunc("GET "+t+"/knowledge/articles/{id}", s.authed(people, s.getArticle))
@@ -240,6 +244,7 @@ type conversationView struct {
 	Alerts       []store.Alert       `json:"alerts"`
 	Sentiment    *sentimentView      `json:"sentiment"`
 	Summary      *store.Summary      `json:"summary"`
+	Insights     *store.Insights     `json:"insights"`
 	Evaluations  []evaluationSummary `json:"evaluations"`
 }
 
@@ -301,6 +306,12 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	if sm, err := s.Store.Summary(ctx, tid, conv.ID); err == nil {
 		v.Summary = &sm
+	} else if !errors.Is(err, store.ErrNotFound) {
+		s.fail(w, err)
+		return
+	}
+	if in, err := s.Store.CallInsights(ctx, tid, conv.ID); err == nil {
+		v.Insights = &in
 	} else if !errors.Is(err, store.ErrNotFound) {
 		s.fail(w, err)
 		return

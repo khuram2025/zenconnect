@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'">
+<title>ZenConnect</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap" style="padding-top:12vh">
+  <div class="brand"><img src="logo.svg" alt=""><div><h1>Can't open the console</h1><p id="server"></p></div></div>
+  <div class="card">
+    <p id="reason" style="color:var(--fg);font-size:13.5px"></p>
+    <p>ZenConnect tries again on its own every 15 seconds. Calls can't ring here until the console is back.</p>
+    <div class="row end"><button id="change">Change server…</button><button class="primary" id="retry">Try again</button></div>
+  </div>
+</div>
+<script src="offline.js"></script>
+</body>
+</html>

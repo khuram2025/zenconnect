@@ -225,6 +225,8 @@ type CallData struct {
 	Recording   bool     `json:"recording"`
 	Path        string   `json:"path"`
 	Channels    int      `json:"channels"`
+	// recording_ready (ADR 0021): what each channel holds, left first
+	ChannelRoles []string `json:"channel_roles"`
 }
 
 var tidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -248,7 +250,7 @@ func ParseCallEvent(subject string, body []byte) (CallEvent, bool) {
 }
 
 // CallSubjects are the call events consumed.
-var CallSubjects = []string{"zc.*.call.bridged", "zc.*.call.ended", "zc.*.call.recording_ready"}
+var CallSubjects = []string{"zc.*.call.answered", "zc.*.call.bridged", "zc.*.call.ended", "zc.*.call.recording_ready"}
 
 // ConsumeCalls delivers call events from ZC_CALL with durable consumer
 // "conv-intel-calls" once that stream exists; until then (or without

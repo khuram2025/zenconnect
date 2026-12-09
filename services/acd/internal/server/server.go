@@ -294,6 +294,15 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) (*engine.Engine, str
 		return nil, "", false
 	}
 	id, ok := e.AgentIDForUser(c.Subject)
+	if _, isAgentExt := e.AgentIDForExtension(c.Ext); !ok && c.Ext != "" && isAgentExt {
+		// An agent's user comes from its extension when none is set, and the
+		// extension may have been linked to this user after the ACD last read
+		// its agents: read them again and look once more.
+		if err := s.Engines.Reload(r.Context(), r.PathValue("tenant_id")); err != nil {
+			s.Log.Error("reload tenant config", "tenant", r.PathValue("tenant_id"), "err", err)
+		}
+		id, ok = e.AgentIDForUser(c.Subject)
+	}
 	if !ok {
 		problem(w, 404, "not_an_agent", "You are not set up as an agent", "Ask an admin to link your user to an extension in the ACD.")
 		return nil, "", false

@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
-import { Check, KeyRound, MoreHorizontal, Pencil, Plus, Search, Trash2, UserX, Users } from "lucide-react";
+import { Check, Download, KeyRound, MoreHorizontal, Pencil, Plus, Search, Trash2, Upload, UserX, Users } from "lucide-react";
 import { api, ApiError, del, errorText, patch, post } from "@/lib/api";
-import { rolesIn, useMe, useTenantId } from "@/lib/session";
+import { rolesIn, tenantPath, useMe, useTenantId } from "@/lib/session";
 import { ROLE_LABEL, type Extension, type Page, type Role, type WebUser } from "@/lib/types";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -16,6 +16,7 @@ import { Switch } from "@/components/ui/switch";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Avatar, CopyField, EmptyState, PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 import { cn } from "@/lib/cn";
+import { BulkUsersDialog } from "@/components/BulkUsersDialog";
 import { relative } from "@/lib/format";
 
 const ROLE_INFO: Array<{ role: Role; text: string }> = [
@@ -34,11 +35,13 @@ export function UsersPage() {
   const canEdit = rolesIn(me).has("tenant_admin");
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
+  const open = (u: WebUser) => navigate(tenantPath(tid, `users/${u.id}`));
   const [q, setQ] = useState("");
   const [roleFilter, setRoleFilter] = useState<"all" | Role>("all");
   const [creating, setCreating] = useState(params.get("new") === "1");
-  const [editing, setEditing] = useState<WebUser | null>(null);
   const [deleting, setDeleting] = useState<WebUser | null>(null);
+  const [importing, setImporting] = useState(false);
   const [secret, setSecret] = useState<{ email: string; password: string; title: string } | null>(null);
 
   useEffect(() => {
@@ -83,7 +86,13 @@ export function UsersPage() {
       <PageHeader
         title="Users"
         description="People who sign in to ZenConnect, their roles, and the extension they answer calls on."
-        actions={canEdit && <Button onClick={() => setCreating(true)}><Plus className="h-4 w-4" />Add user</Button>}
+        actions={canEdit && (
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" onClick={() => window.location.assign(`/api/v1/tenants/${tid}/users/export.csv`)}><Download className="h-4 w-4" />Export</Button>
+            <Button variant="secondary" onClick={() => setImporting(true)}><Upload className="h-4 w-4" />Import</Button>
+            <Button onClick={() => setCreating(true)}><Plus className="h-4 w-4" />Add user</Button>
+          </div>
+        )}
       />
       <Card>
         <div className="flex flex-wrap items-center gap-3 border-b border-border px-5 py-3">
@@ -120,7 +129,7 @@ export function UsersPage() {
             <thead><tr><Th>Name</Th><Th>Roles</Th><Th>Extension</Th><Th>Status</Th><Th>Last sign-in</Th>{canEdit && <Th className="w-12" />}</tr></thead>
             <tbody>
               {items.map((u) => (
-                <tr key={u.id} className={cn("hover:bg-subtle/60", u.disabled && "opacity-60")}>
+                <tr key={u.id} onClick={() => open(u)} className={cn("cursor-pointer hover:bg-subtle/60", u.disabled && "opacity-60")}>
                   <Td>
                     <div className="flex items-center gap-3">
                       <Avatar name={u.display_name} size={32} />
@@ -137,11 +146,11 @@ export function UsersPage() {
                   </Td>
                   <Td className="text-muted-fg">{relative(u.last_login_at)}</Td>
                   {canEdit && (
-                    <Td>
+                    <Td onClick={(e) => e.stopPropagation()}>
                       <Menu>
                         <MenuTrigger asChild><Button variant="ghost" size="iconSm" aria-label={`Actions for ${u.display_name}`}><MoreHorizontal className="h-4 w-4" /></Button></MenuTrigger>
                         <MenuContent>
-                          <MenuItem icon={<Pencil />} onSelect={() => setEditing(u)}>Edit</MenuItem>
+                          <MenuItem icon={<Pencil />} onSelect={() => open(u)}>Edit</MenuItem>
                           <MenuItem icon={<KeyRound />} onSelect={() => resetPassword(u)}>Reset password</MenuItem>
                           {u.id !== me?.user.id && <MenuItem icon={u.disabled ? <Check /> : <UserX />} onSelect={() => toggleDisabled(u)}>{u.disabled ? "Enable sign-in" : "Disable sign-in"}</MenuItem>}
                           {u.id !== me?.user.id && (
@@ -162,12 +171,12 @@ export function UsersPage() {
       </Card>
 
       <UserDialog
-        open={creating || !!editing}
-        user={editing}
+        open={creating}
+        user={null}
         tid={tid}
         selfId={me?.user.id}
         extensions={exts.data?.items ?? []}
-        onClose={() => { setCreating(false); setEditing(null); }}
+        onClose={() => setCreating(false)}
         onSaved={(u) => {
           refresh();
           if (u.initial_password) setSecret({ email: u.email, password: u.initial_password, title: `${u.display_name} can now sign in` });
@@ -201,6 +210,8 @@ export function UsersPage() {
           </>
         }
       />
+
+      <BulkUsersDialog tid={tid} open={importing} onClose={() => setImporting(false)} onApplied={refresh} />
 
       <Dialog
         open={!!secret}

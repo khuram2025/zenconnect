@@ -1,0 +1,455 @@
+openapi: 3.1.0
+info:
+  title: ZenConnect collab (presence and team chat)
+  version: 0.1.0
+  description: |
+    Presence, people and favourites, and internal team chat for a tenant's people
+    (agents, supervisors, admins). See docs/adr/0015-presence-and-team-chat.md.
+
+    Every route needs `Authorization: Bearer <JWT>` minted by web-admin with
+    `aud` = `collab`, `sub` = the person's web user id and `tid` = the tenant.
+    Browsers and native apps call it through web-admin:
+    `/api/v1/svc/collab/tenants/{tenant_id}/...` (cookie session or the native
+    bearer token from `POST /api/v1/auth/token`), which mints that token.
+
+    Live updates: `GET .../stream` (server-sent events). Every frame is
+    `data: {"type": "<event>", "data": {...}}`. Types:
+
+    | type | to | data |
+    |------|----|------|
+    | hello | the stream | connection_id, user_id, client, server_time |
+    | presence.changed | tenant | Presence |
+    | extension.changed | tenant | ExtensionState (BLF for extensions with or without a person) |
+    | person.updated | tenant | user_id (title, department or status changed: reload the person) |
+    | me.updated | the person | Me (from another app of theirs) |
+    | favorite.changed | the person | user_id, favorite |
+    | conversation.created / conversation.updated | members | conversation_id (reload it) |
+    | conversation.removed | the removed person | conversation_id |
+    | message.created / message.updated / message.deleted | members | conversation_id, message (Message) |
+    | reaction.changed | members | conversation_id, message_id, reactions, user_id, emoji, added |
+    | read.updated | members | conversation_id, user_id, last_read_seq, last_read_at |
+    | typing | members except the typist | conversation_id, user_id (show for about 6 s) |
+
+    Mentions are written in message bodies as `<@user_id>`; apps render them
+    as `@Display Name`. Only members of the conversation count as mentioned.
+servers:
+  - url: http://127.0.0.1:8107
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get: { security: [], responses: { "200": { description: ok } } }
+  /readyz:
+    get: { security: [], responses: { "200": { description: database and NATS reachable }, "503": { description: not ready } } }
+  /api/v1/tenants/{tenant_id}/stream:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: Live stream for the signed-in person (server-sent events)
+      description: Holding the stream open marks the person online with this app. Reconnect after 3 s when it drops, then reload lists.
+      parameters:
+        - { name: client, in: query, schema: { type: string, enum: [web, desktop, chrome, android, ios, other] } }
+      responses:
+        "200": { description: event stream, content: { text/event-stream: {} } }
+  /api/v1/tenants/{tenant_id}/me:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: The signed-in person, their profile and presence
+      responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } } }
+    patch:
+      summary: Change title, department or notification preferences
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                title: { type: string, maxLength: 80 }
+                department: { type: string, maxLength: 80 }
+                prefs: { type: object, additionalProperties: { type: boolean }, description: "e.g. sound, desktop, previews" }
+      responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } } }
+  /api/v1/tenants/{tenant_id}/me/status:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    put:
+      summary: Pick a status
+      description: "`auto` follows the apps and the phone. An expiry returns the person to auto."
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [status]
+              properties:
+                status: { type: string, enum: [auto, available, busy, dnd, away, offline] }
+                until: { type: string, format: date-time }
+                minutes: { type: integer, minimum: 1, maximum: 44640 }
+      responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }, "422": { $ref: "#/components/responses/Invalid" } }
+  /api/v1/tenants/{tenant_id}/me/status_message:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    put:
+      summary: Set a status message
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                message: { type: string, maxLength: 140 }
+                emoji: { type: string, maxLength: 8 }
+                until: { type: string, format: date-time }
+                minutes: { type: integer, minimum: 1, maximum: 44640 }
+      responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } } }
+    delete:
+      summary: Clear the status message
+      responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } } }
+  /api/v1/tenants/{tenant_id}/me/activity:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: Report the person idle or active in an app
+      description: Apps send idle after about 5 minutes without input (or a locked screen) and active on the next input. Without connection_id it applies to all their apps.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [idle]
+              properties:
+                connection_id: { type: string, description: from the stream's hello frame }
+                idle: { type: boolean }
+      responses: { "204": { description: ok } }
+  /api/v1/tenants/{tenant_id}/presence:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: Presence of everyone, plus line state of extensions that are busy or whose phone registration is known
+      description: >
+        An extension that is not listed is idle; it is unregistered when registrations_known is true,
+        and its registration is unknown otherwise (the phone system has not answered yet).
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Presence" } }
+                  extensions: { type: array, items: { $ref: "#/components/schemas/ExtensionState" } }
+                  registrations_known: { type: boolean }
+  /api/v1/tenants/{tenant_id}/directory:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: The Team directory - every extension (with its person, if any) and every person without one
+      description: >
+        Extensions nobody signs in with (a reception desk phone) are listed with user_id null: they can
+        be called and show their line state, but cannot be chatted with. Disabled people are left out.
+        Favourites first, then by name.
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 80 }, description: "name, extension name, email, extension prefix, title or department" }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 500 } }
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/DirectoryEntry" } }
+                  truncated: { type: boolean }
+                  registrations_known: { type: boolean }
+  /api/v1/tenants/{tenant_id}/people:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: Colleagues (enabled people), favourites first, with presence
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 80 }, description: name, email, extension prefix, title or department }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 200 } }
+      responses:
+        "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Person" } }, next_cursor: { type: "null" } } } } } }
+  /api/v1/tenants/{tenant_id}/people/{user_id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/uid" }]
+    get: { summary: One colleague (profile card), responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Person" } } } }, "404": { description: unknown or disabled } } }
+  /api/v1/tenants/{tenant_id}/favorites/{user_id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/uid" }]
+    put: { summary: Add a favourite, responses: { "204": { description: ok } } }
+    delete: { summary: Remove a favourite, responses: { "204": { description: ok } } }
+  /api/v1/tenants/{tenant_id}/conversations:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: My conversations, pinned first, newest activity first
+      parameters:
+        - { name: include_hidden, in: query, schema: { type: boolean } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Conversation" } } } } } } } }
+    post:
+      summary: Start a direct chat (returns the existing one, 200), a group, or an announcement channel (supervisors)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind, user_ids]
+              properties:
+                kind: { type: string, enum: [direct, group, announcement] }
+                user_ids: { type: array, items: { type: string, format: uuid }, description: the other people }
+                title: { type: string, maxLength: 80, description: required for group and announcement }
+                topic: { type: string, maxLength: 250 }
+      responses:
+        "201": { description: created, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } }
+        "200": { description: existing direct chat, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } }
+        "403": { description: announcement by a non-supervisor }
+        "422": { $ref: "#/components/responses/Invalid" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    get: { summary: One conversation (members only; others get 404), responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } } } }
+    patch:
+      summary: Rename a group or set its topic ("" clears it)
+      requestBody: { content: { application/json: { schema: { type: object, additionalProperties: false, properties: { title: { type: string }, topic: { type: string } } } } } }
+      responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } } }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/me:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    patch:
+      summary: My mute, pin and close (direct chats only) settings
+      requestBody: { content: { application/json: { schema: { type: object, additionalProperties: false, properties: { muted: { type: boolean }, pinned: { type: boolean }, hidden: { type: boolean } } } } } }
+      responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } } }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/members:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    post:
+      summary: Add people to a group (any member; owners for announcement channels)
+      requestBody: { content: { application/json: { schema: { type: object, additionalProperties: false, required: [user_ids], properties: { user_ids: { type: array, items: { type: string, format: uuid } } } } } } }
+      responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } } }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/members/{user_id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }, { $ref: "#/components/parameters/uid" }]
+    patch:
+      summary: Make a member an owner or not (owners)
+      requestBody: { content: { application/json: { schema: { type: object, additionalProperties: false, required: [role], properties: { role: { type: string, enum: [owner, member] } } } } } }
+      responses: { "204": { description: ok } }
+    delete: { summary: Leave (yourself) or remove someone (owners), responses: { "204": { description: ok } } }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/read:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    post:
+      summary: Mark read up to seq (never moves back)
+      requestBody: { content: { application/json: { schema: { type: object, additionalProperties: false, required: [seq], properties: { seq: { type: integer, minimum: 1 } } } } } }
+      responses: { "204": { description: ok } }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/typing:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    post: { summary: "I am typing (send at most every 3 s while typing)", responses: { "204": { description: ok } } }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/messages:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    get:
+      summary: Messages, oldest first. Without before/after, the newest page.
+      parameters:
+        - { name: before, in: query, schema: { type: integer }, description: older than this seq }
+        - { name: after, in: query, schema: { type: integer }, description: newer than this seq (catch up after a reconnect) }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Message" } }, has_more: { type: boolean } } } } } } }
+    post:
+      summary: Send a message or a call card
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                body: { type: string, maxLength: 8000, description: "plain text; <@user_id> mentions; apps render **bold**, _italic_, `code` and links" }
+                reply_to: { type: string, format: uuid }
+                client_id: { type: string, maxLength: 64, description: retries with the same id return the first message (200) }
+                file_ids: { type: array, maxItems: 10, items: { type: string, format: uuid }, description: your unsent uploads to this conversation }
+                kind: { type: string, enum: [text, call], default: text }
+                meta:
+                  type: object
+                  description: "call cards only: call_id, number, name, direction, queue, started_at, duration_sec"
+      responses:
+        "201": { description: sent, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
+        "200": { description: a retry of an earlier send }
+        "403": { description: announcement channel and not an owner }
+        "422": { $ref: "#/components/responses/Invalid" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/messages/{mid}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }, { $ref: "#/components/parameters/mid" }]
+    patch:
+      summary: Edit your own message
+      requestBody: { content: { application/json: { schema: { type: object, additionalProperties: false, required: [body], properties: { body: { type: string, maxLength: 8000 } } } } } }
+      responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } } }
+    delete: { summary: "Delete your own message (group owners and supervisors: any message in a group)", responses: { "204": { description: ok } } }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/messages/{mid}/reactions/{emoji}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }, { $ref: "#/components/parameters/mid" }, { name: emoji, in: path, required: true, schema: { type: string }, description: URL-encoded emoji }]
+    put: { summary: React, responses: { "204": { description: ok } } }
+    delete: { summary: Remove my reaction, responses: { "204": { description: ok } } }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/files:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    post:
+      summary: Upload a file (up to 10 MB), then send it with a message's file_ids within a day
+      parameters: [{ name: filename, in: query, required: true, schema: { type: string } }]
+      requestBody: { content: { "*/*": { schema: { type: string, format: binary } } } }
+      responses: { "201": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/File" } } } }, "413": { description: too large } }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/files/{fid}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }, { name: fid, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      summary: Download (PNG, JPEG, GIF and WebP inline unless download=1; everything else as an attachment)
+      parameters: [{ name: download, in: query, schema: { type: string, enum: ["1"] } }]
+      responses: { "200": { description: file bytes } }
+  /api/v1/tenants/{tenant_id}/search:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: Search message text in my conversations (words; the last word matches as a prefix)
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 2, maxLength: 100 } }
+        - { name: conversation_id, in: query, schema: { type: string, format: uuid } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 30 } }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Message" } } } } } } } }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    tid: { name: tenant_id, in: path, required: true, schema: { type: string, format: uuid } }
+    id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    mid: { name: mid, in: path, required: true, schema: { type: string, format: uuid } }
+    uid: { name: user_id, in: path, required: true, schema: { type: string, format: uuid } }
+  responses:
+    Invalid: { description: "validation failed (RFC 9457 problem with errors[])", content: { application/problem+json: {} } }
+  schemas:
+    Presence:
+      type: object
+      properties:
+        user_id: { type: string, format: uuid }
+        extension: { type: [string, "null"] }
+        availability: { type: string, enum: [available, busy, dnd, away, offline], description: the coloured dot }
+        activity: { type: [string, "null"], enum: [on_call, on_hold, ringing, wrap_up, idle, break, null] }
+        label: { type: string, description: "English label, e.g. On a call, At lunch, Be right back" }
+        status: { type: string, enum: [auto, available, busy, dnd, away, offline], description: what the person picked }
+        status_until: { type: [string, "null"], format: date-time }
+        message: { type: [string, "null"] }
+        message_emoji: { type: [string, "null"] }
+        message_until: { type: [string, "null"], format: date-time }
+        agent_state: { type: [string, "null"], description: "ACD state: available, reserved, on_call, wrap_up, away" }
+        agent_reason: { type: [string, "null"] }
+        clients: { type: array, items: { type: string }, description: apps open now (web, desktop, chrome, android) }
+        on_call_since: { type: [string, "null"], format: date-time }
+        phone_online: { type: [boolean, "null"], description: "a phone is registered on the person's extension (null: no extension, unknown, or appearing offline). With no app open this makes the person available (label Available on phone)" }
+        since: { type: string, format: date-time, description: when the dot or activity last changed }
+        last_seen_at: { type: [string, "null"], format: date-time }
+    ExtensionState:
+      type: object
+      properties:
+        extension: { type: string }
+        state: { type: string, enum: [idle, ringing, on_call, on_hold] }
+        user_id: { type: [string, "null"] }
+        since: { type: [string, "null"], format: date-time }
+        registered: { type: [boolean, "null"], description: a phone is signed in on the extension; null while unknown }
+    DirectoryEntry:
+      type: object
+      properties:
+        user_id: { type: [string, "null"], format: uuid, description: null for an extension nobody signs in with }
+        extension: { type: [string, "null"] }
+        name: { type: string, description: "the person's name, else the extension's name, else Extension <n>" }
+        label: { type: [string, "null"], description: "the extension's own name when it differs from the person's" }
+        email: { type: [string, "null"] }
+        roles: { type: array, items: { type: string } }
+        title: { type: [string, "null"] }
+        department: { type: [string, "null"] }
+        favorite: { type: boolean }
+        is_me: { type: boolean }
+        presence: { oneOf: [{ $ref: "#/components/schemas/Presence" }, { type: "null" }] }
+        line: { oneOf: [{ $ref: "#/components/schemas/ExtensionState" }, { type: "null" }] }
+    Person:
+      type: object
+      properties:
+        user_id: { type: string, format: uuid }
+        display_name: { type: string }
+        email: { type: string }
+        extension: { type: [string, "null"] }
+        roles: { type: array, items: { type: string } }
+        title: { type: [string, "null"] }
+        department: { type: [string, "null"] }
+        favorite: { type: boolean }
+        presence: { oneOf: [{ $ref: "#/components/schemas/Presence" }, { type: "null" }] }
+    Me:
+      type: object
+      properties:
+        user: { $ref: "#/components/schemas/Person" }
+        profile:
+          type: object
+          properties:
+            status: { type: string }
+            status_until: { type: [string, "null"] }
+            message: { type: string }
+            message_emoji: { type: string }
+            message_until: { type: [string, "null"] }
+            title: { type: [string, "null"] }
+            department: { type: [string, "null"] }
+            prefs: { type: object }
+        presence: { $ref: "#/components/schemas/Presence" }
+    Conversation:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [direct, group, announcement] }
+        title: { type: [string, "null"] }
+        topic: { type: [string, "null"] }
+        created_by: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        last_seq: { type: integer }
+        last_message_at: { type: [string, "null"], format: date-time }
+        last_message:
+          type: [object, "null"]
+          properties:
+            id: { type: string }
+            seq: { type: integer }
+            sender_id: { type: [string, "null"] }
+            kind: { type: string }
+            preview: { type: string }
+            has_files: { type: boolean }
+            deleted: { type: boolean }
+            created_at: { type: string, format: date-time }
+        members:
+          type: array
+          items:
+            type: object
+            properties:
+              user_id: { type: string }
+              role: { type: string, enum: [owner, member] }
+              last_read_seq: { type: integer, description: for "Seen by" receipts }
+              last_read_at: { type: [string, "null"] }
+        me:
+          type: object
+          properties:
+            role: { type: string }
+            last_read_seq: { type: integer }
+            muted: { type: boolean }
+            pinned: { type: boolean }
+            hidden: { type: boolean }
+            unread: { type: integer }
+            mention_unread: { type: integer }
+    File:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        filename: { type: string }
+        content_type: { type: string }
+        size: { type: integer }
+        width: { type: [integer, "null"] }
+        height: { type: [integer, "null"] }
+    Message:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        conversation_id: { type: string, format: uuid }
+        seq: { type: integer }
+        sender_id: { type: [string, "null"] }
+        kind: { type: string, enum: [text, system, call] }
+        body: { type: string, description: empty when deleted }
+        reply_to: { type: [object, "null"], properties: { id: { type: string }, sender_id: { type: [string, "null"] }, preview: { type: string }, deleted: { type: boolean } } }
+        mentions: { type: array, items: { type: string } }
+        meta: { type: object, description: "system: action (created, members_added, renamed, topic_changed, member_removed, member_left) and its details; call: call card details" }
+        client_id: { type: [string, "null"] }
+        files: { type: array, items: { $ref: "#/components/schemas/File" } }
+        reactions: { type: array, items: { type: object, properties: { emoji: { type: string }, user_ids: { type: array, items: { type: string } } } } }
+        created_at: { type: string, format: date-time }
+        edited_at: { type: [string, "null"], format: date-time }
+        deleted_at: { type: [string, "null"], format: date-time }

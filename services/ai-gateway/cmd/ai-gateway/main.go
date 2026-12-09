@@ -10,16 +10,20 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/auth"
+	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/catalog"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/config"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/events"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/meter"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/providers"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/router"
+	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/secrets"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/server"
+	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/settings"
 )
 
 func env(k, def string) string {
@@ -46,6 +50,12 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	provs, missing := providers.Build(cfg.Providers, os.Getenv)
+	// The mock answers with fake text. On an installation without keys that must surface as
+	// 503 providers_unavailable (callers then use their fallback), so it is opt-in.
+	enableMock := os.Getenv("AI_GATEWAY_ENABLE_MOCK_PROVIDER") == "1"
+	if !enableMock {
+		providers.DropMocks(cfg.Providers, provs, missing)
+	}
 	names := make([]string, 0, len(missing))
 	for n := range missing {
 		names = append(names, n)
@@ -64,6 +74,21 @@ func run(log *slog.Logger) error {
 		keys = k
 	} else {
 		keys = &auth.RemoteJWKS{URL: env("AUTH_JWKS_URL", "http://127.0.0.1:8090/api/v1/auth/jwks.json")}
+	}
+	// Internal callers that sign their own service tokens (conv-intel, ...).
+	if dir := os.Getenv("AUTH_JWKS_DIR"); dir != "" {
+		callers, err := auth.LoadJWKSDir(dir, nil)
+		if err != nil {
+			return err
+		}
+		if static, ok := keys.(auth.StaticKeys); ok {
+			if keys, err = auth.LoadJWKSDir(dir, static); err != nil {
+				return err
+			}
+		} else {
+			keys = auth.Merged{keys, callers}
+		}
+		log.Info("caller keys loaded", "dir", dir, "keys", len(callers))
 	}
 
 	var pub events.Publisher = &events.LogPublisher{Log: log}
@@ -85,7 +110,50 @@ func run(log *slog.Logger) error {
 	}
 	defer pub.Close()
 
-	m := meter.New(cfg.Pricing)
+	// Keys and model choices from the admin console (migration 019). Without a
+	// database the policy file alone decides routing, as before.
+	cat := catalog.MustLoad()
+	var svc *settings.Service
+	if dbURL := os.Getenv("DATABASE_URL"); dbURL != "" {
+		store, err := settings.Open(ctx, dbURL)
+		if err != nil {
+			return err
+		}
+		defer store.Pool.Close()
+		spec := os.Getenv("AI_GATEWAY_SECRETS_KEYS")
+		if f := os.Getenv("AI_GATEWAY_SECRETS_KEYS_FILE"); f != "" {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				return err
+			}
+			spec = strings.TrimSpace(string(b))
+		}
+		var keys *secrets.Keyring
+		if spec != "" {
+			if keys, err = secrets.Parse(spec); err != nil {
+				return err
+			}
+		} else {
+			log.Warn("AI_GATEWAY_SECRETS_KEYS not set: provider keys cannot be saved or used from the console")
+		}
+		svc = &settings.Service{
+			Store: store, Keys: keys, Catalog: cat, Events: pub, Log: log,
+			AllowPrivateTenantURLs: os.Getenv("AI_GATEWAY_ALLOW_PRIVATE_URLS") == "1",
+			EnableMock:             enableMock,
+		}
+	} else {
+		log.Warn("DATABASE_URL not set: AI settings from the console are off; the policy file decides routing")
+	}
+
+	// Catalog list prices price console-chosen models; the policy file wins.
+	prices := map[string]config.Price{}
+	for k, p := range cat.Prices() {
+		prices[k] = config.Price{InputPerMTok: p.InputPerMTok, OutputPerMTok: p.OutputPerMTok}
+	}
+	for k, p := range cfg.Pricing {
+		prices[k] = p
+	}
+	m := meter.New(prices)
 	go func() {
 		t := time.NewTicker(10 * time.Minute)
 		defer t.Stop()
@@ -100,7 +168,7 @@ func run(log *slog.Logger) error {
 	}()
 
 	srv := &server.Server{
-		Cfg: cfg, Router: router.New(provs, missing, cfg.Providers), Meter: m, Events: pub, Log: log, Ready: ready,
+		Cfg: cfg, Router: router.New(provs, missing, cfg.Providers), Meter: m, Events: pub, Log: log, Ready: ready, Settings: svc,
 		Verifier: &auth.Verifier{Keys: keys, Issuer: env("AUTH_ISSUER", "zenconnect"), Audience: env("AUTH_AUDIENCE", "ai-gateway")},
 	}
 	hs := &http.Server{

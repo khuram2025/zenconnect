@@ -2,26 +2,37 @@
 // snake_case, RFC 9457 problem+json errors. Also serves the visual builder
 // at /studio/ and the flow JSON Schema.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { authorize, AuthError, ROLE, verifyJwt, type JwksSource, type Principal } from "./auth/jwt.js";
+import { MAX_PROMPT_BYTES, parseWav, WavError } from "./audio/wav.js";
 import type { EventPublisher } from "./events/index.js";
 import { diffFlows } from "./flow/diff.js";
-import type { Flow, SimScenario } from "./flow/types.js";
+import { inlineSchedules } from "./flow/refs.js";
+import { nextChange, scheduleDetail } from "./flow/schedule.js";
+import type { Flow, Holiday, Schedule, ScheduleOverride, ScheduleWindow, SimScenario } from "./flow/types.js";
+import { holidayPackList, suggestHolidays } from "./holidays/index.js";
+import { assistantTurn, normalizeSpec, SpecError, type AssistantModel, type ChatMessage } from "./receptionist/assistant.js";
+import type { AssistantContext } from "./receptionist/parse.js";
+import { compileReceptionist, type ReceptionistSpec } from "./receptionist/spec.js";
 import { generateFlow, GatewayError, MAX_PROMPT_CHARS, type FlowGenerator, type GenerateContext } from "./generator/index.js";
 import { runTests, simulate } from "./simulator/index.js";
-import { ConflictError, type FlowStore } from "./store/types.js";
+import { ConflictError, type FlowStore, type ScheduleInput, type ScheduleRecord } from "./store/types.js";
+import { summarize, type ValidationResult } from "./validator/issues.js";
 import { validateFlow, type ValidationContext } from "./validator/index.js";
+import { checkSchedule } from "./validator/structure.js";
 
 export interface AppDeps {
   store: FlowStore;
   events: EventPublisher;
   generator: FlowGenerator;
   fallbackGenerator?: FlowGenerator;
+  /** Model for the receptionist chat; without one the rule-based assistant answers. */
+  assistantModel?: AssistantModel;
   jwks?: JwksSource;
   /** Accept requests without a token as tenant_admin of the path tenant. Never in production. */
   devInsecureAuth?: boolean;
@@ -55,8 +66,11 @@ interface Ctx {
   params: string[];
   principal: Principal;
   correlationId: string;
-  body: () => Promise<Record<string, unknown>>;
+  body: (max?: number) => Promise<Record<string, unknown>>;
 }
+
+/** A handler that wrote the response itself (binary bodies). */
+const RAW = Symbol("raw");
 
 type Handler = (c: Ctx) => Promise<unknown>;
 interface Route {
@@ -75,24 +89,24 @@ export function createApp(deps: AppDeps): Server {
   // ---------- stateless tools ----------
   on("POST", "/validate", ROLE.author, async (c) => {
     const b = await c.body();
-    return validateFlow(b.flow, ctxOf(b.context));
+    return (await checked(c, b.flow, ctxOf(b.context))).validation;
   });
 
   on("POST", "/simulate", ROLE.author, async (c) => {
     const b = await c.body();
-    const v = validateFlow(b.flow);
+    const { flow, validation: v } = await checked(c, b.flow);
     if (!v.ok) throw new HttpError(422, "flow_invalid", "Fix the validation errors before simulating.", { validation: v });
     const scenario = b.scenario as SimScenario | undefined;
     if (!scenario || typeof scenario !== "object" || !Array.isArray(scenario.events))
       throw new HttpError(400, "bad_request", "scenario.events must be a list.");
-    return simulate(b.flow as Flow, scenario);
+    return simulate(flow as Flow, scenario);
   });
 
   on("POST", "/test", ROLE.author, async (c) => {
     const b = await c.body();
-    const v = validateFlow(b.flow);
+    const { flow, validation: v } = await checked(c, b.flow);
     if (!v.ok) throw new HttpError(422, "flow_invalid", "Fix the validation errors before running tests.", { validation: v });
-    return runTests(b.flow as Flow);
+    return runTests(flow as Flow);
   });
 
   on("POST", "/diff", ROLE.author, async (c) => {
@@ -202,9 +216,9 @@ export function createApp(deps: AppDeps): Server {
     const version = versionParam(String(b.version ?? f.latest_version));
     const v = await deps.store.getVersion(c.tenant, f.id, version);
     if (!v) throw notFound("version");
-    const validation = validateFlow(v.definition, ctxOf(b.context));
+    const { flow: resolved, validation } = await checked(c, v.definition, ctxOf(b.context));
     if (!validation.ok) throw new HttpError(422, "flow_invalid", `Version ${version} has ${validation.errors} validation error(s).`, { validation });
-    const tests = runTests(v.definition as Flow);
+    const tests = runTests(resolved as Flow);
     if (tests.failed) throw new HttpError(422, "flow_tests_failed", `${tests.failed} of ${tests.results.length} flow tests fail.`, { test_run: tests });
     const previous = f.published_version;
     const out = await deps.store.publish(c.tenant, f.id, version, c.principal.sub);
@@ -214,7 +228,251 @@ export function createApp(deps: AppDeps): Server {
     return { ...out, test_run: { passed: tests.passed, failed: tests.failed, coverage: tests.coverage.percent } };
   });
 
+  // ---------- digital receptionist by chat ----------
+  // Stateless: the console sends the conversation and the current spec (or a
+  // flow to edit); the reply carries the new spec and the compiled, validated,
+  // tested flow. Nothing is saved here: the console saves and publishes
+  // through the flow endpoints, after the admin confirms.
+  on("POST", "/assistant", ROLE.author, async (c) => {
+    const b = await c.body();
+    const messages: ChatMessage[] = (Array.isArray(b.messages) ? b.messages : [])
+      .slice(-40)
+      .map((m) => m as Record<string, unknown>)
+      .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.text === "string")
+      .map((m) => ({ role: m.role as "user" | "assistant", text: (m.text as string).slice(0, 4000) }));
+    let spec: ReceptionistSpec | undefined;
+    let flowId: string | undefined;
+    try {
+      if (b.spec) spec = normalizeSpec(b.spec);
+      else if (typeof b.flow_id === "string") {
+        const f = await deps.store.getFlow(c.tenant, b.flow_id);
+        if (!f) throw notFound();
+        flowId = f.id;
+        const v = f.latest_version ? await deps.store.getVersion(c.tenant, f.id, f.latest_version) : null;
+        const meta = (v?.definition as Flow | undefined)?.meta?.receptionist;
+        if (!meta)
+          throw new HttpError(409, "not_receptionist", `"${f.name}" was built on the canvas, so it can't be edited by chat. Edit it in the IVR builder, or start a new receptionist here.`);
+        spec = normalizeSpec(meta);
+        spec.name = f.name;
+      }
+    } catch (e) {
+      if (e instanceof SpecError) throw new HttpError(400, "bad_request", e.message);
+      throw e;
+    }
+    if (typeof b.flow_id === "string") flowId = b.flow_id;
+    const ctxIn = (b.context && typeof b.context === "object" ? b.context : {}) as Record<string, unknown>;
+    const schedules = await deps.store.listSchedules(c.tenant);
+    const actx: AssistantContext = {
+      queues: listOf(ctxIn.queues, (q) => (typeof q.name === "string" ? { name: q.name, number: typeof q.number === "string" ? q.number : null } : undefined)),
+      extensions: listOf(ctxIn.extensions, (x) => (typeof x.number === "string" ? { number: x.number, name: typeof x.name === "string" ? x.name : null } : undefined)),
+      numbers: listOf(ctxIn.numbers, (n) =>
+        typeof n.e164 === "string" && typeof n.id === "string"
+          ? { id: n.id, e164: n.e164, target_type: String(n.target_type ?? ""), target_value: String(n.target_value ?? ""), description: typeof n.description === "string" ? n.description : null }
+          : undefined,
+      ),
+      agents: Array.isArray(ctxIn.agents) ? ctxIn.agents.filter((x): x is string => typeof x === "string") : undefined,
+      schedules: schedules.map((r) => ({ id: r.id, name: r.name, timezone: r.timezone })),
+      timezone: typeof ctxIn.timezone === "string" ? ctxIn.timezone : undefined,
+      country: typeof ctxIn.country === "string" && /^[a-z]{2}$/.test(ctxIn.country) ? ctxIn.country : undefined,
+      flow_id: flowId,
+    };
+    const turn = await assistantTurn({ messages, spec, context: actx, tenant_id: c.tenant, correlation_id: c.correlationId, model: deps.assistantModel });
+    // A shared schedule is compiled with its current hours (the flow keeps the ref).
+    if (turn.spec.hours.mode === "shared") {
+      const r = schedules.find((x) => x.id === (turn.spec.hours as { schedule_id: string }).schedule_id);
+      if (r) turn.spec.hours = { mode: "shared", schedule_id: r.id, schedule_name: r.name };
+      else {
+        turn.notes.push("The shared schedule this receptionist used no longer exists; it is always open until you pick hours.");
+        turn.spec.hours = { mode: "always" };
+      }
+    }
+    const shared = turn.spec.hours.mode === "shared" ? schedules.find((x) => x.id === (turn.spec.hours as { schedule_id: string }).schedule_id) : undefined;
+    const specForCompile: ReceptionistSpec = shared
+      ? { ...turn.spec, hours: { mode: "shared", schedule_id: shared.id, schedule_name: shared.name, snapshot: { timezone: shared.timezone, weekly: shared.weekly, holidays: shared.holidays } } }
+      : turn.spec;
+    const gctx = genCtxOf(ctxIn);
+    const compiled = compileReceptionist(specForCompile, { emergency: gctx.emergency });
+    compiled.flow.meta = { ...compiled.flow.meta, receptionist: turn.spec };
+    const vctx: ValidationContext = { queues: actx.queues?.map((q) => q.name), extensions: actx.extensions?.map((x) => x.number) };
+    if (!actx.queues?.length) delete vctx.queues;
+    if (!actx.extensions?.length) delete vctx.extensions;
+    const { flow: resolved, validation } = await checked(c, compiled.flow, vctx);
+    const tests = validation.ok ? runTests(resolved as Flow) : null;
+    return {
+      ...turn,
+      notes: [...turn.notes, ...compiled.notes],
+      flow_id: flowId ?? null,
+      flow: compiled.flow,
+      validation,
+      test_run: tests && {
+        passed: tests.passed,
+        failed: tests.failed,
+        coverage: tests.coverage.percent,
+        results: tests.results.map((r) => ({ name: r.name, ok: r.ok, failures: r.failures, outcome: r.result.outcome, target: r.result.target ?? null })),
+      },
+    };
+  });
+
+  // What the call runtime runs: the published version with shared schedules inlined.
+  on("GET", "/flows/:id/runtime", ROLE.read, async (c) => {
+    await mustFlow(c);
+    const r = await deps.store.runtimeFlow(c.tenant, c.params[0]!);
+    if (!r) throw new HttpError(404, "not_published", "This flow has no published version.");
+    return r;
+  });
+
+  // ---------- shared business-hours schedules ----------
+  on("GET", "/schedules", ROLE.read, async (c) => {
+    const now = atParam(c);
+    return { items: (await deps.store.listSchedules(c.tenant)).map((r) => withState(r, now)) };
+  });
+
+  on("POST", "/schedules", ROLE.publish, async (c) => {
+    const input = scheduleInput(await c.body());
+    const r = await deps.store.createSchedule(c.tenant, input, c.principal.sub);
+    c.res.statusCode = 201;
+    await emit(c, "schedule.created", { schedule_id: r.id, name: r.name }, `schedule/${r.id}`);
+    return withState(r, new Date());
+  });
+
+  // State of an unsaved schedule (the editor's live "open now / closes at" line).
+  on("POST", "/schedules/preview", ROLE.read, async (c) => {
+    const b = await c.body();
+    const issues: string[] = [];
+    checkSchedule(b.schedule, "schedule", (_code, path, message) => issues.push(`${path}: ${message}`));
+    if (issues.length) throw new HttpError(400, "bad_request", issues[0]!, { errors: issues });
+    return stateOf(b.schedule as Schedule, atParam(c, b.at));
+  });
+
+  on("GET", "/schedules/:id", ROLE.read, async (c) => {
+    const r = await mustSchedule(c);
+    return { ...withState(r, atParam(c)), used_by: await deps.store.scheduleUses(c.tenant, r.id) };
+  });
+
+  on("PUT", "/schedules/:id", ROLE.publish, async (c) => {
+    const input = scheduleInput(await c.body());
+    const r = await deps.store.updateSchedule(c.tenant, c.params[0]!, input, c.principal.sub);
+    if (!r) throw notFound("schedule");
+    await emit(c, "schedule.updated", { schedule_id: r.id, name: r.name, change: "hours" }, `schedule/${r.id}`);
+    return withState(r, new Date());
+  });
+
+  on("DELETE", "/schedules/:id", ROLE.publish, async (c) => {
+    const r = await mustSchedule(c);
+    const uses = await deps.store.scheduleUses(c.tenant, r.id);
+    if (uses.length)
+      throw new HttpError(409, "schedule_in_use", `${uses.map((u) => `"${u.name}"`).join(", ")} still use this schedule. Change those flows first.`, { used_by: uses });
+    await deps.store.deleteSchedule(c.tenant, r.id);
+    await emit(c, "schedule.deleted", { schedule_id: r.id, name: r.name }, `schedule/${r.id}`);
+    c.res.statusCode = 204;
+    return undefined;
+  });
+
+  // The "closed now" / emergency switch. Supervisors may flip it; it beats hours and holidays.
+  on("PUT", "/schedules/:id/override", ROLE.override, async (c) => {
+    const b = await c.body();
+    const o: ScheduleOverride = { mode: b.mode as ScheduleOverride["mode"] };
+    if (b.until !== undefined && b.until !== null) o.until = b.until as string;
+    if (typeof b.reason === "string" && b.reason.trim()) o.reason = b.reason.trim();
+    const issues: string[] = [];
+    checkSchedule({ timezone: "UTC", weekly: [], override: o }, "schedule", (_c, path, message) => issues.push(`${path.replace("schedule.override.", "")}: ${message}`));
+    if (issues.length) throw new HttpError(400, "bad_request", issues[0]!, { errors: issues });
+    if (o.until && Date.parse(o.until) <= Date.now()) throw new HttpError(400, "bad_request", "until must be in the future.");
+    const r = await deps.store.setOverride(c.tenant, c.params[0]!, { ...o, set_by: c.principal.sub, set_at: new Date().toISOString() }, c.principal.sub);
+    if (!r) throw notFound("schedule");
+    await emit(c, "schedule.updated", { schedule_id: r.id, name: r.name, change: "override", override: o }, `schedule/${r.id}`);
+    log("schedule override set", { tenant: c.tenant, schedule_id: r.id, mode: o.mode, until: o.until ?? null, by: c.principal.sub });
+    return withState(r, new Date());
+  });
+
+  on("DELETE", "/schedules/:id/override", ROLE.override, async (c) => {
+    const r = await deps.store.setOverride(c.tenant, c.params[0]!, null, c.principal.sub);
+    if (!r) throw notFound("schedule");
+    await emit(c, "schedule.updated", { schedule_id: r.id, name: r.name, change: "override", override: null }, `schedule/${r.id}`);
+    return withState(r, new Date());
+  });
+
+  on("GET", "/schedules/:id/state", ROLE.read, async (c) => {
+    const r = await mustSchedule(c);
+    return withState(r, atParam(c)).current;
+  });
+
+  // Public-holiday suggestions (fixed dates exact, lunar dates estimated).
+  on("GET", "/holiday-packs", ROLE.read, async () => ({ items: holidayPackList() }));
+
+  on("GET", "/holiday-packs/:country", ROLE.read, async (c) => {
+    const year = Number(c.url.searchParams.get("year") ?? new Date().getUTCFullYear());
+    if (!Number.isInteger(year) || year < 2000 || year > 2100) throw new HttpError(400, "bad_request", "year must be 2000-2100.");
+    const items = suggestHolidays(c.params[0]!, year);
+    if (!items) throw notFound("holiday list");
+    return { country: c.params[0]!.toLowerCase(), year, items };
+  });
+
+  // ---------- recorded prompts ----------
+  on("GET", "/prompts", ROLE.read, async (c) => ({ items: await deps.store.listPrompts(c.tenant) }));
+
+  on("PUT", "/prompts/:name/:lang", ROLE.author, async (c) => {
+    const [name, language] = promptKey(c);
+    const b = await c.body(Math.ceil((MAX_PROMPT_BYTES * 4) / 3) + 64 * 1024);
+    if (typeof b.audio_base64 !== "string" || !b.audio_base64) throw new HttpError(400, "bad_request", "audio_base64 (a WAV file) is required.");
+    const audio = Buffer.from(b.audio_base64, "base64");
+    let info;
+    try {
+      info = parseWav(audio);
+    } catch (e) {
+      if (e instanceof WavError) throw new HttpError(422, "bad_audio", e.message);
+      throw e;
+    }
+    const description = typeof b.description === "string" ? b.description.slice(0, 500) : null;
+    const sha256 = createHash("sha256").update(audio).digest("hex");
+    const meta = await deps.store.putPrompt(c.tenant, { name, language, description, audio, sample_rate: info.sample_rate, duration_ms: info.duration_ms, sha256 }, c.principal.sub);
+    await emit(c, "prompt.updated", { name, language, sha256 }, `prompt/${name}/${language}`);
+    return meta;
+  });
+
+  on("GET", "/prompts/:name/:lang/audio", ROLE.read, async (c) => {
+    const [name, language] = promptKey(c);
+    const p = await deps.store.getPromptAudio(c.tenant, name, language);
+    if (!p) throw notFound("recording");
+    c.res.writeHead(200, { "content-type": "audio/wav", "content-length": p.audio.length, "cache-control": "no-store", etag: `"${p.meta.sha256}"` });
+    c.res.end(p.audio);
+    return RAW;
+  });
+
+  on("DELETE", "/prompts/:name/:lang", ROLE.author, async (c) => {
+    const [name, language] = promptKey(c);
+    if (!(await deps.store.deletePrompt(c.tenant, name, language))) throw notFound("recording");
+    await emit(c, "prompt.deleted", { name, language }, `prompt/${name}/${language}`);
+    c.res.statusCode = 204;
+    return undefined;
+  });
+
   // ---------- helpers bound to deps ----------
+  /** Inline shared schedules, then validate; a ref to a missing schedule is an error. */
+  async function checked(c: Ctx, def: unknown, vctx: ValidationContext = {}): Promise<{ flow: unknown; validation: ValidationResult }> {
+    let flow = def;
+    let missing: string[] = [];
+    const refs = (def as Flow | null)?.schedules;
+    if (refs && typeof refs === "object" && Object.values(refs).some((x) => x && typeof x === "object" && typeof x.ref === "string")) {
+      const all = new Map((await deps.store.listSchedules(c.tenant)).map((r) => [r.id, r]));
+      ({ flow, missing } = inlineSchedules(def, (id) => all.get(id)));
+    }
+    const v = validateFlow(flow, vctx);
+    if (!missing.length) return { flow, validation: v };
+    const issues = [
+      ...v.issues,
+      ...missing.map((n) => ({ severity: "error" as const, code: "unknown_schedule_ref", path: `schedules.${n}.ref`, message: `Schedule "${n}" points at a shared schedule that no longer exists. Pick another one.` })),
+    ];
+    return { flow, validation: summarize(issues) };
+  }
+
+  async function mustSchedule(c: Ctx) {
+    const r = await deps.store.getSchedule(c.tenant, c.params[0]!);
+    if (!r) throw notFound("schedule");
+    return r;
+  }
+
+
   async function mustFlow(c: Ctx) {
     const f = await deps.store.getFlow(c.tenant, c.params[0]!);
     if (!f) throw notFound();
@@ -223,7 +481,10 @@ export function createApp(deps: AppDeps): Server {
 
   async function saveVersion(c: Ctx, flowId: string, definition: unknown, previous: Flow | null) {
     if (!definition || typeof definition !== "object" || Array.isArray(definition)) throw new HttpError(400, "bad_request", "definition must be a flow object.");
-    const validation = validateFlow(definition);
+    // Shared schedules are stored as a snapshot next to their ref; the runtime reads the live one.
+    const checkedDef = await checked(c, definition);
+    definition = checkedDef.flow;
+    const validation = checkedDef.validation;
     let change_summary: string | null = null;
     if (previous && Array.isArray((definition as Flow).nodes)) {
       try {
@@ -294,8 +555,9 @@ export function createApp(deps: AppDeps): Server {
         const principal = await authenticate(req, tenant);
         authorize(principal, tenant, r.roles);
         let bodyCache: Promise<Record<string, unknown>> | undefined;
-        const c: Ctx = { req, res, url, tenant, params: m.slice(2).map(decodeURIComponent), principal, correlationId, body: () => (bodyCache ??= readJson(req)) };
+        const c: Ctx = { req, res, url, tenant, params: m.slice(2).map(decodeURIComponent), principal, correlationId, body: (max?: number) => (bodyCache ??= readJson(req, max)) };
         const out = await r.handler(c);
+        if (out === RAW) return;
         if (res.statusCode === 204) return res.end();
         return json(res, res.statusCode || 200, out);
       }
@@ -331,6 +593,73 @@ function genCtxOf(v: unknown): GenerateContext {
   return out;
 }
 
+const PROMPT_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const LANG_RE = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/;
+
+function promptKey(c: Ctx): [string, string] {
+  const [name, lang] = [c.params[0]!, c.params[1]!];
+  if (!PROMPT_NAME_RE.test(name)) throw new HttpError(400, "bad_request", "Prompt names use a-z, 0-9, _ and - (max 64), e.g. main-greeting.");
+  if (!LANG_RE.test(lang)) throw new HttpError(400, "bad_request", 'The language must be a code such as "en" or "ar".');
+  return [name, lang];
+}
+
+function atParam(c: Ctx, body?: unknown): Date {
+  const v = typeof body === "string" ? body : c.url.searchParams.get("at");
+  if (!v) return new Date();
+  const t = Date.parse(v);
+  if (!Number.isFinite(t)) throw new HttpError(400, "bad_request", "at must be an RFC 3339 time.");
+  return new Date(t);
+}
+
+function scheduleInput(b: Record<string, unknown>): ScheduleInput {
+  const name = typeof b.name === "string" ? b.name.trim() : "";
+  const errors: string[] = [];
+  if (!name || name.length > 120) errors.push("name: A schedule needs a name (1-120 characters).");
+  if (b.description !== undefined && b.description !== null && (typeof b.description !== "string" || b.description.length > 500))
+    errors.push("description: up to 500 characters.");
+  const doc = { timezone: b.timezone, weekly: b.weekly ?? [], holidays: b.holidays ?? [] };
+  checkSchedule(doc, "schedule", (_code, path, message) => errors.push(`${path.replace(/^schedule\./, "")}: ${message}`));
+  if (errors.length) throw new HttpError(400, "bad_request", errors[0]!, { errors });
+  const holidays = (doc.holidays as Holiday[]).map((h) => ({
+    name: h.name.trim(),
+    date: h.date,
+    ...(h.end_date && h.end_date !== h.date ? { end_date: h.end_date } : {}),
+    ...(h.recurring ? { recurring: h.recurring } : {}),
+    ...(h.hours?.length ? { hours: h.hours.map((r) => ({ open: r.open, close: r.close })) } : {}),
+  }));
+  holidays.sort((a, b) => a.date.localeCompare(b.date) || a.name.localeCompare(b.name));
+  const weekly = (doc.weekly as ScheduleWindow[]).map((w) => ({ days: [...new Set(w.days)], open: w.open, close: w.close }));
+  return { name, description: typeof b.description === "string" && b.description.trim() ? b.description.trim() : null, timezone: doc.timezone as string, weekly, holidays };
+}
+
+function stateOf(s: Schedule, now: Date) {
+  const d = scheduleDetail(s, now);
+  return {
+    at: now.toISOString(),
+    state: d.state,
+    source: d.source,
+    ...(d.holiday ? { holiday: d.holiday } : {}),
+    ...(d.override_reason ? { override_reason: d.override_reason } : {}),
+    local_date: d.local.date,
+    local_time: d.local.hm,
+    next_change: nextChange(s, now),
+  };
+}
+
+function withState(r: ScheduleRecord, now: Date) {
+  const { set_by: _b, set_at: _a, ...o } = r.override ?? ({} as NonNullable<ScheduleRecord["override"]>);
+  const s: Schedule = { timezone: r.timezone, weekly: r.weekly, holidays: r.holidays, ...(r.override ? { override: o as ScheduleOverride } : {}) };
+  return { ...r, current: stateOf(s, now) };
+}
+
+function listOf<T>(v: unknown, map: (o: Record<string, unknown>) => T | undefined): T[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  return v
+    .slice(0, 500)
+    .map((x) => (x && typeof x === "object" ? map(x as Record<string, unknown>) : undefined))
+    .filter((x): x is T => x !== undefined);
+}
+
 function versionParam(s: string): number {
   const n = Number(s);
   if (!Number.isInteger(n) || n < 1) throw new HttpError(400, "bad_request", "version must be a positive whole number.");
@@ -344,14 +673,14 @@ function headerId(v: string | string[] | undefined): string | undefined {
   return s && /^[A-Za-z0-9._:-]{1,128}$/.test(s) ? s : undefined;
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(req: IncomingMessage, max = MAX_BODY): Promise<Record<string, unknown>> {
   const type = req.headers["content-type"] ?? "";
   if (!/^application\/(json|[\w.+-]+\+json)\b/i.test(type)) throw new HttpError(415, "unsupported_media_type", "Send application/json.");
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > MAX_BODY) throw new HttpError(413, "payload_too_large", "Body is larger than 1 MB.");
+    if (size > max) throw new HttpError(413, "payload_too_large", `Body is larger than ${Math.round(max / 1024 / 1024)} MB.`);
     chunks.push(chunk as Buffer);
   }
   if (!size) return {};

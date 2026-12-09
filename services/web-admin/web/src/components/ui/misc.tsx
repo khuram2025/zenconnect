@@ -1,11 +1,16 @@
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Eye, EyeOff } from "lucide-react";
 import { useState, type HTMLAttributes, type ReactNode, type TdHTMLAttributes, type ThHTMLAttributes } from "react";
 import { cn } from "@/lib/cn";
 
-const AVATAR_TONES = ["bg-indigo-500", "bg-sky-500", "bg-emerald-500", "bg-amber-500", "bg-rose-500", "bg-violet-500", "bg-teal-500", "bg-fuchsia-500"];
+// -700 shades keep white initials at 4.5:1 or better (WCAG AA) on every tone.
+const AVATAR_TONES = ["bg-indigo-700", "bg-sky-700", "bg-emerald-700", "bg-amber-700", "bg-rose-700", "bg-violet-700", "bg-teal-700", "bg-fuchsia-700"];
 
 export function initials(name: string) {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
+  // Words that start with a letter or digit, so "Carol (Support)" gives "CS". Words that are
+  // only digits (an extension, as in "Alice (1001)") are skipped unless nothing else is left.
+  const words = name.trim().split(/\s+/).map((w) => w.replace(/^[^\p{L}\p{N}]+/u, "")).filter(Boolean);
+  const named = words.filter((w) => !/^\p{N}+\P{L}*$/u.test(w));
+  const parts = named.length ? named : words;
   return ((parts[0]?.[0] ?? "") + (parts.length > 1 ? parts[parts.length - 1]![0] : "")).toUpperCase() || "?";
 }
 
@@ -71,11 +76,26 @@ export const Td = ({ className, ...p }: TdHTMLAttributes<HTMLTableCellElement>) 
 
 export function CopyField({ label, value, mono = true, secret }: { label: string; value: string; mono?: boolean; secret?: boolean }) {
   const [done, setDone] = useState(false);
+  const [show, setShow] = useState(false);
+  const hidden = secret && !show;
   return (
     <div>
       <div className="mb-1 text-[12px] font-medium text-muted-fg">{label}</div>
       <div className="flex items-center gap-2 rounded-lg border border-border bg-subtle px-3 py-2">
-        <span className={cn("min-w-0 flex-1 truncate text-[13.5px]", mono && "font-mono", secret && "font-semibold tracking-wide")}>{value}</span>
+        <span className={cn("min-w-0 flex-1 truncate text-[13.5px]", mono && "font-mono", secret && "font-semibold tracking-wide")} aria-label={hidden ? `${label} (hidden)` : undefined}>
+          {hidden ? "•".repeat(Math.min(value.length, 20)) : value}
+        </span>
+        {secret && (
+          <button
+            type="button"
+            className="rounded-md p-1 text-muted-fg hover:bg-muted hover:text-fg"
+            aria-label={show ? `Hide ${label}` : `Show ${label}`}
+            aria-pressed={show}
+            onClick={() => setShow((v) => !v)}
+          >
+            {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+          </button>
+        )}
         <button
           type="button"
           className="rounded-md p-1 text-muted-fg hover:bg-muted hover:text-fg"

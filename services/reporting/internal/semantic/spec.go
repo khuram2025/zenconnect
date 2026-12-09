@@ -59,22 +59,24 @@ const (
 
 // Presets lists the period presets with their meaning.
 var Presets = map[string]string{
-	"today":        "Today so far",
-	"yesterday":    "Yesterday",
-	"this_week":    "This week so far",
-	"last_week":    "The previous full week",
-	"this_month":   "This month so far",
-	"last_month":   "The previous full month",
-	"last_7_days":  "The 7 full days before today",
-	"last_30_days": "The 30 full days before today",
-	"last_90_days": "The 90 full days before today",
-	"this_year":    "This year so far",
-	"last_year":    "The previous full year",
+	"today":          "Today so far",
+	"yesterday":      "Yesterday",
+	"this_week":      "This week so far",
+	"last_week":      "The previous full week",
+	"this_month":     "This month so far",
+	"last_month":     "The previous full month",
+	"last_7_days":    "The 7 full days before today",
+	"last_30_days":   "The 30 full days before today",
+	"last_90_days":   "The 90 full days before today",
+	"last_6_months":  "This month so far and the 5 full months before it",
+	"last_12_months": "This month so far and the 11 full months before it",
+	"this_year":      "This year so far",
+	"last_year":      "The previous full year",
 }
 
 // PresetOrder is Presets' keys in a sensible display order.
 var PresetOrder = []string{"today", "yesterday", "this_week", "last_week", "this_month", "last_month",
-	"last_7_days", "last_30_days", "last_90_days", "this_year", "last_year"}
+	"last_7_days", "last_30_days", "last_90_days", "last_6_months", "last_12_months", "this_year", "last_year"}
 
 // Range is a resolved period: [From, To) in UTC, plus the zone it was resolved in.
 type Range struct {
@@ -110,6 +112,10 @@ func (r Range) Previous(preset string, loc *time.Location) Range {
 		return shift(0, 0, -30)
 	case "last_90_days":
 		return shift(0, 0, -90)
+	case "last_6_months":
+		return shift(0, -6, 0)
+	case "last_12_months":
+		return shift(-1, 0, 0)
 	}
 	if isMidnight(f) && isMidnight(t) {
 		days := 0
@@ -410,6 +416,12 @@ func ResolvePeriod(p Period, now time.Time, loc *time.Location, weekStart int) (
 		return r(day.AddDate(0, 0, -30), day, "last 30 days")
 	case "last_90_days":
 		return r(day.AddDate(0, 0, -90), day, "last 90 days")
+	case "last_6_months":
+		m := time.Date(n.Year(), n.Month(), 1, 0, 0, 0, 0, loc)
+		return r(m.AddDate(0, -5, 0), n, "last 6 months")
+	case "last_12_months":
+		m := time.Date(n.Year(), n.Month(), 1, 0, 0, 0, 0, loc)
+		return r(m.AddDate(0, -11, 0), n, "last 12 months")
 	case "this_year":
 		return r(time.Date(n.Year(), 1, 1, 0, 0, 0, 0, loc), n, "this year")
 	case "last_year":

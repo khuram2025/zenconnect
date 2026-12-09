@@ -178,7 +178,7 @@ function svg(tag, attrs = {}, parent) {
 
 function nodeTitle(n) {
   if (n.label) return n.label;
-  if (n.type === "route" && n.target) return n.target.kind === "queue" ? `Queue ${n.target.queue}` : `Ext ${n.target.extension}`;
+  if (n.type === "route" && n.target) return n.target.kind === "queue" ? `Queue ${n.target.queue}` : n.target.kind === "voicemail" ? `Voicemail ${n.target.extension}` : `Ext ${n.target.extension}`;
   if (n.type === "transfer") return `To ${n.to || "?"}`;
   if (n.type === "ai_agent") return n.agent || n.id;
   return n.id;
@@ -499,10 +499,10 @@ function renderInspector() {
     case "route":
       n.target = n.target || { kind: "queue", queue: "" };
       box.append(
-        field("Target", n.target.kind, (v) => ((n.target = v === "queue" ? { kind: "queue", queue: "" } : { kind: "extension", extension: "" }), changed(true)), { options: [["queue", "Queue"], ["extension", "Extension"]] }),
+        field("Target", n.target.kind, (v) => ((n.target = v === "queue" ? { kind: "queue", queue: "" } : { kind: v, extension: "" }), changed(true)), { options: [["queue", "Queue"], ["extension", "Extension"], ["voicemail", "Voicemail box"]] }),
         n.target.kind === "queue"
           ? field("Queue", n.target.queue, (v) => ((n.target.queue = v), changed()))
-          : field("Extension", n.target.extension, (v) => ((n.target.extension = v), changed())),
+          : field(n.target.kind === "voicemail" ? "Mailbox (extension)" : "Extension", n.target.extension, (v) => ((n.target.extension = v), changed())),
         num("timeout_s", "Timeout (s)"),
         num("priority", "Priority (0-9)"),
         ...(n.target.kind === "queue" ? [field("Required skills (comma separated)", (n.required_skills || []).join(", "), (v) => ((n.required_skills = splitList(v)), changed()))] : []),
@@ -854,5 +854,8 @@ function wire() {
 
 wire();
 setFlow(state.flow);
-refreshFlowList();
+const openFlowId = params.get("flow");
+Promise.resolve(refreshFlowList())
+  .then(() => (openFlowId && /^[0-9a-f-]{36}$/i.test(openFlowId) ? loadFlow(openFlowId).then(() => ($("flow-picker").value = openFlowId)) : null))
+  .catch((e) => setStatus(e.message, "bad"));
 if (!tenant) setStatus("Open the studio with ?tenant=<tenant uuid>.", "bad");

@@ -7,17 +7,29 @@ info:
     Conventions follow docs/adr/0003-service-contracts.md: snake_case JSON, RFC 9457 errors
     (application/problem+json), cursor pagination `{items, next_cursor}`.
     Browsers authenticate with the `zc_session` cookie; every non-GET request must send
-    `X-Requested-With: zenconnect`.
+    `X-Requested-With: zenconnect`. Native clients (Chrome extension, Android, desktop) sign in
+    with POST /auth/token and send `Authorization: Bearer <access_token>` instead; bearer calls
+    ignore any cookie and need no X-Requested-With header.
 servers: [{ url: /api/v1 }]
 components:
   securitySchemes:
     session: { type: apiKey, in: cookie, name: zc_session }
+    bearer: { type: http, scheme: bearer, description: "Session token from POST /auth/token (native clients)" }
   parameters:
     tid: { name: tid, in: path, required: true, schema: { type: string, format: uuid } }
     id: { name: id, in: path, required: true, schema: { type: string } }
     limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
     cursor: { name: cursor, in: query, schema: { type: string } }
   schemas:
+    LoginRequest:
+      type: object
+      required: [password]
+      description: "email, or extension + tenant (never both)."
+      properties:
+        email: { type: string }
+        extension: { type: string, pattern: "^[0-9]{3,6}$" }
+        tenant: { type: string, description: Tenant slug or its SIP domain (case-insensitive) }
+        password: { type: string }
     Problem:
       type: object
       properties:
@@ -54,19 +66,70 @@ components:
         initial_password: { type: string, description: Only when the server generated the password. }
   responses:
     Problem: { description: Error, content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
-security: [{ session: [] }]
+security: [{ session: [] }, { bearer: [] }]
 paths:
   /auth/login:
     post:
       security: []
-      summary: Sign in (rate limited, 10/min per IP)
-      requestBody: { content: { application/json: { schema: { type: object, required: [email, password], properties: { email: { type: string }, password: { type: string } } } } } }
+      summary: Sign in with e-mail, or company + extension (rate limited, 10/min per IP)
+      description: |
+        Either `email` or `extension` + `tenant` (the tenant slug or its SIP domain, any case), never both;
+        always the web password. An extension signs in the enabled web user linked to it. Every failure is
+        the same 401 invalid_credentials (no hint which part was wrong). `tenant` with `email` must match
+        the account's own tenant.
+      requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/LoginRequest" } } } }
       responses: { "200": { description: Session cookie set }, "401": { $ref: "#/components/responses/Problem" } }
+  /auth/token:
+    post:
+      security: []
+      summary: Sign in a native client (Chrome extension, Android, desktop) and get a bearer token (rate limited, 10/min per IP)
+      description: |
+        Same session as the cookie sign-in (same roles; ends when the user is disabled), with a sliding
+        idle lifetime of CLIENT_TOKEN_TTL_DAYS (default 30). The softphone login for the user's own
+        extension is then GET /tenants/{tid}/agent/sip; wss_url null means wss://<this host>/sip/ws.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/LoginRequest"
+                - type: object
+                  required: [client]
+                  properties:
+                    client: { type: string, enum: [chrome-extension, android, desktop] }
+                    device_name: { type: string, maxLength: 120 }
+      responses:
+        "200":
+          description: Signed in (Cache-Control no-store)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  access_token: { type: string }
+                  token_type: { type: string, enum: [Bearer] }
+                  expires_in: { type: integer, description: Idle lifetime in seconds; every authenticated call extends it }
+                  user: { type: object, description: "Same as GET /auth/me user: id, tenant_id, email, display_name, roles, sip_subscriber_id, extension" }
+                  tenants: { type: array, items: { type: object } }
+        "401": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+  /auth/token/revoke: { post: { summary: Sign out the bearer token (or cookie) this request carries, responses: { "204": { description: Signed out } } } }
   /auth/logout: { post: { summary: Sign out, responses: { "204": { description: Signed out } } } }
   /auth/me: { get: { summary: Current user and the tenants they can open, responses: { "200": { description: OK }, "401": { $ref: "#/components/responses/Problem" } } } }
+  /auth/session: { get: { summary: "Same as /auth/me, but 204 (not 401) when nobody is signed in; the console's start-up check", responses: { "200": { description: OK }, "204": { description: Not signed in } } } }
+  /site:
+    get:
+      summary: "The install, without sign-in: deployment (appliance = one company, the default; multi), the appliance's company name and short name, and whether first-run setup is still needed"
+      security: []
+      responses: { "200": { description: "{deployment, company: {name, slug} | null, setup_needed}" } }
+  /site/setup:
+    post:
+      summary: "Appliance first run (system admin only): create the one company and its first admin, then continue signed in as that admin. 409 once a company exists or with ZC_DEPLOYMENT=multi"
+      requestBody: { content: { application/json: { schema: { type: object, required: [name, slug, sip_domain, admin], properties: { name: { type: string }, slug: { type: string }, sip_domain: { type: string }, admin: { type: object, required: [email, display_name, password], properties: { email: { type: string }, display_name: { type: string }, password: { type: string, minLength: 5 } } } } } } } }
+      responses: { "201": { description: "{company, admin}; sets the session cookie" }, "409": { description: Already set up, or not an appliance }, "422": { description: Field errors } }
   /auth/password:
     post:
-      summary: Change own password
+      summary: "Change own password (new one 5 to 256 characters)"
       requestBody: { content: { application/json: { schema: { type: object, properties: { current_password: { type: string }, new_password: { type: string } } } } } }
       responses: { "204": { description: Changed }, "422": { $ref: "#/components/responses/Problem" } }
   /auth/jwks.json: { get: { security: [], summary: Public Ed25519 keys for service JWTs (ADR 0003 §5), responses: { "200": { description: JWKS } } } }
@@ -88,15 +151,45 @@ paths:
     get: { summary: List extensions, responses: { "200": { description: OK } } }
     post:
       summary: Create an extension; publishes zc.<tid>.pbx.extension.created
-      requestBody: { content: { application/json: { schema: { type: object, required: [extension, display_name], properties: { extension: { type: string }, display_name: { type: string }, record_calls: { type: boolean } } } } } }
+      requestBody: { content: { application/json: { schema: { type: object, required: [extension, display_name], properties: { extension: { type: string }, display_name: { type: string }, record_calls: { type: boolean }, sip_password: { type: string, minLength: 5, maxLength: 64, description: "Optional custom SIP password, printable ASCII without spaces; when set it is not returned (custom_password: true). Empty = generated and returned once." } } } } } }
       responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Extension" } } } }, "409": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/extensions/{id}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
     patch: { summary: Update display name or recording; publishes extension.updated, responses: { "200": { description: OK } } }
     delete: { summary: Delete; publishes extension.deleted, responses: { "204": { description: Deleted } } }
+  /tenants/{tid}/extensions/{id}/settings:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    get: { summary: "Call handling for the extension with defaults filled in (docs/user-settings.md). Admins and supervisors.", responses: { "200": { description: OK } } }
+    put:
+      summary: "Change call handling (any subset of fields; forwarding statuses sent replace stored ones). Publishes pbx.extension.updated with settings_version. Admins."
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/extensions/{id}/settings/preview:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    post:
+      summary: "Where a call would go: {at?, caller: internal|external, outcome: no_answer|busy|offline, settings?: unsaved changes}. Returns {status, reason, rings, ring_seconds, destination, steps, office_hours}. Saves nothing."
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/extensions/{id}/greetings:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    get: { summary: "Voicemail greetings of the extension ({items: [{kind, duration_ms, sample_rate, sha256, updated_at}]})", responses: { "200": { description: OK } } }
+  /tenants/{tid}/extensions/{id}/greetings/{kind}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }, { name: kind, in: path, required: true, schema: { type: string, enum: [default, available, away, dnd, out_of_office, busy] } }]
+    get: { summary: The greeting audio, responses: { "200": { description: OK, content: { audio/wav: {} } } } }
+    put:
+      summary: "Save a greeting: {audio_base64} of a 16-bit PCM mono 8/16 kHz WAV up to 5 MB. Admins."
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
+    delete: { summary: Remove a greeting, responses: { "204": { description: Removed } } }
+  /tenants/{tid}/extensions/{id}/settings/copy:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    post:
+      summary: "Copy sections of this extension's settings to other extensions (call_handling, voicemail, office_hours, options). Never copies status, voicemail PIN or greetings. All targets or none. Tenant admins only"
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [to, sections], properties: { to: { type: array, items: { type: string }, maxItems: 500 }, sections: { type: array, items: { type: string, enum: [call_handling, voicemail, office_hours, options] } } } } } } }
+      responses: { "200": { description: "{copied: [{extension_id, extension}], sections}" }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/extensions/{id}/reset_password:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
-    post: { summary: New random SIP password (returned once), responses: { "200": { description: OK } } }
+    post:
+      summary: New SIP password. Custom when sip_password is given (5 to 64 printable ASCII, no spaces; answer has custom_password true), otherwise random and returned once as sip_password
+      requestBody: { required: false, content: { application/json: { schema: { type: object, properties: { sip_password: { type: string, minLength: 5, maxLength: 64 } } } } } }
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/users:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get: { summary: List users, responses: { "200": { description: OK } } }
@@ -104,13 +197,30 @@ paths:
       summary: Add a user
       requestBody: { content: { application/json: { schema: { type: object, required: [email, display_name, roles], properties: { email: { type: string }, display_name: { type: string }, roles: { type: array, items: { $ref: "#/components/schemas/Role" } }, sip_subscriber_id: { type: [string, "null"] }, password: { type: string } } } } } }
       responses: { "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } } }
+  /tenants/{tid}/users/export.csv:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "All users as CSV (UTF-8 with BOM). Columns: email, display_name, first_name, last_name, mobile, language, time_zone, roles (';'-separated, tenant_admin shown as admin), extension, ring_seconds, voicemail_email, disabled (yes/no). Cells starting with = + - @ get a leading apostrophe. Tenant admins only"
+      responses: { "200": { description: CSV file, content: { text/csv: { schema: { type: string } } } } }
+  /tenants/{tid}/users/import:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Create or update users from CSV (same columns as export; only email required; max 2000 rows, 2 MB). dry_run (default true) checks without saving. Applying is all-or-nothing. New users get initial_password once in the answer"
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [csv], properties: { csv: { type: string }, dry_run: { type: boolean, default: true } } } } } }
+      responses:
+        "200": { description: "{applied, results: [{row, email, action: create|update|error, extension_action?: link|create|keep, errors?, initial_password?}]}" }
+        "422": { description: "Bad header (Problem), or a row failed while applying: {applied: false, results} with nothing saved" }
   /tenants/{tid}/users/{id}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
-    patch: { summary: Update name, roles, extension or disabled, responses: { "200": { description: OK } } }
+    get: { summary: "One user, with profile fields (first_name, last_name, mobile E.164, language, time_zone)", responses: { "200": { description: OK } } }
+    patch: { summary: "Update name, roles, extension, disabled and profile fields (first_name, last_name, mobile, language, time_zone; null clears)", responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } } }
     delete: { summary: Delete a user, responses: { "204": { description: Deleted } } }
   /tenants/{tid}/users/{id}/reset_password:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
-    post: { summary: New temporary password (returned once), responses: { "200": { description: OK } } }
+    post:
+      summary: New sign-in password. Custom when password is given (5 to 256 characters; answer is custom true), otherwise random and returned once as initial_password
+      requestBody: { required: false, content: { application/json: { schema: { type: object, properties: { password: { type: string, minLength: 5, maxLength: 256 } } } } } }
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/cdrs:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/limit" }, { $ref: "#/components/parameters/cursor" }, { name: q, in: query, schema: { type: string } }]
     get: { summary: Call detail records, newest first (read-only), responses: { "200": { description: OK } } }
@@ -125,10 +235,19 @@ paths:
         "404": { description: "No such call (not_found), not recorded (not_recorded) or file missing (recording_missing)" }
         "416": { description: Range not satisfiable }
         "503": { description: Recordings storage not mounted (recordings_unavailable) }
+  /tenants/{tid}/calls/{call_id}/recording:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: call_id, in: path, required: true, schema: { type: string, format: uuid } }, { name: download, in: query, schema: { type: string, enum: ["1"] } }]
+    get:
+      summary: "The same recording by pbx-control's call id (the CDR's call_uuid); same access rules, ranges and audit."
+      responses:
+        "200": { description: The recording, content: { audio/wav: {} } }
+        "206": { description: Part of the recording (Range) }
+        "403": { description: Not the caller's call }
+        "404": { description: "No such call, not recorded (not_recorded) or file missing (recording_missing)" }
   /services:
     get: { summary: "Which ZenConnect services this console can reach ({items: [{name, available}]})", responses: { "200": { description: OK } } }
   /svc/{service}/{path}:
-    parameters: [{ name: service, in: path, required: true, schema: { type: string, enum: [acd, ivr-studio, device-provisioning, integrations, channels, conv-intel, reporting, dialer] } }, { name: path, in: path, required: true, schema: { type: string } }]
+    parameters: [{ name: service, in: path, required: true, schema: { type: string, enum: [acd, ivr-studio, device-provisioning, integrations, channels, conv-intel, reporting, dialer, collab, recordings] } }, { name: path, in: path, required: true, schema: { type: string } }]
     get: { summary: "Proxy to <service>/api/v1/<path> with a token minted for the signed-in user (also POST, PUT, PATCH, DELETE). Tenant paths need membership.", responses: { "403": { description: Tenant-less path not allowed }, "503": { description: "service_not_installed or service_unavailable" } } }
   /tenants/{tid}/audit:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/limit" }, { $ref: "#/components/parameters/cursor" }]
@@ -151,6 +270,98 @@ paths:
       summary: "Agent actions: set_state, answer, hold, resume, hangup, transfer (publishes zc.<tid>.pbx.cmd.<action>)"
       requestBody: { content: { application/json: { schema: { type: object, required: [action], properties: { action: { type: string, enum: [set_state, answer, hold, resume, hangup, transfer] }, call_uuid: { type: string }, state: { type: string, enum: [available, away, wrap_up, offline] }, disposition: { type: string }, notes: { type: string }, target: { type: string } } } } } }
       responses: { "202": { description: Accepted } }
+  /tenants/{tid}/agent/profile:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The caller's call-center profile. {eligible:false, reason: not_an_agent|no_contact_center} for people the ACD does not know (show no call-center controls); else {eligible:true, agent:{state, reason, pending_state, since, enabled, extension, answered_today}, queues:[{id, name, display_name, number}], queues_unavailable}"
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/agent/state:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    put:
+      summary: "Set the caller's own availability in the ACD (agent, supervisor, tenant_admin). available also finishes wrap-up; reason only with away. {ok, pending, state}: pending when the change waits for the current call to end."
+      requestBody: { content: { application/json: { schema: { type: object, required: [state], properties: { state: { type: string, enum: [available, away, logged_out] }, reason: { type: string, enum: [break, lunch, meeting, training, outbound, other] } } } } } }
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/directory:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Company directory for click-to-call (any member of the tenant): {items:[{extension, name, label, is_me, user_id}], truncated}. No e-mail addresses. user_id is the linked web user, or null."
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 60 }, description: Extension prefix or part of a name }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 200 } }
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/me/voicemail:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The caller's OWN mailbox (their extension's): {extension, new, total, items:[{id, folder, created_at, read_at, caller_name, caller_number, duration_seconds, audio}]}. Cache-Control no-store. 409 no_extension, 503 voicemail_unavailable."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/me/voicemail/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: Mark one of your messages read or unread (updates the phone's message-waiting light)
+      requestBody: { content: { application/json: { schema: { type: object, required: [action], properties: { action: { type: string, enum: [read, unread] } } } } } }
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+    delete:
+      summary: Delete one of your messages (audited)
+      responses: { "204": { description: Deleted }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/me/voicemail/{id}/audio:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      summary: "The recording (audio/wav or audio/mpeg, Range supported, private no-store). Only from your own box; playback is audited."
+      responses: { "200": { description: Audio }, "206": { description: Partial audio }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/analytics/calls:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Every call in the company for the Analytics page (supervisors and tenant admins). Query from, to (ISO), direction=inbound,outbound,internal, status=answered,missed,no_answer,busy,failed, extension, queue (uuid), q (number, name or call id), min_talk (s), recorded=1, call_class (032 classes or none), order=newest|oldest, cursor, limit (max 200), format=csv (up to 50,000 rows, audited as calls.export). Queue calls are answered by the phone system for hold music, so their answered_at, ring_seconds and talk_seconds come from the agent's answer (rpt_queue_legs) and a caller who hung up in the queue is missed. -> {items:[{id, call_id, started_at, answered_at, ended_at, direction, status, hangup_cause, call_class, from, to, via, queue, trunk, answered_by, ring_seconds, talk_seconds, recorded, cost}], next_cursor}"
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/analytics/calls/summary:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Totals for the same filters: total, answered, missed, no_answer, busy, failed, inbound, outbound, internal, recorded, talk_seconds, avg_talk_seconds, avg_ring_seconds, longest_seconds, unique_callers, cost, currency, by_class (counted without the call_class filter, for the type tabs)."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/me/calls:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The caller's OWN call history (migration 026): CDRs their extension placed, was dialled on, rang or answered (rpt_calls), or that came in on a DID routed to it. Query type=all|missed|incoming|outgoing|answered, scope=all|internal|external, q, from, to (ISO), with=<number>, min_seconds, recorded=1, cursor, limit. -> {extension, items:[{id, call_id, started_at, answered_at, ended_at, duration_seconds, talk_seconds, direction incoming|outgoing, scope internal|external, status answered|missed|answered_elsewhere|no_answer|busy|failed, party:{number, name, extension, user_id}, via, answered_by, hangup_cause, recorded}], next_cursor}. Newest first by start time. 409 no_extension."
+      responses: { "200": { description: OK } }
+    delete:
+      summary: "Clear my history (calls up to now are hidden for me only; CDRs stay)."
+      responses: { "204": { description: Cleared } }
+  /tenants/{tid}/me/calls/summary:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "{extension, missed_new (since I last looked, 30 days), seen_at, last_missed_at, today:{total, missed, incoming, outgoing, talk_seconds}}. since=<ISO> is the start of the person's day (default UTC midnight)."
+      responses: { "200": { description: OK } }
+  /tenants/{tid}/me/calls/seen:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Marks my missed calls as seen (clears the badge)."
+      responses: { "200": { description: OK } }
+  /tenants/{tid}/me/calls/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string } }]
+    delete:
+      summary: "Removes one of my calls from my history. 404 when it is not mine."
+      responses: { "204": { description: Hidden } }
+  /tenants/{tid}/me/phone-prefs:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "{prefs:{people?:{view grid|list, sort name|extension|status, show_offline, show_phone_only, group}, calls?:{default_type, ...}}, cleared_before}"
+      responses: { "200": { description: OK } }
+    put:
+      summary: "Merges the given sections into my Phone page choices."
+      responses: { "200": { description: OK } }
+  /tenants/{tid}/me/favorites:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "My speed dials: {items:[{kind extension|number, value, label, name, user_id, created_at}]}. Favourite colleagues with an account live in collab (favorites/{user_id})."
+      responses: { "200": { description: OK } }
+  /tenants/{tid}/me/favorites/{kind}/{value}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: kind, in: path, required: true, schema: { type: string, enum: [extension, number] } }, { name: value, in: path, required: true, schema: { type: string } }]
+    put:
+      summary: "Adds or relabels a favourite {label?}. 404 for an unknown extension or a value that isn't dialable. Up to 200."
+      responses: { "200": { description: OK } }
+    delete:
+      summary: "Removes a favourite."
+      responses: { "204": { description: Removed } }
   /tenants/{tid}/agent/sip:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:

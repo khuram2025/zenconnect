@@ -3,7 +3,7 @@ import { subjectMatches } from "../src/events/bus.js";
 import { makeEvent, parseEnvelope } from "../src/events/envelope.js";
 import { uuidv7 } from "../src/lib/uuid.js";
 import { TenantLive } from "../src/live/projection.js";
-import { generatePassword, passwordProblem } from "../src/auth/password.js";
+import { generatePassword, passwordProblem, sipPasswordProblem } from "../src/auth/password.js";
 import { TokenIssuer } from "../src/auth/jwt.js";
 import { createLocalJWKSet, jwtVerify } from "jose";
 
@@ -38,11 +38,19 @@ describe("subjects and envelopes (ADR 0003)", () => {
 });
 
 describe("passwords", () => {
-  it("enforces length and variety", () => {
-    expect(passwordProblem("short1")).toMatch(/12/);
-    expect(passwordProblem("alllowercaseletters")).toMatch(/Mix/);
-    expect(passwordProblem("Correct-horse-9")).toBeNull();
+  it("needs at least 5 characters for a sign-in password", () => {
+    expect(passwordProblem("abcd")).toMatch(/5/);
+    expect(passwordProblem("abcde")).toBeNull();
+    expect(passwordProblem("x".repeat(257))).toMatch(/256/);
     expect(passwordProblem(generatePassword())).toBeNull();
+  });
+  it("needs 5 to 64 printable characters without spaces for a custom SIP password", () => {
+    expect(sipPasswordProblem("1234")).toMatch(/5/);
+    expect(sipPasswordProblem("12345")).toBeNull();
+    expect(sipPasswordProblem("P@ss-word!9")).toBeNull();
+    expect(sipPasswordProblem("has space")).toMatch(/spaces/);
+    expect(sipPasswordProblem("pässwort")).toMatch(/spaces/);
+    expect(sipPasswordProblem("x".repeat(65))).toMatch(/64/);
   });
 });
 
@@ -183,6 +191,23 @@ describe("live projection", () => {
     expect(t.agents.get("1002")).toMatchObject({ state: "available", call_uuid: null, handled: 1, talk_seconds: 10 });
   });
 
+  it("puts a logged-out agent back to offline after a direct call, not available", () => {
+    const t = new TenantLive();
+    const t0 = Date.now() - 30_000;
+    t.loadAcdWallboard({ agents: [{ extension: "1001", display_name: "Alice", state: "logged_out" }] });
+    expect(t.agents.get("1001")).toMatchObject({ state: "offline" });
+    t.apply(ev("zc.call.started", { call_id: "d2", direction: "internal", caller_id_number: "1003" }, t0));
+    t.apply(ev("zc.call.answered", { call_id: "d2", answered_by_extension: "1001" }, t0 + 2000));
+    expect(t.agents.get("1001")).toMatchObject({ state: "busy" });
+    t.apply(ev("zc.call.ended", { call_id: "d2" }, t0 + 9000));
+    expect(t.agents.get("1001")).toMatchObject({ state: "offline", call_uuid: null });
+    // An unknown extension (never reported by the ACD) is offline, too.
+    t.apply(ev("zc.call.started", { call_id: "d3", direction: "internal", caller_id_number: "1003" }, t0 + 10_000));
+    t.apply(ev("zc.call.answered", { call_id: "d3", answered_by_extension: "1009" }, t0 + 11_000));
+    t.apply(ev("zc.call.ended", { call_id: "d3" }, t0 + 15_000));
+    expect(t.agents.get("1009")).toMatchObject({ state: "offline" });
+  });
+
   it("seeds from the ACD wallboard snapshot", () => {
     const t = new TenantLive();
     const now = Date.now();
@@ -208,5 +233,26 @@ describe("live projection", () => {
     t.apply(ev("zc.agent.state_changed", { extension: "1002", state: "away" }, Date.now()));
     const copy = TenantLive.fromSnapshot(JSON.parse(JSON.stringify(t.snapshot())));
     expect(copy.agents.get("1002")!.state).toBe("away");
+  });
+});
+
+describe("voicemail file paths from pbx-control (routes/phone.ts)", () => {
+  it("accepts only a message file in this extension's own box", async () => {
+    const { ownVoicemailPath } = await import("../src/routes/phone.js");
+    const ok = "default/acme.local/1001/msg_0b0e7d4c-1111-4222-8333-944444444401.wav";
+    expect(ownVoicemailPath(ok, "acme.local", "1001")).toBe(ok);
+    expect(ownVoicemailPath("default/acme.local/1001/msg_abc.mp3", "acme.local", "1001")).toBe("default/acme.local/1001/msg_abc.mp3");
+    for (const bad of [
+      "default/acme.local/1002/msg_abc.wav", // someone else's box
+      "default/globex.local/1001/msg_abc.wav", // other tenant
+      "default/acme.local/1001/../1002/msg_abc.wav",
+      "../acme.local/1001/msg_abc.wav",
+      "default/acme.local/1001/greeting_1.wav", // not a message
+      "default/acme.local/1001/msg_abc.txt",
+      "/etc/passwd",
+      "acme.local/1001/msg_abc.wav",
+      "",
+    ]) expect(ownVoicemailPath(bad, "acme.local", "1001"), bad).toBeNull();
+    expect(ownVoicemailPath(null, "acme.local", "1001")).toBeNull();
   });
 });

@@ -131,6 +131,12 @@ func run(log *slog.Logger) error {
 	if u := os.Getenv("AI_GATEWAY_URL"); u != "" {
 		gw := &gateway.Client{BaseURL: u}
 		switch {
+		case os.Getenv("AI_GATEWAY_SIGNING_KEY") != "":
+			ts, err := gateway.SigningKeyHex(os.Getenv("AI_GATEWAY_SIGNING_KEY"), env("AI_GATEWAY_SIGNING_KID", "conv-intel"))
+			if err != nil {
+				return fmt.Errorf("AI_GATEWAY_SIGNING_KEY: %w", err)
+			}
+			gw.Token = ts
 		case os.Getenv("AI_GATEWAY_SIGNING_KEY_FILE") != "":
 			ts, err := gateway.SigningKey(os.Getenv("AI_GATEWAY_SIGNING_KEY_FILE"), env("AI_GATEWAY_SIGNING_KID", "conv-intel"))
 			if err != nil {
@@ -141,6 +147,14 @@ func run(log *slog.Logger) error {
 			gw.Token = gateway.StaticToken(os.Getenv("AI_GATEWAY_TOKEN"))
 		}
 		eng.Gateway = gw
+		// Speech keys picked in the console (AI settings) come first; tenants without
+		// picks use SPEECH_PROVIDERS. Needs conv-intel's own gateway token.
+		if gw.Token != nil && env("SPEECH_FROM_AI_SETTINGS", "1") != "0" {
+			router.Providers = append([]speech.Recognizer{&speech.Settings{
+				Fetch: gw.SpeechTargets, OnPremOnly: eng.OnPremOnly,
+				OnError: func(err error) { log.Warn("speech settings", "err", err) },
+			}}, router.Providers...)
+		}
 	} else {
 		log.Warn("AI_GATEWAY_URL not set: summaries are extractive, AI scorecard questions need human review, no model suggestions")
 	}

@@ -1,18 +1,20 @@
 import { createReadStream } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { sep } from "node:path";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
 import { audit } from "../lib/audit.js";
 import { Problem, forbidden, notFound } from "../lib/problem.js";
+import { isMyCall } from "./call-history.js";
 
 /**
  * Call recording playback (ADR 0004 §7). FreeSWITCH writes recordings to the zc_recordings
  * volume, which web-admin mounts read-only; the files have no tenant protection of their
  * own, so access is decided here:
  *  - the CDR is read under the tenant's RLS (another tenant's call is 404);
- *  - supervisors and tenant admins hear any call, an agent only calls their extension was on;
+ *  - supervisors and tenant admins hear any call, others only their own calls (isMyCall: placed,
+ *    dialled, rang or answered by their extension, or on a DID that routes to it);
  *  - the file must sit under <recordings>/<tenant sip domain>/, after resolving symlinks.
  * Every playback start is written to the audit log.
  */
@@ -56,15 +58,30 @@ export async function recordingRoutes(api: FastifyInstance, ctx: Ctx) {
   const recent = new Map<string, number>();
 
   api.get<P>("/tenants/:tid/cdrs/:id/recording", async (req, reply) => {
-    const { tid, id } = req.params;
+    if (!/^\d{1,18}$/.test(req.params.id)) throw notFound("Call");
+    return serve(req, reply, { id: req.params.id });
+  });
+
+  // The same, by call id (pbx-control's call_id = the CDR's call_uuid), for screens that
+  // start from a transcript or an evaluation rather than a CDR row.
+  api.get<P>("/tenants/:tid/calls/:id/recording", async (req, reply) => {
+    if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) throw notFound("Call");
+    return serve(req, reply, { uuid: req.params.id.toLowerCase() });
+  });
+
+  async function serve(req: FastifyRequest<P>, reply: FastifyReply, by: { id: string } | { uuid: string }) {
+    const { tid } = req.params;
     const { principal, roles } = await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor", "agent"]);
-    if (!/^\d{1,18}$/.test(id)) throw notFound("Call");
 
     const row = await ctx.db.tenant(tid, async (c) => {
-      const r = await c.query<{ recording_path: string | null; caller_id_number: string | null; destination_number: string | null; sip_domain: string }>(
-        `SELECT c.recording_path, c.caller_id_number, c.destination_number, t.sip_domain
-           FROM cdrs c JOIN tenants t ON t.id = c.tenant_id WHERE c.id = $1`,
-        [id],
+      const r = await c.query<{ id: string; recording_path: string | null; caller_id_number: string | null; destination_number: string | null; sip_domain: string }>(
+        "id" in by
+          ? `SELECT c.id::text, c.recording_path, c.caller_id_number, c.destination_number, t.sip_domain
+               FROM cdrs c JOIN tenants t ON t.id = c.tenant_id WHERE c.id = $1`
+          : `SELECT c.id::text, c.recording_path, c.caller_id_number, c.destination_number, t.sip_domain
+               FROM cdrs c JOIN tenants t ON t.id = c.tenant_id WHERE c.call_uuid = $1
+              ORDER BY (c.recording_path IS NOT NULL) DESC, c.id DESC LIMIT 1`,
+        ["id" in by ? by.id : by.uuid],
       );
       const cdr = r.rows[0];
       if (!cdr) return null;
@@ -73,11 +90,13 @@ export async function recordingRoutes(api: FastifyInstance, ctx: Ctx) {
         const s = await c.query<{ username: string }>("SELECT username FROM sip_subscribers WHERE id = $1", [principal.sip_subscriber_id]);
         ext = s.rows[0]?.username ?? null;
       }
-      return { ...cdr, ext };
+      // Same rule as the person's own call history (placed, dialled, rang, answered, or their DID).
+      const mine = !!ext && (await isMyCall(c, cdr.id, ext));
+      return { ...cdr, ext, mine };
     });
     if (!row) throw notFound("Call");
     const privileged = roles.includes("tenant_admin") || roles.includes("supervisor");
-    if (!privileged && !(row.ext && (row.ext === row.caller_id_number || row.ext === row.destination_number))) {
+    if (!privileged && !row.mine) {
       throw forbidden("You can only play recordings of your own calls");
     }
     if (!row.recording_path) throw new Problem(404, "not_recorded", "Not recorded", "This call was not recorded.");
@@ -106,6 +125,7 @@ export async function recordingRoutes(api: FastifyInstance, ctx: Ctx) {
       throw new Problem(416, "range_not_satisfiable", "Range not satisfiable");
     }
 
+    const id = row.id;
     if (!range || range.start === 0) {
       const key = `${principal.id}:${tid}:${id}`;
       const now = Date.now();
@@ -128,5 +148,5 @@ export async function recordingRoutes(api: FastifyInstance, ctx: Ctx) {
     }
     reply.header("Content-Length", String(size));
     return reply.send(createReadStream(file));
-  });
+  }
 }

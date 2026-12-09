@@ -4,7 +4,7 @@
 export interface FieldError { field: string; message: string }
 
 export class ApiError extends Error {
-  constructor(public status: number, public code: string, public title: string, public detail?: string, public errors: FieldError[] = []) {
+  constructor(public status: number, public code: string, public title: string, public detail?: string, public errors: FieldError[] = [], public problem: Record<string, unknown> | null = null) {
     super(detail ?? title);
   }
   fieldError(name: string) {
@@ -31,7 +31,7 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
   const data = text ? JSON.parse(text) : null;
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith("/auth/login")) onUnauthorized?.();
-    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? res.statusText, data?.detail, data?.errors ?? []);
+    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? res.statusText, data?.detail, data?.errors ?? [], data);
   }
   return data as T;
 }
@@ -40,4 +40,13 @@ export const post = <T,>(path: string, body: unknown = {}) => api<T>(path, { met
 export const patch = <T,>(path: string, body: unknown) => api<T>(path, { method: "PATCH", body });
 export const del = (path: string) => api<void>(path, { method: "DELETE" });
 
-export const errorText = (e: unknown) => (e instanceof ApiError ? e.detail ?? e.title : "Something went wrong. Try again.");
+export const errorText = (e: unknown) => {
+  if (!(e instanceof ApiError)) return "Something went wrong. Try again.";
+  if (e.detail) return e.detail;
+  // No detail but field errors (e.g. a 422 on an action, not a form): say what they are.
+  if (e.errors.length) {
+    const t = e.errors.map((x) => x.message).join("; ");
+    return t.charAt(0).toUpperCase() + t.slice(1) + ".";
+  }
+  return e.title;
+};

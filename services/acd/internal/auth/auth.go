@@ -24,6 +24,7 @@ type Claims struct {
 	Audience audience  `json:"aud"`
 	TenantID string    `json:"tid,omitempty"`
 	Roles    []string  `json:"roles,omitempty"`
+	Ext      string    `json:"ext,omitempty"` // the user's own extension, if any
 	Expiry   int64     `json:"exp"`
 	IssuedAt int64     `json:"iat"`
 	JTI      string    `json:"jti,omitempty"`

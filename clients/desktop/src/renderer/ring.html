@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'">
+<title>Incoming call</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="ring.css">
+</head>
+<body>
+<div class="ring" role="alertdialog" aria-label="Incoming call">
+  <div class="top" id="open" title="Open ZenConnect">
+    <div class="avatar" id="avatar"></div>
+    <div class="who">
+      <div class="label">Incoming call</div>
+      <div class="name" id="name"></div>
+      <div class="num" id="num"></div>
+    </div>
+  </div>
+  <div class="actions">
+    <button class="decline" id="decline">Decline</button>
+    <button class="success" id="answer">Answer</button>
+  </div>
+</div>
+<script src="ring.js"></script>
+</body>
+</html>

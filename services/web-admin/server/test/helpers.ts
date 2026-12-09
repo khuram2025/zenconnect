@@ -1,5 +1,5 @@
 import pg from "pg";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, symlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -59,7 +59,7 @@ export async function freshDatabase(): Promise<{ name: string; admin: pg.Client;
   };
 }
 
-export async function makeApp(dbInfo: { name: string; host: string; port: number }, opts: { simulate?: boolean } = {}) {
+export async function makeApp(dbInfo: { name: string; host: string; port: number }, opts: { simulate?: boolean; deployment?: "appliance" | "multi"; siteCompany?: string; livekit?: boolean } = {}) {
   const cfg = loadConfig({
     NODE_ENV: "test",
     PGHOST: process.env.TEST_PGHOST ?? dbInfo.host,
@@ -69,6 +69,12 @@ export async function makeApp(dbInfo: { name: string; host: string; port: number
     APP_DB_PASSWORD: APP_PASS,
     LIVE_SIMULATOR: opts.simulate ? "1" : "0",
     WEB_ROOT: "/nonexistent",
+    // Most suites check isolation between two companies, so they run as a multi-company install;
+    // appliance.test.ts covers the default one-company appliance.
+    ZC_DEPLOYMENT: opts.deployment ?? "multi",
+    ...(opts.siteCompany ? { ZC_SITE_COMPANY: opts.siteCompany } : {}),
+    // Meetings: point at a LiveKit (or a test stand-in) given by the test's environment.
+    ...(opts.livekit ? { LIVEKIT_URL: process.env.LIVEKIT_URL, LIVEKIT_API_KEY: process.env.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: process.env.LIVEKIT_API_SECRET } : {}),
   });
   const db = new Db(cfg.db);
   const sessions = new MemorySessions(3600);
@@ -112,7 +118,32 @@ export function client(app: App) {
     get: (u: string, h?: Record<string, string>) => call("GET", u, undefined, h),
     post: (u: string, b: unknown = {}, h?: Record<string, string>) => call("POST", u, b, h),
     patch: (u: string, b: unknown) => call("PATCH", u, b),
+    put: (u: string, b: unknown) => call("PUT", u, b),
     del: (u: string) => call("DELETE", u),
     login: (email: string, password: string) => call("POST", "/auth/login", { email, password }),
+    /** Headers a signed-in browser sends, for raw app.inject calls. */
+    headers: (): Record<string, string> => ({ ...(cookie ? { cookie } : {}), "x-requested-with": "zenconnect" }),
   };
+}
+
+/**
+ * Links a directory, so a test can put a path inside a tenant's folder that really points outside it.
+ * Windows makes a junction, which needs no privilege; elsewhere a symlink.
+ */
+export function linkDir(target: string, path: string): void {
+  symlinkSync(target, path, process.platform === "win32" ? "junction" : "dir");
+}
+
+/**
+ * Symlinks a file. Windows allows file symlinks only with Developer Mode or as administrator, so
+ * there this returns false instead of failing; the directory-link checks still run.
+ */
+export function linkFile(target: string, path: string): boolean {
+  try {
+    symlinkSync(target, path, "file");
+    return true;
+  } catch (e) {
+    if (process.platform === "win32" && (e as NodeJS.ErrnoException).code === "EPERM") return false;
+    throw e;
+  }
 }

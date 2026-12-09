@@ -1,5 +1,5 @@
 // Register the web phone over WSS and call an extension from headless Chromium (fake microphone).
-// Env: URL (web phone), EXT, DOMAIN, PASSWORD, DEST, HOLD_MS. Prints one JSON line.
+// Env: URL (web phone), EXT, DOMAIN, PASSWORD, DEST, HOLD_MS, WSS (optional SIP WebSocket URL). Prints one JSON line.
 import { chromium } from 'playwright-core';
 
 const env = (k, d) => process.env[k] || d;
@@ -19,6 +19,7 @@ try {
   await page.fill('#ext', env('EXT'));
   await page.fill('#domain', env('DOMAIN'));
   await page.fill('#password', env('PASSWORD'));
+  if (process.env.WSS) await page.fill('#wss', env('WSS'));
   await page.click('#register');
   await page.waitForFunction(() => ['registered', 'failed'].includes(window.zen.regState), null, { timeout: 15000 });
   out.registered = await page.evaluate(() => window.zen.regState === 'registered');

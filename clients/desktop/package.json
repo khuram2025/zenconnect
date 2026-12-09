@@ -1,0 +1,43 @@
+{
+  "name": "zenconnect-desktop",
+  "productName": "ZenConnect",
+  "version": "0.2.0",
+  "private": true,
+  "description": "ZenConnect desktop app for agents: the console and softphone with tray, native call alerts, hotkeys and tel: links.",
+  "author": {
+    "name": "ZenConnect",
+    "email": "desktop@zenconnect.invalid"
+  },
+  "license": "UNLICENSED",
+  "main": "dist/main/main.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "icons": "node scripts/make-icons.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "e2e": "playwright test -c test/e2e/playwright.config.ts",
+    "start": "npm run build && electron .",
+    "dist": "npm run build && electron-builder --publish never"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^22.20.7",
+    "@types/ws": "^8.18.2",
+    "axe-core": "^4.14.1",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "jssip": "^3.14.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "ws": "^8.23.1"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
+  "homepage": "https://github.com/khuram2025/zenconnect",
+  "desktopName": "zenconnect.desktop"
+}

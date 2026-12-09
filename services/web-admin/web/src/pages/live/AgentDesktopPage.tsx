@@ -10,6 +10,7 @@ import { segmentFrom, suggestionFrom } from "@server/live/projection";
 import { api, errorText, post } from "@/lib/api";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { RecordingControls } from "@/components/RecordingControls";
 import { Badge } from "@/components/ui/badge";
 import { Dialog } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/input";
@@ -19,8 +20,11 @@ import { LANG_LABEL, LiveIndicator, SentimentBar, StateChip, STATE_META } from "
 import { cn } from "@/lib/cn";
 import { duration, phone, shortDuration } from "@/lib/format";
 import type { Envelope } from "@server/events/types";
-import { useSoftphone, type Softphone } from "@/lib/softphone";
+import type { Softphone } from "@/lib/softphone";
+import { usePhone } from "@/lib/phone";
 import { PhoneCard } from "@/components/PhoneCard";
+import { PreviewDialer } from "@/components/PreviewDialer";
+import { AskForHelp, type HelpCall } from "@/components/collab/AskForHelp";
 
 const DISPOSITIONS = ["Resolved", "Follow-up needed", "Escalated", "Sale", "Information only", "Wrong number"];
 const LANG_NAME: Record<string, string> = { en: "English", ar: "Arabic" };
@@ -48,8 +52,10 @@ export function AgentDesktopPage() {
     [tid, ext, me?.user.extension],
   );
   // The browser phone logs in as the user's own extension only (not when an admin practises as another).
-  const ownExt = !!me?.user.extension && ext === me.user.extension;
-  const sp = useSoftphone(tid, ownExt);
+  // It is the same phone as the top bar (one registration per browser tab).
+  const shared = usePhone().phone;
+  const ownExt = !!me?.user.extension && ext === me.user.extension && !!shared;
+  const sp = ownExt ? shared : null;
 
   if (!live) {
     return <div className="grid h-full gap-4 p-4 lg:grid-cols-[280px_1fr_320px]"><Skeleton className="h-full" /><Skeleton className="h-full" /><Skeleton className="h-full" /></div>;
@@ -90,13 +96,15 @@ export function AgentDesktopPage() {
         lag={lag}
         simulated={simulated}
         onState={(s) => control("set_state", { state: s })}
+        helpCall={call ? { call_id: call.call_uuid, number: call.caller_id_number, name: call.caller_name, direction: call.direction, queue: call.queue, started_at: call.started_at } : null}
       />
       <div className="grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[272px_minmax(0,1fr)] xl:grid-cols-[272px_minmax(0,1fr)_330px]">
         <div className="flex min-h-0 flex-col gap-4">
-          {ownExt && <PhoneCard tid={tid} sp={sp} now={now} />}
+          {sp && <PhoneCard tid={tid} sp={sp} now={now} />}
+          <PreviewDialer tid={tid} ext={ext} />
           <QueueColumn live={live} now={now} />
         </div>
-        <ActiveColumn key={call?.call_uuid ?? "idle"} tid={tid} call={call} state={state} now={now} simulated={simulated} phone={ownExt ? sp : null} control={control} onEvent={onEvent} agents={[...live.agents.values()].filter((a) => a.extension !== ext)} />
+        <ActiveColumn key={call?.call_uuid ?? "idle"} tid={tid} call={call} state={state} now={now} simulated={simulated} phone={sp} control={control} onEvent={onEvent} agents={[...live.agents.values()].filter((a) => a.extension !== ext)} />
       </div>
     </div>
   );
@@ -104,7 +112,7 @@ export function AgentDesktopPage() {
 
 function StatusBar(p: {
   name: string; ext: string; practice: boolean; state: keyof typeof STATE_META; since: number; now: number; handled: number; talk: number;
-  status: string; lag: number | null; simulated: boolean; onState: (s: string) => void;
+  status: string; lag: number | null; simulated: boolean; onState: (s: string) => void; helpCall: HelpCall | null;
 }) {
   const canChange = p.state !== "busy" && p.state !== "ringing";
   return (
@@ -145,7 +153,10 @@ function StatusBar(p: {
         <span><b className="text-[14px] font-semibold text-fg tabular">{p.handled}</b> calls today</span>
         <span><b className="text-[14px] font-semibold text-fg tabular">{shortDuration(p.talk)}</b> talk time</span>
       </div>
-      <div className="ml-auto"><LiveIndicator status={p.status} lag={p.lag} simulated={p.simulated} /></div>
+      <div className="ml-auto flex items-center gap-3">
+        <AskForHelp call={p.helpCall} />
+        <LiveIndicator status={p.status} lag={p.lag} simulated={p.simulated} />
+      </div>
     </div>
   );
 }
@@ -166,7 +177,7 @@ function QueueColumn({ live, now }: { live: NonNullable<ReturnType<typeof useLiv
         ))}
       </CardBody>
       <div className="px-5 pb-1 pt-2 text-[11.5px] font-medium uppercase tracking-wide text-muted-fg">Waiting callers</div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 scroll-thin">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 scroll-thin focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" tabIndex={0} role="region" aria-label="Waiting callers">
         {waiting.length === 0 && <p className="px-2 py-6 text-center text-[12.5px] text-muted-fg">Nobody is waiting.</p>}
         {waiting.map((c) => {
           const w = (now - (c.queued_at ?? c.started_at)) / 1000;
@@ -304,6 +315,7 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
               <h2 className="truncate text-[17px] font-semibold tracking-tight">{call.caller_name ?? phone(call.caller_id_number)}</h2>
               <Badge tone="info"><Globe className="h-3 w-3" />{LANG_NAME[call.language] ?? call.language}</Badge>
               {call.queue && <Badge>{call.queue}</Badge>}
+              {!simulated && (call.state === "talking" || call.state === "held") && <RecordingControls tid={tid} callId={call.call_uuid} />}
             </div>
             <div className="mt-0.5 font-mono text-[12.5px] text-muted-fg">{phone(call.caller_id_number)}</div>
           </div>
@@ -325,14 +337,14 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
             {simulated ? (
               <>
                 <div className="flex gap-3">
-                  <Button size="lg" variant="success" className="min-w-40" onClick={() => control("answer", { call_uuid: call.call_uuid })}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
+                  <Button size="lg" variant="success" className="min-w-40" data-testid="desktop-answer-simulated" onClick={() => control("answer", { call_uuid: call.call_uuid })}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
                 </div>
                 <p className="text-[12px] text-muted-fg">Unanswered calls go back to the queue after 25 seconds.</p>
               </>
             ) : browserRinging ? (
               <>
                 <div className="flex gap-3">
-                  <Button size="lg" variant="success" className="min-w-40" onClick={() => sp?.answer()}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
+                  <Button size="lg" variant="success" className="min-w-40" data-testid="desktop-answer" onClick={() => sp?.answer()}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
                 </div>
                 <p className="text-[12px] text-muted-fg">Answers in this browser. Your desk phone rings too; pick up either one.</p>
               </>

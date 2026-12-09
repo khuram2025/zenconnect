@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'">
+<title>ZenConnect settings</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap" style="max-width:580px">
+  <div class="brand"><img src="logo.svg" alt=""><div><h1>Settings</h1><p id="version"></p></div></div>
+
+  <div class="card">
+    <h2>Server</h2>
+    <p id="server"></p>
+    <div id="certs"></div>
+    <div class="row end"><button id="forget" class="danger">Forget approved certificates</button><button id="change">Change server…</button></div>
+  </div>
+
+  <div class="card">
+    <h2>Behaviour</h2>
+    <label class="switch"><input type="checkbox" id="openAtLogin"><span><b>Start when I sign in to this computer</b><small>Opens in the tray so your phone is ready for calls.</small></span></label>
+    <label class="switch"><input type="checkbox" id="closeToTray"><span><b>Keep running when the window is closed</b><small>Calls still ring. Quit from the tray icon.</small></span></label>
+    <label class="switch"><input type="checkbox" id="startHidden"><span><b>Start hidden in the tray</b><small>Even when you open it yourself.</small></span></label>
+    <label class="switch"><input type="checkbox" id="showWindowOnAnswer"><span><b>Bring the window forward when I answer</b><small>From the hotkey or the ring pop-up.</small></span></label>
+    <label class="switch"><input type="checkbox" id="registerLinks"><span><b>Open call links with ZenConnect</b><small>tel:, sip: and callto: links in your browser and CRM dial from here. Your system may ask you to confirm the default app.</small></span></label>
+  </div>
+
+  <div class="card">
+    <h2>Hotkeys</h2>
+    <p>Work from any app, even when ZenConnect is minimised. Use Ctrl, Alt or Shift plus a key, e.g. <code>CommandOrControl+Alt+A</code>. Leave empty to turn one off.</p>
+    <div class="keys" id="keys"></div>
+    <div class="error hidden" id="keys-error"></div>
+    <div class="row end" style="margin-top:12px"><button id="keys-reset">Reset</button><button class="primary" id="keys-save">Save hotkeys</button></div>
+  </div>
+
+  <div class="card">
+    <h2>Updates</h2>
+    <p id="update-status"></p>
+    <label class="field" for="updateUrl">Update address</label>
+    <input type="url" id="updateUrl" spellcheck="false">
+    <div class="hint">Leave empty to turn automatic updates off.</div>
+    <div class="error hidden" id="update-error"></div>
+    <div class="row end" style="margin-top:12px"><button id="restart" class="hidden">Restart to update</button><button id="check">Check now</button><button id="update-save">Save</button></div>
+  </div>
+
+  <p class="hint"><a href="#" id="logs">Open log folder</a> for support.</p>
+</div>
+<script src="settings.js"></script>
+</body>
+</html>

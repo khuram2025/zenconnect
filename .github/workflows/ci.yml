@@ -51,7 +51,7 @@ jobs:
           phase0=true
           if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             git diff --name-only "$BASE"...HEAD \
-              | grep -qvE '^(deploy/compose/(telephony|webphone)/|services/|docs/|deploy/appliance/|tests/phase1|tests/(sipp|tools|webrtc)/|\.github/(workflows/(telephony|appliance)\.yml|actions/)|.*\.md$)' \
+              | grep -qvE '^(deploy/compose/(telephony|webphone)/|services/|clients/|docs/|deploy/appliance/|tests/phase1|tests/(sipp|tools|webrtc)/|\.github/(workflows/(telephony|appliance)\.yml|actions/)|.*\.md$)' \
               || phase0=false
           fi
           echo "phase0=$phase0" >> "$GITHUB_OUTPUT"
@@ -110,8 +110,12 @@ jobs:
       - name: detect toolchains
         id: tc
         env:
-          SVC: services/${{ matrix.service }}
+          NAME: ${{ matrix.service }}
         run: |
+          # services are listed by name, client apps as clients/<name>
+          case "$NAME" in clients/*) SVC=$NAME ;; *) SVC=services/$NAME ;; esac
+          echo "dir=$SVC" >> "$GITHUB_OUTPUT"
+          echo "slug=${NAME//\//-}" >> "$GITHUB_OUTPUT"
           [ -f "$SVC/go.mod" ] && echo go=true >> "$GITHUB_OUTPUT"
           [ -f "$SVC/package.json" ] && echo node=true >> "$GITHUB_OUTPUT"
           { [ -f "$SVC/pyproject.toml" ] || compgen -G "$SVC/requirements*.txt" >/dev/null; } && echo python=true >> "$GITHUB_OUTPUT"
@@ -120,8 +124,8 @@ jobs:
       - if: steps.tc.outputs.go == 'true'
         uses: actions/setup-go@v6
         with:
-          go-version-file: services/${{ matrix.service }}/go.mod
-          cache-dependency-path: services/${{ matrix.service }}/go.sum
+          go-version-file: ${{ steps.tc.outputs.dir }}/go.mod
+          cache-dependency-path: ${{ steps.tc.outputs.dir }}/go.sum
       - if: steps.tc.outputs.node == 'true'
         uses: actions/setup-node@v5
         with:
@@ -138,11 +142,11 @@ jobs:
         name: docker build
         uses: docker/build-push-action@v6
         with:
-          context: services/${{ matrix.service }}
+          context: ${{ steps.tc.outputs.dir }}
           push: false
-          tags: zenconnect/${{ matrix.service }}:ci
-          cache-from: type=gha,scope=svc-${{ matrix.service }}
-          cache-to: type=gha,mode=max,scope=svc-${{ matrix.service }}
+          tags: zenconnect/${{ steps.tc.outputs.slug }}:ci
+          cache-from: type=gha,scope=svc-${{ steps.tc.outputs.slug }}
+          cache-to: type=gha,mode=max,scope=svc-${{ steps.tc.outputs.slug }}
 
   phase0:
     name: phase 0 data plane (checks a-e)

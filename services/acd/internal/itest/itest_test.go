@@ -140,11 +140,20 @@ func (e *env) stop() {
 }
 
 func (e *env) token(tid, sub string, roles ...string) string {
+	return e.tokenExt(tid, sub, "", roles...)
+}
+
+// tokenExt mints a token whose ext claim names the user's own extension.
+func (e *env) tokenExt(tid, sub, ext string, roles ...string) string {
 	now := time.Now()
-	tok, err := auth.Mint(e.priv, "it", map[string]any{
+	claims := map[string]any{
 		"iss": "zenconnect", "sub": sub, "aud": "acd", "tid": tid, "roles": roles,
 		"iat": now.Unix(), "exp": now.Add(4 * time.Minute).Unix(), "jti": fmt.Sprint(now.UnixNano()),
-	})
+	}
+	if ext != "" {
+		claims["ext"] = ext
+	}
+	tok, err := auth.Mint(e.priv, "it", claims)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -258,13 +267,21 @@ func TestACDEndToEnd(t *testing.T) {
 	e.call("POST", A+"/skills", adminTok, map[string]any{"name": "lang_ar"}, 409)
 	e.call("POST", A+"/skills", adminTok, map[string]any{"name": "Bad Name"}, 422)
 	a1 := e.call("POST", A+"/agents", adminTok, map[string]any{
-		"extension": "1001", "user_id": acme.agentUser, "skills": []map[string]any{{"name": "support", "level": 3}, {"name": "lang_ar", "level": 5}},
+		"extension": "1001", "skills": []map[string]any{{"name": "support", "level": 3}, {"name": "lang_ar", "level": 5}},
 	}, 201)
 	a2 := e.call("POST", A+"/agents", adminTok, map[string]any{
 		"extension": "1002", "display_name": "Bob", "skills": []map[string]any{{"name": "support", "level": 5}},
 	}, 201)
-	if a1["extension"] != "1001" || a1["display_name"] != "User 1001" || a1["user_id"] != acme.agentUser {
+	// Picking the extension is enough: the user linked to 1001 signs in as the agent.
+	if a1["extension"] != "1001" || a1["display_name"] != "User 1001" || a1["user_id"] != acme.agentUser || a1["user_from_extension"] != true {
 		t.Fatalf("agent 1 = %v", a1)
+	}
+	if a2["user_id"] != nil || a2["user_from_extension"] != false {
+		t.Fatalf("agent 2 has no linked user: %v", a2)
+	}
+	// A PATCH that does not name user_id keeps the user coming from the extension.
+	if v := e.call("PATCH", A+"/agents/"+a1["id"].(string), adminTok, map[string]any{"display_name": "User 1001"}, 200); v["user_from_extension"] != true {
+		t.Fatalf("patched agent 1 = %v", v)
 	}
 	e.call("POST", A+"/agents", adminTok, map[string]any{"extension": "1001"}, 409)
 	e.call("POST", A+"/agents", adminTok, map[string]any{"extension": "1003", "skills": []map[string]any{{"name": "nope", "level": 1}}}, 422)
@@ -298,6 +315,23 @@ func TestACDEndToEnd(t *testing.T) {
 	e.call("GET", A+"/queues", agentTok, nil, 403)
 	e.call("POST", A+"/skills", e.token(acme.id, "sup", "supervisor"), map[string]any{"name": "x"}, 403)
 	e.call("PUT", A+"/agents/"+a2["id"].(string)+"/state", agentTok, map[string]any{"state": "available"}, 403)
+
+	// An agent whose extension is linked to a user only after the ACD read its
+	// agents: that user's token (ext claim) still finds the agent.
+	a3 := e.call("POST", A+"/agents", adminTok, map[string]any{"extension": "1003"}, 201)
+	var carol string
+	if err := admin.QueryRow(ctx, `INSERT INTO web_users (tenant_id, email, display_name, password_hash, roles, sip_subscriber_id)
+	  VALUES ($1, $2, 'Carol', '$argon2id$dummy', ARRAY['agent'], $3) RETURNING id::text`,
+		acme.id, "carol@"+acme.domain, acme.subs["1003"]).Scan(&carol); err != nil {
+		t.Fatal(err)
+	}
+	e.call("GET", A+"/agents/me", e.token(acme.id, carol, "agent"), nil, 404)
+	if v := e.call("GET", A+"/agents/me", e.tokenExt(acme.id, carol, "1003", "agent"), nil, 200); v["agent_id"] != a3["id"] {
+		t.Fatalf("carol's agents/me = %v", v)
+	}
+	// Someone else claiming extension 1003 is not let in.
+	e.call("GET", A+"/agents/me", e.tokenExt(acme.id, "intruder", "1003", "agent"), nil, 404)
+	e.call("DELETE", A+"/agents/"+a3["id"].(string), adminTok, nil, 204)
 
 	// --- live routing over NATS --------------------------------------------
 	col := &collector{}
