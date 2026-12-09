@@ -52,7 +52,11 @@ function fieldOf(r: CheckRow): string {
 
 /** Problems as field errors: "codes.voicemail_access: Already a number in this company (6666 is extension 6666)". */
 export function toFieldErrors(rows: CheckRow[]): FieldError[] {
-  return rows.map((r) => ({ field: fieldOf(r), message: `${MESSAGES[r.problem] ?? r.problem}${r.detail ? ` (${r.detail})` : ""}` }));
+  return rows.map((r) => {
+    // 048's check text predates the conference access number (056), which takes digits like voicemail_access
+    const detail = r.key === "conference_access" && r.problem === "bad_code" ? "digits (up to 6) or * followed by up to 7 digits or stars" : r.detail;
+    return { field: fieldOf(r), message: `${MESSAGES[r.problem] ?? r.problem}${detail ? ` (${detail})` : ""}` };
+  });
 }
 
 async function check(c: Tx, tid: string, b: Body): Promise<CheckRow[]> {

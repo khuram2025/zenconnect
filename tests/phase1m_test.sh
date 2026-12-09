@@ -5,7 +5,8 @@
 #   tests/phase1m_test.sh                  all checks
 #   tests/phase1m_test.sh park hotdesk     selected checks (setup and cleanup always run)
 # Setup (tenant acme, undone at the end): acme switches to the 3CX codes with company operator 1003;
-# 1001 gets voicemail PIN 1111 (for hot desking). globex keeps the ZenConnect codes.
+# 1001 gets voicemail PIN 1111 (for hot desking); conference room 100 (synthetic organizer PIN 582913,
+# participant PIN 7351) and a voicemail policy (056/057). globex keeps the ZenConnect codes.
 # Phones press keys with RFC 2833 (SIPp's dtmf_2833_*.pcap).
 set -uo pipefail
 
@@ -26,7 +27,9 @@ DBG="$ROOT/tests/output/phase1m-sipp"
 set -a; . "$COMPOSE_DIR/.env"; set +a
 IP=$SIP_IP; A=acme.local; G=globex.local
 
-ALL=(defaults vm_access vm_deposit operator park unpark_empty pickup status acd hide_cid billing hotdesk hotdesk_bad_pin)
+ALL=(defaults vm_access vm_deposit operator park unpark_empty pickup status acd hide_cid billing hotdesk hotdesk_bad_pin
+     conf_collision conf_bad_pin conf_rooms vm_policy vm_operator vm_menu_operator vm_retention)
+CONF_ORG=582913; CONF_PART=7351; CONF_ROOM=100   # synthetic
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 declare -a SUMMARY=(); FAILED=0
 pass() { SUMMARY+=("PASS ($1) $2"); echo "PASS ($1) $2"; }
@@ -118,6 +121,40 @@ X
     -key from_user "$from" -key domain "$A" -m 1 -p "$port" -mp "$mport" -timeout 40s -timeout_error \
     -trace_msg -message_file "$WORK/$name.msg" >/dev/null 2>&1
 }
+keys_hold_call() {  # name from number port mport hold_ms key...: dial, press keys, stay hold_ms, hang up ourselves
+  local name=$1 from=$2 num=$3 port=$4 mport=$5 hold=$6; shift 6
+  local x="$WORK/$name.xml" k i=0
+  sed '/^  <nop>/,$d' "$SC/uac_auth.xml" > "$x"
+  echo '  <pause milliseconds="1500"/>' >> "$x"
+  for k in "$@"; do
+    [ "$k" = "#" ] && k=pound
+    [ "$k" = "*" ] && k=star
+    i=$((i + 1))
+    [ -f "$PCAPS/dtmf_2833_$k.pcap" ] || { info "no SIPp capture for key $k"; return 2; }
+    dtmf_pcap "$PCAPS/dtmf_2833_$k.pcap" "$WORK/$name.key$i.pcap" "$i"
+    echo "  <nop><action><exec play_pcap_audio=\"$WORK/$name.key$i.pcap\"/></action></nop>" >> "$x"
+    echo '  <pause milliseconds="450"/>' >> "$x"
+  done
+  echo "  <pause milliseconds=\"$hold\"/>" >> "$x"
+  sed -n '/<send retrans="500">/,$p' "$SC/uac_auth.xml" >> "$x"
+  sudo timeout 90 "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$x" -s "$num" -au "$from" -ap "$(pw $A "$from")" \
+    -key from_user "$from" -key domain "$A" -m 1 -p "$port" -mp "$mport" -timeout 60s -timeout_error \
+    -trace_msg -message_file "$WORK/$name.msg" >/dev/null 2>&1
+}
+digits() { echo "$1" | sed 's/./& /g'; }
+scrypt_hash() {  # pin salt16 -> 056 hash (the format web-admin writes)
+  python3 -c 'import base64,hashlib,sys; p,s=sys.argv[1].encode(),sys.argv[2].encode(); k=hashlib.scrypt(p,salt=s,n=16384,r=8,p=1,dklen=32); print("scrypt$16384$8$1$"+base64.b64encode(s).decode()+"$"+base64.b64encode(k).decode())' "$1" "$2"
+}
+pbx_request() {  # subject json -> reply (NATS request from inside pbx-control, with its credentials)
+  "${DC[@]}" exec -T pbx-control python -c '
+import asyncio, os, sys, nats
+async def m():
+    nc = await nats.connect(servers=[os.environ.get("NATS_URL", "nats://127.0.0.1:4222")], user=os.environ.get("NATS_APP_USER"), password=os.environ.get("NATS_APP_PASSWORD"))
+    r = await nc.request(sys.argv[1], sys.argv[2].encode(), timeout=30)
+    print(r.data.decode()); await nc.close()
+asyncio.run(m())' "$1" "$2" </dev/null
+}
+conf_count() { fs "conference zcc-$CONF_ROOM-$A count" | tr -d '[:space:]'; }
 plan() { sudo cat "$GEN/dialplan/$1.xml" 2>/dev/null; }
 wait_sql() {  # sql expected seconds
   local i v; for i in $(seq 1 "$3"); do v=$(admin_sql "$1"); [ "$v" = "$2" ] && return 0; sleep 1; done; echo "$v"; return 1
@@ -132,7 +169,11 @@ status_of() {
 SAVED=""
 cleanup() {
   admin_sql "DELETE FROM pbx_feature_settings WHERE tenant_id = '$TA';
-             DELETE FROM pbx_hotdesk_sessions WHERE tenant_id = '$TA';" >/dev/null
+             DELETE FROM pbx_hotdesk_sessions WHERE tenant_id = '$TA';
+             DELETE FROM pbx_conference_rooms WHERE tenant_id = '$TA';
+             DELETE FROM pbx_voicemail_retention_runs WHERE tenant_id = '$TA';
+             DELETE FROM pbx_voicemail_policy WHERE tenant_id = '$TA';" >/dev/null
+  [ -n "${VM_INJECTED:-}" ] && fs "vm_delete 1002@$A $VM_INJECTED" >/dev/null 2>&1
   if [ -n "$SAVED" ]; then
     admin_sql "UPDATE extension_settings x SET manual_status = v.manual_status, status_until = v.status_until, vm_pin = v.vm_pin
                  FROM json_to_recordset('$SAVED') AS v(subscriber_id bigint, manual_status text, status_until timestamptz, vm_pin text)
@@ -153,6 +194,9 @@ setup() {
                        JOIN sip_subscribers s ON s.id = x.subscriber_id WHERE s.tenant_id = '$TA' AND s.username IN ('1001', '1002')") || return 1
   admin_sql "
     INSERT INTO pbx_feature_settings (tenant_id, profile, operator_extension) VALUES ('$TA', '3cx', '1003');
+    INSERT INTO pbx_conference_rooms (tenant_id, room, name, organizer_pin_hash, participant_pin_hash, max_members)
+      VALUES ('$TA', '$CONF_ROOM', 'Phase 1m room', '$(scrypt_hash $CONF_ORG 0123456789abcdef)', '$(scrypt_hash $CONF_PART fedcba9876543210)', 5);
+    INSERT INTO pbx_voicemail_policy (tenant_id) VALUES ('$TA');
     INSERT INTO extension_settings (subscriber_id, tenant_id, vm_pin)
       SELECT id, tenant_id, '1111' FROM sip_subscribers WHERE tenant_id = '$TA' AND username = '1001'
       ON CONFLICT (subscriber_id) DO UPDATE SET vm_pin = '1111';" >/dev/null || return 1
@@ -334,6 +378,96 @@ check_hotdesk_bad_pin() {
   info "wrong PIN: rc=$r sessions=$n"
   if [ $r -eq 0 ] && [ "$n" = 0 ]; then pass hotdesk_bad_pin "a wrong PIN plays the error tone and logs nobody in"
   else fail hotdesk_bad_pin "rc=$r sessions=$n"; fi
+}
+
+check_conf_collision() {
+  local ext7000 park g
+  # rolled back whatever happens: the test never leaves an extension behind
+  ext7000=$(admin_sql "BEGIN; INSERT INTO sip_subscribers (tenant_id, username, domain, ha1, ha1b)
+                       VALUES ('$TA', '7000', '$A', repeat('0', 32), repeat('0', 32)); ROLLBACK;" 2>&1 | grep -o 'conference_access' | head -1)
+  park=$(admin_sql "SELECT string_agg(problem, ',') FROM pbx_feature_codes_check('$TA', '3cx', '{\"park_auto\": \"*70\"}', '1003', '{}')
+                    WHERE key = 'conference_access'")
+  g=$(plan $G | grep -c 'zc_fc_conference')
+  info "extension 7000 on acme -> '$ext7000'; 3CX + *70 park -> $park; globex conference entries=$g"
+  if [ -n "$ext7000" ] && [ "$park" = system_number ] && [ "$g" = 0 ] && plan $A | grep -q 'expression="\^\\\*07\$"' \
+     && plan $A | grep -q 'expression="\^7000\$"'; then
+    pass conf_collision "7000 is the conference number next to the *0/*1 slot codes; extension 7000 and the *70 park orbits are refused; globex unchanged"
+  else fail conf_collision "ext7000='$ext7000' park='$park' globex=$g"; fi
+}
+
+check_conf_bad_pin() {
+  keys_call cf_bad 1000 7000 25062 26000 $(digits $CONF_ROOM) '#' 1 1 1 1 1 1 '#'; local r=$?
+  local n; n=$(conf_count)
+  info "room $CONF_ROOM with a wrong PIN: rc=$r, members='$n'"
+  if [ $r -eq 0 ] && ! [[ "$n" =~ ^[1-9] ]]; then pass conf_bad_pin "a wrong PIN plays the error tone and hangs up; nobody joins"
+  else fail conf_bad_pin "rc=$r members='$n'"; fi
+}
+
+check_conf_rooms() {
+  # a participant first: in the room, waiting for the organizer
+  keys_hold_call cf_part 1001 7000 25061 26050 12000 $(digits $CONF_ROOM) '#' $(digits $CONF_PART) '#' & local p=$!
+  sleep 7
+  local n1 l1; n1=$(conf_count); l1=$(fs "conference zcc-$CONF_ROOM-$A list" | tr '\n' ' ')
+  keys_hold_call cf_org 1002 7000 25064 26200 5000 $(digits $CONF_ROOM) '#' $(digits $CONF_ORG) '#' & local o=$!
+  sleep 8
+  local n2 l2; n2=$(conf_count); l2=$(fs "conference zcc-$CONF_ROOM-$A list" | tr '\n' ' ')
+  wait $o; local ro=$?; wait $p; local rp=$?
+  local dial; dial=$(plan $A | sed -n '/name="zc_conference_enter"/,/<\/extension>/p' | grep -c 'conference_set_auto_outcall\|application="bridge"\|originate')
+  info "participant alone: count=$n1; with organizer: count=$n2; rc organizer=$ro participant=$rp; dial-out actions=$dial"
+  info "list: $l2"
+  if [ "$n1" = 1 ] && [ "$n2" = 2 ] && grep -q 'moderator' <<<"$l2" && [ $ro -eq 0 ] && [ $rp -eq 0 ] && [ "$dial" = 0 ]; then
+    pass conf_rooms "7000 + room + PIN: the participant waits in the room, the organizer PIN joins as moderator; no dial-out"
+  else fail conf_rooms "count $n1/$n2 rc $ro/$rp dial=$dial list='$l2'"; fi
+}
+
+check_vm_policy() {
+  local q m; q=$(fs "user_data 1001@$A param vm-disk-quota" | tr -d '[:space:]')
+  m=$("${DC[@]}" exec -T freeswitch grep -o 'name="min-record-len" value="[0-9]*"' /etc/freeswitch/autoload_configs/voicemail.conf.xml </dev/null)
+  local gq; gq=$(fs "user_data 1001@$G param vm-disk-quota" | tr -d '[:space:]')
+  info "acme quota=$q s (5 GB at 16 kB/s = 335544); globex quota='$gq'; $m"
+  if [ "$q" = 335544 ] && [ -z "$gq" ] && grep -q 'value="2"' <<<"$m"; then
+    pass vm_policy "5 GB mailbox limit on acme mailboxes only, messages under 2 seconds are not kept"
+  else fail vm_policy "quota=$q globex='$gq' min='$m'"; fi
+}
+
+check_vm_operator() {
+  reg_ready 1003 25073 || { fail vm_operator "1003 could not register"; return; }
+  uas uas_answer.xml 25073 27030 vmop_1003; local b=$!
+  sleep 0.5
+  keys_hold_call vmop 1000 '*41002' 25062 26000 3000 9; local ra=$?
+  wait $b; local rb=$?
+  info "1000 leaves a voicemail for 1002 and presses 9: caller rc=$ra, operator 1003 rc=$rb"
+  if [ $rb -eq 0 ]; then pass vm_operator "9 while leaving a message reaches the company operator 1003"
+  else fail vm_operator "caller=$ra operator=$rb"; fi
+}
+
+check_vm_menu_operator() {
+  reg_ready 1003 25073 || { fail vm_menu_operator "1003 could not register"; return; }
+  uas uas_answer.xml 25073 27030 vmmo_1003; local b=$!
+  sleep 0.5
+  keys_hold_call vmmo 1000 6666 25062 26000 3000 '*' 9; local ra=$?
+  wait $b; local rb=$?
+  info "1000 dials 6666 and presses *9: caller rc=$ra, operator 1003 rc=$rb"
+  if [ $rb -eq 0 ]; then pass vm_menu_operator "*9 in the voicemail menu (6666) reaches the company operator 1003"
+  else fail vm_menu_operator "caller=$ra operator=$rb"; fi
+}
+
+check_vm_retention() {
+  fs "voicemail_inject 1002@$A /usr/share/freeswitch/sounds/en/us/callie/ivr/8000/ivr-thank_you_for_calling.wav 1999 Phase1m" >/dev/null
+  VM_INJECTED=$(fs "vm_list 1002@$A xml" | grep -B6 '<cid-number>1999</cid-number>' | sed -n 's/.*<uuid>\(.*\)<\/uuid>.*/\1/p' | tail -1)
+  local r1 r2 left
+  r1=$(pbx_request "zc.$TA.pbx.cmd.vm_retention_run" '{}')
+  admin_sql "UPDATE pbx_voicemail_policy SET purge_enabled = true, purge_enabled_by = gen_random_uuid(), retention_days = 1 WHERE tenant_id = '$TA'" >/dev/null
+  r2=$(pbx_request "zc.$TA.pbx.cmd.vm_retention_run" '{}')
+  left=$(fs "vm_list 1002@$A xml" | grep -c "<uuid>$VM_INJECTED</uuid>")
+  local rows; rows=$(admin_sql "SELECT string_agg(mode || ':' || deleted, ',' ORDER BY id) FROM pbx_voicemail_retention_runs WHERE tenant_id = '$TA'")
+  info "injected $VM_INJECTED; report run: ${r1:0:160}"
+  info "purge run (1 day): ${r2:0:160}; message still there: $left; runs: $rows"
+  if [ -n "$VM_INJECTED" ] && grep -q '"mode": "report"' <<<"$r1" && grep -q '"mode": "purge"' <<<"$r2" && [ "$left" = 1 ] \
+     && [ "$rows" = 'report:0,purge:0' ]; then
+    pass vm_retention "retention only reports until deletion is turned on; with it on, a new message is kept (only older ones go)"
+  else fail vm_retention "msg=$VM_INJECTED left=$left rows=$rows"; fi
+  absorb_mwi 25072 2>/dev/null
 }
 
 # ----------------------------------------------------------------------------------------- run

@@ -70,6 +70,7 @@ from nats.js.errors import NotFoundError
 
 import extstatus
 import featurecodes
+import vmretention
 import ivr
 
 log = logging.getLogger("pbx-control")
@@ -430,6 +431,7 @@ class Control:
         self.ivr = ivr.Runtime(self)
         self.xs = extstatus.ExtStatus(self)   # extension status globals for call handling (023-025, 036)
         self.fc = featurecodes.FeatureCodes(self, uuid7, now_iso)  # *3 status, *62/*63, hot desking (048/049)
+        self.vmr = vmretention.Retention(self, vmretention.Db(self.fc.db))  # voicemail retention (057)
         self.registered = {}     # (tid, ext) -> a phone is registered (last state published)
         self.trunk_events = TrunkEvents()
         self.trunk_quiet = {}    # (trunk_id, kind, direction) -> time of the last limit/cps/call_failed row
@@ -2073,6 +2075,8 @@ class Control:
                 reply = await self.registrations(tid, req)
             elif (area, action) == ("pbx", "trunk_check"):
                 reply = await self.trunk_check(tid, req)
+            elif (area, action) == ("pbx", "vm_retention_run"):
+                reply = await self.vmr.command(tid, req)
             else:
                 reply = {"ok": False, "code": "invalid", "message": f"unknown command {action}"}
         except _Reply as r:
@@ -2147,7 +2151,7 @@ async def main():
     ctl = Control(nc, js)
     ctl.load_tenants()
     for subj in ("zc.*.call.cmd.*", "zc.*.pbx.cmd.device_check_sync", "zc.*.pbx.cmd.vm_list", "zc.*.pbx.cmd.vm_update",
-                 "zc.*.pbx.cmd.registrations", "zc.*.pbx.cmd.trunk_check"):
+                 "zc.*.pbx.cmd.registrations", "zc.*.pbx.cmd.trunk_check", "zc.*.pbx.cmd.vm_retention_run"):
         await nc.subscribe(subj, queue="pbx-control", cb=ctl.on_command)
     for action in ("set_state", "answer", "hold", "resume", "hangup", "transfer"):
         await nc.subscribe(f"zc.*.pbx.cmd.{action}", queue="pbx-control", cb=ctl.on_desktop)
@@ -2162,6 +2166,7 @@ async def main():
     await nc.subscribe("zc.*.collab.presence.changed", cb=on_presence)
     asyncio.create_task(ctl.xs.run(STATE))
     asyncio.create_task(ctl.fc.run(STATE))
+    asyncio.create_task(ctl.vmr.loop(STATE))
     log.info("serving call.cmd.*, pbx.cmd.device_check_sync, pbx.cmd.vm_list|vm_update and pbx.cmd.registrations; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
     asyncio.create_task(ctl.trunk_usage_loop())
     asyncio.create_task(ctl.trunk_tidy_loop())

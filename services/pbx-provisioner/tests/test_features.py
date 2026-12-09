@@ -105,7 +105,7 @@ class Defaults(unittest.TestCase):
 class Catalogue(unittest.TestCase):
     def test_matches_migration(self):
         sql = open(MIGRATION).read()
-        body = sql[sql.index("CREATE FUNCTION pbx_feature_catalogue()"):sql.index("CREATE FUNCTION pbx_feature_arg_re")]
+        body = latest_catalogue()
         rows = re.findall(r"\('([a-z_]+)',\s*'([a-z]+)',\s*(NULL|'[^']*'),\s*(NULL|'[^']*'),", body)
         got = {k: (kind, None if zc == "NULL" else zc.strip("'"), None if cx == "NULL" else cx.strip("'")) for k, kind, zc, cx in rows}
         self.assertEqual(got, features.CATALOGUE)
@@ -130,6 +130,19 @@ class Catalogue(unittest.TestCase):
             self.assertTrue(features.code_ok(key, features.CATALOGUE[key][0], code), (key, code))
         for key, code in bad:
             self.assertFalse(features.code_ok(key, features.CATALOGUE[key][0], code), (key, code))
+
+
+def latest_catalogue():
+    """Body of the newest pbx_feature_catalogue() (048, replaced by later migrations such as 056)."""
+    mig = os.path.dirname(MIGRATION)
+    body = None
+    for f in sorted(os.listdir(mig)):
+        if re.match(r"^[0-9]{3}_.*\.sql$", f):
+            sql = open(os.path.join(mig, f)).read()
+            m = re.search(r"FUNCTION pbx_feature_catalogue\(\).*?\n\$\$;", sql, re.S)
+            if m:
+                body = m.group(0)
+    return body
 
 
 def json_map(m):

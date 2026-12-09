@@ -33,6 +33,7 @@ CATALOGUE = {
     "hide_caller_id":    ("number",    None,   "*5"),
     "billing_code":      ("separator", None,   "**"),
     "hotdesk":           ("hotdesk",   None,   "*77*"),
+    "conference_access": ("exact",     None,   "7000"),   # 056
 }
 ARG_RE = {"exact": "", "ext": "[0-9]{3,6}", "slot": "[0-9]", "status": "[0-9]?",
           "number": "[+0-9][0-9*]{1,40}", "hotdesk": "(?:[0-9]{3,6})?"}
@@ -44,6 +45,15 @@ FEATURE_PARK_S = 15
 OK_TONE = "tone_stream://%(120,60,880);%(120,0,1320)"
 FAIL_TONE = "tone_stream://%(250,250,480,620);loops=3"
 PROMPT_TONE = "tone_stream://%(200,0,600)"
+VM_BYTES_PER_S = 16000      # 057: mailbox limit in MB -> FreeSWITCH vm-disk-quota (seconds of 8 kHz 16-bit WAV)
+VM_OPERATOR_META_KEY = "9"  # 057: *9 in the voicemail menu reaches the operator (9 alone while leaving a message)
+CONF_FLAGS_RE = r"^(moderator|moderator\|endconf|wait-mod)$"
+# Channel variables that would make a conference call out (mod_conference auto-outcall); the 7000 rooms
+# never dial out, so they are cleared before joining.
+CONF_OUTCALL_VARS = ("conference_auto_outcall_caller_id_name", "conference_auto_outcall_caller_id_number",
+                     "conference_auto_outcall_timeout", "conference_auto_outcall_flags", "conference_auto_outcall_profile",
+                     "conference_auto_outcall_prefix", "conference_auto_outcall_announce", "conference_auto_outcall_maxwait",
+                     "conference_utils_auto_outcall_flags")
 
 
 def a(s):
@@ -56,7 +66,7 @@ def code_ok(key, kind, code):
         return False
     if kind == "separator":
         return re.fullmatch(r"\*{1,3}", code) is not None
-    if key in ("voicemail_access", "operator"):
+    if key in ("voicemail_access", "operator", "conference_access"):
         return re.fullmatch(r"\*[0-9*]{1,7}|[0-9]{1,6}", code) is not None
     return re.fullmatch(r"\*[0-9*]{1,7}", code) is not None
 
@@ -97,6 +107,31 @@ def hotdesk_on(t):
     return "hotdesk" in codes(t)
 
 
+def vm_policy(t):
+    """057 pbx_voicemail_policy of the tenant (pbx_provisioner.read_vm_policy), or None (no row: as before)."""
+    p = t.get("vm_policy")
+    return p if isinstance(p, dict) else None
+
+
+def vm_quota_seconds(t):
+    """FreeSWITCH vm-disk-quota for every mailbox of the tenant, or None."""
+    p = vm_policy(t)
+    try:
+        mb = int(p["mailbox_limit_mb"]) if p else 0
+    except (KeyError, TypeError, ValueError):
+        return None
+    return mb * 1024 * 1024 // VM_BYTES_PER_S if 10 <= mb <= 102400 else None
+
+
+def vm_operator(t):
+    """The extension voicemail callers can reach with 9 / *9, or None."""
+    p = vm_policy(t)
+    op = settings(t).get("operator_extension")
+    if p and p.get("operator_transfer") and isinstance(op, str) and re.fullmatch(EXT_RE, op):
+        return op
+    return None
+
+
 def extra_legs(t, has_pickup):
     """Appended to an extension's bridge: department pickup legs (groups.py) and the hot-desk phone."""
     return ("${zc_pk}" if has_pickup else "") + ("${zc_hd}" if hotdesk_on(t) else "")
@@ -109,13 +144,28 @@ def builtin_xml(t, lot):
     dom = t["sip_domain"]
     c = codes(t)
     out = []
+    op = vm_operator(t)
+    meta = ""
+    if op:
+        # every voicemail of the company: 9 during the greeting goes to the operator (mod_voicemail reads
+        # vm_operator_extension); in the mailbox menu *9 does (meta key, the menu has no operator key)
+        out.append(f"""
+
+    <!-- 057: voicemail callers reach the company operator {op} -->
+    <extension name="zc_vm_operator" continue="true">
+      <condition>
+        <action application="set" data={a(f"vm_operator_extension={op} XML {dom}")}/>
+      </condition>
+    </extension>""")
+        meta = f"""
+        <action application="bind_meta_app" data={a(f"{VM_OPERATOR_META_KEY} a s transfer::{op} XML {dom}")}/>"""
     if "voicemail_access" in c:
         box = "${caller_id_number}"
         hd = ""
         if hotdesk_on(t):
             hd = f"""
       <condition field="${{zc_hd_user}}" expression="^({EXT_RE})$" break="on-true">
-        <action application="answer"/>
+        <action application="answer"/>{meta}
         <action application="voicemail" data="check default {dom} $1"/>
       </condition>"""
         if hd:
@@ -124,7 +174,7 @@ def builtin_xml(t, lot):
     <extension name="voicemail_check">
       <condition field="destination_number" expression="^{rx(c['voicemail_access'])}$"/>{hd}
       <condition>
-        <action application="answer"/>
+        <action application="answer"/>{meta}
         <action application="voicemail" data="check default {dom} {box}"/>
       </condition>
     </extension>""")
@@ -133,7 +183,7 @@ def builtin_xml(t, lot):
 
     <extension name="voicemail_check">
       <condition field="destination_number" expression="^{rx(c['voicemail_access'])}$">
-        <action application="answer"/>
+        <action application="answer"/>{meta}
         <action application="voicemail" data="check default {dom} {box}"/>
       </condition>
     </extension>""")
@@ -190,6 +240,43 @@ def _to_feature(name, dom, arg="", indent="        "):
     return (f'\n{indent}<action application="set" data="zc_feature={name}"/>'
             + (f'\n{indent}<action application="set" data={a("zc_feature_arg=" + arg)}/>' if arg else "")
             + f'\n{indent}<action application="transfer" data="zc_feature XML {dom}"/>')
+
+
+RUNTIME_FEATURES = ("status", "acd_login", "acd_logout", "hotdesk_login", "hotdesk_logout", "conference_join")
+
+
+def conf_name_re(dom):
+    return "^zcc-[0-9]{3,8}-" + re.escape(dom) + "$"
+
+
+def conference_xml(dom, code):
+    """056: the conference access number. Any caller of the company's dial plan (also from an IVR or a
+    number routed here) keys the room and the PIN; pbx-control checks the PIN and sends the call on to
+    zc_conference_enter with the conference name and the member flags it chose."""
+    unset = "".join(f'\n        <action application="unset" data="{v}"/>' for v in CONF_OUTCALL_VARS)
+    return f"""
+    <!-- {code}: conference rooms. Room number and #, then PIN and # (organizer PIN required to start the room;
+         participants wait for the organizer). pbx-control checks the PIN; rooms never dial out. -->
+    <extension name="zc_fc_conference">
+      <condition field="destination_number" expression="^{rx(code)}$">
+        <action application="set" data="zen_route=conference_access"/>
+        <action application="answer"/>
+        <action application="sleep" data="500"/>
+        <action application="read" data="3 8 {PROMPT_TONE} zc_conf_room 10000 #"/>
+        <action application="read" data="0 10 {PROMPT_TONE} zc_conf_pin 10000 #"/>
+        <action application="set" data="zc_feature_arg=${{zc_conf_room}}"/>
+        <action application="set" data="zc_feature=conference_join"/>
+        <action application="transfer" data="zc_feature XML {dom}"/>
+      </condition>
+    </extension>
+    <extension name="zc_conference_enter">
+      <condition field="destination_number" expression="^zc_conference_enter$"/>
+      <condition field="${{zc_conf_flags}}" expression={a(CONF_FLAGS_RE)}/>
+      <condition field="${{zc_conf_name}}" expression={a(conf_name_re(dom))}>
+        <action application="set" data="zen_route=conference_${{zc_conf_role}}"/>{unset}
+        <action application="conference" data="${{zc_conf_name}}@default+flags{{${{zc_conf_flags}}}}"/>
+      </condition>
+    </extension>"""
 
 
 def slot_lot(dom):
@@ -360,12 +447,16 @@ def features_xml(t, emergency=()):
       </condition>
     </extension>""")
 
-    if any(k in c for k in ("status", "acd_login", "acd_logout", "hotdesk")):
+    conf = c.get("conference_access")
+    if conf and not ("park_auto" in c and re.fullmatch(r"70[0-9]{2}", conf)):  # 048/056 refuse it; never shadow park
+        out.append(conference_xml(dom, conf))
+
+    if any(k in c for k in ("status", "acd_login", "acd_logout", "hotdesk", "conference_access")):
         out.append(f"""
     <!-- pbx-control acts on zc_feature (CUSTOM zc::feature), then sends the call to zc_feature_ok / _failed -->
     <extension name="zc_feature">
       <condition field="destination_number" expression="^zc_feature$"/>
-      <condition field="${{zc_feature}}" expression="^(status|acd_login|acd_logout|hotdesk_login|hotdesk_logout)$">
+      <condition field="${{zc_feature}}" expression="^({'|'.join(RUNTIME_FEATURES)})$">
         <action application="set" data="zen_route=feature_$1"/>
         <action application="set" data="park_timeout={FEATURE_PARK_S}:NORMAL_TEMPORARY_FAILURE"/>
         <action application="event" data="Event-Subclass=zc::feature,Event-Name=CUSTOM"/>

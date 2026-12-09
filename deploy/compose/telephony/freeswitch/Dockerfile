@@ -67,6 +67,12 @@ RUN cd /etc/freeswitch \
  # IVR `say` prompts (English): flite text-to-speech
  && sed -i -E 's#<!-- *(<load module="mod_flite"/>) *-->#\1#' autoload_configs/modules.conf.xml \
  && grep -q '^ *<load module="mod_flite"/>' autoload_configs/modules.conf.xml \
+ # Voicemail (057): messages shorter than 2 seconds are not kept (appliance-wide; FreeSWITCH has no
+ # per-company value). The operator key stays 9 while leaving a message (vm_operator_extension per company).
+ && sed -i -E 's|<param name="min-record-len" value="[0-9]+"/>|<param name="min-record-len" value="2"/>|' autoload_configs/voicemail.conf.xml \
+ && grep -q '<param name="min-record-len" value="2"/>' autoload_configs/voicemail.conf.xml \
+ && sed -i -E 's|<param name="operator-key" value="[^"]*"/>|<param name="operator-key" value="9"/>|' autoload_configs/voicemail.conf.xml \
+ && grep -q '<param name="operator-key" value="9"/>' autoload_configs/voicemail.conf.xml \
  # Event socket only on loopback.
  && sed -i -E 's|<param name="listen-ip" value="[^"]*"/>|<param name="listen-ip" value="127.0.0.1"/>|' autoload_configs/event_socket.conf.xml \
  && grep -q 'internal_sip_port=5070' vars.xml \
