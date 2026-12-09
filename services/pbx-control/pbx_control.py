@@ -13,8 +13,15 @@ Commands in (NATS request/reply, queue group "pbx-control"). Request bodies are 
 the call/extension (else tenant_mismatch):
   zc.<tid>.call.cmd.bridge         {call_id, contact_id, queue_id, attempt, target:{type:"extension", value},
                                     ring_timeout_seconds, caller_id_name}   idempotent on (call_id, contact_id, attempt);
-                                    a new bridge for a call cancels any agent leg still ringing for it
-  zc.<tid>.call.cmd.cancel_bridge  {call_id, contact_id, attempt}          drop the ringing agent leg, caller stays on hold
+                                    a new bridge for a call cancels any agent leg still ringing for it.
+                                    ring_all (ADR 0005 s12): targets:[{type:"extension", value, attempt}, ...] ring at
+                                    once; the first to answer is bridged, the others are dropped (LOSE_RACE, "call
+                                    completed elsewhere"); call.bridged / bridge_failed carry the leg's own attempt;
+                                    the reply is ok once the legs are started (outcomes come as events)
+  zc.<tid>.call.cmd.cancel_bridge  {call_id, contact_id, attempt}          drop the ringing agent leg(s), caller stays on hold
+                                    (attempt = a leg's attempt, or the first attempt of a ring_all round: all its legs)
+  zc.<tid>.call.cmd.queue_media    {call_id, contact_id, queue_id, media}   the caller moved to another ACD queue: its
+                                    prompts and recording rule (same media object as the enqueue reply)
   zc.<tid>.call.cmd.transfer       {call_id, contact_id, attempt, target:{type: extension|voicemail|ivr|hangup, value}}
   zc.<tid>.call.cmd.originate      {from_extension, to_number, origin:{connector, record_id}, ring_timeout_seconds?, caller_id_number?}
   zc.<tid>.call.cmd.dial           {call_id, to_number, caller_id_number, caller_id_name?, ring_timeout_seconds, amd?, on_answer, origin}
@@ -43,6 +50,13 @@ Streams never capture command subjects (ZC_CALL = zc.*.call.*), so the reply alw
 
 Queue entry: tenant numbers 8000-8099 answer, hold on music and fire CUSTOM zc::queue; pbx-control
 requests zc.<tid>.queue.cmd.enqueue {call_id, queue_number, caller_number, caller_name} (2 s).
+Queue media (ADR 0005 s12): the enqueue reply's media {intro_prompt, comfort_prompt, comfort_interval_seconds,
+languages, recording: policy|off|opt_out, opt_out_digit} is applied by queue_media(): the intro, then the
+comfort prompt every interval, are played over the hold music with uuid_displace (recordings written by
+pbx-provisioner to /zen/queue/prompts/<tid>/<lang>/<name>.wav, or the IVR's copy); they stop when an agent
+answers or the call leaves the queue. While the caller waits, the opt-out key sets zc_rec_optout; call.cmd.recording
+start then answers caller_opted_out, and queue_no_record for a queue whose recording is off (zc_queue_recording).
+The IVR runtime calls queue_media() after its own enqueue.
 IVR: a DID with target ivr parks the call in zc_ivr (CUSTOM zc::ivr); ivr.py runs the published flow
 (zc.<tid>.ivr.call.started | node | ended). call.cmd.transfer {type: ivr, value: "<flow_id>[:<node_id>]"}
 (the ACD's on_timeout) runs a flow again from that node.
@@ -86,7 +100,14 @@ FS_RECORDINGS_DIR = ENV("FS_RECORDINGS_DIR", "/var/lib/freeswitch/recordings")
 FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemail")
 RECORDINGS_DIR = ENV("RECORDINGS_DIR", "/recordings")
 PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-ESL_EVENTS = ("RELOADXML CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
+LANG_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
+QUEUE_PROMPT_DIRS = (  # (as pbx-control sees it, as FreeSWITCH sees it): queue copy first, then the IVR's
+    (Path(ENV("ZEN_DIR", "/zen")) / "queue" / "prompts", ENV("FS_QUEUE_DIR", "/etc/freeswitch/zen/queue") + "/prompts"),
+    (Path(ENV("ZEN_DIR", "/zen")) / "ivr" / "prompts", ENV("FS_IVR_DIR", "/etc/freeswitch/zen/ivr") + "/prompts"),
+)
+QUEUE_MEDIA_DELAY = float(ENV("QUEUE_MEDIA_DELAY_S", "0.5"))  # let the hold music start before the intro
+RING_ALL_MAX = 50
+ESL_EVENTS = ("DTMF RELOADXML CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
               "CHANNEL_HANGUP_COMPLETE CHANNEL_EXECUTE_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency zc::ivr vm::maintenance zc::trunk "
               "sofia::gateway_state "
               "sofia::register sofia::unregister sofia::expire")
@@ -240,6 +261,27 @@ CAUSES = {  # FreeSWITCH hangup cause -> bridge/originate failure code
     "RECOVERY_ON_TIMER_EXPIRE": "timeout", "USER_BUSY": "busy", "CALL_REJECTED": "rejected",
     "USER_NOT_REGISTERED": "unregistered", "SUBSCRIBER_ABSENT": "unregistered", "ORIGINATOR_CANCEL": "call_gone",
 }
+
+
+def wav_seconds(path):
+    """Length of a PCM WAV file in seconds (header byte rate and data size), at least 0.5 s; 10 s if unreadable."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+        if head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+            return 10.0
+        i, rate, size = 12, 0, 0
+        while i + 8 <= len(head):
+            cid, n = head[i:i + 4], struct.unpack("<I", head[i + 4:i + 8])[0]
+            if cid == b"fmt ":
+                rate = struct.unpack("<I", head[i + 16:i + 20])[0]
+            elif cid == b"data":
+                size = n
+                break
+            i += 8 + n + (n & 1)
+        return max(0.5, size / rate) if rate else 10.0
+    except (OSError, struct.error):
+        return 10.0
 
 
 def now_iso():
@@ -420,6 +462,7 @@ class Control:
         self.streams = {}        # stream_id -> {call_id, tid, mode, leg, ai}
         self.stream_legs = {}    # gateway leg uuid -> stream_id
         self.enqueue_opts = {}   # call_id -> extra queue.cmd.enqueue fields
+        self.qmedia = {}         # call_id -> {tid, media, task, playing} while the caller waits in an ACD queue
         self.dials = {}          # call_id -> live call.cmd.dial call {tid, to, amd, on_answer, origin, dom}
         self.dial_ids = {}       # call_id -> time first used (duplicate_call_id), kept 24 h
         self.dial_replies = {}   # envelope id -> first reply (idempotent retries)
@@ -592,6 +635,13 @@ class Control:
             return
         if name == "CHANNEL_HANGUP_COMPLETE":
             self.ivr.hangup(u)
+            self.drop_queue_media(u)
+            if any(lg["call_id"] == u and not lg.get("answered") for lg in self.agent_legs.values()):
+                asyncio.create_task(self.cancel_agent_legs(u))  # the caller hung up: stop ringing the agents
+        if name == "DTMF":
+            if u in self.qmedia:
+                asyncio.create_task(self.on_queue_dtmf(u, e.get("DTMF-Digit")))
+            return
         if name in ("CHANNEL_HOLD", "CHANNEL_UNHOLD"):
             asyncio.create_task(self.on_hold(e, name == "CHANNEL_HOLD"))
             return
@@ -1024,9 +1074,23 @@ class Control:
                 if not leg["ringing"].done():
                     leg["ringing"].set_result(True)
             elif name == "CHANNEL_ANSWER":
+                group = leg.get("group")
+                if group is not None and group["won"]:
+                    # ring_all: another agent answered first; this leg lost the race
+                    leg["cancelled"] = True
+                    await self.esl.api(f"uuid_kill {e['Unique-ID']} LOSE_RACE")
+                    return
+                if group is not None:
+                    group["won"] = True  # set before any await: one winner per round
                 leg["answered"] = True
                 if not leg["ringing"].done():
                     leg["ringing"].set_result(True)
+                if group is not None:
+                    for other_id, other in list(self.agent_legs.items()):
+                        if other is not leg and other.get("group") is group and not other.get("answered"):
+                            other["cancelled"] = True
+                            await self.esl.api(f"uuid_kill {other_id} LOSE_RACE")
+                await self.stop_queue_media(leg["call_id"])
                 # The caller goes first: uuid_bridge makes the first leg the originator, and mod_cdr_pg_csv
                 # (legs=a) skips legs that have one. With the agent leg first, the caller's A-leg lost its
                 # cdrs row and the agent leg was written instead (call_uuid != call_id).
@@ -1037,7 +1101,7 @@ class Control:
                         call.add_ext(leg["extension"])
                     await self.publish(leg["tid"], "bridged", {
                         "call_id": leg["call_id"], "contact_id": leg["contact_id"], "queue_id": leg["queue_id"],
-                        "extension": leg["extension"], "agent_leg_id": e["Unique-ID"],
+                        "attempt": leg["attempt"], "extension": leg["extension"], "agent_leg_id": e["Unique-ID"],
                         "ring_seconds": round(time.monotonic() - leg["t0"], 1)}, leg["call_id"])
                 else:
                     await self.esl.api(f"uuid_kill {e['Unique-ID']}")
@@ -1058,7 +1122,7 @@ class Control:
         leg["failed"], leg["cause"] = True, cause
         await self.publish(leg["tid"], "bridge_failed", {
             "call_id": leg["call_id"], "contact_id": leg["contact_id"], "queue_id": leg["queue_id"],
-            "extension": leg["extension"], "cause": cause}, leg["call_id"])
+            "attempt": leg["attempt"], "extension": leg["extension"], "cause": cause}, leg["call_id"])
 
     async def on_emergency(self, e):
         """zc.<tid>.call.emergency: an extension dialled an emergency number (published at once, before
@@ -1090,6 +1154,7 @@ class Control:
         try:
             if rep and rep.get("ok"):
                 await self.set_queue_vars(call_id, rep)
+                await self.queue_media(tid, call_id, rep)
                 log.info("queued %s in %s", call_id, req.get("queue_number") or req.get("queue_name") or req.get("queue_id"))
                 return
             fallback = (rep or {}).get("fallback")
@@ -1199,6 +1264,7 @@ class Control:
         if err:
             return err
         t, v, dom = (target or {}).get("type"), str((target or {}).get("value", "")), self.domain(tid)
+        await self.stop_queue_media(call_id)  # leaves the ACD queue (a new queue sends its own media)
         if t != "ai_agent":  # the runtime (or anyone) moved the call on: the AI session is over, no fallback
             for sid in self.call_streams(call_id):
                 if self.streams[sid].get("ai"):
@@ -1248,7 +1314,7 @@ class Control:
                 continue
             if contact_id is not None and leg["contact_id"] != contact_id:
                 continue
-            if attempt is not None and leg["attempt"] != attempt:
+            if attempt is not None and leg["attempt"] != attempt and leg.get("round") != attempt:
                 continue
             leg["cancelled"] = True
             await self.esl.api(f"uuid_kill {leg_id} ORIGINATOR_CANCEL")
@@ -1285,6 +1351,8 @@ class Control:
         err = await self.check_call(tid, call_id)
         if err:
             return err
+        if req.get("targets") is not None:
+            return await self._bridge_group(tid, req, call_id, contact_id, attempt)
         target = req.get("target") or {}
         ext = str(target.get("value", ""))
         if target.get("type") != "extension" or not EXT_RE.match(ext):
@@ -1327,6 +1395,158 @@ class Control:
         else:
             reply = {"ok": True}
         return reply
+
+    async def _bridge_group(self, tid, req, call_id, contact_id, attempt):
+        """ring_all: ring every target at once; the first to answer is bridged (on_agent_leg)."""
+        targets = req.get("targets")
+        if not isinstance(targets, list) or not 0 < len(targets) <= RING_ALL_MAX:
+            return {"ok": False, "code": "invalid", "message": f"targets must list 1-{RING_ALL_MAX} extensions"}
+        legs, seen = [], set()
+        for t in targets:
+            ext = str(t.get("value", "")) if isinstance(t, dict) else ""
+            if not isinstance(t, dict) or t.get("type") != "extension" or not EXT_RE.match(ext) or ext in seen:
+                return {"ok": False, "code": "invalid", "message": "each target must be a different extension"}
+            seen.add(ext)
+            legs.append((ext, as_int(t.get("attempt")) or attempt))
+        for v in (contact_id, req.get("queue_id")):
+            if v is not None and not TOKEN_RE.match(str(v)):
+                return {"ok": False, "code": "invalid", "message": "bad contact_id/queue_id"}
+        await self.cancel_agent_legs(call_id)  # a new offer replaces any agent leg still ringing
+        ring = max(5, min(as_int(req.get("ring_timeout_seconds")) or 20, 120))
+        dom = self.domain(tid)
+        for k, var in (("contact_id", "zc_contact_id"), ("queue_id", "zc_queue_id")):
+            if req.get(k):
+                await self.esl.api(f"uuid_setvar {call_id} {var} {req[k]}")
+        cid = await self.esl.api(f"uuid_getvar {call_id} caller_id_number")
+        cname = re.sub(r"[^A-Za-z0-9 _.\[\]@+-]", "", str(req.get("caller_id_name") or ""))[:48]
+        group = {"won": False}
+        started = []
+        for ext, leg_attempt in legs:
+            agent = str(uuid.uuid4())
+            leg = {"call_id": call_id, "contact_id": contact_id, "queue_id": req.get("queue_id"), "extension": ext,
+                   "attempt": leg_attempt, "round": attempt, "group": group, "tid": tid, "t0": time.monotonic(),
+                   "ringing": asyncio.get_running_loop().create_future()}
+            self.agent_legs[agent] = leg
+            vars_ = (f"origination_uuid={agent},originate_timeout={ring},ignore_early_media=true,hangup_after_bridge=true,"
+                     f"zc_tenant_id={tid},"
+                     f"zc_contact_id={contact_id or ''},zc_queue_id={req.get('queue_id') or ''},"
+                     f"origination_caller_id_number={cid if NUMBER_RE.match(cid or '') else 'queue'}"
+                     + (f",origination_caller_id_name='{cname}'" if cname else "")
+                     + (f",sip_h_Call-Info=<sip:{SIP_IP}>;answer-after=0,sip_h_Alert-Info=<http://127.0.0.1>;info=alert-autoanswer"
+                        if req.get("auto_answer") is True else ""))
+            job = await self.esl.bgapi(f"originate {{{vars_}}}user/{ext}@{dom} &park()")
+            started.append((agent, leg, job))
+        # A leg whose originate failed at once (not registered, busy) reports bridge_failed for that agent only.
+        for agent, leg, job in started:
+            asyncio.create_task(self._group_leg_job(agent, leg, job))
+        return {"ok": True, "legs": len(started)}
+
+    async def _group_leg_job(self, agent, leg, job):
+        try:
+            res = await asyncio.wait_for(asyncio.shield(job), timeout=130)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            return
+        except Exception:  # noqa: BLE001
+            return
+        if isinstance(res, str) and not res.startswith("+OK") and agent in self.agent_legs and not leg.get("cancelled"):
+            self.agent_legs.pop(agent, None)
+            await self.bridge_failed(leg, CAUSES.get(res.replace("-ERR", "").strip(), "rejected"))
+
+    # --- queue media (ADR 0005 section 12)
+    def queue_prompt(self, tid, name, languages):
+        """(FreeSWITCH path, seconds) of a queue recording in the first language that has it, or None."""
+        if not PROMPT_RE.match(str(name or "")) or not UUID_RE.match(tid or ""):
+            return None
+        for lang in languages:
+            for local, fs in QUEUE_PROMPT_DIRS:
+                p = local / tid / lang / f"{name}.wav"
+                if p.exists():
+                    return f"{fs}/{tid}/{lang}/{name}.wav", wav_seconds(p)
+        log.warning("queue recording %s missing for tenant %s (%s)", name, tid, ",".join(languages))
+        return None
+
+    async def queue_media(self, tid, call_id, rep):
+        """Apply a queue's media (enqueue reply or call.cmd.queue_media): recording rule now, prompts from a task."""
+        m = (rep or {}).get("media")
+        if not isinstance(m, dict) or not UUID_RE.match(str(call_id or "")):
+            return {"ok": False, "code": "invalid", "message": "media must be an object"}
+        rec = m.get("recording") if m.get("recording") in ("policy", "off", "opt_out") else "policy"
+        digit = str(m.get("opt_out_digit") or "")
+        langs = [x for x in (m.get("languages") or []) if isinstance(x, str) and LANG_RE.match(x)][:4] or ["en"]
+        await self.stop_queue_media(call_id)
+        await self.esl.api(f"uuid_setvar {call_id} zc_queue_recording {rec}")
+        qm = {"tid": tid, "recording": rec, "digit": digit if rec == "opt_out" and re.match(r"^[0-9]$", digit) else "",
+              "playing": None, "task": None}
+        self.qmedia[call_id] = qm
+        intro, comfort = m.get("intro_prompt"), m.get("comfort_prompt")
+        every = max(0, min(as_int(m.get("comfort_interval_seconds")), 3600))
+        if intro or comfort:
+            qm["task"] = asyncio.create_task(self._queue_prompts(call_id, qm, intro, comfort, every, langs))
+        return {"ok": True}
+
+    async def _queue_prompts(self, call_id, qm, intro, comfort, every, langs):
+        try:
+            await asyncio.sleep(QUEUE_MEDIA_DELAY)
+            if intro:
+                await self._displace(call_id, qm, self.queue_prompt(qm["tid"], intro, langs))
+            if not comfort:
+                return
+            while self.qmedia.get(call_id) is qm:
+                await asyncio.sleep(every or 0)
+                if self.qmedia.get(call_id) is not qm:
+                    return
+                await self._displace(call_id, qm, self.queue_prompt(qm["tid"], comfort, langs))
+                if not every:
+                    return  # interval 0: the comfort prompt plays once
+        except asyncio.CancelledError:
+            pass
+        except Exception as ex:  # noqa: BLE001
+            log.error("queue prompts for %s failed: %s", call_id, ex)
+
+    async def _displace(self, call_id, qm, prompt):
+        """Play one recording to the waiting caller in place of the hold music, and wait until it ends."""
+        if not prompt:
+            return
+        path, secs = prompt
+        out = await self.esl.api(f"uuid_displace {call_id} start {path} 0")
+        if not out.startswith("+OK"):
+            return
+        qm["playing"] = path
+        try:
+            await asyncio.sleep(secs)
+        finally:
+            if qm.get("playing") == path:
+                qm["playing"] = None
+
+    async def stop_queue_media(self, call_id):
+        """The caller left the queue (agent answered, transfer): stop prompts; the recording rule stays."""
+        qm = self.qmedia.pop(call_id, None)
+        if not qm:
+            return
+        if qm.get("task"):
+            qm["task"].cancel()
+        if qm.get("playing"):
+            await self.esl.api(f"uuid_displace {call_id} stop {qm['playing']}")
+
+    def drop_queue_media(self, call_id):
+        qm = self.qmedia.pop(call_id, None)
+        if qm and qm.get("task"):
+            qm["task"].cancel()
+
+    async def on_queue_dtmf(self, call_id, digit):
+        qm = self.qmedia.get(call_id)
+        if not qm or not qm["digit"] or digit != qm["digit"] or qm.get("opted_out"):
+            return
+        qm["opted_out"] = True
+        await self.esl.api(f"uuid_setvar {call_id} zc_rec_optout true")
+        log.info("caller on %s opted out of recording", call_id)  # no caller input in logs, only the outcome
+
+    async def cmd_queue_media(self, tid, req):
+        call_id = req.get("call_id")
+        err = await self.check_call(tid, call_id)
+        if err:
+            return err
+        return await self.queue_media(tid, call_id, req)
 
     async def originate(self, tid, req):
         fr, to = str(req.get("from_extension", "")), str(req.get("to_number", ""))
@@ -1830,6 +2050,10 @@ class Control:
             return p[len(FS_RECORDINGS_DIR) + 1:]
 
         if action == "start":
+            if await self.getvar(call_id, "zc_rec_optout") == "true":
+                return {"ok": False, "code": "caller_opted_out", "message": "the caller opted out of recording"}
+            if await self.getvar(call_id, "zc_queue_recording") == "off":
+                return {"ok": False, "code": "queue_no_record", "message": "the caller's queue is set not to record"}
             if state == "stopped":
                 return {"ok": False, "code": "stopped", "message": "recording of this call was stopped"}
             if state in ("recording", "paused"):
@@ -2042,6 +2266,8 @@ class Control:
                 reply = await self.bridge(tid, req)
             elif (area, action) == ("call", "cancel_bridge"):
                 reply = await self.cancel_bridge(tid, req)
+            elif (area, action) == ("call", "queue_media"):
+                reply = await self.cmd_queue_media(tid, req)
             elif (area, action) == ("call", "transfer"):
                 reply = await self.transfer(tid, req.get("call_id"), req.get("target"))
             elif (area, action) == ("call", "originate"):

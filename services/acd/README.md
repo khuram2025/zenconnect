@@ -12,15 +12,15 @@ Go 1.26, one static binary (about 18 MB). Dev port 8093 (ADR 0003).
 
 | Area | What is built |
 |------|---------------|
-| Queues | Number 8000-8099 and a `snake_case` name per tenant (IVR flows use the name), default priority, SLA threshold, short-abandon threshold, ring timeout, wrap-up time, max wait, max callers waiting, overflow target (another queue, extension, voicemail, IVR node, play a prompt then hang up, or hangup), overflow when nobody is logged in, enable/disable, channels taken (voice, chat, whatsapp, email; the number is needed only with voice), auto-answer for campaign queues. |
+| Queues | Number 8000-8099 and a `snake_case` name per tenant (IVR flows use the name), default priority, SLA threshold, short-abandon threshold, ring timeout, wrap-up time, max wait, max callers waiting, overflow target (another queue, extension, voicemail, IVR node, play a prompt then hang up, or hangup), overflow when nobody is logged in, member order, intro and periodic comfort prompts, recording rule (`policy`, `off`, or `opt_out` with a key), SLA off at 0, enable/disable, channels taken (voice, chat, whatsapp, email; the number is needed only with voice), auto-answer for campaign queues. |
 | Skills | Per tenant (`lang_ar`, `billing`...). Agents hold skills at levels 1-5; queues need skills at a minimum level; a call can add required skills (for example `lang_ar` from the IVR). |
-| Routing | Priority 0-9, then longest wait. Agent choice: `longest_idle`, `fewest_answered` or `most_skilled`. Bullseye widening (queue skill minimums drop one level per step; a call's own required skills never relax). Sticky agent (preferred extension for N seconds, skipped at once if that agent is not logged in). Greedy pass on every arrival, agent change, timer and config change. |
+| Routing | Priority 0-9, then longest wait. Agent choice: `longest_idle`, `fewest_answered`, `most_skilled`, `round_robin` and `hunt` (member order), or `ring_all` (all free members at once, first to answer wins; ADR 0005 section 12). Bullseye widening (queue skill minimums drop one level per step; a call's own required skills never relax). Sticky agent (preferred extension for N seconds, skipped at once if that agent is not logged in). Greedy pass on every arrival, agent change, timer and config change. |
 | Agent states | `logged_out`, `available`, `reserved` (ringing), `on_call`, `wrap_up`, `away` with reasons. Agents ask for `away` or log out during a call and it applies after the call (pending state). Missed calls put the agent `away/no_answer` (configurable) and the caller goes back to the front of the line. |
 | Chat, WhatsApp, email | Same queues, skills and agents. Per-agent capacity per channel (default voice 1, chat 3, WhatsApp 3, email 2); an agent stays `available` while it holds conversations under capacity; open chat or WhatsApp blocks voice, email does not; agents without a phone take digital contacts only. Offers go to the `channels` service as `conversation.cmd.offer / cancel_offer / transfer`; consumes `conversation.accepted / offer_declined / ended` (durable consumer `acd-conversation-events` when stream `ZC_CONVERSATION` exists). ADR 0005 section 11. |
 | Call control | NATS request/reply with `pbx-control`: `call.cmd.bridge` with an attempt number, `cancel_bridge` when the ACD's own offer timer fires, `transfer` for overflow. Consumes `call.bridged`, `call.bridge_failed`, `call.ended` (JetStream durable consumer `acd-call-events` when stream `ZC_CALL` exists). Late results of an old attempt are ignored. |
 | Events | `agent.state_changed`, `queue.contact.enqueued / offered / offer_failed / answered / abandoned / overflowed / completed` (JetStream streams `ZC_AGENT`, `ZC_QUEUE`), and `queue.stats_updated` on core NATS at most once a second per queue (waiting, longest wait, agents by state, today's offered / answered / abandoned / overflowed, service level, average wait and talk). No caller numbers in events (ADR 0003); the authenticated wallboard snapshot has them. |
 | REST | CRUD for skills, queues and agents; agent state (`/agents/me/state` for the signed-in agent, `/agents/{id}/state` for supervisors); `GET /wallboard` snapshot; enqueue and end for services. See `openapi.yaml`. |
-| Data | Migrations `deploy/compose/migrations/006_acd.sql` and `009_acd_channels.sql`: nine `acd_*` tables, all with `tenant_id` and FORCE row-level security. Agents point at `sip_subscribers (id, tenant_id)` and `web_users (id, tenant_id)` with composite keys, so they cannot cross tenants. Live state is written through (`acd_agent_status`, `acd_contacts`), and agent state history goes to `acd_agent_state_log`. |
+| Data | Migrations `deploy/compose/migrations/006_acd.sql`, `009_acd_channels.sql` and `046_acd_queue_parity.sql`: nine `acd_*` tables, all with `tenant_id` and FORCE row-level security. Agents point at `sip_subscribers (id, tenant_id)` and `web_users (id, tenant_id)` with composite keys, so they cannot cross tenants. Live state is written through (`acd_agent_status`, `acd_contacts`), and agent state history goes to `acd_agent_state_log`. |
 | Restart | Waiting callers come back in their place; offers in flight are cancelled and re-offered; agents mid-call come back `away/recovering`; today's counters are rebuilt from `acd_contacts`. |
 
 ## Run it
@@ -67,6 +67,11 @@ acd:
 go test ./...            # unit tests and the 10k calls/hour simulation (about 2 s)
 go test -race ./...
 ```
+
+`bash ci.sh` runs gofmt, vet, the race tests and then the integration tests
+(`internal/itest`, including queue parity) against a throwaway Postgres with
+every migration and a local nats-server. Provisioning queues that match 3CX:
+[docs/acd-queue-provisioning.md](../../docs/acd-queue-provisioning.md).
 
 **Simulation (plan task 2.1 acceptance).** One simulated hour: 10,000
 Poisson calls, 30 % needing Arabic, 548 agents (the Erlang C staffing for
