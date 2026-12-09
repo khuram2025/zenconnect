@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- Carrier calling with media from __MEDIA_IP__: expects the final answer __EXPECT__ (e.g. 488). -->
+<scenario name="lab carrier uac expect">
+  <send retrans="500">
+    <![CDATA[
+      INVITE sip:+97145551001@100.64.50.2 SIP/2.0
+      Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch];rport
+      Max-Forwards: 70
+      From: <sip:+97150111222@sip.carrier.example>;tag=cx[pid]x[call_number]
+      To: <sip:+97145551001@sip.carrier.example>
+      Call-ID: [call_id]
+      CSeq: 1 INVITE
+      Contact: <sip:carrier@[local_ip]:[local_port]>
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=carrier 3 3 IN IP4 [local_ip]
+      s=-
+      c=IN IP4 __MEDIA_IP__
+      t=0 0
+      m=audio 40004 RTP/AVP 8
+      a=rtpmap:8 PCMA/8000
+    ]]>
+  </send>
+  <recv response="100" optional="true"/>
+  <recv response="__EXPECT__"/>
+  <send>
+    <![CDATA[
+      ACK sip:+97145551001@100.64.50.2 SIP/2.0
+      Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch-1];rport
+      Max-Forwards: 70
+      From: <sip:+97150111222@sip.carrier.example>;tag=cx[pid]x[call_number]
+      [last_To:]
+      Call-ID: [call_id]
+      CSeq: 1 ACK
+      Content-Length: 0
+
+    ]]>
+  </send>
+</scenario>

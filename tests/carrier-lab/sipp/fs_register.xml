@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- Stand-in for FreeSWITCH's trunk gateway (SIP_IP:5070): REGISTER through the edge with the gateway's
+     Contact parameters from pbx-provisioner (__OPTS__). Expects __EXPECT__. -->
+<scenario name="lab fs register">
+  <send retrans="500">
+    <![CDATA[
+      REGISTER sip:sip.carrier.example SIP/2.0
+      Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch];rport
+      Max-Forwards: 70
+      From: <sip:acme@sip.carrier.example>;tag=r[pid]x[call_number]
+      To: <sip:acme@sip.carrier.example>
+      Call-ID: [call_id]
+      CSeq: 1 REGISTER
+      Contact: <sip:acme@[local_ip]:[local_port];transport=udp;gw=zt___TID__;__OPTS__>
+      Expires: 300
+      User-Agent: lab-fs
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <recv response="100" optional="true"/>
+  <recv response="__EXPECT__"/>
+</scenario>
