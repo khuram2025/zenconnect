@@ -22,6 +22,13 @@ the call/extension (else tenant_mismatch):
                                     (attempt = a leg's attempt, or the first attempt of a ring_all round: all its legs)
   zc.<tid>.call.cmd.queue_media    {call_id, contact_id, queue_id, media}   the caller moved to another ACD queue: its
                                     prompts and recording rule (same media object as the enqueue reply)
+  zc.<tid>.call.cmd.callback       {contact_id, queue_id, attempt, target:{type:"extension", value}, number,
+                                    ring_timeout_seconds, caller_id_name}   ADR 0005 s13: ring the agent, then dial the
+                                    caller's number through the tenant dial plan; results as zc.<tid>.call.callback_result
+                                    {contact_id, queue_id, attempt, call_id, outcome: agent_answered | customer_answered |
+                                    customer_no_answer | customer_busy | agent_no_answer | failed, cause}
+  zc.<tid>.call.cmd.queue_notify   {contact_id, queue_id, notification:{kind, ...}}   e-mail for queue supervisors
+                                    (queuenotify.py; off unless SMTP_HOST and QUEUE_NOTIFY_EMAIL=on)
   zc.<tid>.call.cmd.transfer       {call_id, contact_id, attempt, target:{type: extension|voicemail|ivr|hangup, value}}
   zc.<tid>.call.cmd.originate      {from_extension, to_number, origin:{connector, record_id}, ring_timeout_seconds?, caller_id_number?}
   zc.<tid>.call.cmd.dial           {call_id, to_number, caller_id_number, caller_id_name?, ring_timeout_seconds, amd?, on_answer, origin}
@@ -56,7 +63,8 @@ comfort prompt every interval, are played over the hold music with uuid_displace
 pbx-provisioner to /zen/queue/prompts/<tid>/<lang>/<name>.wav, or the IVR's copy); they stop when an agent
 answers or the call leaves the queue. While the caller waits, the opt-out key sets zc_rec_optout; call.cmd.recording
 start then answers caller_opted_out, and queue_no_record for a queue whose recording is off (zc_queue_recording).
-The IVR runtime calls queue_media() after its own enqueue.
+The IVR runtime calls queue_media() after its own enqueue. Callback key (ADR 0005 s13): media callback_digit; the
+caller presses it, pbx-control asks zc.<tid>.queue.cmd.callback {call_id}, plays callback_prompt and hangs up.
 IVR: a DID with target ivr parks the call in zc_ivr (CUSTOM zc::ivr); ivr.py runs the published flow
 (zc.<tid>.ivr.call.started | node | ended). call.cmd.transfer {type: ivr, value: "<flow_id>[:<node_id>]"}
 (the ACD's on_timeout) runs a flow again from that node.
@@ -84,6 +92,7 @@ from nats.js.errors import NotFoundError
 
 import extstatus
 import ivr
+import queuenotify
 
 log = logging.getLogger("pbx-control")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -475,6 +484,8 @@ class Control:
         self.trunk_events = TrunkEvents()
         self.trunk_quiet = {}    # (trunk_id, kind, direction) -> time of the last limit/cps/call_failed row
         self.gw_wait = {}        # gateway name -> [Future(gateway_state event)] (trunk_check register)
+        self.callbacks = {}      # callback agent leg uuid -> {tid, contact_id, queue_id, attempt, answered, bridged}
+        self.mailer = queuenotify.Mailer(self)   # queue notifications and voicemail e-mail (durable spool)
 
     # --- tenant directory
     def load_tenants(self):
@@ -636,6 +647,8 @@ class Control:
         if name == "CHANNEL_HANGUP_COMPLETE":
             self.ivr.hangup(u)
             self.drop_queue_media(u)
+            if u in self.callbacks:
+                asyncio.create_task(self.on_callback_hangup(e))
             if any(lg["call_id"] == u and not lg.get("answered") for lg in self.agent_legs.values()):
                 asyncio.create_task(self.cancel_agent_legs(u))  # the caller hung up: stop ringing the agents
         if name == "DTMF":
@@ -681,6 +694,8 @@ class Control:
         if name == "CHANNEL_BRIDGE":
             asyncio.create_task(self.after_transfer_display(e))
             a_id, b_id = e.get("Bridge-A-Unique-ID"), e.get("Bridge-B-Unique-ID")
+            if a_id in self.callbacks:
+                asyncio.create_task(self.on_callback_bridged(a_id))
             if a_id in self.calls:
                 self.bridged_to[a_id] = b_id
             self.ivr.bridged(a_id)
@@ -1323,6 +1338,8 @@ class Control:
 
     async def cancel_bridge(self, tid, req):
         call_id = req.get("call_id")
+        if not call_id or call_id in self.callbacks:
+            return await self.cancel_callback(tid, req)
         err = await self.check_call(tid, call_id)
         if err:
             return err
@@ -1476,7 +1493,11 @@ class Control:
         await self.stop_queue_media(call_id)
         await self.esl.api(f"uuid_setvar {call_id} zc_queue_recording {rec}")
         qm = {"tid": tid, "recording": rec, "digit": digit if rec == "opt_out" and re.match(r"^[0-9]$", digit) else "",
-              "playing": None, "task": None}
+              "playing": None, "task": None, "langs": langs}
+        cb = str(m.get("callback_digit") or "")
+        if re.match(r"^[0-9]$", cb) and cb != qm["digit"]:
+            qm["cb_digit"] = cb
+            qm["cb_prompt"] = m.get("callback_prompt") if PROMPT_RE.match(str(m.get("callback_prompt") or "")) else None
         self.qmedia[call_id] = qm
         intro, comfort = m.get("intro_prompt"), m.get("comfort_prompt")
         every = max(0, min(as_int(m.get("comfort_interval_seconds")), 3600))
@@ -1535,6 +1556,9 @@ class Control:
 
     async def on_queue_dtmf(self, call_id, digit):
         qm = self.qmedia.get(call_id)
+        if qm and qm.get("cb_digit") and digit == qm["cb_digit"]:
+            await self.on_callback_key(call_id, qm)
+            return
         if not qm or not qm["digit"] or digit != qm["digit"] or qm.get("opted_out"):
             return
         qm["opted_out"] = True
@@ -1547,6 +1571,146 @@ class Control:
         if err:
             return err
         return await self.queue_media(tid, call_id, req)
+
+    # --- queue callbacks (ADR 0005 section 13) ----------------------------------------------------------------------
+    async def queue_request(self, tid, action, data, correlation):
+        """zc.<tid>.queue.cmd.<action> at the ACD: its reply, or None (timeout, no ACD, bad JSON)."""
+        envelope = {"specversion": "1.0", "id": uuid7(), "type": f"zc.queue.cmd.{action}", "source": SOURCE,
+                    "time": now_iso(), "tenantid": tid, "correlationid": correlation, "subject": f"call/{correlation}",
+                    "datacontenttype": "application/json", "dataschema": f"zc.queue.cmd.{action}/v1", "data": data}
+        try:
+            msg = await self.nc.request(f"zc.{tid}.queue.cmd.{action}", json.dumps(envelope).encode(),
+                                        timeout=ENQUEUE_TIMEOUT)
+            return json.loads(msg.data)
+        except Exception:  # noqa: BLE001  (timeout, no responders, bad JSON)
+            return None
+
+    async def on_callback_key(self, call_id, qm):
+        """The waiting caller pressed the queue's callback key: keep the place in line, confirm, hang up."""
+        if qm.get("cb_requested"):
+            return
+        qm["cb_requested"] = True
+        rep = await self.queue_request(qm["tid"], "callback", {"call_id": call_id}, call_id)
+        if not rep or not rep.get("ok"):
+            qm["cb_requested"] = False
+            log.info("callback for %s refused: %s", call_id, (rep or {}).get("code", "no reply"))
+            return
+        prompt = self.queue_prompt(qm["tid"], rep.get("prompt") or qm.get("cb_prompt"), qm.get("langs") or ["en"])
+        await self.stop_queue_media(call_id)
+        await self.esl.api(f"uuid_setvar {call_id} zc_callback_requested true")
+        if prompt:
+            await self._displace(call_id, {"playing": None}, prompt)
+        else:
+            await asyncio.sleep(0.5)
+        await self.esl.api(f"uuid_kill {call_id} NORMAL_CLEARING")
+        log.info("caller on %s chose a callback (contact %s)", call_id, rep.get("contact_id"))
+
+    async def callback(self, tid, req):
+        """call.cmd.callback: ring the agent; when the agent answers, the dial plan dials the caller's number."""
+        contact_id, attempt = str(req.get("contact_id") or ""), as_int(req.get("attempt"))
+        target = req.get("target") if isinstance(req.get("target"), dict) else {}
+        ext, number = str(target.get("value") or ""), str(req.get("number") or "")
+        dom = self.domain(tid)
+        if not dom:
+            return {"ok": False, "code": "invalid", "message": "unknown tenant"}
+        if not UUID_RE.match(contact_id) or attempt < 1 or target.get("type") != "extension" or not EXT_RE.match(ext):
+            return {"ok": False, "code": "invalid", "message": "contact_id, attempt and target extension are required"}
+        for leg, cb in self.callbacks.items():
+            if cb["contact_id"] == contact_id and cb["attempt"] == attempt:
+                return {"ok": True, "call_id": leg}  # retried command: already ringing
+        if not NUMBER_RE.match(number):
+            return {"ok": False, "code": "invalid", "message": "number must be digits"}
+        if not re.fullmatch(r"[0-9]{2,8}", number) and not self.outbound_trunk(tid, number):
+            return {"ok": False, "code": "no_route", "message": "no outbound trunk for this number"}
+        if await self.esl.api(f"user_exists id {ext} {dom}") != "true":
+            return {"ok": False, "code": "unknown_extension", "message": "no such extension"}
+        ring = max(5, min(as_int(req.get("ring_timeout_seconds")) or 20, 120))
+        name = re.sub(r"[^A-Za-z0-9 +_.\[\]-]", "", str(req.get("caller_id_name") or "Callback"))[:60].strip() or "Callback"
+        queue_id = str(req.get("queue_id") or "")
+        x = str(uuid.uuid4())
+        self.callbacks[x] = {"tid": tid, "contact_id": contact_id, "attempt": attempt,
+                             "queue_id": queue_id if UUID_RE.match(queue_id) else "", "answered": False,
+                             "bridged": False, "done": False}
+        vars_ = (f"origination_uuid={x},originate_timeout={ring},ignore_early_media=true,zc_tenant_id={tid},"
+                 f"zen_tenant_id={tid},zc_originate=true,zc_from_extension={ext},zc_callback_contact={contact_id},"
+                 f"zc_callback_attempt={attempt},origination_caller_id_number={number},"
+                 f"origination_caller_id_name='{name}'")
+        job = await self.esl.bgapi(f"originate {{{vars_}}}user/{ext}@{dom} {number} XML {dom}")
+        asyncio.create_task(self._callback_job(x, job))
+        return {"ok": True, "call_id": x}
+
+    async def callback_result(self, leg, outcome, cause=""):
+        cb = self.callbacks.get(leg)
+        if not cb or cb["done"]:
+            return
+        if outcome != "agent_answered":
+            cb["done"] = True
+        data = {"call_id": leg, "contact_id": cb["contact_id"], "queue_id": cb["queue_id"] or None,
+                "attempt": cb["attempt"], "outcome": outcome, "cause": cause or None}
+        await self.publish_event(cb["tid"], "call.callback_result", data, cb["contact_id"], STREAM)
+        log.info("callback %s attempt %d: %s %s", cb["contact_id"], cb["attempt"], outcome, cause or "")
+
+    async def _callback_job(self, leg, job):
+        """The originate job ends when the agent answers (+OK) or does not (-ERR <cause>)."""
+        try:
+            res = await job
+        except Exception:  # noqa: BLE001
+            res = "-ERR SYSTEM"
+        cb = self.callbacks.get(leg)
+        if not cb:
+            return
+        if cb["done"]:  # withdrawn while ringing
+            if not res.startswith("+OK"):
+                self.callbacks.pop(leg, None)
+            return
+        if res.startswith("+OK"):
+            cb["answered"] = True
+            await self.callback_result(leg, "agent_answered")
+            return
+        fs = res.replace("-ERR", "").strip().split(" ")[0]
+        code = CAUSES.get(fs, "rejected" if fs else "failed")
+        if code == "call_gone":
+            code = "no_answer"  # ORIGINATOR_CANCEL here means the ring was withdrawn
+        await self.callback_result(leg, "agent_no_answer", code)
+        self.callbacks.pop(leg, None)
+
+    async def on_callback_bridged(self, leg):
+        cb = self.callbacks.get(leg)
+        if cb and not cb["bridged"]:
+            cb["bridged"] = True
+            await self.callback_result(leg, "customer_answered")
+
+    async def on_callback_hangup(self, e):
+        """The agent's leg ended. Before the caller answered, say why; after, call.ended closes the contact."""
+        leg = e.get("Unique-ID")
+        cb = self.callbacks.get(leg)
+        if not cb:
+            return
+        if cb["answered"] and not cb["bridged"] and not cb["done"]:
+            fs = (e.get("variable_last_bridge_hangup_cause") or e.get("variable_originate_disposition")
+                  or e.get("Hangup-Cause") or "")
+            if fs == "USER_BUSY":
+                await self.callback_result(leg, "customer_busy", "busy")
+            elif fs in ("NO_ROUTE_DESTINATION", "UNALLOCATED_NUMBER", "INVALID_NUMBER_FORMAT", "INCOMPATIBLE_DESTINATION"):
+                await self.callback_result(leg, "failed", "no_route")
+            else:
+                await self.callback_result(leg, "customer_no_answer", CAUSES.get(fs, "no_answer"))
+        if cb["answered"] or cb["done"]:
+            self.callbacks.pop(leg, None)
+
+    async def cancel_callback(self, tid, req):
+        """cancel_bridge for a callback (no caller call): stop the ring or the call by contact and attempt."""
+        contact_id, attempt = req.get("contact_id"), as_int(req.get("attempt")) or None
+        n = 0
+        for leg, cb in list(self.callbacks.items()):
+            if cb["tid"] != tid or cb["contact_id"] != contact_id or (attempt and cb["attempt"] != attempt):
+                continue
+            if req.get("call_id") and req["call_id"] != leg:
+                continue
+            cb["done"] = True  # withdrawn by the ACD: no result to report
+            await self.esl.api(f"uuid_kill {leg} ORIGINATOR_CANCEL")
+            n += 1
+        return {"ok": True, "cancelled": n}
 
     async def originate(self, tid, req):
         fr, to = str(req.get("from_extension", "")), str(req.get("to_number", ""))
@@ -2268,6 +2432,10 @@ class Control:
                 reply = await self.cancel_bridge(tid, req)
             elif (area, action) == ("call", "queue_media"):
                 reply = await self.cmd_queue_media(tid, req)
+            elif (area, action) == ("call", "callback"):
+                reply = await self.callback(tid, req)
+            elif (area, action) == ("call", "queue_notify"):
+                reply = self.mailer.queue_notify(tid, req)
             elif (area, action) == ("call", "transfer"):
                 reply = await self.transfer(tid, req.get("call_id"), req.get("target"))
             elif (area, action) == ("call", "originate"):
@@ -2382,6 +2550,7 @@ async def main():
             ctl.xs.on_presence(parts[1], ev["data"])
     await nc.subscribe("zc.*.collab.presence.changed", cb=on_presence)
     asyncio.create_task(ctl.xs.run(STATE))
+    asyncio.create_task(ctl.mailer.run())
     log.info("serving call.cmd.*, pbx.cmd.device_check_sync, pbx.cmd.vm_list|vm_update and pbx.cmd.registrations; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
     asyncio.create_task(ctl.trunk_usage_loop())
     asyncio.create_task(ctl.trunk_tidy_loop())

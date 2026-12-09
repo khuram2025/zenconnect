@@ -19,6 +19,7 @@ import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { CopyField, EmptyState, PageHeader, Skeleton } from "@/components/ui/misc";
+import { ChatLinksSection } from "./ChatLinks";
 
 // ---- channels service shapes (services/channels/openapi.yaml) ----
 export type Channel = DigitalChannel;
@@ -300,6 +301,7 @@ export function ChannelsPage() {
             })}
           </div>
         )}
+        {!accounts.isLoading && !accounts.error && items.some((a) => a.kind === "chat") && <ChatLinksSection tid={tid} isAdmin={isAdmin} accounts={items} />}
         {editing && <AccountDialog tid={tid} kind={editing.kind} account={editing.account} onClose={(saved) => { setEditing(null); if (saved && !editing.account && saved.kind !== "email") setSetup(saved); }} />}
         {setup && <SetupDialog account={setup} onClose={() => setSetup(null)} />}
         <ConfirmDelete

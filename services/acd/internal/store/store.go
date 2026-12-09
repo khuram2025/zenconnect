@@ -112,14 +112,28 @@ type Queue struct {
 	Skills               []SkillLevel   `json:"skills"`  // Level = min_level
 	Members              []string       `json:"members"` // agent ids in member order
 	// What waiting callers hear and the recording rule (ADR 0005 section 12).
-	IntroPrompt            *string   `json:"intro_prompt"`
-	ComfortPrompt          *string   `json:"comfort_prompt"`
-	ComfortIntervalSeconds int       `json:"comfort_interval_seconds"`
-	PromptLanguage         string    `json:"prompt_language"`
-	Recording              string    `json:"recording"`
-	OptOutDigit            string    `json:"opt_out_digit"`
-	CreatedAt              time.Time `json:"created_at"`
-	UpdatedAt              time.Time `json:"updated_at"`
+	IntroPrompt            *string `json:"intro_prompt"`
+	ComfortPrompt          *string `json:"comfort_prompt"`
+	ComfortIntervalSeconds int     `json:"comfort_interval_seconds"`
+	PromptLanguage         string  `json:"prompt_language"`
+	Recording              string  `json:"recording"`
+	OptOutDigit            string  `json:"opt_out_digit"`
+	// Supervisors, notifications, callbacks, chat assignment (ADR 0005 section 13).
+	SupervisorExtensions []string  `json:"supervisor_extensions"`
+	NotifyEmails         []string  `json:"notify_emails"`
+	NotifySupervisors    bool      `json:"notify_supervisors"`
+	NotifyLostCalls      bool      `json:"notify_lost_calls"`
+	NotifySLABreach      bool      `json:"notify_sla_breach"`
+	NotifyCallbacks      string    `json:"notify_callbacks"`
+	NotifyVoicemail      string    `json:"notify_voicemail"`
+	CallbackEnabled      bool      `json:"callback_enabled"`
+	CallbackDigit        string    `json:"callback_digit"`
+	CallbackPrompt       *string   `json:"callback_prompt"`
+	CallbackMaxAttempts  int       `json:"callback_max_attempts"`
+	CallbackRetrySeconds int       `json:"callback_retry_seconds"`
+	ChatAssignment       string    `json:"chat_assignment"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 // Agent is an agent as stored.
@@ -232,7 +246,12 @@ func QueueToEngine(q Queue) engine.QueueConfig {
 		AutoAnswer: q.AutoAnswer, Skills: map[string]int{}, Members: map[string]bool{}, Channels: map[string]bool{},
 		MemberOrder: append([]string(nil), q.Members...), IntroPrompt: deref(q.IntroPrompt), ComfortPrompt: deref(q.ComfortPrompt),
 		ComfortIntervalSeconds: q.ComfortIntervalSeconds, PromptLanguage: q.PromptLanguage, Recording: q.Recording,
-		OptOutDigit: q.OptOutDigit,
+		OptOutDigit: q.OptOutDigit, SupervisorExtensions: append([]string(nil), q.SupervisorExtensions...),
+		NotifyEmails: append([]string(nil), q.NotifyEmails...), NotifySupervisors: q.NotifySupervisors,
+		NotifyLostCalls: q.NotifyLostCalls, NotifySLABreach: q.NotifySLABreach, NotifyCallbacks: q.NotifyCallbacks,
+		NotifyVoicemail: q.NotifyVoicemail, CallbackEnabled: q.CallbackEnabled, CallbackDigit: q.CallbackDigit,
+		CallbackPrompt: deref(q.CallbackPrompt), CallbackMaxAttempts: q.CallbackMaxAttempts,
+		CallbackRetrySeconds: q.CallbackRetrySeconds, ChatAssignment: q.ChatAssignment,
 	}
 	for _, ch := range q.Channels {
 		ec.Channels[ch] = true
@@ -295,7 +314,9 @@ func (s *Store) LoadLive(ctx context.Context, tenantID string, dayStart time.Tim
 		        coalesce(conversation_id, ''), coalesce(caller_number, ''),
 		        coalesce(caller_name, ''), coalesce(language, ''), coalesce(intent, ''), priority, required_skills,
 		        max_wait_seconds, on_timeout, coalesce(preferred_extension, ''), coalesce(preferred_agent_id::text, ''),
-		        sticky_until, status, attempts, hops, enqueued_at, queue_entered_at, coalesce(agent_id::text, ''), answered_at
+		        sticky_until, status, attempts, hops, enqueued_at, queue_entered_at, coalesce(agent_id::text, ''), answered_at,
+		        callback, callback_requested_at, callback_attempts, callback_not_before, coalesce(callback_call_id, ''),
+		        coalesce(callback_last_cause, '')
 		   FROM acd_contacts WHERE status IN ('waiting', 'offered') OR (status = 'connected' AND channel <> 'voice')
 		  ORDER BY enqueued_at`)
 		if err != nil {
@@ -307,7 +328,8 @@ func (s *Store) LoadLive(ctx context.Context, tenantID string, dayStart time.Tim
 			if err := rows.Scan(&r.ID, &r.QueueID, &r.Channel, &r.CallID, &r.ConversationID, &r.CallerNumber,
 				&r.CallerName, &r.Language, &r.Intent, &r.Priority, &r.RequiredSkills, &r.MaxWaitSeconds, &onTimeout,
 				&r.PreferredExtension, &r.PreferredAgentID, &r.StickyUntil, &r.Status, &r.Attempts, &r.Hops,
-				&r.EnqueuedAt, &r.QueueEnteredAt, &r.AgentID, &r.AnsweredAt); err != nil {
+				&r.EnqueuedAt, &r.QueueEnteredAt, &r.AgentID, &r.AnsweredAt, &r.Callback, &r.CallbackRequestedAt,
+				&r.CallbackAttempts, &r.CallbackNotBefore, &r.CallbackCallID, &r.CallbackLastCause); err != nil {
 				return err
 			}
 			if len(onTimeout) > 0 {
@@ -379,22 +401,28 @@ func (s *Store) SaveContact(ctx context.Context, tenantID string, r engine.Conta
 		    language, intent, priority, required_skills, max_wait_seconds, on_timeout, preferred_extension, sticky_until,
 		    status, outcome, agent_id, attempts, hops, enqueued_at, queue_entered_at, answered_at, ended_at, wait_seconds,
 		    talk_seconds, within_sla, short_abandon, overflow_target, channel, conversation_id, preferred_agent_id,
-		    updated_at)
+		    callback, callback_requested_at, callback_attempts, callback_not_before, callback_call_id,
+		    callback_last_cause, updated_at)
 		  VALUES ($1, $2, $3, nullif($4, ''), nullif($5, ''), nullif($6, ''), nullif($7, ''), nullif($8, ''), $9, $10,
 		    $11, $12, nullif($13, ''), $14, $15, nullif($16, ''), $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
-		    $28, $29, nullif($30, ''), $31, now())
+		    $28, $29, nullif($30, ''), $31, $32, $33, $34, $35, nullif($36, ''), nullif($37, ''), now())
 		  ON CONFLICT (id) DO UPDATE SET queue_id = EXCLUDED.queue_id, priority = EXCLUDED.priority,
 		    max_wait_seconds = EXCLUDED.max_wait_seconds, on_timeout = EXCLUDED.on_timeout, status = EXCLUDED.status,
 		    outcome = EXCLUDED.outcome, agent_id = coalesce(EXCLUDED.agent_id, acd_contacts.agent_id),
 		    attempts = EXCLUDED.attempts, hops = EXCLUDED.hops, queue_entered_at = EXCLUDED.queue_entered_at,
 		    answered_at = EXCLUDED.answered_at, ended_at = EXCLUDED.ended_at, wait_seconds = EXCLUDED.wait_seconds,
 		    talk_seconds = EXCLUDED.talk_seconds, within_sla = EXCLUDED.within_sla,
-		    short_abandon = EXCLUDED.short_abandon, overflow_target = EXCLUDED.overflow_target, updated_at = now()`,
+		    short_abandon = EXCLUDED.short_abandon, overflow_target = EXCLUDED.overflow_target,
+		    callback = EXCLUDED.callback, callback_requested_at = EXCLUDED.callback_requested_at,
+		    callback_attempts = EXCLUDED.callback_attempts, callback_not_before = EXCLUDED.callback_not_before,
+		    callback_call_id = coalesce(EXCLUDED.callback_call_id, acd_contacts.callback_call_id),
+		    callback_last_cause = EXCLUDED.callback_last_cause, updated_at = now()`,
 			r.ID, tenantID, nullUUID(r.QueueID), r.CallID, r.CallerNumber, r.CallerName, r.Language, r.Intent, r.Priority,
 			nonNil(r.RequiredSkills), r.MaxWaitSeconds, jsonOrNil(r.OnTimeout), r.PreferredExtension, r.StickyUntil,
 			r.Status, r.Outcome, nullUUID(r.AgentID), r.Attempts, r.Hops, r.EnqueuedAt, r.QueueEnteredAt, r.AnsweredAt,
 			r.EndedAt, r.WaitSeconds, r.TalkSeconds, r.WithinSLA, r.ShortAbandon, jsonOrNil(r.OverflowTarget),
-			ch, r.ConversationID, nullUUID(r.PreferredAgentID))
+			ch, r.ConversationID, nullUUID(r.PreferredAgentID), r.Callback, r.CallbackRequestedAt, r.CallbackAttempts,
+			r.CallbackNotBefore, r.CallbackCallID, r.CallbackLastCause)
 		return err
 	})
 }

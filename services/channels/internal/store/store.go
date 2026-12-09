@@ -498,20 +498,27 @@ const convCols = `id::text, account_id::text, channel, customer_id::text, status
   required_skills, queue_name, queue_id::text, contact_id::text, offer_attempt, offer_agent_id::text,
   offer_user_id::text, offer_expires_at, agent_id::text, user_id::text, last_agent_id::text, external_thread,
   last_customer_message_at, last_message_at, first_response_at, assigned_at, closed_at, close_reason,
-  disposition, note, bot_turns, created_at, updated_at`
+  disposition, note, bot_turns, created_at, updated_at, offer_candidates, link_id::text`
 
 func scanConv(r pgx.Row, tid string) (model.Conversation, error) {
 	var c model.Conversation
-	var subject, lang, qn, qid, cid, oa, ou, aid, uid, la, ext, cr, disp, note *string
+	var subject, lang, qn, qid, cid, oa, ou, aid, uid, la, ext, cr, disp, note, link *string
 	var prio *int16
+	var cands []byte
 	err := r.Scan(&c.ID, &c.AccountID, &c.Channel, &c.CustomerID, &c.Status, &subject, &lang, &prio,
 		&c.RequiredSkills, &qn, &qid, &cid, &c.OfferAttempt, &oa, &ou, &c.OfferExpiresAt, &aid, &uid, &la, &ext,
 		&c.LastCustomerMessageAt, &c.LastMessageAt, &c.FirstResponseAt, &c.AssignedAt, &c.ClosedAt, &cr,
-		&disp, &note, &c.BotTurns, &c.CreatedAt, &c.UpdatedAt)
+		&disp, &note, &c.BotTurns, &c.CreatedAt, &c.UpdatedAt, &cands, &link)
 	if err != nil {
 		return c, mapErr(err)
 	}
 	c.TenantID = tid
+	c.LinkID = strOr(link)
+	if len(cands) > 2 {
+		if err := json.Unmarshal(cands, &c.OfferCandidates); err != nil {
+			return c, err
+		}
+	}
 	c.Subject, c.Language, c.QueueName, c.QueueID, c.ContactID = strOr(subject), strOr(lang), strOr(qn), strOr(qid), strOr(cid)
 	c.OfferAgentID, c.OfferUserID, c.AgentID, c.UserID, c.LastAgentID = strOr(oa), strOr(ou), strOr(aid), strOr(uid), strOr(la)
 	c.ExternalThread, c.CloseReason, c.Disposition, c.Note = strOr(ext), strOr(cr), strOr(disp), strOr(note)
@@ -576,10 +583,11 @@ func pint(p *int) any {
 // InsertConversation creates a conversation (c.ID set by the caller).
 func (t *Tx) InsertConversation(ctx context.Context, c model.Conversation) error {
 	_, err := t.tx.Exec(ctx, `INSERT INTO chn_conversations (id, tenant_id, account_id, channel, customer_id, status,
-	  subject, language, priority, required_skills, queue_name, external_thread, last_agent_id, created_at, updated_at)
-	  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now(), now())`,
+	  subject, language, priority, required_skills, queue_name, external_thread, last_agent_id, link_id, created_at, updated_at)
+	  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now(), now())`,
 		c.ID, t.TenantID, c.AccountID, c.Channel, c.CustomerID, c.Status, ns(trunc(c.Subject, 500)), ns(c.Language),
-		pint(c.Priority), nonNil(c.RequiredSkills), ns(c.QueueName), ns(trunc(c.ExternalThread, 998)), ns(c.LastAgentID))
+		pint(c.Priority), nonNil(c.RequiredSkills), ns(c.QueueName), ns(trunc(c.ExternalThread, 998)), ns(c.LastAgentID),
+		ns(c.LinkID))
 	return mapErr(err)
 }
 
@@ -590,13 +598,13 @@ func (t *Tx) SaveConversation(ctx context.Context, c model.Conversation) error {
 	  offer_user_id = $12, offer_expires_at = $13, agent_id = $14, user_id = $15, last_agent_id = $16,
 	  last_customer_message_at = $17, last_message_at = $18, first_response_at = $19, assigned_at = $20,
 	  closed_at = $21, close_reason = $22, disposition = $23, note = $24, bot_turns = $25, customer_id = $26,
-	  external_thread = $27, updated_at = now()
+	  external_thread = $27, offer_candidates = $28, link_id = $29, updated_at = now()
 	  WHERE id = $1`,
 		c.ID, c.Status, ns(trunc(c.Subject, 500)), ns(c.Language), pint(c.Priority), nonNil(c.RequiredSkills), ns(c.QueueName),
 		ns(c.QueueID), ns(c.ContactID), c.OfferAttempt, ns(c.OfferAgentID), ns(c.OfferUserID), c.OfferExpiresAt,
 		ns(c.AgentID), ns(c.UserID), ns(c.LastAgentID), c.LastCustomerMessageAt, c.LastMessageAt, c.FirstResponseAt,
 		c.AssignedAt, c.ClosedAt, ns(c.CloseReason), ns(c.Disposition), ns(c.Note), c.BotTurns, c.CustomerID,
-		ns(trunc(c.ExternalThread, 998)))
+		ns(trunc(c.ExternalThread, 998)), candidatesJSON(c.OfferCandidates), ns(c.LinkID))
 	if err != nil {
 		return mapErr(err)
 	}
@@ -604,6 +612,14 @@ func (t *Tx) SaveConversation(ctx context.Context, c model.Conversation) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func candidatesJSON(c []model.OfferCandidate) []byte {
+	if len(c) == 0 {
+		return []byte("[]")
+	}
+	b, _ := json.Marshal(c)
+	return b
 }
 
 // ConversationFilter selects conversations to list.
@@ -628,7 +644,8 @@ func (t *Tx) Conversations(ctx context.Context, f ConversationFilter) ([]model.C
 	rows, err := t.tx.Query(ctx, `SELECT `+convCols+` FROM chn_conversations
 	  WHERE (cardinality($1::text[]) = 0 OR status = ANY($1))
 	    AND ($2 = '' OR channel = $2)
-	    AND ($3 = '' OR user_id::text = $3 OR (status = 'offered' AND offer_user_id::text = $3))
+	    AND ($3 = '' OR user_id::text = $3 OR (status = 'offered' AND (offer_user_id::text = $3
+	         OR offer_candidates @> jsonb_build_array(jsonb_build_object('user_id', $3::text)))))
 	    AND ($4 = '' OR customer_id::text = $4)
 	    AND ($5 = '' OR queue_name = $5)
 	    AND (coalesce(last_message_at, created_at), id::text) < ($6, $7)

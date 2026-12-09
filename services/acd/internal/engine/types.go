@@ -59,6 +59,9 @@ type QueueMedia struct {
 	Languages              []string `json:"languages,omitempty"` // prompt languages to try, in order
 	Recording              string   `json:"recording"`
 	OptOutDigit            string   `json:"opt_out_digit,omitempty"`
+	// Callback key and confirmation prompt, set when the queue offers callbacks.
+	CallbackDigit  string `json:"callback_digit,omitempty"`
+	CallbackPrompt string `json:"callback_prompt,omitempty"`
 }
 
 // AgentState is one of the ADR 0005 agent states.
@@ -155,6 +158,83 @@ type QueueConfig struct {
 	PromptLanguage         string // fallback prompt language (default en)
 	Recording              string // policy (default), off, opt_out
 	OptOutDigit            string // key for opt_out (default 3)
+	// Supervisors and notifications (ADR 0005 section 13).
+	SupervisorExtensions []string
+	NotifyEmails         []string
+	NotifySupervisors    bool   // also e-mail the users linked to SupervisorExtensions
+	NotifyLostCalls      bool   // a waiting caller hung up (not a short abandon)
+	NotifySLABreach      bool   // a contact waited longer than SLASeconds (SLA on only)
+	NotifyCallbacks      string // off, failed, all
+	NotifyVoicemail      string // off, notify, attach, attach_delete (pbx-control, from the provisioner file)
+	// Callbacks: the caller presses CallbackDigit while waiting, hangs up and keeps its place.
+	CallbackEnabled      bool
+	CallbackDigit        string
+	CallbackPrompt       string
+	CallbackMaxAttempts  int
+	CallbackRetrySeconds int
+	// ChatAssignment: acd (one agent at a time) or first_responder (every eligible agent at once,
+	// the first to accept gets it) for digital contacts.
+	ChatAssignment string
+}
+
+// Chat assignment modes.
+const (
+	ChatAssignACD            = "acd"
+	ChatAssignFirstResponder = "first_responder"
+)
+
+// Notification kinds (zc.<tid>.queue.notification and call.cmd.queue_notify).
+const (
+	NotifyLostCall          = "lost_call"
+	NotifySLABreach         = "sla_breach"
+	NotifyCallbackCompleted = "callback_completed"
+	NotifyCallbackFailed    = "callback_failed"
+)
+
+// Notification is the data of call.cmd.queue_notify: what pbx-control e-mails. It is a command
+// (never stored in a stream), so it may carry the caller's number.
+type Notification struct {
+	Kind                 string    `json:"kind"`
+	QueueName            string    `json:"queue_name"`
+	QueueDisplayName     string    `json:"queue_display_name"`
+	QueueNumber          string    `json:"queue_number,omitempty"`
+	Channel              string    `json:"channel"`
+	CallerNumber         string    `json:"caller_number,omitempty"`
+	CallerName           string    `json:"caller_name,omitempty"`
+	WaitSeconds          float64   `json:"wait_seconds"`
+	SLASeconds           int       `json:"sla_seconds,omitempty"`
+	AgentExtension       string    `json:"agent_extension,omitempty"`
+	Attempts             int       `json:"attempts,omitempty"`
+	Cause                string    `json:"cause,omitempty"`
+	At                   time.Time `json:"at"`
+	Emails               []string  `json:"emails"`
+	SupervisorExtensions []string  `json:"supervisor_extensions"`
+}
+
+// DigitalOffer is one agent of a first_responder offer.
+type DigitalOffer struct {
+	AgentID string `json:"agent_id"`
+	UserID  string `json:"user_id,omitempty"`
+	Attempt int    `json:"attempt"`
+}
+
+// Callback results (zc.<tid>.call.callback_result outcome).
+const (
+	CallbackAgentAnswered    = "agent_answered"    // the agent picked up; the caller's number is ringing
+	CallbackCustomerAnswered = "customer_answered" // connected: the callback is done
+	CallbackCustomerMissed   = "customer_no_answer"
+	CallbackCustomerBusy     = "customer_busy"
+	CallbackAgentMissed      = "agent_no_answer" // the agent did not pick up (cause says why)
+	CallbackFailed           = "failed"          // could not dial (no route, error)
+)
+
+// CallbackRequestResult is the reply to queue.cmd.callback.
+type CallbackRequestResult struct {
+	OK        bool   `json:"ok"`
+	ContactID string `json:"contact_id,omitempty"`
+	Prompt    string `json:"prompt,omitempty"`
+	Code      string `json:"code,omitempty"`
+	Message   string `json:"message,omitempty"`
 }
 
 // AgentConfig is an agent as configured by a tenant admin.
@@ -281,6 +361,13 @@ type CommandData struct {
 	RingTimeoutSeconds int            `json:"ring_timeout_seconds,omitempty"`
 	CallerIDName       string         `json:"caller_id_name,omitempty"`
 	Media              *QueueMedia    `json:"media,omitempty"` // queue_media
+	// Number is the caller's number a callback dials after the agent answers (call.cmd.callback).
+	Number string `json:"number,omitempty"`
+	// Offers are the agents of a first_responder conversation offer, each with its own attempt;
+	// AgentID, UserID and Attempt are then the first of them.
+	Offers []DigitalOffer `json:"offers,omitempty"`
+	// Notify is the body of call.cmd.queue_notify.
+	Notify *Notification `json:"notification,omitempty"`
 }
 
 // BridgeTarget is one agent leg of a ring_all bridge.
@@ -322,6 +409,13 @@ type ContactRecord struct {
 	ShortAbandon       bool
 	OverflowTarget     *Target
 	Hops               int
+	// Callbacks (052).
+	Callback            bool
+	CallbackRequestedAt *time.Time
+	CallbackAttempts    int
+	CallbackNotBefore   *time.Time
+	CallbackCallID      string
+	CallbackLastCause   string
 }
 
 // AgentStatusRecord is the persisted current state of an agent.

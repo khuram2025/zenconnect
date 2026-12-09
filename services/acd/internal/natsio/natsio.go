@@ -314,6 +314,15 @@ func HandleCommand(ctx context.Context, m Engines, subject string, body []byte) 
 			return CommandReply{Code: "invalid", Message: err.Error()}
 		}
 		return e.SetAgentStateByExtension(req.Extension, engine.AgentState(req.State), req.Reason)
+	case "callback":
+		var req struct {
+			CallID    string `json:"call_id"`
+			ContactID string `json:"contact_id"`
+		}
+		if err := strictDecode(env.Data, &req); err != nil || (req.CallID == "" && req.ContactID == "") {
+			return CommandReply{Code: "invalid", Message: "call_id or contact_id is required"}
+		}
+		return e.RequestCallback(req.CallID, req.ContactID)
 	case "stats":
 		var req struct {
 			QueueID string `json:"queue_id"`
@@ -352,6 +361,7 @@ type CallEventData struct {
 	Extension   string `json:"extension"`
 	Cause       string `json:"cause"`
 	HangupCause string `json:"hangup_cause"`
+	Outcome     string `json:"outcome"` // callback_result
 }
 
 // HandleCallEvent applies one call event. It returns false when the event
@@ -391,11 +401,13 @@ func HandleCallEvent(ctx context.Context, m Engines, subject string, body []byte
 		e.BridgeFailed(d.CallID, d.ContactID, d.Attempt, d.Extension, d.Cause)
 	case "ended":
 		e.CallEnded(d.CallID, d.ContactID, d.HangupCause)
+	case "callback_result":
+		e.CallbackResult(d.ContactID, d.Attempt, d.Outcome, d.CallID, d.Cause)
 	}
 	return true
 }
 
-var callSubjects = []string{"zc.*.call.bridged", "zc.*.call.bridge_failed", "zc.*.call.ended"}
+var callSubjects = []string{"zc.*.call.bridged", "zc.*.call.bridge_failed", "zc.*.call.ended", "zc.*.call.callback_result"}
 
 // ConversationEventData is the part of conversation.* event data the ACD reads.
 type ConversationEventData struct {

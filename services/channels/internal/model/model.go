@@ -142,23 +142,28 @@ type BotConfig struct {
 
 // Conversation is one thread with a customer on one channel.
 type Conversation struct {
-	ID                    string     `json:"id"`
-	TenantID              string     `json:"-"`
-	AccountID             string     `json:"account_id"`
-	Channel               string     `json:"channel"`
-	CustomerID            string     `json:"customer_id"`
-	Status                string     `json:"status"`
-	Subject               string     `json:"subject,omitempty"`
-	Language              string     `json:"language,omitempty"`
-	Priority              *int       `json:"priority"`
-	RequiredSkills        []string   `json:"required_skills"`
-	QueueName             string     `json:"queue_name,omitempty"`
-	QueueID               string     `json:"queue_id,omitempty"`
-	ContactID             string     `json:"contact_id,omitempty"`
-	OfferAttempt          int        `json:"offer_attempt"`
-	OfferAgentID          string     `json:"offer_agent_id,omitempty"`
-	OfferUserID           string     `json:"offer_user_id,omitempty"`
-	OfferExpiresAt        *time.Time `json:"offer_expires_at"`
+	ID             string     `json:"id"`
+	TenantID       string     `json:"-"`
+	AccountID      string     `json:"account_id"`
+	Channel        string     `json:"channel"`
+	CustomerID     string     `json:"customer_id"`
+	Status         string     `json:"status"`
+	Subject        string     `json:"subject,omitempty"`
+	Language       string     `json:"language,omitempty"`
+	Priority       *int       `json:"priority"`
+	RequiredSkills []string   `json:"required_skills"`
+	QueueName      string     `json:"queue_name,omitempty"`
+	QueueID        string     `json:"queue_id,omitempty"`
+	ContactID      string     `json:"contact_id,omitempty"`
+	OfferAttempt   int        `json:"offer_attempt"`
+	OfferAgentID   string     `json:"offer_agent_id,omitempty"`
+	OfferUserID    string     `json:"offer_user_id,omitempty"`
+	OfferExpiresAt *time.Time `json:"offer_expires_at"`
+	// OfferCandidates: a first_responder offer (052/053) to several agents at once; the
+	// first to accept wins. Empty for a normal offer to OfferAgentID alone.
+	OfferCandidates []OfferCandidate `json:"offer_candidates,omitempty"`
+	// LinkID: the chat link (053) the conversation was started from.
+	LinkID                string     `json:"link_id,omitempty"`
 	AgentID               string     `json:"agent_id,omitempty"`
 	UserID                string     `json:"user_id,omitempty"`
 	LastAgentID           string     `json:"last_agent_id,omitempty"`
@@ -179,6 +184,59 @@ type Conversation struct {
 	Customer *Customer `json:"customer,omitempty"`
 	// WhatsApp: whether a free-form reply is allowed now (24-hour window).
 	ReplyWindowOpen *bool `json:"reply_window_open,omitempty"`
+}
+
+// OfferCandidate is one agent of a first_responder offer.
+type OfferCandidate struct {
+	AgentID string `json:"agent_id"`
+	UserID  string `json:"user_id,omitempty"`
+	Attempt int    `json:"attempt"`
+}
+
+// CandidateFor returns the offer candidate of a web user, if any.
+func (c Conversation) CandidateFor(userID string) (OfferCandidate, bool) {
+	if userID == "" {
+		return OfferCandidate{}, false
+	}
+	for _, o := range c.OfferCandidates {
+		if o.UserID == userID {
+			return o, true
+		}
+	}
+	return OfferCandidate{}, false
+}
+
+// OfferedTo reports whether an offer is waiting for this web user.
+func (c Conversation) OfferedTo(userID string) bool {
+	if c.Status != StatusOffered || userID == "" {
+		return false
+	}
+	if _, ok := c.CandidateFor(userID); ok {
+		return true
+	}
+	return len(c.OfferCandidates) == 0 && c.OfferUserID == userID
+}
+
+// ChatLink is a branded hosted chat page at /l/<alias> (053).
+type ChatLink struct {
+	ID           string     `json:"id"`
+	TenantID     string     `json:"-"`
+	AccountID    string     `json:"account_id"`
+	Alias        string     `json:"alias"`
+	TargetType   string     `json:"target_type"` // queue | department
+	QueueName    string     `json:"queue_name"`
+	DepartmentID string     `json:"department_id,omitempty"`
+	Title        string     `json:"title"`
+	Subtitle     string     `json:"subtitle,omitempty"`
+	GreetingText string     `json:"greeting_text,omitempty"`
+	Color        string     `json:"color"`
+	Language     string     `json:"language,omitempty"`
+	Published    bool       `json:"published"`
+	PublishedAt  *time.Time `json:"published_at"`
+	ExpiresAt    *time.Time `json:"expires_at"`
+	CreatedBy    string     `json:"created_by,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 // Attachment is a file on a message.

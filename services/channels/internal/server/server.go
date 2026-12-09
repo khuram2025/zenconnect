@@ -81,6 +81,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE "+t+"/channel_accounts/{id}", s.authed(s.deleteAccount, admins))
 	mux.HandleFunc("POST "+t+"/channel_accounts/{id}/check", s.authed(s.checkAccount, admins))
 
+	// Chat links (053): branded hosted chat pages, private until published.
+	mux.HandleFunc("GET "+t+"/chat_links", s.authed(s.listLinks, supervisors))
+	mux.HandleFunc("POST "+t+"/chat_links", s.authed(s.createLink, admins))
+	mux.HandleFunc("GET "+t+"/chat_links/{id}", s.authed(s.getLink, supervisors))
+	mux.HandleFunc("PATCH "+t+"/chat_links/{id}", s.authed(s.patchLink, admins))
+	mux.HandleFunc("DELETE "+t+"/chat_links/{id}", s.authed(s.deleteLink, admins))
+
 	if s.Webchat != nil {
 		s.Webchat.Register(mux)
 	}
@@ -356,7 +363,14 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 // canSee: supervisors see everything; agents see conversations assigned or offered to
 // them and the history of customers they are serving.
 func canSee(a core.Actor, c model.Conversation) bool {
-	return a.Supervisor || (a.UserID != "" && (c.UserID == a.UserID || c.OfferUserID == a.UserID))
+	if a.Supervisor {
+		return true
+	}
+	if a.UserID == "" {
+		return false
+	}
+	_, candidate := c.CandidateFor(a.UserID)
+	return c.UserID == a.UserID || c.OfferUserID == a.UserID || candidate
 }
 
 func (s *Server) loadVisible(r *http.Request, fn func(tx *store.Tx, c model.Conversation) error) error {
@@ -846,4 +860,87 @@ func (s *Server) checkAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	s.Svc.SetHealth(r.Context(), tid, a.ID, a.Kind, status, detail)
 	writeJSON(w, 200, map[string]any{"status": status, "detail": nullable(detail)})
+}
+
+// ---- chat links (053) -----------------------------------------------------------
+
+type linkView struct {
+	model.ChatLink
+	URL string `json:"url"`
+	// Live: published, not expired (the page answers 404 otherwise; the account must be enabled too).
+	Live bool `json:"live"`
+}
+
+func (s *Server) linkView(l model.ChatLink) linkView {
+	live := l.Published && (l.ExpiresAt == nil || l.ExpiresAt.After(time.Now()))
+	return linkView{ChatLink: l, URL: strings.TrimRight(s.PublicURL, "/") + "/l/" + l.Alias, Live: live}
+}
+
+func (s *Server) listLinks(w http.ResponseWriter, r *http.Request) {
+	var list []model.ChatLink
+	err := s.Svc.Store.InTenant(r.Context(), r.PathValue("tenant_id"), func(tx *store.Tx) error {
+		var err error
+		list, err = tx.ChatLinks(r.Context())
+		return err
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out := make([]linkView, 0, len(list))
+	for _, l := range list {
+		out = append(out, s.linkView(l))
+	}
+	writeJSON(w, 200, map[string]any{"items": out, "next_cursor": nil})
+}
+
+func (s *Server) linkResult(w http.ResponseWriter, r *http.Request, l model.ChatLink, err error, status int) {
+	if errors.Is(err, store.ErrConflict) {
+		problem(w, 409, "alias_taken", "This alias is already used", "Aliases are unique on the whole appliance.")
+		return
+	}
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, status, s.linkView(l))
+}
+
+func (s *Server) createLink(w http.ResponseWriter, r *http.Request) {
+	var in core.LinkInput
+	if !decode(w, r, &in) {
+		return
+	}
+	l, err := s.Svc.CreateLink(r.Context(), r.PathValue("tenant_id"), actor(claimsOf(r)).UserID, in)
+	s.linkResult(w, r, l, err, 201)
+}
+
+func (s *Server) getLink(w http.ResponseWriter, r *http.Request) {
+	var l model.ChatLink
+	err := s.Svc.Store.InTenant(r.Context(), r.PathValue("tenant_id"), func(tx *store.Tx) error {
+		var err error
+		l, err = tx.ChatLink(r.Context(), r.PathValue("id"))
+		return err
+	})
+	s.linkResult(w, r, l, err, 200)
+}
+
+func (s *Server) patchLink(w http.ResponseWriter, r *http.Request) {
+	var in core.LinkInput
+	if !decode(w, r, &in) {
+		return
+	}
+	l, err := s.Svc.UpdateLink(r.Context(), r.PathValue("tenant_id"), r.PathValue("id"), in)
+	s.linkResult(w, r, l, err, 200)
+}
+
+func (s *Server) deleteLink(w http.ResponseWriter, r *http.Request) {
+	err := s.Svc.Store.InTenant(r.Context(), r.PathValue("tenant_id"), func(tx *store.Tx) error {
+		return tx.DeleteChatLink(r.Context(), r.PathValue("id"))
+	})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(204)
 }

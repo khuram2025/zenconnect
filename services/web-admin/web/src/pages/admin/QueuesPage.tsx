@@ -42,7 +42,15 @@ interface Queue {
   overflow?: Target | null; overflow_when_no_agents?: boolean;
   intro_prompt?: string | null; comfort_prompt?: string | null; comfort_interval_seconds?: number; prompt_language?: string;
   recording?: Recording; opt_out_digit?: string;
+  // Supervisors, notifications and callbacks (migration 052, ADR 0005 section 13).
+  supervisor_extensions?: string[]; notify_emails?: string[]; notify_supervisors?: boolean;
+  notify_lost_calls?: boolean; notify_sla_breach?: boolean; notify_callbacks?: NotifyCallbacks; notify_voicemail?: NotifyVoicemail;
+  callback_enabled?: boolean; callback_digit?: string; callback_prompt?: string | null;
+  callback_max_attempts?: number; callback_retry_seconds?: number; chat_assignment?: ChatAssignment;
 }
+type NotifyCallbacks = "off" | "failed" | "all";
+type NotifyVoicemail = "off" | "notify" | "attach" | "attach_delete";
+type ChatAssignment = "acd" | "first_responder";
 type Capacity = Record<AnyChannel, number>;
 interface Agent {
   id: string; extension: string | null; sip_subscriber_id: number | null; user_id: string | null; user_from_extension?: boolean; display_name: string; enabled: boolean;
@@ -73,6 +81,24 @@ const RECORDING = [
   { value: "opt_out", label: "Record, caller may opt out by key" },
   { value: "off", label: "Never record this queue's calls" },
 ];
+
+const NOTIFY_CALLBACKS = [
+  { value: "off", label: "Don't tell anyone" },
+  { value: "failed", label: "Only when a callback fails" },
+  { value: "all", label: "When a callback is completed or fails" },
+];
+const NOTIFY_VOICEMAIL = [
+  { value: "off", label: "Don't send voicemails" },
+  { value: "notify", label: "Send a notice without the recording" },
+  { value: "attach", label: "Send the recording, keep it in the box" },
+  { value: "attach_delete", label: "Send the recording, then delete it" },
+];
+const CHAT_ASSIGNMENT = [
+  { value: "acd", label: "One agent at a time, by the queue's strategy" },
+  { value: "first_responder", label: "Offer to every free agent, first to accept gets it" },
+];
+/** "1001, 1002" -> ["1001", "1002"]; same for e-mail lists. */
+const splitList = (v: string) => v.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
 
 type Tab = "queues" | "agents" | "skills";
 
@@ -249,7 +275,7 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
   const ivrOn = useServiceAvailable("ivr-studio");
   const prompts = useQuery({ queryKey: ["ivr", tid, "prompts"], enabled: ivrOn, queryFn: () => ivr<{ items: PromptMeta[] }>(tid, "prompts") });
   const promptNames = [...new Set([...(prompts.data?.items ?? []).map((p) => p.name),
-    ...[queue?.intro_prompt, queue?.comfort_prompt].filter((x): x is string => !!x)])].sort();
+    ...[queue?.intro_prompt, queue?.comfort_prompt, queue?.callback_prompt].filter((x): x is string => !!x)])].sort();
   const [f, setF] = useState(() => ({
     display_name: queue?.display_name ?? "",
     name: queue?.name ?? "",
@@ -273,6 +299,19 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
     prompt_language: queue?.prompt_language ?? "en",
     recording: (queue?.recording ?? "policy") as Recording,
     opt_out_digit: queue?.opt_out_digit ?? "3",
+    supervisors: (queue?.supervisor_extensions ?? []).join(", "),
+    emails: (queue?.notify_emails ?? []).join(", "),
+    notify_supervisors: queue?.notify_supervisors ?? true,
+    notify_lost_calls: queue?.notify_lost_calls ?? false,
+    notify_sla_breach: queue?.notify_sla_breach ?? false,
+    notify_callbacks: (queue?.notify_callbacks ?? "off") as NotifyCallbacks,
+    notify_voicemail: (queue?.notify_voicemail ?? "off") as NotifyVoicemail,
+    callback_enabled: queue?.callback_enabled ?? false,
+    callback_digit: queue?.callback_digit ?? "2",
+    callback_prompt: queue?.callback_prompt ?? NONE,
+    callback_max_attempts: queue?.callback_max_attempts ?? 3,
+    callback_retry_seconds: queue?.callback_retry_seconds ?? 120,
+    chat_assignment: (queue?.chat_assignment ?? "acd") as ChatAssignment,
   }));
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }));
   // Suggest the internal name from the display name for new queues.
@@ -282,9 +321,13 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
 
   const save = useMutation({
     mutationFn: () => {
-      const { overflow_type, overflow_value, ...rest0 } = f;
+      const { overflow_type, overflow_value, supervisors, emails, ...rest0 } = f;
       const body = {
         ...rest0,
+        supervisor_extensions: splitList(supervisors),
+        notify_emails: splitList(emails),
+        callback_prompt: f.callback_prompt === NONE ? "" : f.callback_prompt,
+        notify_sla_breach: f.sla_seconds > 0 && f.notify_sla_breach,
         number: f.channels.includes("voice") ? f.number : "",
         overflow: overflow_type === NONE ? null : { type: overflow_type, value: overflow_type === "hangup" ? "" : overflow_value },
         intro_prompt: f.intro_prompt === NONE ? "" : f.intro_prompt,
@@ -387,6 +430,69 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
             </div>
           </div>
         )}
+        {f.channels.includes("voice") && (
+          <div className="space-y-4 rounded-lg border border-border p-4">
+            <label className="flex items-start justify-between gap-4">
+              <span><span className="block text-[13px] font-medium">Let callers ask for a callback</span><span className="block text-[12px] text-muted-fg">The caller presses a key, hangs up and keeps their place. When it is their turn the agent's phone rings first, then the caller is dialled.</span></span>
+              <Switch checked={f.callback_enabled} onCheckedChange={(v) => set("callback_enabled", v)} />
+            </label>
+            {f.callback_enabled && (
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field label="Callback key" hint={f.recording === "opt_out" ? `Must differ from the opt-out key (${f.opt_out_digit}).` : "Say it in the intro or comfort message."} error={fe(err, "callback_digit")}>
+                  <Input value={f.callback_digit} onChange={(e) => set("callback_digit", e.target.value.replace(/\D/g, "").slice(-1))} className="font-mono" />
+                </Field>
+                <Field label="Confirmation played after the key" error={fe(err, "callback_prompt")}>
+                  <Select value={f.callback_prompt} onValueChange={(v) => set("callback_prompt", v)} options={[{ value: NONE, label: "None (a short tone)" }, ...promptNames.map((n) => ({ value: n, label: n }))]} />
+                </Field>
+                <NumberField label="Tries to reach the caller" value={f.callback_max_attempts} onChange={(n) => set("callback_max_attempts", n)} min={1} max={10} error={fe(err, "callback_max_attempts")} />
+                <NumberField label="Wait between tries" value={f.callback_retry_seconds} onChange={(n) => set("callback_retry_seconds", n)} min={30} max={3600} suffix="sec" error={fe(err, "callback_retry_seconds")} />
+              </div>
+            )}
+          </div>
+        )}
+        {f.channels.some((c) => c !== "voice") && (
+          <Field label="Who gets new chats and messages" hint="First to accept suits small teams that watch the inbox together. Agents' chat capacity still applies." error={fe(err, "chat_assignment")}>
+            <Select value={f.chat_assignment} onValueChange={(v) => set("chat_assignment", v as ChatAssignment)} options={CHAT_ASSIGNMENT} />
+          </Field>
+        )}
+        <div className="space-y-4 rounded-lg border border-border p-4">
+          <div>
+            <div className="text-[13px] font-medium">Supervisors and notifications</div>
+            <p className="text-[12px] text-muted-fg">E-mail goes out only when the administrator has turned on queue e-mail on the appliance. Notices never include call audio unless you choose to attach voicemails.</p>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Supervisor extensions" hint="Up to 20, separated by commas. Each gets notices at the e-mail on their user." error={fe(err, "supervisor_extensions")}>
+              <Input value={f.supervisors} onChange={(e) => set("supervisors", e.target.value.replace(/[^0-9,\s]/g, ""))} placeholder="1001, 1002" className="font-mono" />
+            </Field>
+            <Field label="Also notify these e-mail addresses" hint="Up to 20, separated by commas." error={fe(err, "notify_emails")}>
+              <Input value={f.emails} onChange={(e) => set("emails", e.target.value)} placeholder="team@example.com" />
+            </Field>
+          </div>
+          <div className="space-y-3">
+            {([
+              ["notify_supervisors", "Send notices to the supervisors", "Off: only the addresses above get them.", false],
+              ["notify_lost_calls", "Lost calls", "A caller hung up before an agent answered (short abandons are ignored).", !f.channels.includes("voice")],
+              ["notify_sla_breach", "Service level missed", f.sla_seconds > 0 ? `Someone waited longer than ${f.sla_seconds} seconds.` : "Set a service level target above to use this.", !(f.sla_seconds > 0)],
+            ] as const).map(([k, label, hint, disabled]) => (
+              <label key={k} className={cn("flex items-start justify-between gap-4", disabled && "opacity-60")}>
+                <span><span className="block text-[13px] font-medium">{label}</span><span className="block text-[12px] text-muted-fg">{hint}</span></span>
+                <Switch checked={f[k] && !disabled} disabled={disabled} onCheckedChange={(v) => set(k, v)} />
+              </label>
+            ))}
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            {f.callback_enabled && f.channels.includes("voice") && (
+              <Field label="Callbacks" error={fe(err, "notify_callbacks")}>
+                <Select value={f.notify_callbacks} onValueChange={(v) => set("notify_callbacks", v as NotifyCallbacks)} options={NOTIFY_CALLBACKS} />
+              </Field>
+            )}
+            {f.channels.includes("voice") && (
+              <Field label="Voicemails left in this queue" hint={f.overflow_type === "voicemail" ? "A recording is deleted only after every recipient's mail server accepted it." : "Applies when callers are sent to a voicemail box after the longest wait."} error={fe(err, "notify_voicemail")}>
+                <Select value={f.notify_voicemail} onValueChange={(v) => set("notify_voicemail", v as NotifyVoicemail)} options={NOTIFY_VOICEMAIL} />
+              </Field>
+            )}
+          </div>
+        </div>
         <Field label="Required skills">
           <SkillRows value={f.skills} onChange={(v) => set("skills", v)} skills={skills.data?.items ?? []} hint="Only agents with each skill at this level or higher get these callers." />
         </Field>
