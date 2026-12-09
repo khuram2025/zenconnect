@@ -145,7 +145,7 @@ def dialplan_xml(t, ivr_ready=frozenset()):
       </condition>
     </extension>
 
-{ivr_numbers_xml(t, ivr_ready)}
+{csat_aliases_xml(t, ivr_ready)}{ivr_numbers_xml(t, ivr_ready)}
     <!-- ACD queues (ADR 0005): answer, hold on music, pbx-control asks the ACD to enqueue (CUSTOM zc::queue).
          The ACD later bridges an agent (call.cmd.bridge) or moves the call (call.cmd.transfer). -->
     <extension name="acd_queue">
@@ -410,6 +410,62 @@ def ivr_numbers_xml(t, ivr_ready=frozenset()):
         return ""
     return """
     <!-- IVR numbers (044): exact numbers, above the queue range catch-all -->""" + "".join(out) + "\n"
+
+
+CSAT_ALIAS_RE = re.compile(r"^[a-z][a-z0-9_.-]{1,31}$")
+
+
+def rendered_ivr_numbers(t, ivr_ready=frozenset()):
+    """IVR numbers ivr_numbers_xml() renders as runnable (enabled, flow published, no clash): number -> row."""
+    taken = {e["ext"] for e in t["extensions"]} | {str(g.get("number")) for g in t.get("ring_groups", [])} \
+        | {str(tc.get("number")) for tc in t.get("time_conditions", [])}
+    out = {}
+    for n in t.get("ivr_numbers") or []:
+        num = str(n["number"])
+        if IVR_NUMBER_RE.match(num) and not IVR_RESERVED_RE.match(num) and num not in taken \
+                and n.get("enabled", True) and (t["id"], str(n["flow_id"])) in ivr_ready:
+            out[num] = n
+    return out
+
+
+def csat_aliases_xml(t, ivr_ready=frozenset()):
+    """Post-call CSAT transfer aliases (054): an agent transfers the caller to a name such as "calleva"; the call
+    goes to the survey's IVR number (its first one without a start node, so zc_ivr_number is set as on a
+    direct call), else straight to the survey flow, else "not available" (flow not published)."""
+    dom = t["sip_domain"]
+    numbers = rendered_ivr_numbers(t, ivr_ready)
+    out = []
+    for sv in sorted(t.get("csat_surveys") or [], key=lambda x: str(x.get("transfer_alias") or "")):
+        alias, fid = str(sv.get("transfer_alias") or ""), str(sv.get("flow_id") or "")
+        if not CSAT_ALIAS_RE.match(alias) or alias.startswith(("zc_", "zen_")):
+            continue
+        num = next((k for k, n in sorted(numbers.items()) if str(n["flow_id"]) == fid and not n.get("start_node")), None)
+        head = f"""
+    <extension name={a('csat_alias_' + alias)}>
+      <!-- CSAT survey alias {alias} -> {('IVR number ' + num) if num else 'flow ' + fid} -->
+      <condition field="destination_number" expression={a('^' + re.escape(alias) + '$')}>
+        <action application="set" data={a('zen_route=csat_' + alias)}/>
+        <action application="set" data={a('zc_csat_alias=' + alias)}/>"""
+        if num:
+            acts = f"""
+        <action application="transfer" data={a(f'{num} XML {dom}')}/>"""
+        elif (t["id"], fid) in ivr_ready:
+            acts = f"""
+        <action application="set" data={a('zc_ivr_flow=' + fid)}/>
+        <action application="unset" data="zc_ivr_node"/>
+        <action application="unset" data="zc_ivr_number"/>
+        <action application="unset" data="zc_ivr_override"/>
+        <action application="transfer" data={a(f'zc_ivr XML {dom}')}/>"""
+        else:
+            acts = f"""
+        <action application="transfer" data={a(f'zc_ivr_unavailable XML {dom}')}/>"""
+        out.append(head + acts + """
+      </condition>
+    </extension>""")
+    if not out:
+        return ""
+    return """
+    <!-- post-call CSAT transfer aliases (054) -->""" + "".join(out) + "\n"
 
 
 def public_xml(t):
