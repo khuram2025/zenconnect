@@ -75,6 +75,8 @@ DEFINITION = {
 
 
 def write_flow(defn):
+    # Another test module may import ivr first with its own ZEN_DIR, so pin the import-time paths here.
+    ivr.FLOW_DIR, ivr.FS_FLOW_DIR = Path(TMP) / "ivr", "/fs/ivr"
     d = Path(TMP) / "ivr"
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{FLOW}.json").write_text(json.dumps({"tenant_id": TID, "flow_id": FLOW, "version": 3, "definition": defn}))
