@@ -167,6 +167,15 @@ jobs:
       - name: IVR numbers and the shared number space (migration 044)
         if: success() || failure()
         run: bash tests/ivr_numbers_db_test.sh
+      - name: post-call CSAT and 3CX CDR export (migrations 054/055, loopback only)
+        if: success() || failure()
+        run: |
+          bash tests/csat_cdr_db_test.sh
+          set -a; . deploy/compose/.env; set +a
+          python3 -m venv /tmp/csat-venv && /tmp/csat-venv/bin/pip install -q "psycopg[binary]==3.2.9" nats-py==2.10.0
+          export ZC_TEST_PG="host=127.0.0.1 port=5432 user=$POSTGRES_USER password=$POSTGRES_PASSWORD dbname=$POSTGRES_DB"
+          (cd services/pbx-control && /tmp/csat-venv/bin/python -m unittest -v test_csat.RealDatabase)
+          (cd services/call-export && /tmp/csat-venv/bin/python -m unittest -v test_db_loopback)
       - name: container logs
         if: failure()
         run: docker compose -f deploy/compose/docker-compose.yml logs --tail=200
