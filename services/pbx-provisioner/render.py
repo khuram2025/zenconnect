@@ -23,11 +23,14 @@ def a(s):
 def directory_xml(t, pins):
     dom = t["sip_domain"]
     users = []
+    quota = features.vm_quota_seconds(t)  # 057 mailbox limit; no policy row = no quota, as before
+    quota_xml = f"""
+            <param name="vm-disk-quota" value="{quota}"/>""" if quota else ""
     for e in t["extensions"]:
         u = e["ext"]
         users.append(f"""        <user id={a(u)}>
           <params>
-            <param name="vm-password" value={a((e.get('settings') or {}).get('vm_pin') or pins.get(u, ''))}/>
+            <param name="vm-password" value={a((e.get('settings') or {}).get('vm_pin') or pins.get(u, ''))}/>{quota_xml}
           </params>
           <variables>
             <variable name="effective_caller_id_name" value={a(e.get('name') or u)}/>

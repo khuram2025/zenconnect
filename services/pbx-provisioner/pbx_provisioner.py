@@ -134,6 +134,7 @@ def read_db():
         read_call_policy(cur, tenants)
         read_groups(cur, tenants)
         read_feature_codes(cur, tenants)
+        read_vm_policy(cur, tenants)
     for tr in trunks:
         tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
     for d in dids:
@@ -287,6 +288,19 @@ def read_feature_codes(cur, tenants):
         fc = t.setdefault("feature_codes", {"profile": profile, "codes": {}, "operator_extension": oper,
                                             "status_map": smap or {}, "version": version})
         fc["codes"][key] = code
+
+
+def read_vm_policy(cur, tenants):
+    """Voicemail policy per tenant (057, pbx_voicemail_policy) -> tenant["vm_policy"] (features.py: mailbox
+    quota in the directory, operator key). Tenants without a row and databases without 057 are unchanged."""
+    cur.execute("SELECT to_regclass('public.pbx_voicemail_policy') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return
+    cur.execute("SELECT tenant_id::text, operator_transfer, mailbox_limit_mb, retention_days, version FROM pbx_voicemail_policy")
+    for tid, op, mb, days, version in cur:
+        t = tenants.get(tid)
+        if t is not None:
+            t["vm_policy"] = {"operator_transfer": bool(op), "mailbox_limit_mb": mb, "retention_days": days, "version": version}
 
 
 def read_ivr(dids):

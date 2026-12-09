@@ -2,7 +2,7 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 import {
   Activity, ArrowLeft, Building2, Cable, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
-  Scale, Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings, Video, ClipboardCheck, Disc3,
+  Scale, Hash, Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings, Video, ClipboardCheck, Disc3,
   Network, ChartNoAxesCombined,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -43,6 +43,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: tenantPath(tid, `overview`), label: "Overview", icon: LayoutDashboard, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G O" },
       { to: tenantPath(tid, `lines`), label: "Voice & chat", icon: Cable, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G L" },
       { to: tenantPath(tid, `call-rules`), label: "Call rules and costs", icon: Scale, roles: ["tenant_admin", "supervisor"], group: "Administration" },
+      { to: tenantPath(tid, `dial-codes`), label: "Dial codes and voicemail", icon: Hash, roles: ["tenant_admin", "supervisor"], group: "Administration" },
       { to: tenantPath(tid, `extensions`), label: "Extensions", icon: Phone, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G E" },
       { to: tenantPath(tid, `users`), label: "Users", icon: Users, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G U" },
       { to: tenantPath(tid, `departments`), label: "Departments and groups", icon: Network, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G G" },

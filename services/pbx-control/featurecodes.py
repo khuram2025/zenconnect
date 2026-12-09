@@ -19,10 +19,20 @@ zc_feature_failed (a short tone, then hang up). Nothing is published for a refus
                     zchd/<person>@<domain>  = desk phone extension  (calls to the person also ring it)
                     zchdr/<desk>@<domain>   = person's extension    (calls from it show the person)
   hotdesk_logout  the calling desk phone's row and hashes are removed.
+  conference_join (056, the 7000 access number; any caller, not only the company's phones) zc_feature_arg is
+                  the room keyed, zc_conf_pin the PIN keyed (removed from the channel once read). The PIN is
+                  checked against pbx_conference_rooms' scrypt hashes: the organizer PIN joins as moderator (and
+                  starts the room), the participant PIN - or # alone when the room has none - joins with
+                  wait-mod (music until the organizer is in). 5 wrong PINs for a room in 15 minutes lock its PIN
+                  entry for 15 minutes; a full room (max_members) refuses. The call goes on to
+                  zc_conference_enter with zc_conf_name / zc_conf_role / zc_conf_flags set here; rooms never
+                  dial out.
 The hashes are rebuilt from the table every RECONCILE_S seconds and after every event-socket
 (re)connect, so a FreeSWITCH restart, a pbx-control restart or a session ended in web-admin heal.
 """
 import asyncio
+import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -37,7 +47,10 @@ EXT_RE = re.compile(r"^[0-9]{3,6}$")
 PIN_RE = re.compile(r"^[0-9]{4,10}$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 STATUSES = ("auto", "available", "away", "dnd", "out_of_office", "lunch", "business_trip")  # 063: last two
-FEATURES = ("status", "acd_login", "acd_logout", "hotdesk_login", "hotdesk_logout")
+FEATURES = ("status", "acd_login", "acd_logout", "hotdesk_login", "hotdesk_logout", "conference_join")
+ROOM_RE = re.compile(r"^[0-9]{3,8}$")
+CONF_PIN_RE = re.compile(r"^[0-9]{4,10}$")
+SCRYPT_RE = re.compile(r"^scrypt\$16384\$8\$1\$([A-Za-z0-9+/]{22}={0,2})\$([A-Za-z0-9+/]{43}=?)$")
 RECONCILE_S = float(ENV("HOTDESK_RECONCILE_S", "30"))
 PIN_MAX_FAILS = 5
 PIN_WINDOW_S = 15 * 60
@@ -107,6 +120,17 @@ class Db:
                 return cur.rowcount
         return self.run(q)
 
+    def conference_room(self, tid, room):
+        """{organizer, participant, max_members, end_with_organizer} of an enabled room, or None."""
+        def q(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT organizer_pin_hash, participant_pin_hash, max_members, end_with_organizer "
+                            "FROM pbx_conference_rooms WHERE tenant_id = %s AND room = %s AND enabled", (tid, room))
+                r = cur.fetchone()
+                return None if r is None else {"organizer": r[0], "participant": r[1], "max_members": r[2],
+                                               "end_with_organizer": bool(r[3])}
+        return self.run(q)
+
     def hotdesk_all(self):
         """[(tenant_id, domain, desk extension, person's extension)]"""
         def q(conn):
@@ -116,6 +140,23 @@ class Db:
                             "JOIN sip_subscribers u ON u.id = h.user_subscriber_id")
                 return list(cur.fetchall())
         return self.run(q)
+
+
+def scrypt_ok(stored, pin):
+    """PIN against a 056 hash "scrypt$16384$8$1$<salt b64>$<key b64>" (web-admin writes them), constant time."""
+    m = SCRYPT_RE.match(stored or "")
+    if not m or not isinstance(pin, str):
+        return False
+    try:
+        salt, want = base64.b64decode(m.group(1)), base64.b64decode(m.group(2))
+        got = hashlib.scrypt(pin.encode(), salt=salt, n=16384, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=len(want))
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(got, want)
+
+
+def conf_name(room, dom):
+    return f"zcc-{room}-{dom}"
 
 
 def hash_entries(rows):
@@ -152,6 +193,9 @@ class FeatureCodes:
             return
         dom = self.ctl.domain(tid)
         ok = False
+        if feat == "conference_join":
+            await self.conference_join(u, tid, dom, arg, e.get("variable_zc_conf_pin") or "")
+            return
         try:
             if not dom or not EXT_RE.match(ext):
                 log.info("feature %s on %s: no calling extension, refused", feat, u)
@@ -206,10 +250,11 @@ class FeatureCodes:
         return bool(rep.get("ok"))
 
     # --- hot desking
-    def locked(self, tid, user, now=None):
+    def locked(self, tid, user, now=None, key=None):
         now = now or time.monotonic()
-        recent = [t for t in self.fails.get((tid, user), []) if now - t < PIN_WINDOW_S]
-        self.fails[(tid, user)] = recent
+        key = key or (tid, user)
+        recent = [t for t in self.fails.get(key, []) if now - t < PIN_WINDOW_S]
+        self.fails[key] = recent
         return len(recent) >= PIN_MAX_FAILS
 
     async def pin_ok(self, dom, user, pin):
@@ -240,6 +285,55 @@ class FeatureCodes:
         await self.reconcile()
         log.info("hot desk: %s@%s logged out (%d)", desk, dom, n)
         return True
+
+    # --- conference rooms (056)
+    async def conference_join(self, u, tid, dom, room, pin):
+        await self.ctl.esl.api(f"uuid_setvar {u} zc_conf_pin")  # never keep the PIN on the channel
+        joined = None
+        try:
+            if dom:
+                joined = await self.conference_check(tid, dom, room, pin)
+        except Exception as ex:  # noqa: BLE001
+            log.error("conference %s: join failed: %s", room, ex)
+        if not dom:
+            return
+        if joined is None:
+            await self.ctl.esl.api(f"uuid_transfer {u} zc_feature_failed XML {dom}")
+            return
+        name, role, flags = joined
+        await self.ctl.esl.api(f"uuid_setvar_multi {u} zc_conf_name={name};zc_conf_role={role};zc_conf_flags={flags}")
+        await self.ctl.esl.api(f"uuid_transfer {u} zc_conference_enter XML {dom}")
+
+    async def conference_check(self, tid, dom, room, pin):
+        """(conference name, role, member flags) when the PIN opens the room, else None."""
+        if not ROOM_RE.match(room or "") or not (pin == "" or CONF_PIN_RE.match(pin)):
+            return None
+        key = ("conference", tid, room)
+        if self.locked(*key[1:], key=key):
+            log.warning("conference %s@%s: PIN entry locked after wrong PINs", room, dom)
+            return None
+        r = await self._db(self.db.conference_room, tid, room)
+        if r is None:
+            log.info("conference %s@%s: no such room", room, dom)
+            self.fails.setdefault(key, []).append(time.monotonic())
+            return None
+        if pin and scrypt_ok(r["organizer"], pin):
+            role, flags = "moderator", "moderator|endconf" if r["end_with_organizer"] else "moderator"
+        elif (pin and r["participant"] and scrypt_ok(r["participant"], pin)) or (not pin and not r["participant"]):
+            role, flags = "member", "wait-mod"
+        else:
+            self.fails.setdefault(key, []).append(time.monotonic())
+            log.warning("conference %s@%s: wrong PIN", room, dom)
+            return None
+        self.fails.pop(key, None)
+        name = conf_name(room, dom)
+        out = (await self.ctl.esl.api(f"conference {name} count")).strip()
+        members = int(out) if out.isdigit() else 0
+        if members >= int(r["max_members"]):
+            log.info("conference %s@%s: full (%d)", room, dom, members)
+            return None
+        log.info("conference %s@%s: %s joins (%d in)", room, dom, role, members)
+        return name, role, flags
 
     async def set(self, k, v):
         realm, key = k.split("/", 1)

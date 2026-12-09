@@ -29,6 +29,7 @@ const InboxPage = named(() => import("@/pages/live/InboxPage"), "InboxPage");
 const CampaignsPage = named(() => import("@/pages/live/CampaignsPage"), "CampaignsPage");
 const TrunksPage = named(() => import("@/pages/admin/TrunksPage"), "TrunksPage");
 const CallRulesPage = named(() => import("@/pages/admin/CallRulesPage"), "CallRulesPage");
+const DialCodesPage = named(() => import("@/pages/admin/DialCodesPage"), "DialCodesPage");
 const ChannelsPage = named(() => import("@/pages/admin/ChannelsPage"), "ChannelsPage");
 const DevicesPage = named(() => import("@/pages/admin/DevicesPage"), "DevicesPage");
 const QualityPage = named(() => import("@/pages/live/QualityPage"), "QualityPage");
@@ -70,6 +71,7 @@ function companyPages() {
     <Route key="extensions" path="extensions" element={<ExtensionsPage />} />,
     <Route key="lines" path="lines" element={<TrunksPage />} />,
     <Route key="call-rules" path="call-rules" element={<CallRulesPage />} />,
+    <Route key="dial-codes" path="dial-codes" element={<DialCodesPage />} />,
     <Route key="users" path="users" element={<UsersPage />} />,
     <Route key="users/:userId" path="users/:userId" element={<UserEditorPage />} />,
     <Route key="departments" path="departments" element={<DepartmentsPage />} />,
