@@ -30,7 +30,7 @@ type Series struct {
 type Chart struct {
 	Type   string   `json:"type"` // kpi, line, bar, table
 	X      string   `json:"x,omitempty"`
-	Labels []string `json:"labels,omitempty"`
+	Labels []string `json:"labels"`
 	Series []Series `json:"series"`
 }
 
@@ -132,7 +132,32 @@ func (c *Catalog) Shape(p *Plan, raw []RawRow, prev []RawRow) *Result {
 		}
 	}
 	r.Chart = c.chart(p, r)
+	nonNilSlices(r)
 	return r
+}
+
+// nonNilSlices makes empty lists encode as [] rather than null (openapi.yaml).
+func nonNilSlices(r *Result) {
+	if r.Rows == nil {
+		r.Rows = []map[string]any{}
+	}
+	if r.Columns == nil {
+		r.Columns = []Column{}
+	}
+	if r.Chart == nil {
+		return
+	}
+	if r.Chart.Labels == nil {
+		r.Chart.Labels = []string{}
+	}
+	if r.Chart.Series == nil {
+		r.Chart.Series = []Series{}
+	}
+	for i := range r.Chart.Series {
+		if r.Chart.Series[i].Values == nil {
+			r.Chart.Series[i].Values = []*float64{}
+		}
+	}
 }
 
 func addCompare(p *Plan, out map[string]any, cur, prev RawRow) {
