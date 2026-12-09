@@ -5,6 +5,7 @@ only; no FreeSWITCH, no network.
 Run: python -m unittest -v test_featurecodes   (needs nats-py, as in the Dockerfile)
 """
 import asyncio
+from datetime import datetime, timezone
 import json
 import os
 import tempfile
@@ -13,6 +14,7 @@ import unittest
 os.environ.setdefault("ZEN_DIR", tempfile.mkdtemp(prefix="zc-fc-test-"))
 os.environ.pop("PGPASSWORD", None)
 
+import extstatus  # noqa: E402
 import featurecodes as fcm  # noqa: E402
 import pbx_control as pc  # noqa: E402
 
@@ -159,6 +161,31 @@ class Status(Base):
         subj, env = self.js.events[-1]
         self.assertEqual(subj, f"zc.{TID}.pbx.extension.updated")
         self.assertEqual((env["tenantid"], env["data"]["extension"], env["data"]["settings_version"]), (TID, "1999", 1))
+
+    async def test_lunch_and_business_trip(self):
+        # 063: *33 / *34 once the company's status map sends 3 / 4 there (the dial plan passes the name)
+        self.ctl.xs.doc = {"7": {"domain": DOM, "extension": "1999", "manual_status": "auto"}}
+        for st in ("lunch", "business_trip"):
+            out = await self.run_event(event("status", arg=st))
+            self.assertEqual(out, [f"uuid_transfer {CALL} zc_feature_ok XML {DOM}"])
+            self.assertEqual(self.db.status[(TID, "1999")], st)
+            self.assertEqual(self.ctl.xs.doc["7"]["manual_status"], st)
+
+    async def test_lunch_and_business_trip_take_effect(self):
+        now = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+        x = {"domain": DOM, "extension": "1999", "manual_status": "lunch", "status_until": None}
+        self.assertEqual(extstatus.compute(x, ("dnd", None), now), ("lunch", "open"))   # manual wins over team chat
+        x["status_until"] = "2026-12-09T09:59:00+00:00"                                  # expired: back to auto
+        self.assertEqual(extstatus.compute(x, None, now), ("available", "open"))
+        self.ctl.xs.doc = {"7": {**x, "manual_status": "business_trip", "status_until": "2026-12-09T12:00:00Z"},
+                           "8": {"domain": DOM, "extension": "1998", "manual_status": "lunch"},
+                           "9": {"domain": DOM, "extension": "1997", "manual_status": "lunch",
+                                 "ring_groups": {"lunch": False}}}
+        w = self.ctl.xs.wanted(now)
+        self.assertEqual((w["zc_xs_7"], w["zc_xs_8"]), ("business_trip", "lunch"))
+        self.assertEqual(w[f"hash:zc_status:1999@{DOM}"], "business_trip")
+        # without the provisioner's ring_groups entry: lunch takes ring-group calls like available, business trip not
+        self.assertEqual((w[f"hash:zc_rg:1998@{DOM}"], w[f"hash:zc_rg:1999@{DOM}"], w[f"hash:zc_rg:1997@{DOM}"]), ("1", "0", "0"))
 
     async def test_bad_status_refused(self):
         out = await self.run_event(event("status", arg="party"))

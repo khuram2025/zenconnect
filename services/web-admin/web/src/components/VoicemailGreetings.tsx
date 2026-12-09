@@ -7,7 +7,7 @@ import { toBase64, toWav } from "@/lib/wav";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 
-export type GreetingKind = "default" | "available" | "away" | "dnd" | "out_of_office" | "busy";
+export type GreetingKind = "default" | "available" | "away" | "dnd" | "out_of_office" | "lunch" | "business_trip" | "busy";
 interface Greeting { kind: GreetingKind; duration_ms: number; sha256: string; updated_at: string }
 
 const KINDS: Array<{ kind: GreetingKind; title: string; hint: string }> = [
@@ -17,6 +17,8 @@ const KINDS: Array<{ kind: GreetingKind; title: string; hint: string }> = [
   { kind: "away", title: "Away", hint: "Status is away" },
   { kind: "dnd", title: "Do not disturb", hint: "Status is DND" },
   { kind: "out_of_office", title: "Out of office", hint: "Status is out of office" },
+  { kind: "lunch", title: "Lunch", hint: "Status is lunch (without one: the Available greeting)" },
+  { kind: "business_trip", title: "Business trip", hint: "Status is business trip (without one: the Out of office greeting)" },
 ];
 const MAX_BYTES = 5 * 1024 * 1024;
 

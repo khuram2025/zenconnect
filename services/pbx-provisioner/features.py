@@ -37,7 +37,7 @@ CATALOGUE = {
 ARG_RE = {"exact": "", "ext": "[0-9]{3,6}", "slot": "[0-9]", "status": "[0-9]?",
           "number": "[+0-9][0-9*]{1,40}", "hotdesk": "(?:[0-9]{3,6})?"}
 STATUS_MAP_DEFAULT = {"0": "available", "1": "away", "2": "dnd", "3": "away", "4": "out_of_office", "9": "auto"}
-STATUSES = ("auto", "available", "away", "dnd", "out_of_office")
+STATUSES = ("auto", "available", "away", "dnd", "out_of_office", "lunch", "business_trip")  # 063: last two
 SLOTS = 10
 SYSTEM_VM_DEPOSIT = "*99"
 FEATURE_PARK_S = 15

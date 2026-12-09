@@ -145,7 +145,7 @@ suite("user profile and extension call settings (migration 023)", () => {
     h.events.length = 0;
     const bad = await root.put(`/tenants/${acme}/extensions/${other}/greetings/away`, { audio_base64: Buffer.from("not a wav file at all, definitely not one, nope nope nope nope").toString("base64") });
     expect(bad.status).toBe(422);
-    expect((await root.put(`/tenants/${acme}/extensions/${other}/greetings/lunch`, { audio_base64: wav.toString("base64") })).status).toBe(404);
+    expect((await root.put(`/tenants/${acme}/extensions/${other}/greetings/party`, { audio_base64: wav.toString("base64") })).status).toBe(404);
     const ok = await root.put(`/tenants/${acme}/extensions/${other}/greetings/away`, { audio_base64: wav.toString("base64") });
     expect(ok.status).toBe(200);
     expect(ok.body).toMatchObject({ kind: "away", duration_ms: 500, sample_rate: 16000 });
@@ -193,6 +193,50 @@ suite("user profile and extension call settings (migration 023)", () => {
     expect((await root.get(`/tenants/${acme}/extensions/${other}/settings`)).body.manual_status).toBe("auto");
     // Voicemail off turns a voicemail destination into a busy tone.
     expect((await at("2026-12-07T07:00:00Z", { settings: { voicemail_enabled: false } })).body.destination).toEqual({ type: "busy" });
+  });
+
+  it("lunch and business trip follow available and out of office until given rules of their own (063)", async () => {
+    // fresh extension: both statuses show the inherited rules and nothing of theirs is stored
+    const third = (await root.post(`/tenants/${acme}/extensions`, { extension: "1003", display_name: "Lunch test" })).body.id;
+    const d = (await root.get(`/tenants/${acme}/extensions/${third}/settings`)).body;
+    expect(d.forwarding.lunch).toEqual(d.forwarding.available);
+    expect(d.forwarding.business_trip).toEqual(d.forwarding.out_of_office);
+    expect(d.forwarding_own).toEqual({ lunch: false, business_trip: false });
+
+    // the console sends {} for "same as"; a copy of the inherited rule is not kept either
+    const avail = { ring: true, no_answer: { type: "extension", value: "1002" } };
+    let r = await root.put(`/tenants/${acme}/extensions/${third}/settings`, {
+      forwarding: { available: avail, lunch: {}, business_trip: { ...d.forwarding.out_of_office } },
+    });
+    expect(r.status).toBe(200);
+    const stored = async () => (await dbi.admin.query("SELECT forwarding, manual_status FROM extension_settings WHERE subscriber_id = $1", [third])).rows[0];
+    expect(Object.keys((await stored()).forwarding).sort()).toEqual(["available"]);
+    expect(r.body.forwarding.lunch).toMatchObject({ ring: true, no_answer: { type: "extension", value: "1002" }, ring_groups: true });
+    expect(r.body.forwarding_own).toEqual({ lunch: false, business_trip: false });
+
+    // a rule of its own is kept and stays when available changes
+    r = await root.put(`/tenants/${acme}/extensions/${third}/settings`, {
+      manual_status: "lunch", status_until: "2026-12-07T09:00:00Z",
+      forwarding: { lunch: { ring: false, no_answer: { type: "voicemail" }, ring_groups: false } },
+    });
+    expect(r.status).toBe(200);
+    r = await root.put(`/tenants/${acme}/extensions/${third}/settings`, { forwarding: { available: { ring: true, no_answer: { type: "voicemail" } } } });
+    expect(r.body.forwarding.lunch).toMatchObject({ ring: false, ring_groups: false });
+    expect(r.body.forwarding_own).toEqual({ lunch: true, business_trip: false });
+    expect((await stored()).manual_status).toBe("lunch");
+    expect(r.body).toMatchObject({ manual_status: "lunch", status_until: "2026-12-07T09:00:00.000Z" });
+
+    // preview: lunch until 12:00 Riyadh with its own rule; business trip like out of office; expiry -> automatic
+    const at = (iso: string, extra: Record<string, unknown> = {}) =>
+      root.post(`/tenants/${acme}/extensions/${third}/settings/preview`, { at: iso, ...extra });
+    expect((await at("2026-12-07T08:00:00Z")).body).toMatchObject({ status: "lunch", rings: false, destination: { type: "voicemail" } });
+    expect((await at("2026-12-07T10:00:00Z")).body).toMatchObject({ status: "available", rings: true });
+    expect((await at("2026-12-07T08:00:00Z", { settings: { manual_status: "business_trip" } })).body).toMatchObject({ status: "business_trip", rings: false });
+
+    // greetings of their own, and bad values refused
+    expect((await root.put(`/tenants/${acme}/extensions/${third}/greetings/business_trip`, { audio_base64: makeWav(8000, 4000).toString("base64") })).status).toBe(200);
+    expect((await root.put(`/tenants/${acme}/extensions/${third}/settings`, { manual_status: "holiday" })).status).toBe(422);
+    expect((await root.put(`/tenants/${acme}/extensions/${third}/settings`, { after_hours_status: "lunch" })).status).toBe(422);
   });
 
   it("follows a company business-hours schedule, holidays included", async () => {

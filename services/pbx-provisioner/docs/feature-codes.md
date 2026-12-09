@@ -27,6 +27,13 @@ exactly the dial plan it had before. `test_features.py` checks that the rendered
 Status map default: `0` available, `1` away, `2` dnd, `3` away, `4` out_of_office, `9` auto
 (auto = back to presence and office hours). Companies may override single digits.
 
+Lunch and business trip (063): `status_map` values may also be `lunch` and `business_trip`
+(3CX: `{"3": "lunch", "4": "business_trip"}`); the default map does not change. Without rules or
+greetings of their own, lunch acts as available and business trip as out of office (forwarding,
+ring groups, queue flag, greeting). `pbx_call_statuses()` lists the six statuses and
+`pbx_call_status_base()` the fallback. A company's dial plan lists the two only once it uses them
+(status map, an extension's status, rule or greeting), so other companies' dial plans are byte-identical.
+
 ## SQL contract
 
 048_feature_codes.sql

@@ -24,8 +24,12 @@ import { OfficeHoursCard, TestRulesCard, type HoursSettings } from "@/components
 
 // ------------------------------------------------------------------ types (server: routes/extension-settings.ts)
 
-export const STATUSES = ["available", "away", "dnd", "out_of_office"] as const;
+export const STATUSES = ["available", "away", "dnd", "out_of_office", "lunch", "business_trip"] as const;
 export type Status = (typeof STATUSES)[number];
+/** 063: without a rule of their own, lunch follows available and business trip follows out of office. */
+export const STATUS_BASE = { lunch: "available", business_trip: "out_of_office" } as const;
+type ExtraStatus = keyof typeof STATUS_BASE;
+const isExtra = (x: Status): x is ExtraStatus => x in STATUS_BASE;
 const CASES = ["no_answer", "busy", "offline"] as const;
 type Case = (typeof CASES)[number];
 export type DestType = "voicemail" | "extension" | "mobile" | "external" | "queue" | "ivr" | "busy";
@@ -35,6 +39,8 @@ export interface ExtSettings extends HoursSettings {
   extension_id: string; extension: string; user_id: string | null; has_mobile: boolean;
   ring_seconds: number; call_waiting: boolean; manual_status: "auto" | Status; status_until: string | null;
   forwarding: Record<Status, StatusRule>;
+  /** Lunch / business trip with a rule of their own (false: same as available / out of office). */
+  forwarding_own?: Partial<Record<ExtraStatus, boolean>>;
   voicemail_enabled: boolean; voicemail_email: "off" | "notify" | "attach" | "attach_delete"; voicemail_play_caller_id: boolean;
   apps_allowed: boolean; external_calls: boolean; missed_call_email: boolean; hidden: boolean;
   version: number; updated_at: string | null; has_vm_pin: boolean; greetings_version: number;
@@ -44,6 +50,7 @@ export interface ExtSettings extends HoursSettings {
 
 export const STATUS_LABEL: Record<"auto" | Status, string> = {
   auto: "Automatic (follows team chat status)", available: "Available", away: "Away", dnd: "Do not disturb", out_of_office: "Out of office",
+  lunch: "Lunch", business_trip: "Business trip",
 };
 const CASE_LABEL: Record<Case, { title: string; hint: string }> = {
   no_answer: { title: "No answer", hint: "Nobody picks up before the ring time ends" },
@@ -206,9 +213,12 @@ function userPatch(was: WebUser, now: WebUser): Record<string, unknown> {
 }
 
 function settingsBody(s: ExtSettings) {
-  const { extension_id, extension, user_id, has_mobile, version, updated_at, has_vm_pin, greetings_version, ...rest } = s;
+  const { extension_id, extension, user_id, has_mobile, version, updated_at, has_vm_pin, greetings_version, forwarding_own, ...rest } = s;
   void extension_id; void extension; void user_id; void has_mobile; void version; void updated_at; void has_vm_pin; void greetings_version;
-  return rest;
+  // "Same as available / out of office": an empty rule, so it keeps following that status.
+  const forwarding = { ...rest.forwarding } as Record<string, unknown>;
+  for (const x of Object.keys(STATUS_BASE) as ExtraStatus[]) if (!forwarding_own?.[x]) forwarding[x] = {};
+  return { ...rest, forwarding };
 }
 
 // ------------------------------------------------------------------ General
@@ -313,8 +323,14 @@ function GeneralTab({ u, setU, exts, selfId, fieldErr, tid }: {
 
 function CallsTab({ s, setS, fieldErr, tid }: { s: ExtSettings; setS: (s: ExtSettings) => void; fieldErr: (f: string) => string | undefined; tid: string }) {
   const [status, setStatus] = useState<Status>("available");
-  const rule = s.forwarding[status];
+  const follows = isExtra(status) && !s.forwarding_own?.[status] ? STATUS_BASE[status] : null;
+  const rule = s.forwarding[follows ?? status];
   const setRule = (r: Partial<StatusRule>) => setS({ ...s, forwarding: { ...s.forwarding, [status]: { ...rule, ...r } } });
+  const setOwn = (x: ExtraStatus, own: boolean) => setS({
+    ...s, forwarding_own: { ...s.forwarding_own, [x]: own },
+    // starting a rule of its own: from what it follows today
+    forwarding: own ? { ...s.forwarding, [x]: { ...s.forwarding[STATUS_BASE[x]] } } : s.forwarding,
+  });
   return (
     <>
       <Card>
@@ -345,6 +361,12 @@ function CallsTab({ s, setS, fieldErr, tid }: { s: ExtSettings; setS: (s: ExtSet
               </button>
             ))}
           </div>
+          {isExtra(status) && (
+            <Toggle label={`Same as ${STATUS_LABEL[STATUS_BASE[status]]}`}
+              hint={follows ? `Calls in ${STATUS_LABEL[status]} follow the ${STATUS_LABEL[STATUS_BASE[status]]} rules, also when those change. Turn off to give it its own.` : `${STATUS_LABEL[status]} has its own rules.`}
+              checked={!!follows} onChange={(v) => setOwn(status, !v)} />
+          )}
+          {follows ? null : <>
           <div className="grid gap-3 sm:grid-cols-3">
             <Toggle label="Ring my phones" hint="Off sends every call straight to the “no answer” destination." checked={rule.ring} onChange={(v) => setRule({ ring: v })} />
             <Toggle label="Take ring group calls" checked={rule.ring_groups} onChange={(v) => setRule({ ring_groups: v })} />
@@ -357,6 +379,7 @@ function CallsTab({ s, setS, fieldErr, tid }: { s: ExtSettings; setS: (s: ExtSet
                 error={fieldErr(`forwarding.${status}.${k}`) ?? fieldErr(`forwarding.${status}.${k}.value`)} />
             ))}
           </div>
+          </>}
           {fieldErr("forwarding") && <p className="text-[12.5px] text-danger">{fieldErr("forwarding")}</p>}
         </CardBody>
       </Card>

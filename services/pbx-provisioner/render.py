@@ -278,8 +278,9 @@ def dialplan_xml(t, ivr_ready=frozenset()):
         parts.append(local_ext("local_extension", plain, False))
     if handled:
         parts.append(ext_cause_xml(dom))
+        sts = tenant_statuses(t)
         for e in sorted(handled.values(), key=lambda x: x["ext"]):
-            parts.append(ext_handling_xml(t, e, present, rec_path))
+            parts.append(ext_handling_xml(t, e, present, rec_path, sts))
 
     parts.append(out_block_xml(t))
     if outbound_policy_active(t):
@@ -903,11 +904,17 @@ def trunk_in_xml(dids, tenants, trunks, ivr_ready=frozenset()):
 # ----------------------------------------------------------------------------- call handling (023-025)
 # services/web-admin/docs/user-settings.md. The dial plan is rendered from the settings; what changes
 # without a settings change is read at call time from FreeSWITCH global variables kept by pbx-control:
-#   zc_xs_<id>  status: available | away | dnd | out_of_office (manual, team chat, office hours)
+#   zc_xs_<id>  status: available | away | dnd | out_of_office | lunch | business_trip (manual, team chat,
+#               office hours)
 #   zc_xh_<id>  office hours: open | closed
 #   zc_xrg_<id> ring-group leg: user/<ext>@<domain>, or error/NO_ANSWER when the status takes no ring-group calls
 # (<id> = sip_subscribers.id). Unset (pbx-control not running yet) = available, in hours.
-STATUSES = ("available", "away", "dnd", "out_of_office")
+BASE_STATUSES = ("available", "away", "dnd", "out_of_office")
+# 063: lunch and business_trip. Without a rule or greeting of their own they act as the status they are
+# based on. A company's dial plan lists them only once it uses them (tenant_statuses), so the dial plan
+# of every other company stays as it was.
+STATUS_BASE = {"lunch": "available", "business_trip": "out_of_office"}
+STATUSES = BASE_STATUSES + tuple(STATUS_BASE)
 CASES = ("no_answer", "busy", "offline")
 GREETINGS_DIR = "/etc/freeswitch/zen/vm-greetings"   # pbx-provisioner writes <id>/<kind>.wav
 EXT_OFFLINE = "USER_NOT_REGISTERED|SUBSCRIBER_ABSENT|NO_ROUTE_DESTINATION|UNALLOCATED_NUMBER|DESTINATION_OUT_OF_ORDER|NETWORK_OUT_OF_ORDER|RECOVERY_ON_TIMER_EXPIRE"
@@ -919,18 +926,45 @@ E164_RE = re.compile(r"^\+[1-9][0-9]{2,14}$")
 
 
 def default_forwarding():
-    """web-admin's defaultForwarding(): ring when available or away; every case to voicemail."""
+    """web-admin's defaultForwarding(): ring when available or away; every case to voicemail. Lunch as
+    available, business trip as out of office."""
     vm = {"type": "voicemail"}
-    return {st: {"ring": st in ("available", "away"), "no_answer": vm, "busy": vm, "offline": vm,
-                 "log_out_queues": st != "available", "ring_groups": st == "available"} for st in STATUSES}
+    out = {st: {"ring": st in ("available", "away"), "no_answer": vm, "busy": vm, "offline": vm,
+                "log_out_queues": st != "available", "ring_groups": st == "available"} for st in BASE_STATUSES}
+    for st, b in STATUS_BASE.items():
+        out[st] = dict(out[b])
+    return out
 
 
 def merge_forwarding(stored):
+    """web-admin's mergeForwarding(): stored rules over the defaults; lunch and business_trip start from
+    the extension's own available / out_of_office rule, then their own stored fields."""
     base = default_forwarding()
-    for st in STATUSES:
-        if isinstance((stored or {}).get(st), dict):
+    stored = stored or {}
+    for st in BASE_STATUSES:
+        if isinstance(stored.get(st), dict):
             base[st] = {**base[st], **stored[st]}
+    for st, b in STATUS_BASE.items():
+        base[st] = {**base[b], **(stored[st] if isinstance(stored.get(st), dict) else {})}
     return base
+
+
+def tenant_statuses(t):
+    """The statuses a company's dial plan knows: the four of 023, plus lunch and business_trip once the
+    company uses them (a status digit maps to one, or an extension has one as its status, a rule or a
+    greeting). pbx-control never sets them otherwise, and an unknown status rings as available."""
+    def uses():
+        smap = (t.get("feature_codes") or {}).get("status_map") or {}
+        if any(v in STATUS_BASE for v in smap.values()):
+            return True
+        for e in t.get("extensions", []):
+            s = e.get("settings") or {}
+            if s.get("manual_status") in STATUS_BASE or any(k in STATUS_BASE for k in (s.get("forwarding") or {})):
+                return True
+            if any(k in STATUS_BASE for k in (e.get("greetings") or ())):
+                return True
+        return False
+    return STATUSES if uses() else BASE_STATUSES
 
 
 def destination(rule, case, internal):
@@ -944,7 +978,8 @@ def destination(rule, case, internal):
 
 def greeting_kind(e, status, case):
     have = e.get("greetings") or set()
-    for k in (("busy",) if case == "busy" else ()) + (status, "default"):
+    chain = (status, STATUS_BASE[status]) if status in STATUS_BASE else (status,)
+    for k in (("busy",) if case == "busy" else ()) + chain + ("default",):
         if k in have:
             return k
     return None
@@ -1018,11 +1053,12 @@ def ext_cause_xml(dom):
     </extension>"""
 
 
-def ext_handling_xml(t, e, present, rec_path):
+def ext_handling_xml(t, e, present, rec_path, sts=None):
     dom, ext, sid, s = t["sip_domain"], e["ext"], e["sid"], e["settings"]
     fwd = merge_forwarding(s.get("forwarding"))
     ring_s = int(s.get("ring_seconds") or 30)
-    no_ring = [st for st in STATUSES if not fwd[st].get("ring")]
+    sts = sts or tenant_statuses(t)
+    no_ring = [st for st in sts if not fwd[st].get("ring")]
     rec = (f"""
         <action application="set" data="zen_recording={rec_path}"/>
         <action application="record_session" data="${{zen_recording}}"/>""" if e.get("record_calls") else "")
@@ -1043,7 +1079,7 @@ def ext_handling_xml(t, e, present, rec_path):
         <action application="set" data="zc_xsid={sid}" inline="true"/>
         <action application="set" data="zc_xstatus=${{zc_xs_{sid}}}" inline="true"/>
       </condition>
-      <condition field="${{zc_xstatus}}" expression="^({'|'.join(STATUSES)})$" break="never">
+      <condition field="${{zc_xstatus}}" expression="^({'|'.join(sts)})$" break="never">
         <anti-action application="set" data="zc_xstatus=available" inline="true"/>
       </condition>
       <condition field="${{zc_caller_ext}}" expression="^.+$" break="never">
@@ -1075,7 +1111,7 @@ def ext_handling_xml(t, e, present, rec_path):
     </extension>""")
     # destinations by status, case and caller (first match; identical actions share one rule)
     by_act = {}
-    for st in STATUSES:
+    for st in sts:
         for case in CASES:
             for who in ("int", "ext"):
                 act = dest_actions(t, e, destination(fwd[st], case, who == "int"), st, case, present)
