@@ -156,7 +156,7 @@ class SessionManager:
 
     async def run(self, p: Pending, transport: AudioTransport) -> None:
         deps = self.deps_for(p.profile)
-        from .care import CareSession, PROFILE
+        from .care import PROFILE, CareSession
         cls = CareSession if p.profile.name == PROFILE else VoiceSession
         session = cls(p.info, p.agent, p.profile, transport, deps)
         sid = p.info.session_id

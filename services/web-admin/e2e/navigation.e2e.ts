@@ -1,7 +1,7 @@
 /**
  * Console menu checks (build plan P0-03). Serves dist/web with a stubbed API, signs in as an admin and
  * as an agent of a one-company appliance, and checks:
- *   - the admin's workspace menu matches the deck's mock (sales-deck src/lib.js shell()), group by group,
+ *   - the admin's workspace has the expected groups and pages,
  *     with AI agents (and its "N live" count) and Integrations in Contact center;
  *   - an agent sees only the pages their role allows, and opening a supervisor page by its URL shows
  *     the access notice instead of the page;
@@ -26,11 +26,12 @@ const DIST = join(ROOT, "dist/web");
 const TID = "4e4f5254-4857-4e44-8000-000000000001";
 const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".png": "image/png", ".json": "application/json", ".wasm": "application/wasm" };
 
-/** The deck's mock menu (Workspace view of an admin who is also an agent). */
+/** Workspace view of an administrator who is also an agent. */
 const MOCK: Record<string, string[]> = {
-  Workspace: ["Home", "Agent desktop", "Phone & people", "My calls", "Voicemail"],
+  Workspace: ["Home", "People", "My calls", "Voicemail"],
   Collaborate: ["Meet", "Team chat", "Inbox"],
-  "Contact center": ["Live wallboard", "AI agents", "Campaigns", "Analytics", "Call intelligence", "Reports", "Quality", "Recordings", "Integrations"],
+  "Contact center": ["Agent desktop", "Live wallboard", "AI agents", "Campaigns", "Analytics", "Call intelligence", "Reports", "Quality", "Recordings", "Integrations"],
+  Personal: ["Phone settings"],
 };
 /**
  * Known difference from the mock, kept on purpose: "Team call history" stays because the live console has it.
@@ -39,9 +40,10 @@ const MOCK: Record<string, string[]> = {
 const NOT_YET = new Set<string>();
 const EXTRA: Record<string, string[]> = { "Contact center": ["Team call history"] };
 const AGENT: Record<string, string[]> = {
-  Workspace: ["Home", "Agent desktop", "Phone & people", "My calls", "Voicemail"],
+  Workspace: ["Home", "People", "My calls", "Voicemail"],
   Collaborate: ["Meet", "Team chat", "Inbox"],
-  "Contact center": ["Quality"],
+  "Contact center": ["Agent desktop", "Quality"],
+  Personal: ["Phone settings"],
 };
 
 const me = (roles: string[], name: string) => ({
@@ -107,7 +109,7 @@ try {
       for (const x of EXTRA[g] ?? []) want[g]!.splice(want[g]!.indexOf("Recordings"), 0, x);
     }
     // Group headings are upper-cased by CSS only; the DOM text is the group name.
-    check(same(got, want), "admin menu matches the deck's mock (plus: Team call history)", got);
+    check(same(got, want), "admin menu shows the expected workspace and contact center pages", got);
     const badge = page.getByTestId("ai-live-count");
     await badge.waitFor({ timeout: 5000 }).catch(() => {});
     check((await badge.textContent().catch(() => null)) === "14 live", "AI agents shows the live count", await badge.textContent().catch(() => null));

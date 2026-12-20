@@ -215,7 +215,7 @@ export function AppShell({ me }: { me: Me }) {
               {sideNav.filter((n) => n.group === g).map((n) => (
                 <li key={n.to}>
                   <Link
-                    to={n.to} aria-label={n.label} onClick={()=>setMobileNav(false)} title={n.label} aria-current={current === n ? "page" : undefined}
+                    to={n.to} aria-label={n.badge === "ai" ? undefined : n.label} onClick={()=>setMobileNav(false)} title={n.label} aria-current={current === n ? "page" : undefined}
                     className={
                       cn(
                         "group flex items-center gap-2.5 rounded-lg px-2.5 py-[7px] text-[13.5px] font-medium transition-colors",

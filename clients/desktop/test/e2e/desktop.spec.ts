@@ -51,7 +51,14 @@ async function openPage(page: Page, name: string, url: RegExp): Promise<void> {
   await link.filter({ visible: true }).first().click();
   await expect(page).toHaveURL(url);
 }
-const openPhonePage = (page: Page) => openPage(page, "Phone & people", /\/acme\/phone/);
+const phonePages = {
+  people: ["People", /\/acme\/phone$/],
+  calls: ["My calls", /\/acme\/phone\?tab=calls$/],
+  voicemail: ["Voicemail", /\/acme\/phone\?tab=voicemail$/],
+  settings: ["Phone settings", /\/acme\/phone\?tab=settings$/],
+} as const;
+const openPhonePage = (page: Page, tab: keyof typeof phonePages = "people") =>
+  openPage(page, phonePages[tab][0], phonePages[tab][1]);
 
 async function consolePage(): Promise<Page> {
   await expect.poll(() => app.windows().find((w) => w.url().startsWith(fake.origin)) !== undefined, { timeout: 30_000 }).toBe(true);
@@ -246,7 +253,8 @@ test.describe.serial("ZenConnect desktop", () => {
     await peer.evaluate(() => (window as any).peer.answer());
     await expect.poll(() => zc((z) => z.phone.call?.state)).toBe("talking");
     // This run uses Chromium's fake capture device, and the call says so instead of naming a mic.
-    await expect(page.getByTestId("current-call").getByTestId("call-mic")).toHaveText("Test audio (not a real microphone)");
+    await page.getByTestId("call-panel").getByText("Audio & connection", { exact: true }).click();
+    await expect(page.getByTestId("call-panel").getByTestId("call-mic")).toHaveText("Test audio (not a real microphone)");
     await expect.poll(async () => (await peer.evaluate(() => (window as any).peer.stats()))?.packets ?? 0, { timeout: 15_000 }).toBeGreaterThan(50);
     await shot(page, "phone-in-call");
     const ended = (await peerState()).ended;
@@ -257,7 +265,7 @@ test.describe.serial("ZenConnect desktop", () => {
 
   test("Enter in the People search calls the first match of what is typed now, and nothing when nothing matches", async () => {
     const page = await consolePage();
-    await page.getByTestId("phone-tab-people").click();
+    await openPhonePage(page, "people");
     const search = page.getByTestId("dir-search");
     const list = page.getByTestId("dir-list");
     await search.fill("");
@@ -301,7 +309,7 @@ test.describe.serial("ZenConnect desktop", () => {
         md.__real ??= md.getUserMedia.bind(md);
         md.getUserMedia = () => Promise.reject(new DOMException("test", name));
       }, c.name);
-      await page.getByTestId("phone-tab-people").click();
+      await openPhonePage(page, "people");
       await page.getByTestId("dir-search").fill("omar");
       await page.getByRole("button", { name: "Call Omar Caller, extension 1002" }).click();
       const toast = page.locator("[data-sonner-toast]").filter({ hasText: c.title });
@@ -314,7 +322,8 @@ test.describe.serial("ZenConnect desktop", () => {
         await expect(toast).not.toContainText(/blocked/i);
         // The toast's action goes to the audio settings.
         await toast.getByRole("button", { name: "Audio settings" }).click();
-        await expect(page.getByTestId("phone-tab-settings")).toHaveAttribute("aria-selected", "true");
+        await expect(page).toHaveURL(phonePages.settings[1]);
+        await expect(page.getByRole("heading", { name: "Phone settings", exact: true }).first()).toBeVisible();
       }
     }
     // The other phone never rang: no INVITE left this phone.
@@ -325,7 +334,7 @@ test.describe.serial("ZenConnect desktop", () => {
 
   test("Phone page: voicemail plays and is marked read, then unread, then deleted after confirming", async () => {
     const page = await consolePage();
-    await page.getByTestId("phone-tab-voicemail").click();
+    await openPhonePage(page, "voicemail");
     const list = page.getByTestId("vm-list");
     await expect(list).toContainText("Omar Caller");
     await list.getByRole("button", { name: /^New message from Omar Caller/ }).click();
@@ -350,7 +359,7 @@ test.describe.serial("ZenConnect desktop", () => {
 
   test("Phone page: microphone test labels Chromium's fake device as test audio", async () => {
     const page = await consolePage();
-    await page.getByTestId("phone-tab-settings").click();
+    await openPhonePage(page, "settings");
     await page.getByTestId("mic-test").click();
     await expect(page.getByTestId("mic-level")).toContainText("Test audio from the browser's fake device, not a real microphone.");
     await shot(page, "phone-settings");
@@ -389,8 +398,8 @@ test.describe.serial("ZenConnect desktop", () => {
       });
       expect(found, `axe violations on ${where}`).toEqual([]);
     };
-    for (const t of ["people", "calls", "voicemail", "settings"]) {
-      await page.getByTestId(`phone-tab-${t}`).click();
+    for (const t of ["people", "calls", "voicemail", "settings"] as const) {
+      await openPhonePage(page, t);
       await scan(`Phone > ${t}`);
     }
     // The dock's keypad: each key's name contains what the key shows ("2 ABC" when the letters show).
