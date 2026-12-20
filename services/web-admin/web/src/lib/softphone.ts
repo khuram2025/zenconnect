@@ -371,7 +371,7 @@ export function useSoftphone(tid: string, available: boolean) {
               };
               for (const event of ["ended", "failed", "confirmed"] as const) s.on(event,dismiss);
               void phoneWorker().then(()=>navigator.serviceWorker.ready).then(async reg=>{
-                if (ended || !document.hidden) return;
+                if (ended || !document.hidden || (await reg.getNotifications({tag})).length) return;
                 await reg.showNotification("Incoming call", {body:"Open ZenConnect to answer",tag,
                   icon:"/phone/app/192.png",requireInteraction:true});
                 if(ended) dismiss();
@@ -765,6 +765,12 @@ export function useSoftphone(tid: string, available: boolean) {
       if (logKey) store.set(logKey, []);
     },
     media,
+    resumeOffer(attempt:string) {
+      if (!ua.current || status !== "ready" || !login || session.current || !/^[0-9a-f-]{36}$/.test(attempt))
+        throw new Error("This phone is not ready to answer.");
+      const s=ua.current.call(`sip:*981*${attempt}@${login.sip_domain}`,mediaOptions(false));
+      attach(s,"outgoing","Incoming call","ZenConnect",false);
+    },
     dial(target: string, name?: string, opts: { video?: boolean } = {}) {
       if (!ua.current || status !== "ready" || !login) throw new Error("The browser phone is not connected");
       if (session.current) throw new Error("Finish the current call first");

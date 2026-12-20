@@ -8,6 +8,7 @@ import { dialDigits } from "@/lib/saudi-dial";
 import { clearInstall, installEvent, type InstallEvent, phonePath, readPairCode } from "@/lib/phone-app";
 import type { HistoryItem } from "@/lib/call-history";
 import { InCall, Keypad } from "@/components/phone/parts";
+import { CallAlerts, PendingCall, useAlerts } from "@/components/phone/CallAlerts";
 import { Permissions } from "@/components/phone/PhoneDetails";
 import { Avatar } from "@/components/ui/misc";
 import { Button } from "@/components/ui/button";
@@ -103,7 +104,11 @@ export default function PhoneApp({pairing}:{pairing:string}){
     finally{working(false);}
   };
   async function logout(){
-    try{await del("/phone-app/session");qc.clear();location.replace(phonePath);}
+    try{
+      await del("/phone-app/session");
+      qc.clear();
+      location.replace(phonePath);
+    }
     catch(e){toast.error(errorText(e));}
   }
   return <div className="zp-root">
@@ -128,6 +133,7 @@ export default function PhoneApp({pairing}:{pairing:string}){
 function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
   const sp=useSoftphone(me.tid,true);
   const [signingOut,signOut]=useState(false);
+  const alerts=useAlerts(me.tid+":"+me.extension,signingOut);
   const [view,select]=useState<View>(tabs.find(t=>t[0]===start)?.[0]??"dial");
   const [digits,type]=useState("");
   const [search,find]=useState("");
@@ -179,6 +185,7 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
       {sp.call?<section className="zp-active" role={sp.call.state==="ringing"?"alertdialog":"region"} aria-label={sp.call.state==="ringing"?"Incoming call":"Call controls"}>
         <InCall sp={sp} now={clock}/>
       </section>:<>
+      <PendingCall alerts={alerts} sp={sp}/>
       {!online?<p className="zp-install">Reconnect to make and receive calls.</p>:!sp.enabled?<Button onClick={()=>sp.setEnabled(true)}>Enable phone</Button>:sp.status==="failed"?
         <div role="alert" className="mb-4 text-sm">{sp.error}<Button variant="secondary" onClick={sp.retry}>Retry</Button></div>:
         !armed && view==="dial"?<button className="zp-arm" onClick={()=>void enable()}><Volume2 size={18}/>Enable microphone &amp; test ring</button>:null}
@@ -216,8 +223,7 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
       </>}
       {view==="details" && <><h2>Phone details</h2>
         <div className="mb-5 rounded-2xl border border-border bg-card p-4"><b>{me.name}</b><p className="text-sm text-muted-fg">Extension {me.extension} · {location.host}</p></div>
-        <Permissions sp={sp}/><Install/>
-        <p className="my-4 text-sm text-muted-fg">Allow notifications for incoming calls while connected. Closed or suspended web apps cannot reliably ring.</p>
+        <CallAlerts alerts={alerts}/><Permissions sp={sp}/><Install/>
         <Button variant="outlineDanger" disabled={signingOut} onClick={async()=>{
           if(!window.confirm("Disconnect this phone? You’ll need a new QR code."))return;
           signOut(true);

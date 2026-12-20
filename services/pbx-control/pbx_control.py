@@ -723,9 +723,43 @@ class Control:
             finally:
                 self.signal_queue.task_done()
 
+    async def phone_alert(self, e, name, u):
+        """Publish a transient offer only at an actual extension bridge, after
+        DND, forwarding and busy checks. Never wait for push delivery on ESL."""
+        app = e.get("Application")
+        start = name == "CHANNEL_EXECUTE" and app in ("bridge", "limit_execute")
+        stop = name in ("CHANNEL_HANGUP_COMPLETE", "CHANNEL_BRIDGE") or (
+            name == "CHANNEL_EXECUTE_COMPLETE" and app in ("bridge", "limit_execute"))
+        if not (start or stop):
+            return
+        active = self.__dict__.setdefault("_phone_alerts", {})
+        if start:
+            tid = e.get("variable_zc_tenant_id", "")
+            ext = e.get("variable_zc_phone_ext", "")
+            attempt = e.get("variable_zc_phone_attempt", "")
+            if not (UUID_RE.fullmatch(tid) and UUID_RE.fullmatch(attempt) and EXT_RE.fullmatch(ext)
+                    and f"pickup/zcphone_{ext}_" in e.get("Application-Data", "")
+                    and e.get("variable_domain_name") == self.domain(tid)):
+                return
+            if active.get(u) == (tid, ext, attempt):
+                return
+            active[u] = (tid, ext, attempt)
+        elif u in active:
+            tid, ext, attempt = active.pop(u)
+        else:
+            return
+        data = {"extension": ext, "attempt": attempt, "ringing": start,
+                "seconds": min(120, as_int(e.get("variable_call_timeout")) or 30)}
+        try:
+            await self.publish_core(tid, "phone", "offer", data, "extension/" + ext)
+        except Exception:
+            log.warning("phone offer unavailable")
+
     async def on_event(self, e):
         name = e.get("Event-Name")
         u = e.get("Unique-ID")
+        if e.get("variable_zc_phone_attempt") or u in getattr(self, "_phone_alerts", {}):
+            await self.phone_alert(e, name, u)
         if name in ("CHANNEL_PROGRESS","CHANNEL_PROGRESS_MEDIA","CHANNEL_ANSWER","CHANNEL_BRIDGE","CHANNEL_CREATE") and getattr(self,"capture",None) and e.get("variable_sip_call_id") and e.get("Call-Direction")=="outbound":
             try:
                 # Reuse the same verified leg identity before any BYE or final status arrives.
@@ -855,7 +889,7 @@ class Control:
             return
         if name == "CHANNEL_EXECUTE" and e.get("Application") == "pickup":
             ext = e.get("variable_zc_caller_ext", "")
-            if (e.get("variable_zen_route") in ("directed_pickup", "group_pickup")
+            if (e.get("variable_zen_route") in ("directed_pickup", "group_pickup", "phone_resume")
                     and call.direction == "internal" and EXT_RE.fullmatch(ext) and ext in call.extensions):
                 call.pickup_extension = ext
         asyncio.create_task(self.on_a_leg(e, name, u, call))

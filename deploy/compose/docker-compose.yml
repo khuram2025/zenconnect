@@ -355,6 +355,8 @@ services:
       # Not required for `compose config` (lint); the start steps always run web-admin-keys.sh first.
       - path: ./secrets/web-admin.env
         required: false
+      - path: ./secrets/phone-push.env
+        required: false
       - path: ./secrets/company-mail.env
         required: false
     environment:

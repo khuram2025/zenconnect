@@ -1,4 +1,5 @@
 import { createHash, randomInt, X509Certificate } from "node:crypto";
+import { refreshPhoneLines } from "./phone-push.js";
 import { readFileSync } from "node:fs";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { Ctx } from "../app.js";
@@ -120,10 +121,11 @@ export function bindDeviceSession(ctx: Ctx, tid: string, deviceId: string, token
 }
 
 /** The phone signed itself out (POST /auth/token/revoke). */
-export function deviceSignedOut(ctx: Ctx, tid: string, deviceId: string) {
-  return ctx.db.tenant(tid, (c) =>
-    c.query("UPDATE mobile_devices SET session_hash = NULL, signed_out_at = coalesce(signed_out_at, now()) WHERE id = $1", [deviceId]),
+export async function deviceSignedOut(ctx: Ctx, tid: string, deviceId: string) {
+  const result=await ctx.db.tenant(tid, (c) =>
+    c.query("UPDATE mobile_devices SET session_hash = NULL, signed_out_at = coalesce(signed_out_at, now()) WHERE id = $1 RETURNING platform", [deviceId]),
   );
+  if(result.rows[0]?.platform==="web") await refreshPhoneLines(ctx,tid);
 }
 
 const NewCode = z.object({ valid_minutes: z.union([z.literal(SCREEN_MINUTES), z.literal(SHEET_MINUTES)]).optional() });
@@ -242,6 +244,7 @@ export async function mobileRoutes(api: FastifyInstance, ctx: Ctx) {
       return r.rows[0].session_hash as string | null;
     });
     if (hash) await ctx.sessions.destroyHash(hash);
+    await refreshPhoneLines(ctx,tid);
     return reply.status(204).send();
   });
 

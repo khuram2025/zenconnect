@@ -1,4 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import push from "web-push";
+import { randomBytes, randomUUID } from "node:crypto";
+import { makeEvent } from "../src/events/envelope.js";
 import { PHONES_TTL_MS } from "../src/routes/phone.js";
 import { createServer, type Server } from "node:http";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -25,7 +28,11 @@ suite("phone features for native clients and the console", () => {
 
   beforeAll(async () => {
     dbi = await freshDatabase();
-    h = await makeApp(dbi);
+    const keys=push.generateVAPIDKeys();
+    vi.stubEnv("PHONE_PUSH_PUBLIC_KEY",keys.publicKey);
+    vi.stubEnv("PHONE_PUSH_PRIVATE_KEY",keys.privateKey);
+    vi.stubEnv("PHONE_PUSH_SUBJECT","https://phone.example.org");
+    try { h = await makeApp(dbi); } finally { vi.unstubAllEnvs(); }
     const creds = await bootstrapAdmin(h.db);
     root = client(h.app);
     await root.login(creds.email, creds.password);
@@ -72,8 +79,42 @@ suite("phone features for native clients and the console", () => {
     const devices=base+`/users/${uid}/mobile-devices`;
     const d=(await alice.get(devices)).body.devices[0];
     expect(d).toMatchObject({platform:"web",signed_in:true});
+    const path="/phone-app/push";
+    const sub={endpoint:"https://fcm.googleapis.com/fcm/send/example",
+      keys:{p256dh:push.generateVAPIDKeys().publicKey,auth:randomBytes(16).toString("base64url")}};
+    expect((await alice.get(path)).status).toBe(401);
+    expect((await phone.post(path,{...sub,endpoint:"https://web.push.apple.com.example.org/test"},headers)).status).toBeGreaterThanOrEqual(400);
+    expect((await phone.post(path,sub,headers)).body.enabled).toBe(true);
+    expect((await alice.get(devices)).body.devices[0]).not.toHaveProperty("web_push");
+    const send=vi.spyOn(push,"sendNotification").mockResolvedValue({statusCode:201,headers:{},body:""});
+    try {
+      const attempt=randomUUID();
+      const publish=(tenantId:string,extension:string,ringing:boolean,id=attempt)=>{
+        const e=makeEvent({tenantId,domain:"phone",event:"offer",source:"service/pbx-control",
+          data:{attempt:id,extension,ringing,seconds:30}});
+        h.bus.publishLocal(e.subject,e.envelope);
+      };
+      publish(globex,"1001",true);
+      publish(acme,"1002",true);
+      expect((await phone.get(path,headers)).body.offer).toBeNull();
+      publish(acme,"1001",true);
+      publish(acme,"1001",true);
+      await vi.waitFor(()=>expect(send).toHaveBeenCalledTimes(1));
+      expect(send.mock.calls[0]![1]).not.toContain(attempt);
+      publish(acme,"1001",false,randomUUID());
+      expect((await phone.get(path,headers)).body.offer.attempt).toBe(attempt);
+      publish(acme,"1001",false);
+      expect((await phone.get(path,headers)).body.offer).toBeNull();
+      send.mockRejectedValueOnce({statusCode:410});
+      expect((await phone.post(path+"/test",{},headers)).status).toBe(503);
+      expect((await phone.get(path,headers)).body.enabled).toBe(false);
+      expect((await phone.post(path,sub,headers)).body.enabled).toBe(true);
+    } finally {send.mockRestore();}
     expect((await alice.post(devices+"/"+d.id+"/sign-out")).status).toBe(204);
     expect((await phone.get("/phone-app/session",headers)).status).toBe(401);
+    expect((await phone.get(path,headers)).status).toBe(401);
+    const after=await h.db.tenant(acme,c=>c.query("SELECT web_push FROM mobile_devices WHERE id=$1",[d.id]));
+    expect(after.rows[0].web_push).toBeNull();
     const pending = (await pair()).body.code;
     await alice.post("/phone-app/cancel",{code:pending});
     expect((await phone.post("/phone-app/connect",{code:pending},headers)).status).toBe(401);

@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Bell, Camera, Check, Mic, QrCode, Smartphone, Volume2, X } from "lucide-react";
 import { toast } from "sonner";
 import { api, errorText, post } from "@/lib/api";
-import { phonePath, isPhoneApp, phoneWorker } from "@/lib/phone-app";
+import { phonePath, isPhoneApp } from "@/lib/phone-app";
 import type { Softphone } from "@/lib/softphone";
 import { tenantPath } from "@/lib/session";
 import { Button } from "@/components/ui/button";
@@ -101,7 +101,7 @@ export function PhoneDetails({tid,uid,extension,name,sp}:{tid:string;uid:string;
           "Open the ZenConnect icon. If asked, generate a new QR code here and use Scan QR in the installed app."].map((line,i)=>
           <li className="flex gap-3" key={line}><span className="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-primary/10 text-xs font-semibold text-primary">{i+1}</span><span>{line}</span></li>)}
       </ol>
-      <p className="mt-4 text-xs leading-5 text-muted-fg">Keep the phone app open and Ready for incoming calls. A sleeping or closed web app may miss calls.</p>
+      <p className="mt-4 text-xs leading-5 text-muted-fg">For lock-screen alerts, open the installed phone app and choose Details → Enable call alerts. On iPhone, add it to the Home Screen first.</p>
     </section>
   </div>;
 }
@@ -132,10 +132,6 @@ export function Permissions({sp}:{sp:Softphone}){
         if(!("Notification" in window)) throw Error("Install the app on the Home Screen first, then open it and try again.");
         const state=await Notification.requestPermission();
         if(state!=="granted") throw Error("Allow notifications in your browser or device settings.");
-        if(isPhoneApp && "serviceWorker" in navigator){
-          await phoneWorker(); const sw=await navigator.serviceWorker.ready;
-          await sw.showNotification("ZenConnect Phone",{body:"Call notifications are enabled.",tag:"zc-test",icon:phonePath+"192.png"});
-        }
       }else{
         const stream=await navigator.mediaDevices.getUserMedia({audio:name==="microphone",video:name==="camera"});
         stream.getTracks().forEach(t=>t.stop());
@@ -146,7 +142,7 @@ export function Permissions({sp}:{sp:Softphone}){
   }
   return <div className="text-sm">
     <div className="divide-y divide-border rounded-2xl border border-border bg-card px-4">
-      {([["microphone",Mic,"Voice calls"],["camera",Camera,"Video and QR scanning"],["notifications",Bell,"Incoming call alerts"]] as const).map(([key,Icon,hint])=>
+      {([["microphone",Mic,"Voice calls"],["camera",Camera,"Video and QR scanning"],["notifications",Bell,"Incoming call alerts"]] as const).filter(([key])=>key!=="notifications"||!isPhoneApp).map(([key,Icon,hint])=>
         <div key={key} className="flex items-center gap-3 py-3"><Icon size={19} className="text-primary"/>
           <div className="flex-1"><b className="capitalize">{key}</b><p className="text-xs text-muted-fg">{hint}</p></div>
           <Button variant="secondary" size="sm" disabled={!!busy||!!sp.call} onClick={()=>void request(key)}>{access[key]==="Allowed"&&<Check size={13}/>}{busy===key?"Checking…":access[key]}</Button></div>)}

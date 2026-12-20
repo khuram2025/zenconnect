@@ -83,6 +83,20 @@ def shared_voicemail(t, xml):
     return result
 
 
+def phone_offer(enabled, ext, dom):
+    """A pickup endpoint alone is dropped when the last contact is offline.
+    Park an unanswered companion leg only for subscribed phones. The bridge
+    tears it down on answer, caller cancellation or the usual ring timeout."""
+    if not enabled:
+        return "", ""
+    return (f"""
+        <action application="set" data="ignore_early_media=true"/>
+        <action application="set" data="zc_phone_ext={ext}"/>
+        <action application="set" data="zc_phone_attempt=${{create_uuid()}}"/>
+        <action application="ring_ready"/>""",
+            f",pickup/zcphone_{ext}_${{zc_phone_attempt}}@{dom},[process_cdr=false]loopback/app=park")
+
+
 def direct_contacts(ext, domain):
     """Expand the contacts before the pickup legs. A nested user/ originate inside
     a parallel bridge rings only its first contact. Preserve dialed_user/domain
@@ -135,7 +149,22 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
         <action application="set" data="zc_dir=internal" inline="true"/>{local_stats}
       </condition>
     </extension>
-{caller_xml(t)}{emergency_xml(t)}{caller_policy_xml(t)}{groups.features_xml(t)}{features.features_xml(t, emergency_numbers(t.get('dialing') or {}))}
+{caller_xml(t)}
+    <!-- The pickup target belongs to this caller's own extension and a single
+         bridge attempt. An old alert can never pick up the next waiting call. -->
+    <extension name="phone_app_resume">
+      <condition field="destination_number" expression="^[*]981[*]([0-9a-f-]{{36}})$">
+        <action application="set" data="zc_resume_id=$1" inline="true"/>
+      </condition>
+      <condition field="${{zc_dir}}:${{zc_caller_ext}}" expression="^internal:[0-9]{{3,6}}$" break="on-true">
+        <action application="set" data="zen_route=phone_resume"/>
+        <action application="pickup" data="zcphone_${{zc_caller_ext}}_${{zc_resume_id}}@{dom}"/>
+      </condition>
+      <condition>
+        <action application="hangup" data="CALL_REJECTED"/>
+      </condition>
+    </extension>
+{emergency_xml(t)}{caller_policy_xml(t)}{groups.features_xml(t)}{features.features_xml(t, emergency_numbers(t.get('dialing') or {}))}
     <!-- clock for time conditions; global var zen_fake_hour (HH) overrides it for tests -->
     <extension name="zen_clock" continue="true">
       <condition field="${{zen_fake_hour}}" expression="^([0-9]{{2}})$">
@@ -334,7 +363,10 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
       </condition>
     </extension>""")
 
-    def local_ext(name, numbers, record):
+    push_lines = {e["ext"] for e in t["extensions"] if e.get("phone_push")}
+
+    def local_ext(name, numbers, record, push=False):
+        alert, wait = phone_offer(push, "$1", dom)
         rec = (f"""
         <action application="set" data="zen_recording={rec_path}"/>
         <action application="record_session" data="${{zen_recording}}"/>""" if record else "")
@@ -344,19 +376,21 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
         <action application="set" data="dialed_extension=$1"/>
         <action application="export" data="dialed_extension=$1"/>
         <action application="bind_meta_app" data="4 b s execute_extension::zen_att_xfer XML {dom}"/>
-        <action application="set" data="call_timeout=30"/>{rec}
-        <action application="bridge" data="{direct_contacts('$1', dom)}{pk}{features.directed_leg(t, '$1')}"/>
+        <action application="set" data="call_timeout=30"/>{rec}{alert}
+        <action application="bridge" data="{direct_contacts('$1', dom)}{pk}{features.directed_leg(t, '$1')}{wait}"/>
         <action application="answer"/>
         <action application="sleep" data="500"/>
         <action application="voicemail" data="default {dom} $1"/>
       </condition>
     </extension>"""
 
-    if recorded:
-        parts.append(local_ext("local_extension_recorded", sorted(recorded), True))
     plain = [x for x in exts if x not in recorded and x not in handled]
-    if plain:
-        parts.append(local_ext("local_extension", plain, False))
+    for name, numbers, record in (("local_extension_recorded", sorted(recorded), True),
+                                  ("local_extension", plain, False)):
+        for push in (False, True):
+            subset = [x for x in numbers if (x in push_lines) == push]
+            if subset:
+                parts.append(local_ext(name + ("_push" if push else ""), subset, record, push))
     if handled:
         parts.append(ext_cause_xml(dom))
         sts = tenant_statuses(t)
@@ -1353,6 +1387,8 @@ def ext_handling_xml(t, e, present, rec_path, sts=None):
         <action application="transfer" data="zxd_{sid} XML {dom}"/>
       </condition>""")
     pk = features.extra_legs(t, groups.has_pickup(t)) + features.directed_leg(t, ext)  # department pickup (*8) leg, groups.py
+    alert, wait = phone_offer(e.get("phone_push"), ext, dom)
+    pk += wait
     if s.get("call_waiting") is False:
         out.append(f"""
       <condition field="${{limit_usage(hash zc_busy {busy_key})}}" expression="^[1-9]" break="on-true">
@@ -1364,7 +1400,7 @@ def ext_handling_xml(t, e, present, rec_path, sts=None):
         bridge = f"bridge\" data=\"{direct_contacts(ext, dom)}{pk}"
     out.append(f"""
       <condition>
-        <action application="set" data="call_timeout={ring_s}"/>{rec}
+        <action application="set" data="call_timeout={ring_s}"/>{rec}{alert}
         <action application="{bridge}"/>
         <action application="transfer" data="zx_cause XML {dom}"/>
       </condition>

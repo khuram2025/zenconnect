@@ -10,7 +10,13 @@ The web phone lives at /phone/app/ on the same HTTPS origin as the console. Each
 4. On Android, choose Install app or Add to Home screen in Chrome. On iPhone, open the page in Safari and use Share → Add to Home Screen.
 5. Open the installed icon. If the installed app has a separate sign-in, create another code on the computer and use **Scan QR code** in the app. On iPhone, request notifications inside the installed app.
 
-Wait for **Ready** before placing or receiving calls. The app needs an active connection. The ringtone is browser audio and the alert is a local service worker notification. A suspended or closed app has no server push wakeup. Sound, notification display and background behavior depend on the device. A live call needs network access.
+## Calls while the app is closed
+
+In the installed phone, open **Details → Enable call alerts** and approve notifications. Select **Send test alert**. Confirm that a notification arrives. On iPhone use iOS 16.4 or later and open the Home Screen icon first. In system settings, enable lock-screen notifications and sounds for the app. Review Focus or Do Not Disturb and battery restrictions if alerts are delayed.
+
+Direct extension calls can wake the service worker while the app is closed. Tap the notification, unlock the phone if needed and tap **Answer call** before routing continues. A cold start joins using audio. A connected phone can also answer video. Network availability, device settings and delivery time affect alerts. Web Push uses system notifications and cannot guarantee a continuous ringtone or native call controls. Queue offers, ring groups and campaigns use separate call paths. Keep the phone connected for those calls.
+
+**Turn off** under Background calls disables push on this device. A connected phone can still ring normally. If alerts stop, open Details and repair or re-enable alerts. Re-pair after signing out or after the device session expires.
 
 ## Device access
 
@@ -18,6 +24,12 @@ Codes expire after five minutes and work once. The URL fragment is cleared on op
 
 ## Deployment and checks
 
-Apply migration 141 before deploying the web server. Deploy the FreeSWITCH profile with multiple registrations by contact, and the matching provisioner that expands contacts before parallel pickup legs. Reload the profile during an idle period and regenerate the dialplan. Serve the manifest, icons and worker under /phone/app/ with no login redirect. Allow same-origin media capture, worker scripts and the secure SIP WebSocket.
+Apply migrations 141 through 143 before deploying the web server, PBX controller and provisioner. On the server, generate one persistent VAPID pair with the web-push library. Store PHONE_PUSH_PUBLIC_KEY and PHONE_PUSH_PRIVATE_KEY in the web-admin environment via deploy/compose/secrets/phone-push.env with mode 0600. Never commit this file. Use the public HTTPS origin for PUBLIC_URL or set PHONE_PUSH_SUBJECT to an HTTPS contact URL. Allow outbound HTTPS to the platform push services. Changing the key pair requires subscribing again.
+
+The PBX uses an unanswered waiting leg only on subscribed extensions. The normal extension timeout still applies. The server sends a generic notification with a deadline. Only the paired session can fetch its current pickup code. The PBX scopes pickup to the original extension, domain and bridge attempt. Ringing offers are transient in the single web-admin instance. A restart during a call can lose that offer.
+
+Deploy the web server and both PBX components together. Deploy the FreeSWITCH profile with multiple registrations by contact, and the matching provisioner that expands contacts before parallel pickup legs. Reload the profile during an idle period and regenerate the dialplan. Serve the manifest, icons and worker under /phone/app/ with no login redirect. Allow same-origin media capture, worker scripts and the secure SIP WebSocket.
 
 The opt-in test e2e/phone-app.e2e.ts places real internal calls using two reserved idle extensions. Run with node --import tsx e2e/phone-app.e2e.ts from services/web-admin. Supply the HTTPS origin, tenant slug and two test accounts through standard input from a credential manager. Never put secrets in command arguments or source control. It checks both QR paths, mobile permissions, icons, simultaneous ringing, audio, video, cancellation and hangup. Use a separate physical-device check for installation and operating system behavior.
+
+Set TEST_BACKGROUND=1 and TEST_CHROME_CHANNEL=chrome to check the live push provider, close the receiving app, call with its desktop phone turned off, and verify two-way audio after reopening. Add TEST_ALERT=1 to verify the test notification as well. Use a fresh browser profile. On each physical phone, repeat with the screen locked and then cancel a second call before tapping the alert. Confirm that no stale call can be answered.

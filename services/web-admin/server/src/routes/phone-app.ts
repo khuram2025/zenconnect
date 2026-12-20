@@ -7,6 +7,8 @@ import { Problem } from "../lib/problem.js";
 import { parse, z } from "../lib/validate.js";
 import { bindDeviceSession, deviceSignedOut } from "./mobile.js";
 
+import { phonePushRoutes } from "./phone-push.js";
+
 type Binding = NonNullable<SessionData["phone"]>;
 const PAIR = 300;
 const LIFE = 30 * 86400;
@@ -18,6 +20,8 @@ export function phoneRequest(req: FastifyRequest, s: SessionData) {
   const b = s.phone;
   if (b?.kind !== "device" || !s.device_id || b.expires <= Date.now()) return;
   const path = req.routeOptions.url;
+  if (path === "/api/v1/phone-app/push" && ["GET","POST","DELETE"].includes(req.method)) return b.uid;
+  if (path === "/api/v1/phone-app/push/test" && req.method === "POST") return b.uid;
   if (path === "/api/v1/phone-app/session" && ["GET","DELETE"].includes(req.method)) return b.uid;
   if (req.method === "GET" && path && allowed.has(path) && (req.params as {tid?: string}).tid === b.tid) return b.uid;
 }
@@ -35,6 +39,7 @@ export async function phoneUser(ctx: Ctx, b: Binding, epoch?: number) {
 const code = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const limit = { config: { rateLimit: { max: 12, timeWindow: "1 minute" } } };
 export async function phoneAppRoutes(api: FastifyInstance, ctx: Ctx) {
+  phonePushRoutes(api,ctx);
   api.post<{Params:{tid:string}}>("/tenants/:tid/me/phone-pair", limit, async (req, reply) => {
     const tid = req.params.tid;
     const { principal: p } = await requireTenant(req, ctx.db, tid, ["agent","supervisor","tenant_admin"]);

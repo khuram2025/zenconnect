@@ -118,6 +118,11 @@ def read_db():
                 tenants[tid]["extensions"].append(e)
                 by_sid[sid] = e
         read_ext_settings(cur, by_sid)
+        cur.execute("SELECT subscriber FROM pbx_phone_lines()")
+        for (sid,) in cur:
+            e = by_sid.get(sid)
+            if e and (e.get("settings") or {}).get("apps_allowed") is not False:
+                e["phone_push"] = True
         cols = ("id", "tenant_id", "name", "host", "port", "transport", "auth_mode", "username", "register",
                 "inbound_cidrs", "codecs", "caller_id_mode", "caller_id_number", "is_default_outbound",
                 "outbound_prefix", "max_channels", "enabled", "failover_order", "caller_id_name") + TRUNK_V2 \
@@ -1108,6 +1113,13 @@ async def main():
     # SIGHUP (sent by deploy/compose/provision.py after seeding) forces an immediate resync.
     force = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, force.set)
+
+    # Coalesce subscription changes. The regular full resync covers expiry,
+    # unexpected disconnections and any lost transient bus events.
+    async def refresh_phones(_msg):
+        force.set()
+
+    await nc.subscribe("zc.*.phone.changed", cb=refresh_phones)
 
     ivr_try = {"at": 0.0}
 
