@@ -176,6 +176,16 @@ type Options struct {
 	Now       time.Time
 	// Export raises the row limit to MaxExportRows.
 	Export bool
+	// Scope limits the rows to a supervisor's queues (nil: the whole company).
+	Scope *Scope
+}
+
+// Scope is what a supervisor limited to their own queues may see (migration 115): calls and contacts through
+// these queues, or handled by these agent extensions.
+type Scope struct {
+	Queues     []string
+	Extensions []string
+	Agents     []string // acd agent ids of those extensions
 }
 
 // Plan is a validated query, ready to compile.
@@ -189,12 +199,13 @@ type Plan struct {
 	WeekStart int
 	Limit     int
 	Now       time.Time
+	Scope     *Scope
 }
 
 // Validate checks s against the catalog and resolves its period.
 func (c *Catalog) Validate(s Spec, o Options) (*Plan, error) {
 	ve := &ValidationError{}
-	p := &Plan{Spec: s, WeekStart: o.WeekStart, Now: o.Now}
+	p := &Plan{Spec: s, WeekStart: o.WeekStart, Now: o.Now, Scope: o.Scope}
 	if p.Now.IsZero() {
 		p.Now = time.Now()
 	}
@@ -218,6 +229,10 @@ func (c *Catalog) Validate(s Spec, o Options) (*Plan, error) {
 			continue
 		}
 		seen[m] = true
+		if o.Scope != nil && c.Sources[def.Source].Scope == nil {
+			ve.add(fmt.Sprintf("metrics[%d]", i), "%s is not available to supervisors limited to their own queues", def.Label)
+			continue
+		}
 		if !contains(p.Sources, def.Source) {
 			p.Sources = append(p.Sources, def.Source)
 		}

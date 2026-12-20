@@ -1,0 +1,10 @@
+# First Sunday of each month at 04:00 local time (after that night's backup).
+[Unit]
+Description=Monthly ZenConnect restore drill
+
+[Timer]
+OnCalendar=Sun *-*-01..07 04:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

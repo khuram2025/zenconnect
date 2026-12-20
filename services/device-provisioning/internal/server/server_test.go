@@ -271,6 +271,44 @@ func TestIntegration(t *testing.T) {
 			t.Fatalf("preview %d: %s", code, body)
 		}
 
+		// Existing previews pick up tenant changes without rotating line credentials.
+		ctx := context.Background()
+		if _, err := e.db.Exec(ctx, "INSERT INTO pbx_feature_settings (tenant_id,profile) VALUES ($1,'3cx')", e.acme); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.srv.Store.InTenant(ctx, e.globex, func(tx *store.Tx) error {
+			codes, err := tx.PhoneCodes(ctx)
+			if err != nil {
+				return err
+			}
+			if codes["pickup_directed"] != "**" || codes["voicemail_access"] != "*98" || codes["park_auto"] != "*70" {
+				t.Fatal("a tenant inherited another tenant's feature codes")
+			}
+			var leaked int
+			if err = tx.QueryRow(ctx, "SELECT count(tenant_id) FROM pbx_feature_settings WHERE tenant_id=$1", e.acme).Scan(&leaked); err != nil {
+				return err
+			}
+			if leaked != 0 {
+				t.Fatal("cross-tenant dial codes visible")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		code, custom := e.api("GET", A+"/devices/"+id+"/config/preview", e.as(e.acme), nil)
+		if code != 200 {
+			t.Fatalf("tenant preview status %d", code)
+		}
+		cfg := custom["files"].([]any)[0].(map[string]any)["body"].(string)
+		for _, want := range []string{"voice_mail.number.1 = 6666", "features.pickup.direct_pickup_code = *20*", "features.call_park.enable = 0"} {
+			if !strings.Contains(cfg, want) {
+				t.Fatalf("missing %s", want)
+			}
+		}
+		if _, err := e.db.Exec(ctx, "DELETE FROM pbx_feature_settings WHERE tenant_id=$1", e.acme); err != nil {
+			t.Fatal(err)
+		}
+
 		code, act := e.api("POST", A+"/devices/"+id+"/activation", e.as(e.acme), map[string]any{})
 		if code != 201 {
 			t.Fatalf("activation: %d %v", code, act)

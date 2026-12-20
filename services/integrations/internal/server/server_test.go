@@ -42,6 +42,7 @@ type env struct {
 	st   *store.Memory
 	bus  *events.LogBus
 	hook *httptest.Server
+	s    *Server
 }
 
 func setup(t *testing.T) *env {
@@ -61,7 +62,7 @@ func setup(t *testing.T) *env {
 		Verifier: &auth.Verifier{Keys: auth.StaticKeys{"k": pub}, Issuer: "zenconnect", Audience: "integrations"}}
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
-	return &env{t: t, srv: srv, priv: priv, st: st, bus: bus, hook: hook}
+	return &env{t: t, srv: srv, priv: priv, st: st, bus: bus, hook: hook, s: s}
 }
 
 func (e *env) token(sub, tid string, roles ...string) string {

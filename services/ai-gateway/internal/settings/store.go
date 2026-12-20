@@ -340,3 +340,46 @@ func PutPlatform(ctx context.Context, tx pgx.Tx, tasks Tasks, by *string) error 
 	}
 	return nil
 }
+
+// FeaturesOff returns the AI features turned off for the whole site and for
+// one company (migration 065). Needs a transaction in the tenant and platform
+// scope.
+func FeaturesOff(ctx context.Context, tx pgx.Tx, tid string) (site, company []string, err error) {
+	site, company = []string{}, []string{}
+	if err := tx.QueryRow(ctx, "SELECT features_off FROM ai_platform_settings WHERE id").Scan(&site); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, err
+	}
+	if tid != "" {
+		if err := tx.QueryRow(ctx, "SELECT features_off FROM ai_tenant_settings WHERE tenant_id = $1", tid).Scan(&company); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, err
+		}
+	}
+	return site, company, nil
+}
+
+// SetTenantFeaturesOff saves a company's switches (other settings unchanged).
+func SetTenantFeaturesOff(ctx context.Context, tx pgx.Tx, tid string, off []string, by *string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO ai_tenant_settings (tenant_id, features_off, updated_by, updated_at) VALUES ($1, $2, $3, now())
+	  ON CONFLICT (tenant_id) DO UPDATE SET features_off = EXCLUDED.features_off, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+		tid, off, by)
+	return mapErr(err)
+}
+
+// SetPlatformFeaturesOff saves the site's switches (other settings unchanged).
+func SetPlatformFeaturesOff(ctx context.Context, tx pgx.Tx, off []string, by *string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO ai_platform_settings (id, features_off, updated_by, updated_at) VALUES (true, $1, $2, now())
+	  ON CONFLICT (id) DO UPDATE SET features_off = EXCLUDED.features_off, updated_by = EXCLUDED.updated_by, updated_at = now()`, off, by)
+	return mapErr(err)
+}
+
+// FeatureSource reads the switches for internal/features.
+type FeatureSource struct{ Store *Store }
+
+// FeaturesOff implements features.Source.
+func (f FeatureSource) FeaturesOff(ctx context.Context, tid string) (site, company []string, err error) {
+	err = f.Store.Tx(ctx, Scope{TenantID: tid, Platform: true}, func(tx pgx.Tx) error {
+		site, company, err = FeaturesOff(ctx, tx, tid)
+		return err
+	})
+	return site, company, err
+}

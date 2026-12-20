@@ -13,6 +13,13 @@ describe("dialer CSV import (web/src/lib/csv.ts)", () => {
     expect(records).toEqual([{ phone: "050 123 4567", timezone: "Asia/Dubai", external_ref: "CRM-1", priority: 3, consent: { autodialer: true }, fields: { "Customer Name": "Dana" } }]);
   });
 
+  it("reports skipped contacts and rejects ambiguous imports", () => {
+    expect(csvToRecords(parseCsv("phone,name\n123,A\n,B")).missingPhones).toBe(1);
+    expect(csvToRecords(parseCsv("phone,Phone\n123,456")).error).toMatch(/unique/);
+    expect(csvToRecords(parseCsv('phone,name\n123,"Alice')).error).toMatch(/quote/);
+    expect(csvToRecords(parseCsv("phone,name\n123,A,B")).error).toMatch(/row 2/);
+  });
+
   it("says what is wrong with a file it can't use", () => {
     expect(csvToRecords(parseCsv("name,email\nDana,d@example.com\n")).error).toMatch(/phone/);
     expect(csvToRecords(parseCsv("")).error).toMatch(/empty/);

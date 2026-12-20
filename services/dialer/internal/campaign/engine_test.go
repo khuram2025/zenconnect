@@ -278,6 +278,51 @@ func TestDispositionsCallbacksAndDNC(t *testing.T) {
 	}
 }
 
+func TestPreviewScheduleAndExpiry(t *testing.T) {
+	h := newHarness(t, "preview", 2)
+	ctx := context.Background()
+	start := h.now.Add(time.Minute)
+	h.c.StartAt = &start
+	if err := h.e.Upsert(ctx, *h.c); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.e.PreviewNext(ctx, "c1", "1001"); !errors.Is(err, ErrNotRunning) {
+		t.Fatal(err)
+	}
+	h.now = start
+	a, _, err := h.e.PreviewNext(ctx, "c1", "1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.now = h.now.Add(3 * time.Minute)
+	if err := h.e.PreviewDial(ctx, a.ID, "1001"); err == nil {
+		t.Fatal("dialed an expired reservation")
+	}
+}
+
+func TestPreviewAutoDialOnce(t *testing.T) {
+	h := newHarness(t, "preview", 2)
+	ctx := context.Background()
+	h.c.PreviewAutoDial = true
+	if err := h.e.Upsert(ctx, *h.c); err != nil {
+		t.Fatal(err)
+	}
+	a, _, err := h.e.PreviewNext(ctx, "c1", "1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.now = a.PreviewUntil.Add(time.Second)
+	h.e.Tick(ctx)
+	h.e.Tick(ctx)
+	got, err := h.st.GetAttempt(ctx, "t", a.ID)
+	if err != nil || got.DialedAt == nil || len(h.pl.origs) != 1 {
+		t.Fatalf("expected exactly one automatic dial, got %d (%v)", len(h.pl.origs), err)
+	}
+	if _, _, err := h.e.PreviewNext(ctx, "c1", "1001"); !errors.Is(err, ErrAlreadyDialed) {
+		t.Fatalf("a second preview was allowed during a call: %v", err)
+	}
+}
+
 func TestPreviewFlow(t *testing.T) {
 	h := newHarness(t, "preview", 3)
 	ctx := context.Background()

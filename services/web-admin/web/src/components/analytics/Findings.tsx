@@ -2,11 +2,13 @@ import { AlertTriangle, ArrowRight, CheckCircle2, Info } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { num, parseYmd, type RResult, type Row } from "@/lib/analytics";
 import { formatValue } from "@/components/charts/SeriesChart";
+import type { QueueTarget, QueueTargetMap } from "@/lib/queueTargets";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 /**
- * "Needs attention": daily checks of every queue against fixed thresholds, grouped by queue and check.
+ * "Needs attention": daily checks of every queue against its own targets (P1-10: service level goal and
+ * abandon limit, set per queue), or the reference thresholds below when a queue has none, grouped by queue and check.
  * Input is one row per queue per day (metrics offered, service_level_pct, abandon_rate_pct, max_wait_seconds,
  * abandoned). Days with fewer than MIN_OFFERED contacts are skipped so one bad call doesn't raise an alarm.
  */
@@ -18,20 +20,27 @@ export interface Finding {
   days: number; streak: number; latest: string; detail: string;
 }
 
-interface Check { id: string; title: string; bad: (r: Row) => boolean; high: (r: Row) => boolean; detail: (r: Row, q: string) => string }
+
+interface Limits { sl: number; slOwn: boolean; ab: number; abOwn: boolean }
+const limitsFor = (t: QueueTarget | undefined): Limits => ({
+  sl: t?.goal ?? THRESHOLDS.serviceLevel, slOwn: t?.goal != null,
+  ab: t?.limit ?? THRESHOLDS.abandonRate, abOwn: t?.limit != null,
+});
+
+interface Check { id: string; title: string; bad: (r: Row, l: Limits) => boolean; high: (r: Row, l: Limits) => boolean; detail: (r: Row, q: string, l: Limits) => string }
 
 const CHECKS: Check[] = [
   {
     id: "sl", title: "Service level below target",
-    bad: (r) => (num(r, "service_level_pct") ?? 100) < THRESHOLDS.serviceLevel,
-    high: (r) => (num(r, "service_level_pct") ?? 100) < THRESHOLDS.serviceLevel - 20,
-    detail: (r, q) => `${q} answered ${formatValue(num(r, "service_level_pct"), "percent")} of ${formatValue(num(r, "offered"), "count")} contacts within target (goal ${THRESHOLDS.serviceLevel}%)`,
+    bad: (r, l) => (num(r, "service_level_pct") ?? 100) < l.sl,
+    high: (r, l) => (num(r, "service_level_pct") ?? 100) < l.sl - 20,
+    detail: (r, q, l) => `${q} answered ${formatValue(num(r, "service_level_pct"), "percent")} of ${formatValue(num(r, "offered"), "count")} contacts within target (${l.slOwn ? `the queue's goal is ${l.sl}%` : `${l.sl}% reference; no goal set for this queue`})`,
   },
   {
     id: "abandon", title: "Too many callers hanging up",
-    bad: (r) => (num(r, "abandon_rate_pct") ?? 0) > THRESHOLDS.abandonRate,
-    high: (r) => (num(r, "abandon_rate_pct") ?? 0) > THRESHOLDS.abandonRate * 2,
-    detail: (r, q) => `${formatValue(num(r, "abandoned"), "count")} of ${formatValue(num(r, "offered"), "count")} callers to ${q} hung up while waiting (${formatValue(num(r, "abandon_rate_pct"), "percent")}, limit ${THRESHOLDS.abandonRate}%)`,
+    bad: (r, l) => (num(r, "abandon_rate_pct") ?? 0) > l.ab,
+    high: (r, l) => (num(r, "abandon_rate_pct") ?? 0) > Math.max(l.ab * 2, l.ab + 5),
+    detail: (r, q, l) => `${formatValue(num(r, "abandoned"), "count")} of ${formatValue(num(r, "offered"), "count")} callers to ${q} hung up while waiting (${formatValue(num(r, "abandon_rate_pct"), "percent")}, ${l.abOwn ? `the queue's limit is ${l.ab}%` : `${l.ab}% reference; no limit set`})`,
   },
   {
     id: "wait", title: "Callers waiting too long",
@@ -44,7 +53,7 @@ const CHECKS: Check[] = [
 const dayMs = 86_400_000;
 const nice = (d: string) => parseYmd(d).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 
-export function computeFindings(r: RResult | undefined): Finding[] {
+export function computeFindings(r: RResult | undefined, targets?: QueueTargetMap): Finding[] {
   const byQueue = new Map<string, { name: string; rows: Array<Row> }>();
   for (const row of r?.rows ?? []) {
     const id = String(row.queue_id ?? "");
@@ -55,17 +64,19 @@ export function computeFindings(r: RResult | undefined): Finding[] {
   const out: Finding[] = [];
   for (const [qid, { name, rows }] of byQueue) {
     rows.sort((a, b) => String(a.day).localeCompare(String(b.day)));
+    const l = limitsFor(targets?.get(qid));
     for (const c of CHECKS) {
-      const bad = rows.filter(c.bad);
+      const isBad = (row: Row) => c.bad(row, l);
+      const bad = rows.filter(isBad);
       if (!bad.length) continue;
       const last = bad[bad.length - 1]!;
       // Consecutive reported days ending on the latest bad day (days without traffic don't break a run).
       let streak = 0;
-      for (let i = rows.indexOf(last); i >= 0 && c.bad(rows[i]!); i--) streak++;
-      const worst = bad.some(c.high);
+      for (let i = rows.indexOf(last); i >= 0 && isBad(rows[i]!); i--) streak++;
+      const worst = bad.some((row) => c.high(row, l));
       out.push({
         key: `${qid}:${c.id}`, queueId: qid, queue: name, check: c.title, severity: worst ? "high" : "medium",
-        days: bad.length, streak, latest: String(last.day), detail: c.detail(last, name),
+        days: bad.length, streak, latest: String(last.day), detail: c.detail(last, name, l),
       });
     }
   }
@@ -101,7 +112,7 @@ export function FindingsList({ items, max, onOpen, totalDays }: { items: Finding
       ))}
       <p className="flex items-center gap-1.5 pt-1 text-[11.5px] text-muted-fg">
         <Info className="h-3.5 w-3.5" />
-        Checked per day with {MIN_OFFERED}+ contacts: service level under {THRESHOLDS.serviceLevel}%, abandon rate over {THRESHOLDS.abandonRate}%, a wait over {formatValue(THRESHOLDS.longWait, "seconds")}.
+        Checked per day with {MIN_OFFERED}+ contacts against each queue's own service level goal and abandon limit (else {THRESHOLDS.serviceLevel}% and {THRESHOLDS.abandonRate}% as references), and a wait over {formatValue(THRESHOLDS.longWait, "seconds")}.
         {max && items.length > max ? ` ${items.length - max} more on the Queues tab.` : ""}
       </p>
     </div>

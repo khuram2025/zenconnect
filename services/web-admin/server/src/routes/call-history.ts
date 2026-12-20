@@ -1,3 +1,4 @@
+import { recordedSql } from "../lib/recording-status.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { Ctx } from "../app.js";
 import { requireTenant, type Role } from "../auth/principal.js";
@@ -78,25 +79,28 @@ export function myCallsSql(where: string[], tail: string): string {
     ), p AS (
       SELECT calls_seen_at, cleared_before FROM phone_user_prefs WHERE user_id = $2
     ), mine AS (
-      SELECT c.id, c.call_uuid, c.caller_id_number, c.destination_number, c.start_stamp, c.answer_stamp, c.end_stamp,
-             c.duration, c.billsec, c.hangup_cause, c.route_tag, c.recording_path IS NOT NULL AS recorded,
-             r.call_id IS NOT NULL AS has_rpt, r.caller_id_name, r.answered_by_extension, r.direction AS rdir,
+      SELECT c.id, c.call_uuid, c.caller_id_number, c.destination_number, c.start_stamp, outcome.answered_at AS answer_stamp, outcome.answered, c.end_stamp,
+             c.duration, outcome.talk_seconds AS billsec, c.hangup_cause, c.route_tag, ${recordedSql} AS recorded,
+             r.call_id IS NOT NULL AS has_rpt, r.caller_id_name, outcome.extension AS answered_by_extension, r.direction AS rdir,
              -- The number the caller dialled: rpt_calls keeps the DID; the CDR has the extension after the DID transfer.
-             coalesce(r.destination_number, c.destination_number) AS dialled,
+             coalesce(nullif(r.destination_number, ''), c.destination_number) AS dialled,
              (c.caller_id_number = $1) AS outgoing
         FROM cdrs c
-        LEFT JOIN rpt_calls r ON r.call_id = c.call_uuid::text
+        LEFT JOIN rpt_calls r ON r.tenant_id = c.tenant_id AND r.call_id = c.call_uuid::text
+        LEFT JOIN LATERAL rpt_call_outcome(c.tenant_id, c.call_uuid::text, c.destination_number,
+          coalesce(c.caller_extension, c.caller_id_number), c.answer_stamp, c.end_stamp, c.billsec) outcome ON true
        WHERE (c.caller_id_number = $1 OR c.destination_number = $1 OR $1 = ANY (r.extensions)
+              OR (c.route_tag = 'voicemail' AND r.direction = 'internal' AND r.destination_number = $1)
               OR r.answered_by_extension = $1 OR c.destination_number IN (SELECT e164 FROM dids)
               OR r.destination_number IN (SELECT e164 FROM dids))
          AND NOT EXISTS (SELECT 1 FROM call_history_hidden h WHERE h.user_id = $2 AND h.cdr_id = c.id)
          AND c.start_stamp >= coalesce((SELECT cleared_before FROM p), '-infinity')
     ), x AS (
       SELECT m.*,
-             CASE WHEN m.outgoing THEN m.destination_number ELSE m.caller_id_number END AS other_number,
+             CASE WHEN m.outgoing THEN m.dialled ELSE m.caller_id_number END AS other_number,
              CASE
                WHEN m.outgoing THEN
-                 CASE WHEN m.answer_stamp IS NOT NULL THEN 'answered'
+                 CASE WHEN m.answered THEN 'answered'
                       WHEN m.hangup_cause = 'USER_BUSY' THEN 'busy'
                       WHEN m.hangup_cause IS NULL OR m.hangup_cause IN ('NO_ANSWER', 'ORIGINATOR_CANCEL', 'NO_USER_RESPONSE',
                            'ALLOTTED_TIMEOUT', 'NORMAL_CLEARING', 'LOSE_RACE') THEN 'no_answer'
@@ -110,7 +114,7 @@ export function myCallsSql(where: string[], tail: string): string {
         FROM mine m
     ), y AS (
       SELECT x.*, s.username AS other_ext, coalesce(u.display_name, s.display_name) AS dir_name, u.id::text AS other_user,
-             (s.id IS NOT NULL) AS internal,
+             (s.id IS NOT NULL OR coalesce(x.rdir = 'internal', false)) AS internal,
              (extract(epoch FROM x.start_stamp) * 1000000)::bigint AS sk
         FROM x
         LEFT JOIN sip_subscribers s ON s.username = x.other_number
@@ -158,8 +162,9 @@ export function toItem(r: Row): HistoryItem {
 /** Whether a CDR is one of this extension's calls (same rule as the history). Runs inside ctx.db.tenant. */
 export async function isMyCall(c: Tx, cdrId: string, ext: string): Promise<boolean> {
   const r = await c.query(
-    `SELECT 1 FROM cdrs c LEFT JOIN rpt_calls r ON r.call_id = c.call_uuid::text
+    `SELECT 1 FROM cdrs c LEFT JOIN rpt_calls r ON r.tenant_id = c.tenant_id AND r.call_id = c.call_uuid::text
       WHERE c.id = $1 AND (c.caller_id_number = $2 OR c.destination_number = $2 OR $2 = ANY (r.extensions)
+            OR (c.route_tag = 'voicemail' AND r.direction = 'internal' AND r.destination_number = $2)
             OR r.answered_by_extension = $2
             OR coalesce(r.destination_number, c.destination_number) IN (SELECT e164 FROM did_numbers WHERE target_type IN ('extension', 'voicemail') AND target_value = $2))`,
     [cdrId, ext],

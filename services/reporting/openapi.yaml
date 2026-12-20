@@ -11,6 +11,12 @@ info:
     tenant). Roles: supervisor, tenant_admin, platform_admin or a service token;
     `PUT /settings` needs tenant_admin.
 
+    Supervisors limited to their own queues (the company's "who supervisors
+    see" rule, ADR 0035 s10) get every figure cut down to their queues and
+    their agents' extensions; metrics that cannot be cut down (conversations,
+    AI agents) answer 422, schedules and a forecast without `queue` answer 403,
+    entities list only theirs, and runs are their own only.
+
     A report query ("spec") names metrics and dimensions from `GET /catalog`;
     the service compiles it. Periods use the tenant's time zone unless
     `time_zone` is given. Results are chart-ready: `chart.labels` (the first
@@ -441,6 +447,112 @@ paths:
           description: Questions
           content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Question" } } } } } }
 
+  /api/v1/tenants/{tenant_id}/reporting/forecast/intraday:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - { name: date, in: query, schema: { type: string, format: date }, description: "Local day to forecast (default today); 400 days back to 14 ahead" }
+      - { name: time_zone, in: query, schema: { type: string }, description: "IANA zone; default the company's reporting time zone" }
+      - { name: queue, in: query, schema: { type: string }, description: "Queue id, name or number; only conversations that visited it count" }
+    get:
+      summary: Intraday forecast (build plan P1-05), conversations per hour for one day
+      description: >-
+        The mean of the same hour on the same weekday in the last 8 weeks (at least 4, else available is false with a
+        reason); low and high are the smallest and largest of those weeks. Hours that have started carry the actual count.
+        accuracy is the same method's error on the 28 days before (each forecast from its own past): WAPE over every hour,
+        mean daily error, and bias. Supervisors, tenant admins and services.
+      responses:
+        "200":
+          description: Forecast
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  queue: { type: [object, "null"], properties: { id: { type: string }, name: { type: string }, display_name: { type: [string, "null"] } } }
+                  forecast:
+                    type: object
+                    properties:
+                      date: { type: string, format: date }
+                      weekday: { type: string }
+                      time_zone: { type: string }
+                      available: { type: boolean }
+                      reason: { type: string }
+                      weeks_used: { type: integer }
+                      history_weeks: { type: integer }
+                      method: { type: string }
+                      total_forecast: { type: number }
+                      forecast_so_far: { type: number }
+                      actual_so_far: { type: number }
+                      hours:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            hour: { type: integer, minimum: 0, maximum: 23 }
+                            start: { type: string, description: "Local time, YYYY-MM-DDTHH:00:00" }
+                            forecast: { type: number }
+                            low: { type: number }
+                            high: { type: number }
+                            actual: { type: [number, "null"] }
+                      accuracy:
+                        type: [object, "null"]
+                        properties:
+                          days_tested: { type: integer }
+                          from: { type: string, format: date }
+                          to: { type: string, format: date }
+                          wape_pct: { type: number }
+                          daily_error_pct: { type: number }
+                          bias_pct: { type: number, description: "Above 0: the forecast was too high" }
+        "422": { description: "Bad date, time_zone or queue" }
+  /api/v1/tenants/{tenant_id}/reporting/customers/{customer_id}/conversations:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - { name: customer_id, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 30 } }
+      - { name: before, in: query, schema: { type: string, format: date-time }, description: "Only conversations that started before this time" }
+    get:
+      summary: A customer's conversations (ADR 0022), newest first, with their AI, queue and agent segments
+      description: Agents, supervisors and tenant admins. Includes customers merged into this one.
+      responses:
+        "200":
+          description: Conversations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        conversation_id: { type: string, format: uuid }
+                        channel: { type: string }
+                        direction: { type: [string, "null"] }
+                        started_at: { type: string, format: date-time }
+                        ended_at: { type: [string, "null"], format: date-time }
+                        handled_by: { type: [string, "null"], enum: [ai, agent, ai_then_agent, self_service, none, null] }
+                        resolved_by: { type: [string, "null"], enum: [ai, agent, none, null] }
+                        outcome: { type: [string, "null"] }
+                        language: { type: [string, "null"] }
+                        csat: { type: [integer, "null"], minimum: 1, maximum: 5 }
+                        first_contact_resolution: { type: [boolean, "null"] }
+                        wait_seconds: { type: [number, "null"] }
+                        talk_seconds: { type: [number, "null"] }
+                        ai_seconds: { type: [number, "null"] }
+                        segments:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              kind: { type: string, enum: [ai, queue, agent, ivr, voicemail, callback] }
+                              handler: { type: [string, "null"] }
+                              started_at: { type: string, format: date-time }
+                              ended_at: { type: [string, "null"], format: date-time }
+                              outcome: { type: [string, "null"] }
+        "400": { description: Bad customer id or parameter }
+        "403": { description: "Needs the agent, supervisor or tenant admin role" }
+
   /api/v1/tenants/{tenant_id}/reporting/settings:
     parameters: [{ $ref: "#/components/parameters/TenantId" }]
     get:
@@ -779,6 +891,12 @@ components:
         week_start: { type: integer, minimum: 0, maximum: 6, description: "0 = Sunday, 1 = Monday" }
         retention_days: { type: integer, minimum: 30, maximum: 3660 }
         allowed_recipient_domains: { type: array, items: { type: string }, maxItems: 20 }
+        office_hours_schedule_id:
+          type: string
+          description: >-
+            Business-hours schedule (IVR schedules) that reports use for the office_hours dimension and the
+            outside-office-hours metrics. Left out on PUT keeps the saved one; "" clears it, and reports then use
+            the company's only schedule, or the one named "Business hours" or "Office hours". Returned only when set.
         updated_at: { type: string, format: date-time, readOnly: true }
     FeedStatus:
       type: object

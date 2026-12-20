@@ -104,8 +104,8 @@ check_services() {
   s_pbx=$("${nb[@]}" stream info ZC_PBX --json 2>/dev/null | jq -c .config.subjects)
   info "stream subjects: ZC_CALL=$s_call ZC_PBX=$s_pbx"
   [ "$s_call" = '["zc.*.call.*"]' ] || bad+=("ZC_CALL subjects $s_call")
-  [ "$(jq -c sort <<<"$s_pbx")" = '["zc.*.pbx.dialing.*","zc.*.pbx.did.*","zc.*.pbx.extension.*","zc.*.pbx.trunk.*"]' ] || bad+=("ZC_PBX subjects $s_pbx")
-  if [ ${#bad[@]} -eq 0 ]; then pass services "pbx-provisioner + pbx-control healthy; consumer pbx-provisioner-ext; streams capture events only (ZC_CALL zc.*.call.*, ZC_PBX zc.*.pbx.extension|trunk|did|dialing.*)"
+  [ "$(jq -c sort <<<"$s_pbx")" = '["zc.*.pbx.dialing.*","zc.*.pbx.did.*","zc.*.pbx.extension.*","zc.*.pbx.group.*","zc.*.pbx.routing.*","zc.*.pbx.trunk.*"]' ] || bad+=("ZC_PBX subjects $s_pbx")
+  if [ ${#bad[@]} -eq 0 ]; then pass services "pbx-provisioner + pbx-control healthy; consumer pbx-provisioner-ext; streams capture events only (ZC_CALL zc.*.call.*, ZC_PBX zc.*.pbx.extension|trunk|did|dialing|group|routing.*)"
   else fail services "${bad[*]}"; fi
 }
 
@@ -344,7 +344,8 @@ check_originate() {
   info "originate 1001 -> 1002: $r; events: $kinds; ended: $st; answered_by: $ab; 1001 rc=$r1 1002 rc=$r2"
   info "originate to external +15551234567 (globex, no trunk): $rx"
   [ -n "$cid" ] || bad+=("no call_id")
-  [ "$kinds" = "started answered ended " ] || bad+=("events '$kinds'")
+  # recording_ready comes too when the company's recording policy records the call (services/recordings)
+  [ "$(sed 's/recording_ready //' <<<"$kinds")" = "started answered ended " ] || bad+=("events '$kinds'")
   jq -e '.direction == "outbound" and .origin.connector == "crm-test" and .origin.record_id == "R-42" and (.extensions | index("1001") and index("1002"))' <<<"$st" >/dev/null || bad+=("ended data wrong")
   [ "$ab" = 1001 ] || bad+=("answered_by $ab")
   [ $r1 -eq 0 ] && [ $r2 -eq 0 ] || bad+=("sipp 1001=$r1 1002=$r2")

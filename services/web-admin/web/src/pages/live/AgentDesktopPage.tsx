@@ -1,32 +1,35 @@
+import {Guide,CallerExcerpt,ContactHistory} from "@/components/AgentAssist";
+import { publicPilot } from "@/lib/pilot";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import {
-  ArrowRightLeft, Bot, Check, Coffee, Globe, Headset, Lightbulb, Mic, MicOff, Pause, Phone, PhoneIncoming, PhoneOff, Play,
-  Sparkles, User, Clock, Info, BookOpen, Zap, PhoneForwarded,
-} from "lucide-react";
+import { ArrowRightLeft, Bot, Check, Coffee, Globe, Headset, Lightbulb, Mic, MicOff, Pause, Phone, PhoneIncoming, PhoneOff, Play, Sparkles, User, Clock, BookOpen, Zap, PhoneForwarded } from "lucide-react";
 import { useMe, useTenantId, rolesIn } from "@/lib/session";
 import { useLive, useNow, type LiveCall, type Segment, type Suggestion } from "@/lib/live";
-import { segmentFrom, suggestionFrom } from "@server/live/projection";
+import { useAiFeature } from "@/lib/ai-features";
+import { detectedFrom, segmentFrom, suggestionFrom, translationFrom, withTranslation, type AiBrief, type DetectedChip } from "@server/live/projection";
+import { SegmentTranslation, TranslationToggle, useShowTranslation } from "@/components/LiveTranslation";
+import { CopilotReply, DetectedChips, isLanguageReply, useDetected } from "@/components/CopilotReply";
+import { AiBriefCard } from "@/components/AiBriefCard";
+import { Customer360Card } from "@/components/Customer360Card";
+import { WrapUpPanel, type WrapUpHandle } from "@/components/WrapUpPanel";
+import { ActionChip, CopilotActionsPanel, useCopilotActions, type ActionRun } from "@/components/CopilotActions";
 import { api, errorText, post } from "@/lib/api";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { RecordingControls } from "@/components/RecordingControls";
 import { Badge } from "@/components/ui/badge";
 import { Dialog } from "@/components/ui/dialog";
-import { Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Avatar, EmptyState, Kbd, Skeleton } from "@/components/ui/misc";
-import { LANG_LABEL, LiveIndicator, SentimentBar, StateChip, STATE_META } from "@/components/live";
+import { LiveIndicator, SentimentBar, StateChip, STATE_META } from "@/components/live";
 import { cn } from "@/lib/cn";
 import { duration, phone, shortDuration } from "@/lib/format";
 import type { Envelope } from "@server/events/types";
 import type { Softphone } from "@/lib/softphone";
 import { usePhone } from "@/lib/phone";
-import { PhoneCard } from "@/components/PhoneCard";
 import { PreviewDialer } from "@/components/PreviewDialer";
 import { AskForHelp, type HelpCall } from "@/components/collab/AskForHelp";
 
-const DISPOSITIONS = ["Resolved", "Follow-up needed", "Escalated", "Sale", "Information only", "Wrong number"];
 const LANG_NAME: Record<string, string> = { en: "English", ar: "Arabic" };
 
 export function AgentDesktopPage() {
@@ -41,15 +44,26 @@ export function AgentDesktopPage() {
   const agent = ext && live ? live.agents.get(ext) : undefined;
   const call = agent?.call_uuid && live ? live.calls.get(agent.call_uuid) : undefined;
 
+  const currentPhone = usePhone().phone;
   const control = useCallback(
     async (action: string, extra: Record<string, unknown> = {}) => {
       try {
-        await post(`/tenants/${tid}/agent/control`, { action, ...(me?.user.extension ? {} : { extension: ext }), ...extra });
+        if(publicPilot){
+          if(action==="hangup"&&currentPhone?.call){currentPhone.hangup();return true}
+          if(action!=="set_state")throw new Error("This control is unavailable in the queue test.");
+          if(extra.state==="available" && currentPhone?.status!=="ready")throw new Error("Connect the browser phone first.");
+          await api("/tenants/"+tid+"/agent/state",{method:"PUT",body:{state:extra.state}});
+          return true;
+        }
+        const result=await post<{accepted:boolean}>(`/tenants/${tid}/agent/control`, { action, ...(me?.user.extension ? {} : { extension: ext }), ...extra });
+        if(!result?.accepted) throw new Error("The contact center did not accept this action.");
+        return true;
       } catch (e) {
         toast.error(errorText(e));
+        return false;
       }
     },
-    [tid, ext, me?.user.extension],
+    [tid, ext, me?.user.extension, currentPhone],
   );
   // The browser phone logs in as the user's own extension only (not when an admin practises as another).
   // It is the same phone as the top bar (one registration per browser tab).
@@ -57,6 +71,7 @@ export function AgentDesktopPage() {
   const ownExt = !!me?.user.extension && ext === me.user.extension && !!shared;
   const sp = ownExt ? shared : null;
 
+  if (!live && status==="reconnecting") return <div role="status"><EmptyState title="Live connection interrupted" description="Reconnecting to the contact center. Check your network if this message persists." /></div>;
   if (!live) {
     return <div className="grid h-full gap-4 p-4 lg:grid-cols-[280px_1fr_320px]"><Skeleton className="h-full" /><Skeleton className="h-full" /><Skeleton className="h-full" /></div>;
   }
@@ -82,7 +97,7 @@ export function AgentDesktopPage() {
   const state = agent?.state ?? "offline";
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="zc-agent flex h-full flex-col">
       <StatusBar
         name={agent?.name ?? me?.user.display_name ?? ""}
         ext={ext}
@@ -98,9 +113,9 @@ export function AgentDesktopPage() {
         onState={(s) => control("set_state", { state: s })}
         helpCall={call ? { call_id: call.call_uuid, number: call.caller_id_number, name: call.caller_name, direction: call.direction, queue: call.queue, started_at: call.started_at } : null}
       />
-      <div className="grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[272px_minmax(0,1fr)] xl:grid-cols-[272px_minmax(0,1fr)_330px]">
+      <div className={cn("grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[minmax(280px,32%)_minmax(0,1fr)]",call&&"xl:grid-cols-[272px_minmax(0,1fr)_330px]")}>
         <div className="flex min-h-0 flex-col gap-4">
-          {sp && <PhoneCard tid={tid} sp={sp} now={now} />}
+
           <PreviewDialer tid={tid} ext={ext} />
           <QueueColumn live={live} now={now} />
         </div>
@@ -116,7 +131,7 @@ function StatusBar(p: {
 }) {
   const canChange = p.state !== "busy" && p.state !== "ringing";
   return (
-    <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-b border-border bg-card px-5 py-3">
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-3 border-b border-border bg-card px-3 py-3">
       <div className="flex items-center gap-3">
         <div className="relative">
           <Avatar name={p.name} size={36} />
@@ -127,7 +142,8 @@ function StatusBar(p: {
           <div className="text-[12px] text-muted-fg">Extension {p.ext}</div>
         </div>
       </div>
-      <div className="flex items-center gap-1 rounded-xl bg-muted p-1" role="radiogroup" aria-label="Your status">
+      <div className="flex flex-wrap items-center gap-1 rounded-xl bg-muted p-1" role="radiogroup" aria-label="Queue status">
+        <span className="px-2 text-xs font-medium text-muted-fg">Queue status</span>
         {(["available", "away"] as const).map((s) => (
           <button
             key={s}
@@ -146,11 +162,11 @@ function StatusBar(p: {
         ))}
       </div>
       <div className="flex items-center gap-2 text-[13px]">
-        <StateChip state={p.state} />
+        <span className="text-xs text-muted-fg">Queue</span><StateChip state={p.state} />
         <span className="font-mono tabular text-muted-fg">{duration((p.now - p.since) / 1000)}</span>
       </div>
       <div className="hidden items-center gap-5 text-[12.5px] text-muted-fg md:flex">
-        <span><b className="text-[14px] font-semibold text-fg tabular">{p.handled}</b> calls today</span>
+        <span><b className="text-[14px] font-semibold text-fg tabular">{p.handled}</b> queue calls today</span>
         <span><b className="text-[14px] font-semibold text-fg tabular">{shortDuration(p.talk)}</b> talk time</span>
       </div>
       <div className="ml-auto flex items-center gap-3">
@@ -167,11 +183,11 @@ function QueueColumn({ live, now }: { live: NonNullable<ReturnType<typeof useLiv
   const avail = [...live.agents.values()].filter((a) => a.state === "available").length;
   return (
     <Card className="hidden min-h-0 flex-col lg:flex">
-      <CardHeader title="Queues" description={`${waiting.length} waiting · ${avail} agents free`} />
+      <CardHeader title="Queues" description={`${waiting.length} waiting · ${avail} agent${avail===1?"":"s"} free`} />
       <CardBody className="space-y-2 pb-2">
         {queues.map((q) => (
           <div key={q.name} className="flex items-center justify-between rounded-lg bg-subtle px-3 py-2 text-[13px]">
-            <span className="font-medium">{q.name}</span>
+            <span className="min-w-0 break-words font-medium">{q.name.replace(/_/g," ")}</span>
             <span className={cn("rounded-md px-1.5 py-0.5 text-[12px] font-semibold tabular", q.waiting > 2 ? "bg-danger/10 text-danger" : q.waiting ? "bg-warning/10 text-warning" : "text-muted-fg")}>{q.waiting} waiting</span>
           </div>
         ))}
@@ -206,27 +222,49 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
   simulated: boolean;
   /** Browser softphone, when this desktop is the user's own extension. */
   phone: Softphone | null;
-  control: (action: string, extra?: Record<string, unknown>) => Promise<void>;
+  control: (action: string, extra?: Record<string, unknown>) => Promise<boolean>;
   onEvent: (fn: (e: Envelope) => void) => () => void;
   agents: Array<{ extension: string; name: string; state: string }>;
 }) {
   const [segs, setSegs] = useState<Segment[]>([]);
   const [sugs, setSugs] = useState<Suggestion[]>([]);
+  // The AI agent's handover brief (P2-06), read with the call detail; refetched when one arrives.
+  const [brief, setBrief] = useState<AiBrief | null>(null);
+  const assist = useAiFeature(tid, "copilot");
   const [muted, setMuted] = useState(false);
   const [transferOpen, setTransferOpen] = useState(false);
-  const [disposition, setDisposition] = useState<string | null>(null);
+  const [disposition] = useState<string | null>(null);
   const [notes, setNotes] = useState("");
   const scroller = useRef<HTMLDivElement>(null);
   const uuid = call?.call_uuid;
+  const [chips, setChips, translation] = useDetected(tid, uuid, !publicPilot && !simulated);
+  const [showTranslation, setShowTranslation] = useShowTranslation();
+
+  const handoffAt = call?.ai_handoff_at ?? null;
+  useEffect(() => {
+    setBrief(null);
+  }, [uuid]);
+  useEffect(() => {
+    if (!uuid || publicPilot || !handoffAt) return;
+    api<{ brief: AiBrief | null }>(`/tenants/${tid}/live/calls/${uuid}`).then((d) => setBrief(d.brief ?? null)).catch(() => {});
+  }, [uuid, tid, handoffAt, call?.agent_extension]);
 
   useEffect(() => {
     if (!uuid) return;
-    api<{ transcript: Segment[]; suggestions: Suggestion[] }>(`/tenants/${tid}/live/calls/${uuid}`).then((d) => { setSegs(d.transcript); setSugs(d.suggestions); }).catch(() => {});
+    if(publicPilot)return;
+    api<{ transcript: Segment[]; suggestions: Suggestion[]; detected?: DetectedChip[] }>(`/tenants/${tid}/live/calls/${uuid}`).then((d) => {
+      setSegs(d.transcript); setSugs(d.suggestions);
+      if (d.detected?.length) setChips(d.detected);
+    }).catch(() => {});
     return onEvent((e) => {
       const seg = segmentFrom(e);
       if (seg?.callId === uuid) setSegs((s) => [...s, seg.seg]);
       const sug = suggestionFrom(e);
       if (sug?.callId === uuid) setSugs((s) => [sug.sug, ...s.filter((x) => x.id !== sug.sug.id)]);
+      const det = detectedFrom(e);
+      if (det?.callId === uuid) setChips(det.chips);
+      const tr = translationFrom(e);
+      if (tr?.callId === uuid) setSegs((s) => withTranslation(s, tr));
     });
   }, [uuid, tid]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -239,12 +277,23 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
   const draftSummary = useMemo(() => {
     if (!call) return "";
     const titles = sugs.filter((s) => s.kind === "next_action").map((s) => s.title.toLowerCase());
-    return `${call.caller_name ?? "Caller"} called about ${(call.topic ?? call.queue ?? "an enquiry").toLowerCase()}.${titles.length ? ` Actions: ${titles.join("; ")}.` : ""}`;
-  }, [call, sugs]);
+    const ai = brief?.summary ? ` Before the handover the AI noted: ${brief.summary}` : "";
+    return `${call.caller_name ?? "Caller"} called about ${(call.topic ?? call.queue ?? "an enquiry").toLowerCase().replace(/_/g, " ")}.${ai}${titles.length ? ` Actions: ${titles.join("; ")}.` : ""}`;
+  }, [call, sugs, brief]);
 
   useEffect(() => {
     if (wrapping && !notes) setNotes(draftSummary);
   }, [wrapping]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Copilot actions (P2-11): proposals and Run in the AI assist card, results as chips in the transcript.
+  const acts = useCopilotActions(tid, uuid, onEvent, !publicPilot && !simulated);
+  const timeline = useMemo(() => {
+    const runs: Array<{ at: number; run: ActionRun }> = (acts.view?.runs ?? []).map((r) => ({ at: Date.parse(r.created_at), run: r }));
+    return [...segs.map((seg, i) => ({ at: seg.at, seg, i })), ...runs].sort((a, b) => a.at - b.at);
+  }, [segs, acts.view]);
+  // P2-09: the newest reply in the customer's language gets its own block; older ones and their rewordings drop out.
+  const reply = sugs.find(isLanguageReply);
+  const tips = sugs.filter((x) => x.kind !== "action" && !isLanguageReply(x));
 
   // Keyboard: A answer, H hold/resume, E end, T transfer, Ctrl/⌘+Enter finish wrap-up.
   useEffect(() => {
@@ -259,42 +308,39 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
       const k = e.key.toLowerCase();
       if (k === "a" && call.state === "ringing" && simulated) control("answer", { call_uuid: call.call_uuid });
       else if (k === "a" && call.state === "ringing" && browserRinging) sp?.answer();
-      else if (k === "h" && (call.state === "talking" || call.state === "held")) control(call.state === "held" ? "resume" : "hold", { call_uuid: call.call_uuid });
+      else if (!publicPilot && k === "h" && (call.state === "talking" || call.state === "held")) control(call.state === "held" ? "resume" : "hold", { call_uuid: call.call_uuid });
       else if (k === "e" && (call.state === "talking" || call.state === "held")) control("hangup", { call_uuid: call.call_uuid });
-      else if (k === "t" && call.state === "talking") setTransferOpen(true);
+      else if (!publicPilot && k === "t" && call.state === "talking") setTransferOpen(true);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   });
 
+  const wrapUp = useRef<WrapUpHandle>(null);
+  async function done(outcome: string | undefined, text: string) {
+    const ok = await control("set_state", { state: "available", disposition: outcome, notes: text });
+    if (ok) toast.success("Wrap-up submitted. Check your status before taking another call.");
+    return ok;
+  }
   async function finish() {
-    await control("set_state", { state: "available", disposition: disposition ?? undefined, notes });
-    toast.success("Wrap-up saved. You are available.");
+    if (!publicPilot && wrapUp.current) return wrapUp.current.finish();
+    await done(disposition ?? undefined, notes);
   }
 
   // ----- Idle -----
   if (!call || (call.state === "ended" && !wrapping)) {
     return (
       <>
-        <Card className="flex min-h-[420px] flex-col items-center justify-center p-10 text-center">
+        <Card className="zc-ready flex min-h-[420px] flex-col items-center justify-center p-6 text-center">
           <div className={cn("flex h-16 w-16 items-center justify-center rounded-2xl", state === "available" ? "bg-st-available/10 text-st-available" : "bg-muted text-muted-fg")}>
             {state === "available" ? <Headset className="h-7 w-7" /> : <Coffee className="h-7 w-7" />}
           </div>
-          <h2 className="mt-5 text-[18px] font-semibold tracking-tight">{state === "available" ? "Ready for the next call" : state === "away" ? "You are away" : "You are offline"}</h2>
+          <h2 className="mt-5 text-[18px] font-semibold tracking-tight">{sp?.call ? "Direct call in progress" : state === "available" ? "Ready for queue calls" : "Queue calls paused"}</h2>
           <p className="mt-1.5 max-w-sm text-[13.5px] text-muted-fg">
-            {state === "available" ? "Calls from your queues will ring here. Answer with the button or press A." : "Set yourself to Available to start receiving calls."}
+            {sp?.call ? "Your queue workspace will appear here for contact center calls." : state === "available" ? "Incoming queue calls and caller details will appear here." : "Choose Available to receive calls from your queues. Direct calls to your extension are separate."}
           </p>
-          {state !== "available" && <Button className="mt-5" onClick={() => control("set_state", { state: "available" })}><Check className="h-4 w-4" />Go available</Button>}
-          <div className="mt-8 flex flex-wrap justify-center gap-4 text-[12px] text-muted-fg">
-            <span className="inline-flex items-center gap-1.5"><Kbd>A</Kbd> answer</span>
-            <span className="inline-flex items-center gap-1.5"><Kbd>H</Kbd> hold</span>
-            <span className="inline-flex items-center gap-1.5"><Kbd>T</Kbd> transfer</span>
-            <span className="inline-flex items-center gap-1.5"><Kbd>E</Kbd> end</span>
-          </div>
-        </Card>
-        <Card className="hidden xl:block">
-          <CardHeader title="AI assist" description="Suggestions appear here during a call." />
-          <CardBody><EmptyState icon={<Sparkles />} title="No active call" description="Live transcript, customer context and next best actions show up as soon as you answer." className="py-10" /></CardBody>
+          {!sp?.call && state !== "available" && <Button className="mt-5" onClick={() => control("set_state", { state: "available" })}><Check className="h-4 w-4" />Go available</Button>}
+          {publicPilot && <Guide/>}
         </Card>
       </>
     );
@@ -313,7 +359,7 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="truncate text-[17px] font-semibold tracking-tight">{call.caller_name ?? phone(call.caller_id_number)}</h2>
-              <Badge tone="info"><Globe className="h-3 w-3" />{LANG_NAME[call.language] ?? call.language}</Badge>
+              <Badge tone="info" className="dark:text-blue-300"><Globe className="h-3 w-3" />{LANG_NAME[call.language] ?? call.language}</Badge>
               {call.queue && <Badge>{call.queue}</Badge>}
               {!simulated && (call.state === "talking" || call.state === "held") && <RecordingControls tid={tid} callId={call.call_uuid} />}
             </div>
@@ -332,7 +378,12 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
           <div className="flex flex-1 flex-col items-center justify-center gap-6 bg-gradient-to-b from-st-ringing/[0.06] to-transparent p-10 text-center">
             <div>
               <div className="inline-flex items-center gap-2 text-[13px] font-medium text-st-ringing"><PhoneIncoming className="h-4 w-4 animate-pulse" />Incoming call from the {call.queue} queue</div>
-              {call.topic && <p className="mt-2 text-[13.5px] text-muted-fg">AI intent: <span className="font-medium text-fg">{call.topic}</span></p>}
+              {call.topic && !brief && <p className="mt-2 text-[13.5px] text-muted-fg">AI intent: <span className="font-medium text-fg">{call.topic}</span></p>}
+            </div>
+            {brief && <AiBriefCard brief={brief} now={now} />}
+            {/* P1-08: who is calling, loaded while it rings */}
+            <div className="w-full max-w-md rounded-xl border border-border bg-card p-4 text-left" data-testid="c360-ringing">
+              <Customer360Card tid={tid} number={call.caller_id_number} compact />
             </div>
             {simulated ? (
               <>
@@ -342,12 +393,7 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
                 <p className="text-[12px] text-muted-fg">Unanswered calls go back to the queue after 25 seconds.</p>
               </>
             ) : browserRinging ? (
-              <>
-                <div className="flex gap-3">
-                  <Button size="lg" variant="success" className="min-w-40" data-testid="desktop-answer" onClick={() => sp?.answer()}><Phone className="h-5 w-5" />Answer <Kbd className="ml-1 border-white/30 bg-white/15 text-white">A</Kbd></Button>
-                </div>
-                <p className="text-[12px] text-muted-fg">Answers in this browser. Your desk phone rings too; pick up either one.</p>
-              </>
+              <p className="text-sm text-muted-fg">Answer in the call panel or press <Kbd>A</Kbd>.</p>
             ) : (
               <>
                 <div className="inline-flex items-center gap-2.5 rounded-xl border border-st-ringing/40 bg-card px-5 py-3 text-[14px] font-medium"><Phone className="h-5 w-5 text-st-ringing" />Pick up your phone to answer</div>
@@ -360,30 +406,44 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
         {/* Talking / held / wrap-up */}
         {call.state !== "ringing" && (
           <>
-            {!wrapping && (
+            {!wrapping && (!sp?.call || simulated) && (
               <div className="flex flex-wrap items-center gap-2 border-b border-border bg-subtle px-5 py-2.5">
-                <Button variant={muted ? "primary" : "secondary"} size="sm" onClick={() => setMuted(!muted)} aria-pressed={muted}>{muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}{muted ? "Unmute" : "Mute"}</Button>
-                <Button variant={call.state === "held" ? "primary" : "secondary"} size="sm" onClick={() => control(call.state === "held" ? "resume" : "hold", { call_uuid: call.call_uuid })}>
+                <Button variant={muted ? "primary" : "secondary"} size="sm" onClick={() => {sp?.toggleMute();setMuted(!muted)}} aria-pressed={muted}>{muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}{muted ? "Unmute" : "Mute"}</Button>
+                {!publicPilot && <><Button variant={call.state === "held" ? "primary" : "secondary"} size="sm" onClick={() => control(call.state === "held" ? "resume" : "hold", { call_uuid: call.call_uuid })}>
                   {call.state === "held" ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}{call.state === "held" ? "Resume" : "Hold"}<Kbd className="ml-0.5">H</Kbd>
                 </Button>
-                <Button variant="secondary" size="sm" onClick={() => setTransferOpen(true)} disabled={call.state !== "talking"}><ArrowRightLeft className="h-4 w-4" />Transfer<Kbd className="ml-0.5">T</Kbd></Button>
+                <Button variant="secondary" size="sm" onClick={() => setTransferOpen(true)} disabled={call.state !== "talking"}><ArrowRightLeft className="h-4 w-4" />Transfer<Kbd className="ml-0.5">T</Kbd></Button></>}
                 <Button variant="danger" size="sm" className="ml-auto" onClick={() => control("hangup", { call_uuid: call.call_uuid })}><PhoneOff className="h-4 w-4" />End call<Kbd className="ml-0.5 border-white/30 bg-white/15 text-white">E</Kbd></Button>
               </div>
             )}
+            {brief && !wrapping && <div className="px-5 pt-3"><AiBriefCard brief={brief} now={now} compact /></div>}
+            {!wrapping && <div className="border-b border-border px-5 py-3 xl:hidden" data-testid="c360-narrow"><Customer360Card tid={tid} number={call.caller_id_number} compact /></div>}
+            {!publicPilot && !wrapping && uuid && (reply || chips.length > 0) && (
+              <div className="space-y-2 border-b border-border px-5 py-2.5 xl:hidden" data-testid="reply-narrow">
+                <CopilotReply tid={tid} callId={uuid} reply={reply} live={call.state !== "ended"} onNew={(g) => setSugs((s) => [g, ...s.filter((x) => x.id !== g.id)])} />
+                <DetectedChips chips={chips} />
+              </div>
+            )}
+            {!wrapping && acts.view?.available && <div className="border-b border-border px-5 py-2.5 xl:hidden"><CopilotActionsPanel view={acts.view} run={acts.run} compact /></div>}
             <div className="flex items-center justify-between px-5 pb-1 pt-3">
-              <span className="text-[11.5px] font-medium uppercase tracking-wide text-muted-fg">Live transcript</span>
-              <span className="inline-flex items-center gap-1 text-[11.5px] text-muted-fg"><Bot className="h-3.5 w-3.5" />Speech to text · {LANG_NAME[call.language] ?? call.language}</span>
+              <span className="text-[11.5px] font-medium uppercase tracking-wide text-muted-fg">{publicPilot?"Local speech assistance":"Live transcript"}</span>
+              <span className="inline-flex items-center gap-3">
+                {!publicPilot && <TranslationToggle state={translation || (segs.some((x) => x.translation) ? "on" : "")} show={showTranslation} onChange={setShowTranslation} />}
+                <span className="inline-flex items-center gap-1 text-[11.5px] text-muted-fg"><Bot className="h-3.5 w-3.5" />Speech to text · {LANG_NAME[call.language] ?? call.language}</span>
+              </span>
             </div>
             <div ref={scroller} className={cn("min-h-[180px] flex-1 space-y-2.5 overflow-y-auto px-5 pb-4 pt-1 scroll-thin", wrapping && "max-h-[220px]")}>
-              {segs.length === 0 && <p className="py-10 text-center text-[13px] text-muted-fg">Listening…</p>}
-              {segs.map((s, i) => (
+              {publicPilot&&!wrapping&&call.state==="talking"&&<CallerExcerpt key={call.call_uuid} tid={tid} id={call.call_uuid}/>}
+              {publicPilot&&<div className="space-y-3 xl:hidden"><Guide queue={call.queue??""}/><ContactHistory tid={tid} number={call.caller_id_number??""}/></div>}
+              {timeline.length === 0 && <p className="py-3 text-center text-[13px] text-muted-fg">{publicPilot?"Full drafts are processed locally after eligible recorded calls.":"Listening…"}</p>}
+              {timeline.map((t) => "run" in t ? <ActionChip key={t.run.id} run={t.run} /> : ((s, i) => (
                 <div key={i} className={cn("flex animate-slide-up", s.speaker === "agent" ? "justify-end" : "justify-start")}>
                   <div className="max-w-[80%]">
                     <div className={cn("mb-0.5 text-[11px] text-muted-fg", s.speaker === "agent" && "text-right")}>{s.speaker === "agent" ? "You" : call.caller_name ?? "Caller"}</div>
-                    <div dir="auto" className={cn("rounded-2xl px-3.5 py-2 text-[13.5px] leading-relaxed", s.speaker === "agent" ? "rounded-br-md bg-primary text-primary-fg" : "rounded-bl-md border border-border bg-subtle")}>{s.text}</div>
+                    <div dir="auto" className={cn("rounded-2xl px-3.5 py-2 text-[13.5px] leading-relaxed", s.speaker === "agent" ? "rounded-br-md bg-primary text-primary-fg" : "rounded-bl-md border border-border bg-subtle")}>{s.text}<SegmentTranslation seg={s} show={!publicPilot && showTranslation} /></div>
                   </div>
                 </div>
-              ))}
+              ))(t.seg, t.i))}
             </div>
             {wrapping && (
               <div className="border-t border-border bg-subtle/60 px-5 py-4">
@@ -391,18 +451,13 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
                   <span className="text-[13.5px] font-semibold">Wrap-up</span>
                   <span className="text-[12px] text-muted-fg">Finish to become available again</span>
                 </div>
-                <div className="mb-3 flex flex-wrap gap-1.5" role="radiogroup" aria-label="Disposition">
-                  {DISPOSITIONS.map((d) => (
-                    <button key={d} role="radio" aria-checked={disposition === d} onClick={() => setDisposition(d)} className={cn("rounded-full border px-3 py-1 text-[12.5px] font-medium transition-colors", disposition === d ? "border-primary bg-primary text-primary-fg" : "border-border bg-card hover:bg-muted")}>{d}</button>
-                  ))}
-                </div>
-                <div className="relative">
-                  <Textarea value={notes} onChange={(e) => setNotes(e.target.value)} rows={3} aria-label="Call notes" />
-                  <span className="absolute right-2 top-2 inline-flex items-center gap-1 rounded bg-primary/10 px-1.5 py-0.5 text-[10.5px] font-medium text-primary"><Sparkles className="h-3 w-3" />Draft from AI</span>
-                </div>
-                <div className="mt-3 flex justify-end gap-2">
-                  <Button onClick={finish} disabled={!disposition}><Check className="h-4 w-4" />Finish wrap-up <Kbd className="ml-1 border-white/30 bg-white/15 text-white">⌘↵</Kbd></Button>
-                </div>
+                {publicPilot ? (
+                  <div className="mt-3 flex justify-end gap-2">
+                    <Button onClick={finish}><Check className="h-4 w-4" />Finish wrap-up <Kbd className="ml-1 border-white/30 bg-white/15 text-white">⌘↵</Kbd></Button>
+                  </div>
+                ) : (
+                  <WrapUpPanel key={call.call_uuid} tid={tid} callId={call.call_uuid} fallbackDraft={draftSummary} onDone={done} handle={wrapUp} />
+                )}
               </div>
             )}
           </>
@@ -413,19 +468,30 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
         <Card>
           <CardHeader title="Customer" action={<User className="h-4 w-4 text-muted-fg" />} />
           <CardBody className="space-y-3 text-[13px]">
+            <Customer360Card tid={tid} number={call.caller_id_number} />
             <Row icon={<Phone />} label="Number" value={<span className="font-mono">{phone(call.caller_id_number)}</span>} />
             <Row icon={<Globe />} label="Language" value={LANG_NAME[call.language] ?? call.language} />
             <Row icon={<Zap />} label="Intent" value={call.topic ?? "Unknown"} />
-            <Row icon={<Clock />} label="Waited" value={call.answered_at && call.queued_at ? shortDuration((call.answered_at - call.queued_at) / 1000) : "–"} />
+            <Row icon={<Clock />} label={brief ? "Waited after the AI" : "Waited"} value={call.answered_at && call.queued_at ? shortDuration((call.answered_at - call.queued_at) / 1000) : "–"} />
             <div className="flex items-center justify-between border-t border-border pt-3"><span className="text-muted-fg">Sentiment</span><SentimentBar score={call.sentiment} /></div>
-            <p className="flex gap-2 rounded-lg bg-subtle p-2.5 text-[12px] text-muted-fg"><Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />CRM history appears here once a CRM connector is set up.</p>
+            <ContactHistory tid={tid} number={call.caller_id_number??""}/>
           </CardBody>
         </Card>
         <Card>
           <CardHeader title="AI assist" description="Next best actions and knowledge for this call." action={<Sparkles className="h-4 w-4 text-primary" />} />
           <CardBody className="space-y-2.5">
-            {sugs.length === 0 && <p className="py-4 text-center text-[12.5px] text-muted-fg">Listening for something to help with…</p>}
-            {sugs.map((s, i) => (
+            {publicPilot && <Guide queue={call.queue ?? ""} />}
+            {!publicPilot && uuid && <CopilotReply tid={tid} callId={uuid} reply={reply} live={call.state !== "ended" && !wrapping}
+              onNew={(g) => setSugs((s) => [g, ...s.filter((x) => x.id !== g.id)])} />}
+            {!publicPilot && <DetectedChips chips={chips} />}
+            {!publicPilot && !reply && tips.length === 0 && !acts.view?.proposals.length && (
+              <p className="py-4 text-center text-[12.5px] text-muted-fg">
+                {assist.state === "off" ? "AI assist is turned off. The call works as usual."
+                  : assist.state === "unavailable" ? "AI assist is not available right now. The call works as usual."
+                  : "Listening for something to help with…"}
+              </p>
+            )}
+            {tips.map((s, i) => (
               <div key={s.id} className={cn("rounded-xl border p-3 animate-slide-up", i === 0 ? "border-primary/30 bg-primary/[0.04]" : "border-border")}>
                 <div className="flex items-center gap-2 text-[12.5px] font-semibold">
                   {s.kind === "next_action" ? <Lightbulb className="h-4 w-4 text-warning" /> : s.kind === "knowledge" ? <BookOpen className="h-4 w-4 text-info" /> : <Sparkles className="h-4 w-4 text-primary" />}
@@ -433,11 +499,12 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
                 </div>
                 <p className="mt-1 text-[12.5px] leading-relaxed text-muted-fg">{s.text}</p>
                 {wrapping && (
-                  <button className="mt-2 text-[12px] font-medium text-primary hover:underline" onClick={() => setNotes((n) => `${n}${n ? "\n" : ""}${s.title}.`)}>Add to notes</button>
+                  <button className="mt-2 text-[12px] font-medium text-primary hover:underline" onClick={() => wrapUp.current ? wrapUp.current.append(`${s.title}.`) : setNotes((n) => `${n}${n ? "\n" : ""}${s.title}.`)}>Add to notes</button>
                 )}
               </div>
             ))}
-            <p className="pt-1 text-[11px] text-muted-fg">Suggestions are generated by AI. Check before acting.</p>
+            {!publicPilot && <CopilotActionsPanel view={acts.view} run={acts.run} />}
+            {!publicPilot&&<p className="pt-1 text-[11px] text-muted-fg">Suggestions are generated by AI. Check before acting.</p>}
           </CardBody>
         </Card>
       </div>
@@ -447,9 +514,9 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
         onClose={() => setTransferOpen(false)}
         agents={agents}
         onTransfer={async (target) => {
-          await control("transfer", { call_uuid: call.call_uuid, target });
+          if (!await control("transfer", { call_uuid: call.call_uuid, target })) return;
           setTransferOpen(false);
-          toast.success(`Transferred to ${target}`);
+          toast.success(`Transfer requested for ${target}`);
         }}
       />
     </>

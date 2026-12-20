@@ -652,6 +652,100 @@ func customers(t *testing.T, e *env) {
 	if c["display_name"] != "Omar K" || !strings.Contains(fmt.Sprint(c["identities"]), "+966550001111") {
 		t.Fatalf("patched: %v", c)
 	}
+	customerCard(t, e, omar, layla)
+}
+
+// customerCard: the Customer 360 card (P1-08) by number and by e-mail, satisfaction, the AI agent on a call,
+// then undoing the merge (P1-02, 079) with its audit rows.
+func customerCard(t *testing.T, e *env, omar, layla string) {
+	sup := e.token(tA, agent1, "supervisor")
+	a1 := e.token(tA, agent1, "agent")
+	base := "/api/v1/tenants/" + tA + "/customers"
+	callID := "c1d2e3f4-0000-4000-8000-00000000c360"
+	e.admin(`INSERT INTO cdrs (tenant_id, call_uuid, caller_id_number, destination_number, start_stamp, answer_stamp, end_stamp, duration, billsec)
+	  VALUES ($1, $2, '+971501234567', '8000', now(), now(), now(), 300, 240)`, tA, callID) // the newest contact
+	e.admin(`INSERT INTO rpt_ai_sessions (tenant_id, session_id, call_id, agent_name, started_at, outcome)
+	  VALUES ($1, 's-c360', $2, 'Noor', now(), 'contained')`, tA, callID)
+	e.admin(`INSERT INTO chn_surveys (tenant_id, channel, conversation_id, customer_id, handled_by, status, score, answered_at)
+	  VALUES ($1, 'voice', $2, $3, 'ai_agent', 'answered', 4, now() - interval '4 minutes')`, tA, callID, omar)
+
+	// An agent asks with the caller's number as the call rings, written as the phone system gives it.
+	r := e.must(e.call("GET", base+"/card?phone=00971%2050%20123%204567", a1, nil), 200)
+	card := r.m(t)
+	cust := card["customer"].(map[string]any)
+	if cust["id"] != omar || !strings.Contains(fmt.Sprint(cust["identities"]), "layla@customer.example") {
+		t.Fatalf("card customer: %v", cust)
+	}
+	if !strings.HasPrefix(r.Header.Get("Server-Timing"), "card;dur=") {
+		t.Fatalf("no Server-Timing: %v", r.Header)
+	}
+	sat := card["satisfaction"].(map[string]any)
+	if fmt.Sprint(sat["answers"]) != "1" || fmt.Sprint(sat["average"]) != "4" || fmt.Sprint(sat["last_score"]) != "4" || sat["last_channel"] != "voice" {
+		t.Fatalf("satisfaction: %v", sat)
+	}
+	lc := card["last_contact"].(map[string]any)
+	if lc["kind"] != "call" || lc["ai_agent"] != "Noor" || lc["call_id"] != callID {
+		t.Fatalf("last contact: %v", lc)
+	}
+	counts := card["counts_90d"].(map[string]any)
+	if fmt.Sprint(counts["calls"]) != "2" || fmt.Sprint(counts["conversations"]) == "0" || fmt.Sprint(card["merges"]) != "1" {
+		t.Fatalf("counts %v merges %v", counts, card["merges"])
+	}
+	if len(card["open_conversations"].([]any)) == 0 || len(card["timeline"].([]any)) == 0 {
+		t.Fatalf("open %v timeline %v", card["open_conversations"], card["timeline"])
+	}
+	// The same profile by e-mail and by id; a merged-away id gives the customer it was merged into.
+	if c := e.must(e.call("GET", base+"/card?email=Layla@Customer.example", a1, nil), 200).m(t); c["customer"].(map[string]any)["id"] != omar {
+		t.Fatalf("card by e-mail: %v", c["customer"])
+	}
+	if c := e.must(e.call("GET", base+"/"+layla+"/card?timeline=0", a1, nil), 200).m(t); c["customer"].(map[string]any)["id"] != omar || len(c["timeline"].([]any)) != 0 {
+		t.Fatalf("card by merged id: %v", c)
+	}
+	e.must(e.call("GET", base+"/card?phone=%2B15550000000", a1, nil), 404)
+	e.must(e.call("GET", base+"/card?phone=abc", a1, nil), 400)
+	e.must(e.call("GET", base+"/card?phone=%2B971501234567", e.token(tB, agent1, "tenant_admin"), nil), 403)
+	e.must(e.call("GET", "/api/v1/tenants/"+tB+"/customers/card?phone=%2B971501234567", e.token(tB, agent1, "tenant_admin"), nil), 404)
+
+	// Undo the merge: supervisors only; Layla gets her e-mail and conversation back, once.
+	e.must(e.call("GET", base+"/"+omar+"/merges", a1, nil), 403)
+	ms := e.must(e.call("GET", base+"/"+omar+"/merges", sup, nil), 200).m(t)["items"].([]any)
+	if len(ms) != 1 || ms[0].(map[string]any)["merged_id"] != layla || ms[0].(map[string]any)["unmerged_at"] != nil {
+		t.Fatalf("merges: %v", ms)
+	}
+	mid := ms[0].(map[string]any)["id"].(string)
+	e.must(e.call("POST", base+"/"+omar+"/unmerge", a1, map[string]any{"merge_id": mid}), 403)
+	u := e.must(e.call("POST", base+"/"+omar+"/unmerge", sup, map[string]any{"merge_id": mid}), 200).m(t)
+	if strings.Contains(fmt.Sprint(u["customer"]), "layla@") || !strings.Contains(fmt.Sprint(u["restored"]), "layla@customer.example") ||
+		u["restored"].(map[string]any)["merged_into"] != nil {
+		t.Fatalf("unmerge: %v", u)
+	}
+	e.must(e.call("POST", base+"/"+omar+"/unmerge", sup, map[string]any{"merge_id": mid}), 409)
+	if c := e.must(e.call("GET", base+"/card?email=layla@customer.example", a1, nil), 200).m(t); c["customer"].(map[string]any)["id"] != layla {
+		t.Fatalf("after unmerge the e-mail is Layla's again: %v", c["customer"])
+	}
+	tl := e.must(e.call("GET", base+"/"+layla+"/timeline", sup, nil), 200).m(t)["items"].([]any)
+	if len(tl) == 0 || tl[0].(map[string]any)["channel"] != "email" {
+		t.Fatalf("Layla's timeline after unmerge: %v", tl)
+	}
+	// Both steps are in the audit log, by the supervisor.
+	c, err := pgxConnect(e, e.db.AdminURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(e.ctx)
+	var acts string
+	if err := c.QueryRow(e.ctx, `SELECT string_agg(action || ':' || coalesce(actor_user_id::text, '-'), ',' ORDER BY id) FROM audit_log
+	  WHERE tenant_id = $1 AND target = $2`, tA, "customer:"+omar).Scan(&acts); err != nil {
+		t.Fatal(err)
+	}
+	if acts != "customer.merged:"+agent1+",customer.unmerged:"+agent1 {
+		t.Fatalf("audit rows: %s", acts)
+	}
+	// Merging again works and can be undone again.
+	m := e.must(e.call("POST", base+"/"+omar+"/merge", sup, map[string]any{"customer_id": layla}), 200).m(t)
+	if m["merge_id"] == nil || m["merge_id"] == mid {
+		t.Fatalf("second merge: %v", m)
+	}
 }
 
 func isolation(t *testing.T, e *env) {

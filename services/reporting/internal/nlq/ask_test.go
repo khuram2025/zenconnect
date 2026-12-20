@@ -250,6 +250,7 @@ func TestAskClarifyRejectAndOutage(t *testing.T) {
 		{"refusal", &nlq.ChatResponse{StopReason: "refusal"}, nil, "rejected"},
 		{"outage", nil, &nlq.GatewayError{Status: 503, Code: "providers_unavailable"}, "failed"},
 		{"forbidden", nil, &nlq.GatewayError{Status: 403, Code: "forbidden"}, "failed"},
+		{"switched off", nil, &nlq.GatewayError{Status: 503, Code: "ai_feature_off"}, "failed"},
 	}
 	for _, c := range cases {
 		gw := &standIn{reply: func(int, nlq.ChatRequest) (*nlq.ChatResponse, error) { return c.resp, c.err }}
@@ -259,6 +260,9 @@ func TestAskClarifyRejectAndOutage(t *testing.T) {
 		}
 		if ans.Status != c.status || ans.Message == "" || ans.Result != nil {
 			t.Errorf("%s: %+v", c.name, ans)
+		}
+		if c.name == "switched off" && !strings.Contains(ans.Message, "turned off by your admin") {
+			t.Errorf("switched off: message %q", ans.Message)
 		}
 	}
 }
@@ -305,5 +309,41 @@ func TestModelSummaryKeptOnlyWhenGrounded(t *testing.T) {
 		if ans.NarrativeSource != c.source || ans.ModelCalls != 2 {
 			t.Errorf("%q: source %s (%s)", c.summary, ans.NarrativeSource, ans.Narrative)
 		}
+	}
+}
+
+// With the built-in rules on, a question they cover is answered without a model call, with the same numbers
+// as the report builder; a question they do not cover goes to the model; with no gateway at all, an
+// uncovered question gets a clarifying answer instead of an error.
+func TestAskRulesFirst(t *testing.T) {
+	f := fixture.Seed(t, 7)
+	gw := &standIn{reply: func(int, nlq.ChatRequest) (*nlq.ChatResponse, error) { return call(slSales), nil }}
+	a := asker(f, gw)
+	a.Rules = true
+	ans, err := a.Ask(context.Background(), f.Tenant, "sup-1", "", "What was the service level on the sales queue last week?", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ans.Status != "answered" || ans.Planner != "rules" || ans.ModelCalls != 0 || len(gw.reqs) != 0 {
+		t.Fatalf("rules answer: status %s planner %s model calls %d gateway requests %d", ans.Status, ans.Planner, ans.ModelCalls, len(gw.reqs))
+	}
+	spec, _ := semantic.ParseSpec([]byte(`{"metrics":["service_level_pct"],"filters":[{"dimension":"queue","values":["sales"]}],"period":{"preset":"last_week"}}`))
+	want := f.Run(t, f.Tenant, spec)
+	if got, w := num(t, ans.Result.Totals, "service_level_pct"), num(t, want.Totals, "service_level_pct"); got != w {
+		t.Errorf("rules answer %v, report builder %v", got, w)
+	}
+
+	ans, err = a.Ask(context.Background(), f.Tenant, "sup-1", "", "How did the sales team feel about the new menu?", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ans.Planner != "model" || len(gw.reqs) != 1 {
+		t.Fatalf("uncovered question: planner %q, gateway requests %d", ans.Planner, len(gw.reqs))
+	}
+
+	a.GW = nil
+	ans, err = a.Ask(context.Background(), f.Tenant, "sup-1", "", "Tell me a story", "")
+	if err != nil || ans.Status != "clarify" {
+		t.Fatalf("no gateway: status %s err %v", ans.Status, err)
 	}
 }

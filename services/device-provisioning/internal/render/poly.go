@@ -127,12 +127,13 @@ func renderPoly(in Input) ([]File, error) {
 		reg.set(p+"outboundProxy.port", in.SIPPort)
 		reg.set(p+"outboundProxy.transport", polyTransport[tr])
 		reg.set(p+"lineKeys", 1)
-		vm := in.VoicemailCode
-		if vm == "" {
-			vm = "*98"
-		}
+		vm := in.voicemailCode()
 		msg.set(fmt.Sprintf("msg.mwi.%d.subscribe", i), l.Extension)
-		msg.set(fmt.Sprintf("msg.mwi.%d.callBackMode", i), "contact")
+		mode := "contact"
+		if vm == "" {
+			mode = "disabled"
+		}
+		msg.set(fmt.Sprintf("msg.mwi.%d.callBackMode", i), mode)
 		msg.set(fmt.Sprintf("msg.mwi.%d.callBack", i), vm)
 	}
 

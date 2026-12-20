@@ -107,11 +107,12 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Claims, error) {
 		return nil, fmt.Errorf("%w: keys unavailable: %v", ErrInvalid, err)
 	}
 	var key ed25519.PublicKey
-	if hdr.Kid != "" {
-		key = keys[hdr.Kid]
+	kid := hdr.Kid
+	if kid != "" {
+		key = keys[kid]
 	} else if len(keys) == 1 {
-		for _, k := range keys {
-			key = k
+		for id, k := range keys {
+			kid, key = id, k
 		}
 	}
 	if key == nil {
@@ -154,6 +155,11 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Claims, error) {
 		return nil, fmt.Errorf("%w: lifetime longer than %s", ErrInvalid, maxTTL)
 	case c.Subject == "":
 		return nil, fmt.Errorf("%w: no subject", ErrInvalid)
+	}
+	if b, ok := v.Keys.(Binder); ok {
+		if want, bound := b.BoundSubject(ctx, kid); bound && c.Subject != want {
+			return nil, fmt.Errorf("%w: key %q may only sign for %s", ErrInvalid, kid, want)
+		}
 	}
 	c.parsedAt = now
 	return &c, nil

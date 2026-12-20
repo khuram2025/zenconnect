@@ -68,3 +68,37 @@ func TestAgentMay(t *testing.T) {
 		t.Fatal("start with recording off")
 	}
 }
+
+func TestInternalSubset(t *testing.T) {
+	p := Default()
+	p.Mode = ModeSelected
+	p.Extensions = []string{"1001", "2443"}
+	p.QueueIDs = []string{"q1"}
+	p.Directions.Internal = true
+	c := Call{Direction: "internal", QueueID: "q1", Extensions: []string{"2443", "1003"}}
+	if !p.Decide(c).Record {
+		t.Fatal("existing selected policy changed")
+	}
+	p.InternalExtensions = []string{"1001"}
+	if err := p.Validate(); err != nil || p.Decide(c).Record {
+		t.Fatal("internal queue must respect the internal subset", err)
+	}
+	for _, direction := range []string{"inbound", "outbound"} {
+		if !p.Decide(Call{Direction: direction, Extensions: c.Extensions}).Record {
+			t.Fatal("external call lost", direction)
+		}
+	}
+	for _, pair := range [][]string{{"1001", "1003"}, {"1003", "1001"}} {
+		if !p.Decide(Call{Direction: "internal", Extensions: pair}).Record {
+			t.Fatal("selected extension missed", pair)
+		}
+	}
+	p.InternalExtensions = []string{}
+	if p.Decide(c).Record {
+		t.Fatal("empty subset must disable internal recording")
+	}
+	p.InternalExtensions = []string{"1003"}
+	if p.Validate() == nil || p.Decide(c).Record {
+		t.Fatal("unselected extension must be rejected")
+	}
+}

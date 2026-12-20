@@ -1,0 +1,88 @@
+# Flutter phone app (clients/mobile-enterprise) for Android and iPhone: tests, screen renders, an installable Android APK
+# (debug-signed, for testing on the company network) and an iPhone build check without signing.
+# The same tests run in ci-ok through clients/mobile-enterprise/ci.sh. See clients/mobile-enterprise/README.md.
+name: mobile
+
+on:
+  pull_request:
+    paths:
+      - clients/mobile-enterprise/**
+      - .github/workflows/mobile.yml
+  push:
+    branches: [main]
+    paths:
+      - clients/mobile-enterprise/**
+      - .github/workflows/mobile.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: clients/mobile-enterprise
+
+env:
+  FLUTTER_VERSION: 3.50.3
+
+jobs:
+  android:
+    name: tests, screens and Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: clients/mobile-enterprise/android/**/*.gradle*
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - name: format and analyze
+        run: |
+          dart format --output=none --set-exit-if-changed lib test
+          flutter analyze
+      - name: tests
+        run: flutter test --exclude-tags screenshots
+      - name: render every screen
+        run: flutter test test/screens_test.dart --tags screenshots --run-skipped --update-goldens
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mobile-screens-${{ github.run_id }}
+          path: clients/mobile-enterprise/test/screens/*.png
+      - name: Android APK
+        run: |
+          # Maven Central answers 429 to shared runners: use Google's mirror first.
+          mkdir -p ~/.gradle/init.d && cp android/ci/central-mirror.gradle ~/.gradle/init.d/
+          flutter build apk --release --build-number "${{ github.run_number }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zenconnect-android-${{ github.run_id }}
+          path: clients/mobile-enterprise/build/app/outputs/flutter-apk/app-release.apk
+
+  ios:
+    name: iPhone build (no signing)
+    # Xcode 26 (iOS 26 SDK) is needed: device_info_plus 13 calls isiOSAppOnVision.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: xcodebuild -version
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - name: iPhone build
+        run: flutter build ios --release --no-codesign --build-number "${{ github.run_number }}"

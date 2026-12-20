@@ -5,7 +5,7 @@ import { COMPANY_SECTIONS, tenantPath } from "./session";
 /**
  * Admins use the console in two views. The user view is what everyone gets: phone, team chat,
  * inbox and (for agents) the agent desktop. "Admin settings" switches to the admin view with the
- * full administration menu. People without an admin role only ever have the user view.
+ * settings menu. People without an admin role only ever have the user view.
  *
  * The choice is remembered per account in this browser, so an admin who works in the admin view
  * lands there again after the next sign-in.
@@ -18,7 +18,8 @@ const EVENT = "zc:view-mode";
 /** Admin roles that see the "Admin settings" switch. */
 export function canAdmin(me: Me | null | undefined): boolean {
   const r = me?.user.roles ?? [];
-  return r.includes("platform_admin") || r.includes("tenant_admin") || r.includes("supervisor") || r.includes("developer");
+  return r.includes("platform_admin") || r.includes("tenant_admin") || r.includes("supervisor") || r.includes("developer")
+    || r.includes("quality") || r.includes("integration_admin") || r.includes("auditor");
 }
 
 /**
@@ -67,14 +68,14 @@ export function useViewMode(me: Me): [ViewMode, (m: ViewMode) => void] {
 
 /** The first page of the user view in a company: the agent desktop for agents, else the phone. */
 export function userHome(me: Me, tid: string): string {
-  return tenantPath(me.tenants.find((t) => t.id === tid) ?? tid, me.user.roles.includes("agent") ? "agent" : "phone");
+  return tenantPath(me.tenants.find((t) => t.id === tid) ?? tid, me.user.roles.includes("agent") ? "agent" : me.user.roles.includes("supervisor") ? "phone?tab=home" : "phone");
 }
 
 /** Top-level console paths that are not a company. */
 const NOT_COMPANY = new Set(["account", "login", "platform", "setup"]);
 
 /** Sections of a company that belong to the user view; every other one is an admin page. */
-const USER_SECTIONS = new Set(["agent", "phone", "team", "inbox"]);
+const USER_SECTIONS = new Set(["agent", "phone", "team", "inbox", "meet", "analytics", "intelligence", "wallboard", "quality", "reports", "campaigns", "calls", "ai-agents", "integrations"]);
 
 /** True for a page that only makes sense in the admin view (so opening one switches to it). */
 export function isAdminPath(path: string): boolean {
@@ -83,6 +84,7 @@ export function isAdminPath(path: string): boolean {
   if (segs[0] === "t") segs = segs.slice(1);
   if (!segs.length) return false;
   // Appliance: /<section>/... with no company in the URL.
+  if (segs.length === 1 && ["recording","dial-codes"].includes(segs[0]!)) return true;
   if ((COMPANY_SECTIONS as readonly string[]).includes(segs[0]!)) return !USER_SECTIONS.has(segs[0]!);
   // /<company short name>/<section>/..., or an old /t/<company id>/<section>/... link.
   return segs.length > 1 && !NOT_COMPANY.has(segs[0]!) && !USER_SECTIONS.has(segs[1]!);

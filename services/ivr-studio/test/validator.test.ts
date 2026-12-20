@@ -15,6 +15,12 @@ describe("validator", () => {
     assert.equal(r.ok, true);
   });
 
+  it("rejects a dangling silence destination before publication", () => {
+    const f = menuFlow();
+    node<CollectDtmfNode>(f, "menu").on_timeout = "unknown";
+    assert.ok(codes(f).includes("error:dead_end"));
+  });
+
   it("never throws on garbage", () => {
     for (const bad of [null, 1, "x", [], {}, { nodes: "x" }, { nodes: [null, 3, { id: 1 }] }, { nodes: [{ id: "a", type: "condition", branches: "x" }] }]) {
       const r = validateFlow(bad);

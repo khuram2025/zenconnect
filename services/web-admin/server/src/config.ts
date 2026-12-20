@@ -1,5 +1,6 @@
 // Configuration from environment variables only (ADR 0001 / 0003).
 import type { LiveKitConfig } from "./meetings/livekit.js";
+import { parseKey } from "./lib/totp.js";
 
 export interface Config {
   port: number;
@@ -14,7 +15,7 @@ export interface Config {
   /** Idle lifetime of bearer tokens for native clients (extension, Android, desktop); sliding. */
   clientTokenTtlSeconds: number;
   bootstrapAdmin: { email: string; password: string; name: string } | null;
-  liveSimulator: boolean;
+  liveSimulator: boolean | "demo";
   /** ACD base URL; the live screens load its wallboard snapshot on first use. */
   acdUrl: string | null;
   /** Browser softphone WebSocket URL; null = wss://<console host>/sip/ws (proxied to Kamailio). */
@@ -38,6 +39,18 @@ export interface Config {
   siteCompany: string | null;
   /** The meetings SFU (LiveKit); null = Meet is not installed (the page says so). */
   livekit: LiveKitConfig | null;
+  /**
+   * Second sign-in step (P6-05, ADR 0035). mfa.requirePlatformAdmin: platform admins must use it
+   * (MFA_REQUIRE_PLATFORM_ADMIN=1); companies set their own rule for their administrators.
+   * mfa.encryptionKey: optional AES-256 key for stored secrets (MFA_ENCRYPTION_KEY).
+   */
+  mfa: { requirePlatformAdmin: boolean; encryptionKey: Buffer | null; issuer: string };
+  /**
+   * The appliance's certificate authority (PEM), whose SHA-256 fingerprint goes into phone app set-up QR codes
+   * (MOBILE_CA_CERT_FILE, migration 125) so the app can trust the on-site certificate without asking. null = the
+   * app shows the fingerprint and asks the person to compare it.
+   */
+  mobileCaCertFile: string | null;
 }
 
 function int(v: string | undefined, d: number): number {
@@ -82,7 +95,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
             name: env.ZC_BOOTSTRAP_ADMIN_NAME ?? "Platform admin",
           }
         : null,
-    liveSimulator: env.LIVE_SIMULATOR === "1" || env.LIVE_SIMULATOR === "true",
+    // 1/true: every company gets simulated live traffic (dev). demo: only demo companies (migration 066);
+    // the others follow the real phone system and ACD.
+    liveSimulator: env.LIVE_SIMULATOR === "demo" ? "demo" : env.LIVE_SIMULATOR === "1" || env.LIVE_SIMULATOR === "true",
     // In the compose stack the ACD is reachable by service name.
     acdUrl: env.ACD_URL ? env.ACD_URL : env.ACD_URL === "" ? null : production ? "http://acd:8093" : null,
     sipWssUrl: env.SIP_WSS_URL || null,
@@ -102,6 +117,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
           publicUrl: env.LIVEKIT_PUBLIC_URL || null,
         }
       : null,
+    mfa: {
+      requirePlatformAdmin: env.MFA_REQUIRE_PLATFORM_ADMIN === "1" || env.MFA_REQUIRE_PLATFORM_ADMIN === "true",
+      encryptionKey: parseKey(env.MFA_ENCRYPTION_KEY),
+      issuer: (env.MFA_ISSUER || "ZenConnect").slice(0, 60),
+    },
+    mobileCaCertFile: env.MOBILE_CA_CERT_FILE || null,
   };
   if (env.ZC_DEPLOYMENT && env.ZC_DEPLOYMENT !== "multi" && env.ZC_DEPLOYMENT !== "appliance") {
     throw new Error('ZC_DEPLOYMENT must be "appliance" or "multi"');

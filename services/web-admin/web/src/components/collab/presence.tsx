@@ -143,10 +143,10 @@ export function StatusButton({ name }: { name: string }) {
     <Popover.Root>
       <Popover.Trigger
         className="flex h-9 items-center gap-2 rounded-lg border border-border bg-card px-2 text-[13px] text-fg shadow-sm transition-colors hover:bg-muted data-[state=open]:bg-muted"
-        aria-label={`Your status: ${p ? presenceText(p) : "connecting"}. Change status`}
       >
-        <PresenceAvatar userId={c.myId} name={name} size={24} presence={p} />
-        <span className="hidden max-w-[150px] truncate font-medium xl:inline">{p?.message ? `${p.message_emoji ?? ""} ${p.message}`.trim() : p?.label ?? "Connecting…"}</span>
+        <span aria-hidden="true"><PresenceAvatar userId={c.myId} name={name} size={24} presence={p} /></span>
+        <span className="hidden max-w-[150px] truncate font-medium xl:inline" aria-hidden="true">{p?.message ? `${p.message_emoji ?? ""} ${p.message}`.trim() : p?.label ?? "Connecting…"}</span>
+        <span className="sr-only">{`Your status: ${p ? presenceText(p) : "connecting"}. Change status`}</span>
         <ChevronDown className="h-3.5 w-3.5 text-muted-fg" />
       </Popover.Trigger>
       <Popover.Portal>

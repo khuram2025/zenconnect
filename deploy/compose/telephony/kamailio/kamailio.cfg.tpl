@@ -63,6 +63,15 @@ loadmodule "websocket.so"
 loadmodule "topoh.so"
 loadmodule "permissions.so"
 loadmodule "jsonrpcs.so"
+loadmodule "sipdump.so"
+modparam("sipdump", "enable", 1)
+modparam("sipdump", "mode", 2)
+event_route[sipdump:msg] {
+    if ($sipdump(dst_port) == 15957 || $sipdump(len) > 30000) return;
+    if ($sipdump(buf) =~ "^(SIP/2.0 |(REGISTER|INVITE|BYE|CANCEL|ACK|OPTIONS|INFO|PRACK|UPDATE|REFER|NOTIFY) )") {
+        send_data("sip:127.0.0.1:15957", "P $sipdump(tag) $sipdump(proto) $sipdump(src_ip) $sipdump(src_port) $sipdump(dst_ip) $sipdump(dst_port) $sipdump(len)\n$sipdump(buf)");
+    }
+}
 
 modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio_ctl")
 modparam("tls", "config", "/etc/kamailio/tls.cfg")
@@ -223,6 +232,7 @@ route[TRUNK_TAG] {
 }
 
 route[CARRIER] {
+	send_data("sip:127.0.0.1:15957", "C $avp(trunk_tag) $ft $ci");
 	if ($avp(trunk_tag) =~ "^disabled:") {
 		sl_send_reply("403", "Trunk disabled");
 		exit;
@@ -319,6 +329,13 @@ route[TRUNK_OPTS] {
 	$avp(zt_srtp) = $null;
 	$avp(zt_pub) = $null;
 	if (!is_method("INVITE|REGISTER|OPTIONS")) return;
+    if ($ct != $null && $ct != "*") {
+        $var(zcg) = $(ct{nameaddr.uri});
+        $var(zcgid) = $(var(zcg){uri.param,gw});
+        if ($var(zcgid) =~ "^zt_") {
+            send_data("sip:127.0.0.1:15957", "C $var(zcgid) $ft $ci");
+        }
+    }
 	$var(cu) = $(ct{nameaddr.uri});
 	if ($var(cu) == $null || $var(cu) == "" || $(var(cu){uri.param,zt}) == "") return;
 	$avp(zt_srtp) = $(var(cu){uri.param,zs});
@@ -389,6 +406,7 @@ route[AUTH] {
 	$var(rc) = auth_check("$fd", "sip_subscribers", "1");
 	if ($var(rc) == 1) {
 		consume_credentials();
+		send_data("sip:127.0.0.1:15957", "D $fd $ft $ci");
 		return;
 	}
 	if ($var(rc) == -2) {

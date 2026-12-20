@@ -1,3 +1,4 @@
+import { nextHolidayRange } from "@/lib/holiday-dates";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -163,21 +164,18 @@ function WeekSummary({ weekly }: { weekly: ScheduleWindow[] }) {
 }
 
 function UpcomingHolidays({ holidays, today }: { holidays: Holiday[]; today: string }) {
-  const year = Number(today.slice(0, 4));
   const next = holidays
-    .map((h) => {
-      if (h.recurring !== "yearly") return { h, at: h.date };
-      const md = h.date.slice(5);
-      return { h, at: `${today.slice(5) <= md ? year : year + 1}-${md}` };
+    .flatMap((h) => {
+      const range = nextHolidayRange(h, today);
+      return range ? [{ h, ...range }] : [];
     })
-    .filter((x) => (x.h.end_date && x.h.recurring !== "yearly" ? x.h.end_date : x.at) >= today)
-    .sort((a, b) => a.at.localeCompare(b.at))
+    .sort((a, b) => a.start.localeCompare(b.start))
     .slice(0, 3);
   if (!holidays.length) return <p className="text-[12.5px] text-muted-fg">No holidays set.</p>;
   return (
     <div className="text-[12.5px]">
       <span className="text-muted-fg">Next holidays: </span>
-      {next.length ? next.map((x, i) => <span key={i}>{i ? ", " : ""}{x.h.name} ({x.at}{x.h.hours?.length ? ", half day" : ""})</span>) : "none coming up"}
+      {next.length ? next.map((x, i) => <span key={i}>{i ? ", " : ""}{x.h.name} ({x.start}{x.start !== x.end ? ` – ${x.end}` : ""}{x.h.hours?.length ? ", half day" : ""})</span>) : "none coming up"}
       <span className="text-muted-fg"> · {holidays.length} in total</span>
     </div>
   );

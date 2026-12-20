@@ -1,11 +1,13 @@
+import {MailUser} from "./EmailPage";
+import { recordingLabel, useRecordingPolicy } from "@/lib/recording-policy";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import { ArrowLeft, Copy, PhoneForwarded, Save } from "lucide-react";
+import { ArrowLeft, Copy, KeyRound, PhoneForwarded, Save } from "lucide-react";
 import { api, ApiError, errorText, patch } from "@/lib/api";
 import { rolesIn, tenantPath, useMe, useTenantId } from "@/lib/session";
-import { ROLE_LABEL, type Extension, type Page, type Role, type WebUser } from "@/lib/types";
+import { COMPANY_ROLES, ROLE_LABEL, type Extension, type Page, type Role, type WebUser } from "@/lib/types";
 import { svc, useServiceAvailable } from "@/lib/svc";
 import { relative } from "@/lib/format";
 import { cn } from "@/lib/cn";
@@ -20,12 +22,18 @@ import { Avatar, CopyField, EmptyState, Skeleton } from "@/components/ui/misc";
 import { VoicemailGreetings } from "@/components/VoicemailGreetings";
 import { CallCenterTab } from "@/components/CallCenterTab";
 import { CopySettingsDialog } from "@/components/CopySettingsDialog";
+import { MobileAppTab } from "@/components/MobileSetup";
+import { SetPasswordDialog } from "@/components/SetPasswordDialog";
 import { OfficeHoursCard, TestRulesCard, type HoursSettings } from "@/components/CallRulesExtras";
 
 // ------------------------------------------------------------------ types (server: routes/extension-settings.ts)
 
-export const STATUSES = ["available", "away", "dnd", "out_of_office"] as const;
+export const STATUSES = ["available", "away", "dnd", "out_of_office", "lunch", "business_trip"] as const;
 export type Status = (typeof STATUSES)[number];
+/** 063: without a rule of their own, lunch follows available and business trip follows out of office. */
+export const STATUS_BASE = { lunch: "available", business_trip: "out_of_office" } as const;
+type ExtraStatus = keyof typeof STATUS_BASE;
+const isExtra = (x: Status): x is ExtraStatus => x in STATUS_BASE;
 const CASES = ["no_answer", "busy", "offline"] as const;
 type Case = (typeof CASES)[number];
 export type DestType = "voicemail" | "extension" | "mobile" | "external" | "queue" | "ivr" | "busy";
@@ -35,6 +43,8 @@ export interface ExtSettings extends HoursSettings {
   extension_id: string; extension: string; user_id: string | null; has_mobile: boolean;
   ring_seconds: number; call_waiting: boolean; manual_status: "auto" | Status; status_until: string | null;
   forwarding: Record<Status, StatusRule>;
+  /** Lunch / business trip with a rule of their own (false: same as available / out of office). */
+  forwarding_own?: Partial<Record<ExtraStatus, boolean>>;
   voicemail_enabled: boolean; voicemail_email: "off" | "notify" | "attach" | "attach_delete"; voicemail_play_caller_id: boolean;
   apps_allowed: boolean; external_calls: boolean; missed_call_email: boolean; hidden: boolean;
   version: number; updated_at: string | null; has_vm_pin: boolean; greetings_version: number;
@@ -44,6 +54,7 @@ export interface ExtSettings extends HoursSettings {
 
 export const STATUS_LABEL: Record<"auto" | Status, string> = {
   auto: "Automatic (follows team chat status)", available: "Available", away: "Away", dnd: "Do not disturb", out_of_office: "Out of office",
+  lunch: "Lunch", business_trip: "Business trip",
 };
 const CASE_LABEL: Record<Case, { title: string; hint: string }> = {
   no_answer: { title: "No answer", hint: "Nobody picks up before the ring time ends" },
@@ -59,9 +70,9 @@ const LANGUAGES = [
   { value: "", label: "Company default" }, { value: "en", label: "English" }, { value: "ar", label: "Arabic" }, { value: "ur", label: "Urdu" },
   { value: "hi", label: "Hindi" }, { value: "fr", label: "French" }, { value: "de", label: "German" }, { value: "es", label: "Spanish" }, { value: "tr", label: "Turkish" },
 ];
-const TENANT_ROLES: Role[] = ["agent", "supervisor", "tenant_admin", "developer"];
+const TENANT_ROLES: Role[] = COMPANY_ROLES;
 
-type Tab = "general" | "calls" | "voicemail" | "callcenter" | "phones" | "options";
+type Tab = "general" | "calls" | "voicemail" | "callcenter" | "phones" | "mobile" | "options";
 
 /** One page for everything about a person and their extension (replaces the small edit dialog). */
 export function UserEditorPage() {
@@ -71,7 +82,7 @@ export function UserEditorPage() {
   const qc = useQueryClient();
   const { data: me } = useMe();
   const canEdit = rolesIn(me).has("tenant_admin");
-  const [tab, setTab] = useState<Tab>("general");
+  const [tab, setTab] = useState<Tab>(() => (new URLSearchParams(window.location.search).get("tab") === "mobile" ? "mobile" : "general"));
 
   const user = useQuery({ queryKey: ["user", tid, userId], queryFn: () => api<WebUser>(`/tenants/${tid}/users/${userId}`) });
   const exts = useQuery({ queryKey: ["extensions", tid], queryFn: () => api<Page<Extension>>(`/tenants/${tid}/extensions`) });
@@ -86,6 +97,7 @@ export function UserEditorPage() {
 
   // Working copies; saved together with one button.
   const [u, setU] = useState<WebUser | null>(null);
+  const [settingPw, setSettingPw] = useState(false);
   const [s, setS] = useState<ExtSettings | null>(null);
   const [record, setRecord] = useState<boolean | null>(null);
   const [err, setErr] = useState<ApiError | null>(null);
@@ -139,6 +151,7 @@ export function UserEditorPage() {
     { id: "voicemail", label: "Voicemail" },
     { id: "callcenter", label: "Contact center" },
     { id: "phones", label: "Phones" },
+    { id: "mobile", label: "Mobile app" },
     { id: "options", label: "Options" },
   ];
   const fieldErr = (f: string) => err?.fieldError(f);
@@ -163,8 +176,11 @@ export function UserEditorPage() {
             <Copy className="h-4 w-4" />Copy to others
           </Button>
         )}
+        {canEdit && <MailUser tid={tid} uid={userId} email={u.email} disabled={dirty||u.disabled}/>}
+        {canEdit && <Button variant="secondary" onClick={() => setSettingPw(true)}><KeyRound className="h-4 w-4" />Set password</Button>}
         {canEdit && <Button onClick={save} disabled={!dirty || busy}><Save className="h-4 w-4" />{busy ? "Saving…" : dirty ? "Save changes" : "Saved"}</Button>}
       </div>
+      {canEdit && <SetPasswordDialog user={settingPw ? { ...u, extension: user.data?.extension ?? null } : null} tid={tid} onClose={() => setSettingPw(false)} />}
       {canEdit && extId && (
         <CopySettingsDialog tid={tid} fromId={extId} fromLabel={`${u.display_name} (${user.data?.extension ?? ""})`}
           extensions={exts.data?.items ?? []} open={copying} onClose={() => setCopying(false)} />
@@ -176,10 +192,14 @@ export function UserEditorPage() {
         {tab === "general" && (
           <GeneralTab u={u} setU={setU} exts={exts.data?.items ?? []} selfId={me?.user.id} fieldErr={fieldErr} tid={tid} />
         )}
-        {tab !== "general" && !extId && (
+        {tab === "mobile" && (
+          <MobileAppTab tid={tid} userId={userId} name={u.display_name} extension={user.data?.extension ?? null} appsAllowed={s?.apps_allowed ?? null}
+            canEdit={canEdit} company={me?.tenants.find((t) => t.id === tid)?.name ?? ""} />
+        )}
+        {tab !== "general" && tab !== "mobile" && !extId && (
           <Card><EmptyState icon={<PhoneForwarded />} title="No extension yet" description="Give this user an extension on the General tab to set call handling, voicemail and phones." action={<Button variant="secondary" onClick={() => setTab("general")}>Go to General</Button>} /></Card>
         )}
-        {tab !== "general" && extId && (!s ? <Skeleton className="h-96" /> : (
+        {tab !== "general" && tab !== "mobile" && extId && (!s ? <Skeleton className="h-96" /> : (
           <>
             {tab === "calls" && <CallsTab s={s} setS={setS} fieldErr={fieldErr} tid={tid} />}
             {tab === "voicemail" && <VoicemailTab s={s} setS={setS} tid={tid} canEdit={canEdit} fieldErr={fieldErr} />}
@@ -206,9 +226,14 @@ function userPatch(was: WebUser, now: WebUser): Record<string, unknown> {
 }
 
 function settingsBody(s: ExtSettings) {
-  const { extension_id, extension, user_id, has_mobile, version, updated_at, has_vm_pin, greetings_version, ...rest } = s;
+  const { extension_id, extension, user_id, has_mobile, version, updated_at, has_vm_pin, greetings_version, forwarding_own, ...rest } = s;
   void extension_id; void extension; void user_id; void has_mobile; void version; void updated_at; void has_vm_pin; void greetings_version;
-  return rest;
+  // "Same as available / out of office": an empty rule, so it keeps following that status.
+  const forwarding = { ...rest.forwarding } as Record<string, unknown>;
+  for (const x of Object.keys(STATUS_BASE) as ExtraStatus[]) {
+    forwarding[x] = forwarding_own?.[x] ? { ...rest.forwarding[x], independent: true } : {};
+  }
+  return { ...rest, forwarding };
 }
 
 // ------------------------------------------------------------------ General
@@ -313,8 +338,14 @@ function GeneralTab({ u, setU, exts, selfId, fieldErr, tid }: {
 
 function CallsTab({ s, setS, fieldErr, tid }: { s: ExtSettings; setS: (s: ExtSettings) => void; fieldErr: (f: string) => string | undefined; tid: string }) {
   const [status, setStatus] = useState<Status>("available");
-  const rule = s.forwarding[status];
+  const follows = isExtra(status) && !s.forwarding_own?.[status] ? STATUS_BASE[status] : null;
+  const rule = s.forwarding[follows ?? status];
   const setRule = (r: Partial<StatusRule>) => setS({ ...s, forwarding: { ...s.forwarding, [status]: { ...rule, ...r } } });
+  const setOwn = (x: ExtraStatus, own: boolean) => setS({
+    ...s, forwarding_own: { ...s.forwarding_own, [x]: own },
+    // starting a rule of its own: from what it follows today
+    forwarding: own ? { ...s.forwarding, [x]: { ...s.forwarding[STATUS_BASE[x]] } } : s.forwarding,
+  });
   return (
     <>
       <Card>
@@ -345,10 +376,16 @@ function CallsTab({ s, setS, fieldErr, tid }: { s: ExtSettings; setS: (s: ExtSet
               </button>
             ))}
           </div>
+          {isExtra(status) && (
+            <Toggle label={`Same as ${STATUS_LABEL[STATUS_BASE[status]]}`}
+              hint={follows ? `Calls in ${STATUS_LABEL[status]} follow the ${STATUS_LABEL[STATUS_BASE[status]]} rules, also when those change. Turn off to give it its own.` : `${STATUS_LABEL[status]} has its own rules.`}
+              checked={!!follows} onChange={(v) => setOwn(status, !v)} />
+          )}
+          {follows ? null : <>
           <div className="grid gap-3 sm:grid-cols-3">
             <Toggle label="Ring my phones" hint="Off sends every call straight to the “no answer” destination." checked={rule.ring} onChange={(v) => setRule({ ring: v })} />
             <Toggle label="Take ring group calls" checked={rule.ring_groups} onChange={(v) => setRule({ ring_groups: v })} />
-            <Toggle label="Log out of queues" hint="While in this status, queues skip them. Saved, but the phone system does not apply it yet." checked={rule.log_out_queues} onChange={(v) => setRule({ log_out_queues: v })} />
+            <Toggle label="Log out of queues" hint="Entering this status logs the agent out after any current call. They must sign back in manually." checked={rule.log_out_queues} onChange={(v) => setRule({ log_out_queues: v })} />
           </div>
           <div className="divide-y divide-border rounded-xl border border-border">
             {CASES.filter((k) => rule.ring || k === "no_answer").map((k) => (
@@ -357,6 +394,7 @@ function CallsTab({ s, setS, fieldErr, tid }: { s: ExtSettings; setS: (s: ExtSet
                 error={fieldErr(`forwarding.${status}.${k}`) ?? fieldErr(`forwarding.${status}.${k}.value`)} />
             ))}
           </div>
+          </>}
           {fieldErr("forwarding") && <p className="text-[12.5px] text-danger">{fieldErr("forwarding")}</p>}
         </CardBody>
       </Card>
@@ -488,18 +526,28 @@ function PhonesTab({ tid, ext, domain }: { tid: string; ext: string; domain: str
 // ------------------------------------------------------------------ Options
 
 function OptionsTab({ s, setS, record, setRecord }: { s: ExtSettings; setS: (s: ExtSettings) => void; record: boolean; setRecord: (v: boolean) => void }) {
+  const tid = useTenantId();
+  const policy = useRecordingPolicy(tid);
   return (
     <>
       <Card>
         <CardHeader title="Recording" />
-        <CardBody><Toggle label="Record all calls" hint="Calls to and from this extension are recorded and appear under Calls." checked={record} onChange={setRecord} /></CardBody>
+        <CardBody className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span>Company policy for {s.extension}</span>
+            <Badge data-testid="policy-recording">{policy.isLoading ? "Checking…" : recordingLabel(policy.isError ? undefined : policy.data, s.extension)}</Badge>
+            <Link className="text-primary hover:underline" to={tenantPath(tid, "recording")}>Recording policy</Link>
+          </div>
+          <p className="text-xs text-muted-fg">The queue or another participant can also select a call for recording. Caller opt-out and storage limits still apply.</p>
+          <Toggle label="Legacy dialplan recording" hint="This separate option bypasses central recording rules and storage checks. Leave off when using the company recording policy." checked={record} onChange={setRecord} />
+        </CardBody>
       </Card>
       <Card>
-        <CardHeader title="Restrictions and notifications" description="Saved now; enforced once the phone system and apps updates ship." />
+        <CardHeader title="Restrictions and notifications" />
         <CardBody className="space-y-4">
           <Toggle label="Outside calls allowed" hint="Off: only internal and emergency calls can be made." checked={s.external_calls} onChange={(v) => setS({ ...s, external_calls: v })} />
           <Toggle label="May use the apps" hint="Web phone, desktop, Chrome and mobile apps. Off leaves desk phones only." checked={s.apps_allowed} onChange={(v) => setS({ ...s, apps_allowed: v })} />
-          <Toggle label="E-mail missed calls" hint="Saved, but the phone system does not apply it yet." checked={s.missed_call_email} onChange={(v) => setS({ ...s, missed_call_email: v })} />
+          <Toggle label="E-mail missed calls" hint="Sends an alert for unanswered calls to this extension when the server permits missed-call email and SMTP is configured." checked={s.missed_call_email} onChange={(v) => setS({ ...s, missed_call_email: v })} />
           <Toggle label="Hide from the company directory" hint="Still reachable by dialling the extension. Saved, but the phone system does not apply it yet." checked={s.hidden} onChange={(v) => setS({ ...s, hidden: v })} />
         </CardBody>
       </Card>

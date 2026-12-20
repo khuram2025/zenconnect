@@ -75,7 +75,7 @@ export function AllCallsSection({ tid, sel, params, nav }: { tid: string; sel: P
   const { data: me } = useMe();
   const roles = rolesIn(me);
   const admin = roles.has("tenant_admin");
-  const privileged = admin || roles.has("supervisor");
+  const privileged = admin || roles.has("supervisor") || roles.has("quality");
   const insights = useServiceAvailable("conv-intel");
   const reporting = useServiceAvailable("reporting");
   const [open, setOpen] = useState<string | null>(null);

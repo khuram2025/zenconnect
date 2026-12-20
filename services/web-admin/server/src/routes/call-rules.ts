@@ -213,6 +213,7 @@ const NewRateTable = z.object({
 const EditRateTable = z.object(RateTableFields).partial();
 
 const RateBody = z.object({
+  create_only: z.boolean().optional(),
   prefix: z.string().trim().regex(/^\+[0-9]{0,14}$/, "A prefix like +44 (+ alone = every other number)"),
   description: z.string().trim().max(120).nullable().optional(),
   per_minute: z.number().min(0).max(1e6),
@@ -903,9 +904,9 @@ export async function callRuleRoutes(api: FastifyInstance, ctx: Ctx) {
   const upsertRate = (c: Tx, tid: string, tableId: string, r: z.infer<typeof RateBody>) => c.query(
     `INSERT INTO rates (tenant_id, rate_table_id, prefix, description, per_minute, connection_fee, first_increment, next_increment, min_seconds)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-     ON CONFLICT (rate_table_id, prefix) DO UPDATE SET description = EXCLUDED.description, per_minute = EXCLUDED.per_minute,
+     ON CONFLICT (rate_table_id, prefix) ${r.create_only ? "DO NOTHING" : `DO UPDATE SET description = EXCLUDED.description, per_minute = EXCLUDED.per_minute,
        connection_fee = EXCLUDED.connection_fee, first_increment = EXCLUDED.first_increment, next_increment = EXCLUDED.next_increment,
-       min_seconds = EXCLUDED.min_seconds
+       min_seconds = EXCLUDED.min_seconds`}
      RETURNING *`,
     [tid, tableId, r.prefix, r.description ?? null, r.per_minute, r.connection_fee, r.first_increment, r.next_increment, r.min_seconds],
   );
@@ -916,6 +917,7 @@ export async function callRuleRoutes(api: FastifyInstance, ctx: Ctx) {
     const row = await write(req, "rates", async (c, actor) => {
       if (!(await c.query("SELECT 1 FROM rate_tables WHERE id = $1", [id])).rowCount) throw notFound("Rate table");
       const r = await upsertRate(c, req.params.tid, id, b);
+      if (!r.rowCount) throw badRequest("This rate already exists. Refresh the rate table.");
       await audit(c, req.params.tid, actor, "callrules.rate_set", `rate_table/${id}`, { prefix: b.prefix });
       return r.rows[0];
     }, false);

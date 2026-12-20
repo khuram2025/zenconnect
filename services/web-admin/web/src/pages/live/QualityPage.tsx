@@ -1,8 +1,9 @@
+import { DsLab } from "./DsLab";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { AlertTriangle, ClipboardCheck, Gauge, ListChecks, MessageSquareWarning, Search, Sparkles, TrendingDown, TrendingUp, Users } from "lucide-react";
+import { AlertTriangle, ClipboardCheck, Gauge, GraduationCap, ListChecks, MessageSquareWarning, Search, Sparkles, TrendingDown, TrendingUp, Users } from "lucide-react";
 import { errorText } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { dateTime, duration } from "@/lib/format";
@@ -14,6 +15,7 @@ import {
 } from "@/lib/quality";
 import { Tabs } from "@/components/admin";
 import { CallDetail } from "@/components/CallDetail";
+import { Coaching } from "@/components/Coaching";
 import { RecordingPlayer, type PlayerHandle } from "@/components/RecordingPlayer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,7 +25,7 @@ import { Field, Input, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { EmptyState, PageHeader, Skeleton, Stat, Table, Td, Th } from "@/components/ui/misc";
 
-type Tab = "scores" | "reviews" | "search" | "insights";
+type Tab = "lab" | "scores" | "reviews" | "search" | "insights" | "coaching";
 const PERIODS = [["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 90 days"]] as const;
 const ci = (tid: string, path: string) => `tenants/${tid}/${path}`;
 const since = (days: string) => new Date(Date.now() - Number(days) * 86_400_000).toISOString();
@@ -37,9 +39,9 @@ export function QualityPage() {
   const { data: me } = useMe();
   const roles = rolesIn(me);
   const admin = roles.has("tenant_admin");
-  const privileged = admin || roles.has("supervisor");
+  const privileged = admin || roles.has("supervisor") || roles.has("quality");
   const [params, setParams] = useSearchParams();
-  const [tab, setTab] = useState<Tab>(params.get("evaluation") ? "reviews" : "scores");
+  const [tab, setTab] = useState<Tab>(params.get("evaluation") ? "reviews" : params.get("tab") === "coaching" ? "coaching" : privileged && params.get("lab")==="1" ? "lab" : "scores");
   const [days, setDays] = useState("30");
   const openEval = params.get("evaluation");
 
@@ -47,18 +49,20 @@ export function QualityPage() {
     { id: "scores", label: <><Gauge className="h-3.5 w-3.5" />{privileged ? "Agent scorecards" : "My scores"}</> },
     { id: "reviews", label: <><ClipboardCheck className="h-3.5 w-3.5" />{privileged ? "Review queue" : "My evaluations"}</> },
     { id: "search", label: <><Search className="h-3.5 w-3.5" />Search calls</> },
+    { id: "coaching", label: <><GraduationCap className="h-3.5 w-3.5" />{privileged ? "Coaching" : "My coaching"}</> },
   ];
   if (privileged) tabs.push({ id: "insights", label: <><Sparkles className="h-3.5 w-3.5" />Why customers call</> });
+  if (privileged) tabs.push({id:"lab",label:"DS training"});
 
   return (
     <div className="mx-auto max-w-7xl px-6 py-8">
       <PageHeader
         title="Quality"
-        description="Every answered call is transcribed, summarised and scored against your scorecard. AI answers are a first draft: supervisors review them, and agents can dispute their own."
+        description="DS test environment. Performance metrics include only cleared evaluations with verified speech and speaker roles. Review items are provisional. Agents can dispute their own evaluations."
       />
       <ServiceGate service="conv-intel">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <Tabs value={tab} onChange={setTab} tabs={tabs} />
+          <div className="min-w-0 max-w-full [&_[role=tablist]]:max-w-full [&_[role=tablist]]:flex-wrap"><Tabs value={tab} onChange={setTab} tabs={tabs} /></div>
           {(tab === "scores" || tab === "insights") && (
             <Select value={days} onValueChange={setDays} options={PERIODS.map(([v, l]) => ({ value: v, label: l }))} className="w-44" />
           )}
@@ -67,6 +71,8 @@ export function QualityPage() {
         {tab === "reviews" && <Reviews tid={tid} privileged={privileged} onOpen={(id) => setParams({ evaluation: id })} />}
         {tab === "search" && <TranscriptSearch tid={tid} privileged={privileged} admin={admin} />}
         {tab === "insights" && privileged && <Insights tid={tid} days={days} />}
+        {tab === "coaching" && <Coaching tid={tid} coach={privileged} />}
+        {tab === "lab" && privileged && <DsLab tid={tid} />}
         {openEval && <EvaluationDialog tid={tid} id={openEval} privileged={privileged} onClose={() => setParams({})} />}
       </ServiceGate>
     </div>
@@ -85,16 +91,16 @@ function Scores({ tid, days, privileged }: { tid: string; days: string; privileg
   if (q.isLoading) return <Skeleton className="h-64" />;
   if (q.error) return <Card><EmptyState icon={<AlertTriangle />} title="Scores could not be loaded" description={errorText(q.error)} /></Card>;
   if (rows.length === 0) {
-    return <Card><EmptyState icon={<Users />} title="No scored calls in this period" description={privileged ? "Scores appear after answered calls end. Each call is scored against the scorecard for its queue." : "Your calls are scored after they end. Your scores will show here."} /></Card>;
+    return <Card><EmptyState icon={<Users />} title="No approved scores · Pass rate N/A" description={privileged ? "Review pending items separately. Test calls, missing evidence and disputed scores are excluded from metrics." : "Only verified, approved evaluations appear here."} /></Card>;
   }
   return (
     <Card>
       <Table>
         <thead>
           <tr>
-            <Th>Agent</Th><Th className="text-right">Calls scored</Th><Th className="text-right">Average</Th><Th className="text-right">Change</Th><Th className="text-right">Passed</Th>
+            <Th>Agent</Th><Th className="text-right">Approved evaluations</Th><Th className="text-right">Average</Th><Th className="text-right">Change</Th><Th className="text-right">Passed</Th>
             {sections.map((s) => <Th key={s} className="text-right">{s}</Th>)}
-            <Th className="text-right">Auto-fails</Th><Th className="text-right">To review</Th><Th className="text-right">Talk share</Th>
+            <Th className="text-right">Auto-fails</Th><Th className="text-right">Talk share</Th>
           </tr>
         </thead>
         <tbody>
@@ -116,7 +122,7 @@ function Scores({ tid, days, privileged }: { tid: string; days: string; privileg
                 <Td className="text-right tabular">{ratioPct(r.pass_rate)}</Td>
                 {sections.map((s) => <Td key={s} className="text-right tabular">{scorePct(r.sections?.[s])}</Td>)}
                 <Td className={cn("text-right tabular", r.auto_fails > 0 && "font-semibold text-danger")}>{r.auto_fails}</Td>
-                <Td className="text-right tabular">{r.needs_review + r.disputed}</Td>
+
                 <Td className="text-right tabular text-muted-fg">{ratioPct(r.avg_agent_talk_ratio)}</Td>
               </tr>
             );
@@ -158,7 +164,7 @@ function Reviews({ tid, privileged, onOpen }: { tid: string; privileged: boolean
               <Td className="whitespace-nowrap tabular text-muted-fg">{dateTime(e.evaluated_at)}</Td>
               <Td>{e.agent_extension ? `Ext. ${e.agent_extension}` : "–"}</Td>
               <Td>{e.scorecard_name}</Td>
-              <Td className="text-right"><Badge tone={scoreTone(e.score_pct)}>{scorePct(e.score_pct)}</Badge>{e.auto_fail && <Badge tone="danger" className="ml-1">Auto-fail</Badge>}</Td>
+              <Td className="text-right"><Badge tone={scoreTone(e.score_pct)}>{e.needs_review || e.status === "disputed" ? "Pending review" : scorePct(e.score_pct)}</Badge>{e.auto_fail && <Badge tone="danger" className="ml-1">Auto-fail</Badge>}</Td>
               <Td><StatusBadge e={e} /></Td>
               <Td><Button size="sm" variant="ghost">Open</Button></Td>
             </tr>
@@ -236,7 +242,7 @@ function EvaluationDialog({ tid, id, privileged, onClose }: { tid: string; id: s
       {ev.isLoading || !e ? <Skeleton className="h-64" /> : (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={scoreTone(e.score_pct)} className="text-[13px]">{scorePct(e.score_pct)}</Badge>
+            <Badge tone={scoreTone(e.score_pct)} className="text-[13px]">{e.needs_review || e.status === "disputed" ? "Pending review" : scorePct(e.score_pct)}</Badge>
             {e.passed ? <Badge tone="success">Passed</Badge> : <Badge tone="danger">Not passed</Badge>}
             {e.auto_fail && <Badge tone="danger">Auto-fail</Badge>}
             <StatusBadge e={e} />
@@ -367,9 +373,9 @@ function Insights({ tid, days }: { tid: string; days: string }) {
   return (
     <div className="space-y-4">
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Stat label="Calls analysed" value={o.calls} sub={`${o.with_transcript} with a transcript`} icon={<Sparkles />} />
-        <Stat label="Average quality score" value={scorePct(o.avg_score_pct)} sub={`${o.evaluations} scored · ${o.needs_review} to review`} icon={<Gauge />} tone="success" />
-        <Stat label="Unhappy customers" value={o.negative_calls} sub="Calls ending with negative sentiment" icon={<MessageSquareWarning />} tone="danger" />
+        <Stat label="Conversation records" value={o.calls} sub={`${o.with_transcript} with approved insights`} icon={<Sparkles />} />
+        <Stat label="Average quality score" value={o.avg_score_pct == null ? "N/A" : scorePct(o.avg_score_pct)} sub={`${o.evaluations} approved · ${o.needs_review} to review`} icon={<Gauge />} tone="success" />
+        <Stat label="Negative sentiment" value={o.with_transcript ? o.negative_calls : "N/A"} sub="Approved calls only" icon={<MessageSquareWarning />} tone="danger" />
         <Stat label="Agent talk share" value={ratioPct(o.avg_agent_talk_ratio)} sub={`Silence ${ratioPct(o.avg_silence_pct)} of the call`} icon={<Users />} tone="info" />
       </div>
       <div className="grid gap-4 lg:grid-cols-2">

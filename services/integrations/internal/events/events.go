@@ -70,6 +70,8 @@ func TenantFromSubject(subject string) string {
 var StreamSubjects = []string{
 	"zc.*.integration.contact.>", "zc.*.integration.call_log.>",
 	"zc.*.integration.connection.>", "zc.*.integration.presence.>",
+	"zc.*.integration.action.>", "zc.*.integration.write.>", "zc.*.integration.config.>",
+	"zc.*.integration.webhook.>",
 }
 
 // ErrNoResponders means nobody serves a command subject (e.g. telephony is down).
@@ -257,28 +259,38 @@ type Handler func(ctx context.Context, subject string, env Envelope) error
 // is created by telephony; until it exists this waits and retries, so the
 // service starts cleanly before (or without) the phone system.
 func (b *NATSBus) ConsumeCalls(ctx context.Context, parallel int, h Handler) error {
+	return b.ConsumeStream(ctx, "ZC_CALL", "integrations-calls", []string{"zc.*.call.*"}, parallel, h)
+}
+
+// ConsumeStream attaches a durable consumer to stream for the given event subjects and calls h for
+// every event, up to `parallel` at a time; a handler error redelivers after 5 s. It waits for the
+// stream to exist (its owner creates it). New events only: history is not replayed on first start.
+func (b *NATSBus) ConsumeStream(ctx context.Context, stream, durable string, subjects []string, parallel int, h Handler) error {
 	var cons jetstream.Consumer
 	for {
-		s, err := b.js.Stream(ctx, "ZC_CALL")
+		s, err := b.js.Stream(ctx, stream)
 		if err == nil {
-			cons, err = s.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
-				Durable: "integrations-calls",
-				// Events only: call commands (zc.<tid>.call.cmd.<action>)
-				// are request/reply and never in the stream (ADR 0003).
-				FilterSubject: "zc.*.call.*",
+			cfg := jetstream.ConsumerConfig{
+				Durable: durable,
+				// Events only: commands (zc.<tid>.<domain>.cmd.<action>) are request/reply and never in
+				// a stream (ADR 0003).
 				AckPolicy:     jetstream.AckExplicitPolicy,
 				AckWait:       30 * time.Second,
 				MaxDeliver:    8,
-				// Do not replay history on first start: old calls were
-				// never meant to pop screens now.
 				DeliverPolicy: jetstream.DeliverNewPolicy,
 				MaxAckPending: 1000,
-			})
+			}
+			if len(subjects) == 1 {
+				cfg.FilterSubject = subjects[0]
+			} else {
+				cfg.FilterSubjects = subjects
+			}
+			cons, err = s.CreateOrUpdateConsumer(ctx, cfg)
 		}
 		if err == nil {
 			break
 		}
-		b.log.Warn("waiting for call event stream ZC_CALL", "err", err)
+		b.log.Warn("waiting for event stream", "stream", stream, "err", err)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -292,14 +304,14 @@ func (b *NATSBus) ConsumeCalls(ctx context.Context, parallel int, h Handler) err
 			defer func() { <-sem }()
 			var env Envelope
 			if err := json.Unmarshal(m.Data(), &env); err != nil {
-				b.log.Warn("dropping undecodable call event", "subject", m.Subject(), "err", err)
+				b.log.Warn("dropping undecodable event", "subject", m.Subject(), "err", err)
 				_ = m.Term()
 				return
 			}
 			hctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 			if err := h(hctx, m.Subject(), env); err != nil {
-				b.log.Warn("call event failed; will redeliver", "subject", m.Subject(), "id", env.ID, "err", err)
+				b.log.Warn("event failed; will redeliver", "subject", m.Subject(), "id", env.ID, "err", err)
 				_ = m.NakWithDelay(5 * time.Second)
 				return
 			}

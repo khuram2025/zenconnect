@@ -1,3 +1,6 @@
+import {MediaLibrary} from "@/components/ivr/RecordingsPanel";
+import { FlowExplorer, firstDecision } from "./FlowExplorer";
+import "./ivr-studio.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -10,7 +13,7 @@ import { rolesIn, tenantPath, useMe, useTenantId } from "@/lib/session";
 import { ServiceGate } from "@/lib/svc";
 import { cn } from "@/lib/cn";
 import { relative } from "@/lib/format";
-import { ivr, STATE_LOOK, useRoutingContext, type IvrFlowRecord, type PromptMeta, type ScheduleRecord, type SimResult } from "@/lib/ivr";
+import { ivr, STATE_LOOK, queueTargets, useRoutingContext, type IvrFlowRecord, type PromptMeta, type ScheduleRecord, type SimResult } from "@/lib/ivr";
 import {
   blankFlow, EN_VOICES, issuesByNode, LANGS, langLabel, newNode, retarget, STEP, withPort,
   type FlowDef, type FlowNode, type FlowVersionMeta, type Issue, type NodeType, type TestRunResult, type ValidationResult,
@@ -47,8 +50,8 @@ export function IvrEditorPage() {
     <ServiceGate service="ivr-studio">
       {isNew ? (
         <Editor key="new" tid={tid} initial={state?.flow ?? blankFlow("New IVR")} record={null} notes={state?.notes} />
-      ) : record.isError ? (
-        <div className="p-6"><Card><EmptyState icon={<CircleAlert />} title="This IVR can't be opened" description={errorText(record.error)} action={<Link to={tenantPath(tid, `ivr`)}><Button variant="secondary">All IVRs</Button></Link>} /></Card></div>
+      ) : record.isError||version.isError ? (
+        <div className="p-6"><Card><EmptyState icon={<CircleAlert />} title="This IVR can't be opened" description={errorText(record.error??version.error)} action={<Link to={tenantPath(tid, `ivr`)}><Button variant="secondary">All IVRs</Button></Link>} /></Card></div>
       ) : !record.data || (record.data.latest_version && !version.data) ? (
         <div className="p-6"><Skeleton className="h-[70vh]" /></div>
       ) : (
@@ -73,10 +76,14 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
   const [record, setRecord] = useState<IvrFlowRecord | null>(initialRecord);
   const [savedJson, setSavedJson] = useState<string | null>(initialRecord ? JSON.stringify(initial) : null);
   const [past, setPast] = useState<FlowDef[]>([]);
-  const [selected, setSelected] = useState<string | null>(initial.start);
+  const [selected, setSelected] = useState<string | null>(firstDecision(initial));
   const [panel, setPanel] = useState<Panel>("step");
   const [path, setPath] = useState<string[] | undefined>();
   const [numbersOpen, setNumbersOpen] = useState(false);
+  const [confirmPublish,askPublish]=useState<number|null>(null);
+  const [removeStep,askRemove]=useState(false);
+  const side=useRef<HTMLDivElement>(null);
+  const internal=useQuery({queryKey:["ivr",tid,"numbers"],queryFn:()=>ivr<{items:{flow_id:string;number:string;enabled:boolean}[]}>(tid,"numbers")});
   const [leaving, setLeaving] = useState(false);
   const [showNotes, setShowNotes] = useState(!!notes?.length);
 
@@ -86,9 +93,9 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
       if (n !== cur) setPast((p) => [...p.slice(-49), cur]);
       return n;
     });
-    setPath(undefined);
+    setPath(undefined);setTestRun(null);
   }, []);
-  const undo = useCallback(() => {
+  const undo = useCallback(() => {setPath(undefined);setTestRun(null);
     setPast((p) => {
       if (!p.length) return p;
       setFlowRaw(p[p.length - 1]!);
@@ -99,19 +106,20 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
   const node = flow.nodes.find((n) => n.id === selected) ?? null;
 
   // Live checks, a moment after each change.
-  const vctx = useMemo(() => ({ queues: ctx.queues.map((q) => q.name), extensions: ctx.extensions.map((x) => x.number) }), [ctx.queues, ctx.extensions]);
+  const vctx = useMemo(() => ({ queues: queueTargets(ctx.queues), extensions: ctx.extensions.map((x) => x.number) }), [ctx.queues, ctx.extensions]);
   const [debounced, setDebounced] = useState(flow);
   useEffect(() => {
     const t = setTimeout(() => setDebounced(flow), 450);
     return () => clearTimeout(t);
   }, [flow]);
   const validation = useQuery({
-    queryKey: ["ivr", tid, "validate", JSON.stringify(debounced), ctx.ready],
+    queryKey: ["ivr", tid, "validate", JSON.stringify(debounced), ctx.ready, vctx],
     enabled: ctx.ready,
     queryFn: () => ivr<ValidationResult>(tid, "validate", { method: "POST", body: { flow: debounced, context: { ...(vctx.queues.length ? { queues: vctx.queues } : {}), ...(vctx.extensions.length ? { extensions: vctx.extensions } : {}) } } }),
     placeholderData: (p) => p,
     retry: false,
   });
+  const checking=flow!==debounced||validation.isFetching||!ctx.ready||validation.isPlaceholderData;
   const issues = validation.data?.issues ?? [];
   const byNode = useMemo(() => issuesByNode(flow, issues), [flow, issues]);
   const errors = issues.filter((i) => i.severity === "error");
@@ -156,6 +164,8 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
         setRecord(r);
         return { id: r.id, version: r.version?.version ?? 1 };
       }
+      const remote=await ivr<IvrFlowRecord>(tid,"flows/"+record.id);
+      if(remote.latest_version!==record.latest_version||remote.published_version!==record.published_version)throw new Error("A newer version exists. Reload the flow before saving.");
       if (record.name !== flow.name.trim() && flow.name.trim()) setRecord(await ivr<IvrFlowRecord>(tid, `flows/${record.id}`, { method: "PATCH", body: { name: flow.name.trim() } }));
       if (!dirty) return { id: record.id, version: record.latest_version };
       const v = await ivr<{ version: number }>(tid, `flows/${record.id}/versions`, { method: "POST", body: { definition: flow } });
@@ -164,6 +174,7 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
     },
     onSuccess: (r) => {
       setSavedJson(JSON.stringify(flow));
+      qc.invalidateQueries({queryKey:["ivr",tid,"flow",r.id],exact:true});
       qc.invalidateQueries({ queryKey: ["ivr", tid, "flows"] });
       qc.invalidateQueries({ queryKey: ["ivr", tid, "versions", r.id] });
       if (!record) navigate(tenantPath(tid, `ivr/${r.id}`), { replace: true, state: null });
@@ -172,16 +183,22 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
   const [testRun, setTestRun] = useState<TestRunResult | null>(null);
   const publish = useMutation({
     mutationFn: async (v?: number) => {
+      if(record){
+        const latest=await ivr<IvrFlowRecord>(tid,"flows/"+record.id);
+        if(latest.latest_version!==record.latest_version||latest.published_version!==record.published_version)throw new Error("Versions changed. Reopen the latest flow before publishing.");
+      }
       const s = v ? { id: record!.id, version: v } : await save.mutateAsync();
       return ivr<{ published_version: number }>(tid, `flows/${s.id}/publish`, { method: "POST", body: { version: s.version, context: vctx } });
     },
     onSuccess: (r) => {
+      askPublish(null);qc.invalidateQueries({queryKey:["ivr",tid,"flow",record?.id],exact:true});
       toast.success(`Version ${r.published_version} is live. New calls get it now; calls in progress finish on the old one.`);
       setRecord((x) => (x ? { ...x, published_version: r.published_version } : x));
       qc.invalidateQueries({ queryKey: ["ivr", tid, "flows"] });
       qc.invalidateQueries({ queryKey: ["ivr", tid, "versions"] });
     },
     onError: (e) => {
+      askPublish(null);
       if (e instanceof ApiError && e.code === "flow_tests_failed") {
         setTestRun((e.problem?.test_run as TestRunResult) ?? null);
         setPanel("test");
@@ -189,7 +206,7 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
       } else toast.error(errorText(e));
     },
   });
-  const saveNow = () => save.mutate(undefined, { onSuccess: () => toast.success(record?.published_version ? "Saved. Callers hear the live version until you publish." : "Saved as a draft."), onError: (e) => toast.error(errorText(e)) });
+  const saveNow = () => !save.isPending&&!publish.isPending&&save.mutate(undefined, { onSuccess: () => toast.success(record?.published_version ? "Saved. Callers hear the live version until you publish." : "Saved as a draft."), onError: (e) => toast.error(errorText(e)) });
 
   // ⌘S saves, ⌘Z undoes (outside text fields).
   const keys = useRef({ saveNow, undo, canEdit });
@@ -213,11 +230,12 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
   }, [dirty]);
 
   const back = () => (dirty && flow.nodes.length ? setLeaving(true) : navigate(tenantPath(tid, `ivr`)));
+  const local=internal.data?.items.filter(n=>n.flow_id===record?.id)??[];
   const numbers = record ? ctx.dids.filter((d) => d.target_type === "ivr" && d.target_value === record.id) : [];
   const isLive = !!record?.published_version && !dirty && record.published_version === record.latest_version;
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="iv-editor flex h-full min-h-0 flex-col">
       {/* toolbar */}
       <div className="flex flex-wrap items-center gap-2 border-b border-border bg-card px-4 py-2.5">
         <Button variant="ghost" size="iconSm" onClick={back} aria-label="All IVRs"><ArrowLeft className="h-4 w-4" /></Button>
@@ -225,7 +243,7 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
         {record?.published_version ? <Badge tone="success">Live · v{record.published_version}</Badge> : <Badge>Draft</Badge>}
         {dirty ? <Badge tone="warning">Unsaved changes</Badge> : record && record.published_version !== record.latest_version ? <Badge tone="warning">v{record.latest_version} not published</Badge> : null}
         <button onClick={() => setPanel("test")} className="ml-1 inline-flex items-center gap-1 text-[12.5px]">
-          {validation.isFetching && !validation.data ? <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-fg" /> : errors.length ? <><CircleAlert className="h-3.5 w-3.5 text-danger" /><span className="text-danger">{errors.length} to fix</span></> : <><Check className="h-3.5 w-3.5 text-success" /><span className="text-muted-fg">No problems</span></>}
+          {checking ? <><Loader2 className="h-3.5 w-3.5 animate-spin text-muted-fg" />Checking</> : validation.isError||!validation.data ? "Check unavailable" : errors.length ? <><CircleAlert className="h-3.5 w-3.5 text-danger" /><span className="text-danger">{errors.length} to fix</span></> : <><Check className="h-3.5 w-3.5 text-success" /><span className="text-muted-fg">{issues.length?issues.length+" warnings":"Validated"}</span></>}
         </button>
         <span className="flex-1" />
         <Button variant="ghost" size="sm" onClick={undo} disabled={!past.length} title="Undo (Ctrl+Z)"><Undo2 className="h-4 w-4" />Undo</Button>
@@ -241,9 +259,10 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
             </MenuContent>
           </Menu>
         )}
-        {record && <Button variant="secondary" size="sm" onClick={() => setNumbersOpen(true)}><Phone className="h-4 w-4" />{numbers.length ? numbers.length === 1 ? numbers[0]!.e164 : `${numbers.length} numbers` : "Numbers"}</Button>}
-        {canEdit && <Button variant="secondary" size="sm" onClick={saveNow} loading={save.isPending && !publish.isPending} disabled={!dirty && !!record}><Save className="h-4 w-4" />Save</Button>}
-        {canPublish && <Button size="sm" onClick={() => publish.mutate(undefined)} loading={publish.isPending} disabled={errors.length > 0 || isLive}><Rocket className="h-4 w-4" />Publish</Button>}
+        <MediaLibrary tid={tid} flow={flow}/>
+        {record && <Button variant="secondary" size="sm" onClick={() => setNumbersOpen(true)}><Phone className="h-4 w-4" />Numbers · {numbers.length+local.length}</Button>}
+        {canEdit && <Button variant="secondary" size="sm" onClick={saveNow} loading={save.isPending && !publish.isPending} disabled={(!dirty && !!record)||publish.isPending||save.isPending}><Save className="h-4 w-4" />Save draft</Button>}
+        {canPublish && <Button size="sm" onClick={() => askPublish(0)} loading={publish.isPending} disabled={checking||!validation.data?.ok||validation.isError||errors.length>0||isLive||save.isPending}><Rocket className="h-4 w-4" />Publish</Button>}
         <Menu>
           <MenuTrigger className="rounded-md p-1.5 text-muted-fg hover:bg-muted" aria-label="More"><MoreHorizontal className="h-4 w-4" /></MenuTrigger>
           <MenuContent>
@@ -266,11 +285,10 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
         </div>
       ) : null}
 
-      <div className="grid min-h-0 flex-1 lg:grid-cols-[minmax(0,1fr)_420px]">
-        <div className="min-h-[420px] overflow-auto bg-subtle/60 scroll-thin" onClick={(e) => e.target === e.currentTarget && setSelected(null)}>
-          <FlowDiagram flow={flow} selected={selected} onSelect={(id) => { setSelected(id); setPanel("step"); }} issues={byNode} path={path} />
-        </div>
-        <aside className="flex min-h-0 flex-col border-l border-border bg-card">
+      {initialRecord&&record&&initialRecord.latest_version>record.latest_version&&<div className="iv-alert">A newer draft is available. <button className="underline" onClick={()=>window.location.reload()}>Reload the flow</button></div>}
+      <div className="iv-work">
+       <FlowExplorer flow={flow} selected={selected} onSelect={id=>{setSelected(id);setPanel("step");side.current?.scrollTo(0,0)}} issues={byNode} path={path} onTest={()=>{setPanel("test");side.current?.scrollIntoView({block:"nearest"})}} focusEdit={()=>{setPanel("step");side.current?.scrollIntoView({block:"nearest"});side.current?.querySelector("input")?.focus()}}/>
+        <aside className="iv-inspect flex min-h-0 flex-col border-l border-border bg-card">
           <div className="flex gap-1 border-b border-border px-3 pt-2" role="tablist">
             {([["step", "Step", SlidersHorizontal], ["settings", "Flow settings", Settings2], ["test", "Test", PhoneCall], ["versions", "Versions", History]] as const).map(([id, label, I]) => (
               <button key={id} role="tab" aria-selected={panel === id} disabled={id === "versions" && !record} onClick={() => setPanel(id)}
@@ -279,7 +297,7 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
               </button>
             ))}
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto p-4 scroll-thin">
+          <div ref={side} className="min-h-0 flex-1 overflow-y-auto p-4 scroll-thin">
             {panel === "step" && (node ? (
               <fieldset disabled={!canEdit} className="contents">
                 <StepInspector
@@ -289,7 +307,7 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
                   issues={byNode.get(node.id) ?? []}
                   onChange={updateNode}
                   onRename={renameStep}
-                  onDelete={deleteStep}
+                  onDelete={()=>askRemove(true)}
                   onSetStart={() => setFlow((f) => ({ ...f, start: node.id }))}
                   onCreate={createFrom}
                 />
@@ -302,11 +320,18 @@ function Editor({ tid, initial, record: initialRecord, notes }: { tid: string; i
             ))}
             {panel === "settings" && <FlowSettings tid={tid} flow={flow} setFlow={setFlow} schedules={schedules.data?.items ?? []} issues={byNode.get("__flow") ?? []} />}
             {panel === "test" && <TestPanel tid={tid} flow={flow} issues={issues} testRun={testRun} setTestRun={setTestRun} onPath={setPath} onPick={(id) => { setSelected(id); setPanel("step"); }} />}
-            {panel === "versions" && record && <VersionsPanel tid={tid} record={record} canPublish={canPublish} dirty={dirty} onLoad={(f) => { setFlow(f); toast.message("Loaded into the editor. Save to make it the newest version, or publish it from this list."); }} onPublish={(v) => publish.mutate(v)} />}
+            {panel === "versions" && record && <VersionsPanel tid={tid} record={record} canPublish={canPublish} dirty={dirty} onLoad={(f) => { setFlow(f); toast.message("Loaded into the editor. Save to make it the newest version, or publish it from this list."); }} onPublish={(v) => askPublish(v)} />}
           </div>
         </aside>
       </div>
 
+      <Dialog open={removeStep} onOpenChange={askRemove} title="Remove this step?" description="Incoming routes will need a new destination. You can undo before leaving the editor." footer={<><Button variant="secondary" onClick={()=>askRemove(false)}>Cancel</Button><Button variant="danger" onClick={()=>{askRemove(false);deleteStep()}}>Remove step</Button></>}/>
+      <Dialog open={confirmPublish!==null} onOpenChange={v=>{if(!v&&!publish.isPending)askPublish(null)}} title={"Publish "+flow.name+"?"} description={"New calls will use version "+(confirmPublish||((record?.latest_version??0)+(dirty?1:0)))+". Calls already in progress keep their current version."}
+        footer={<><Button variant="secondary" disabled={publish.isPending} onClick={()=>askPublish(null)}>Cancel</Button><Button loading={publish.isPending} onClick={()=>publish.mutate(confirmPublish||undefined)}>Confirm publish</Button></>}>
+        <p className="text-sm">Assigned internal numbers · {local.map(n=>n.number+(n.enabled?"":" (off)")).join(", ")||"None"}</p>
+        <p className="mt-2 text-sm">External numbers · {numbers.map(n=>n.e164+(n.enabled?"":" (off)")).join(", ")||"None"}</p>
+        <p className="mt-3 text-sm text-muted-fg">Review the destinations first. Publishing runs the saved test cases for the selected version.</p>
+      </Dialog>
       {numbersOpen && record && <NumbersDialog tid={tid} flow={record} dids={ctx.dids} onClose={() => setNumbersOpen(false)} />}
       <Dialog
         open={leaving}
@@ -444,7 +469,7 @@ function TestPanel({ tid, flow, issues, testRun, setTestRun, onPath, onPick }: {
   });
   const sim = useMutation({
     mutationFn: () => {
-      const events: Array<Record<string, unknown>> = keys.trim() ? keys.trim().split(/\s+/).map((k) => ({ dtmf: k })) : [];
+      const events: Array<Record<string, unknown>> = keys.trim() ? keys.trim().split(/\s+/).map((k) => k==="-"?{no_input:true}:{dtmf:k}) : [];
       events.push({ no_input: true }, { no_input: true }, { no_input: true }, { route_result: "answered" });
       const forced = Object.fromEntries(Object.entries(states).filter(([, v]) => v !== "now"));
       return ivr<SimResult & { visited_nodes?: string[] }>(tid, "simulate", { method: "POST", body: { flow, scenario: { caller_number: caller || undefined, events, ...(Object.keys(forced).length ? { schedules: forced } : {}) } } });
@@ -458,8 +483,8 @@ function TestPanel({ tid, flow, issues, testRun, setTestRun, onPath, onPick }: {
 
       <div className="space-y-2.5 rounded-lg border border-border p-3">
         <div className="flex items-center gap-1.5 text-[13px] font-medium"><PhoneCall className="h-4 w-4" />Try a call</div>
-        <Field label="Keys the caller presses" htmlFor="t-keys" hint="One group per menu, separated by spaces, e.g. 2 1. Empty: presses nothing.">
-          <Input id="t-keys" value={keys} onChange={(e) => setKeys(e.target.value.replace(/[^0-9*#\s]/g, ""))} className="font-mono" />
+        <Field label="Keys the caller presses" htmlFor="t-keys" hint="Separate menus with spaces. Use a dash for silence. For example, - 1 waits, then presses 1.">
+          <Input id="t-keys" value={keys} onChange={(e) => setKeys(e.target.value.replace(/[^0-9*#\s-]/g, ""))} className="font-mono" />
         </Field>
         <div className="grid grid-cols-2 gap-2">
           <Field label="Caller number" htmlFor="t-caller"><Input id="t-caller" value={caller} onChange={(e) => setCaller(e.target.value)} className="font-mono" /></Field>

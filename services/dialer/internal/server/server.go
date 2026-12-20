@@ -40,6 +40,8 @@ type Server struct {
 	Log      *slog.Logger
 	Ready    func(context.Context) error
 	Now      func() time.Time
+	// CRMEnabled says the CRM writer runs (P4-14); campaigns that save results warn when it does not.
+	CRMEnabled bool
 }
 
 func (s *Server) now() time.Time {
@@ -73,6 +75,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST "+t+"/campaigns/{id}/complete", s.authed(ops, s.statusAction(campaign.StatusCompleted)))
 	mux.HandleFunc("POST "+t+"/campaigns/{id}/archive", s.authed(admin, s.statusAction(campaign.StatusArchived)))
 	mux.HandleFunc("GET "+t+"/campaigns/{id}/stats", s.authed(read, s.campaignStats))
+	mux.HandleFunc("GET "+t+"/campaigns/overview", s.authed(read, s.overview))
+	mux.HandleFunc("GET "+t+"/campaigns/{id}/best_time", s.authed(read, s.bestTimeReport))
 	mux.HandleFunc("GET "+t+"/campaigns/{id}/check", s.authed(read, s.checkNumber))
 
 	mux.HandleFunc("GET "+t+"/campaigns/{id}/lists", s.authed(read, s.listLists))
@@ -83,6 +87,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET "+t+"/campaigns/{id}/attempts", s.authed(read, s.listAttempts))
 	mux.HandleFunc("POST "+t+"/campaigns/{id}/attempts/{aid}/disposition", s.authed(agent, s.dispose))
 
+	mux.HandleFunc("GET "+t+"/campaigns/{id}/preview/{aid}", s.authed(agent, s.previewStatus))
 	mux.HandleFunc("POST "+t+"/campaigns/{id}/preview/next", s.authed(agent, s.previewNext))
 	mux.HandleFunc("POST "+t+"/campaigns/{id}/preview/{aid}/dial", s.authed(agent, s.previewDial))
 	mux.HandleFunc("POST "+t+"/campaigns/{id}/preview/{aid}/skip", s.authed(agent, s.previewSkip))
@@ -90,6 +95,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET "+t+"/dnc", s.authed(read, s.listDNC))
 	mux.HandleFunc("POST "+t+"/dnc", s.authed(agent, s.addDNC))
 	mux.HandleFunc("GET "+t+"/dnc/check", s.authed(agent, s.checkDNC))
+	mux.HandleFunc("POST "+t+"/dnc/count", s.authed(read, s.countDNC))
 	mux.HandleFunc("DELETE "+t+"/dnc/{list}/{phone}", s.authed(admin, s.deleteDNC))
 
 	mux.HandleFunc("GET "+t+"/packs", s.authed(read, s.listPacks))
@@ -281,9 +287,15 @@ type campaignInput struct {
 	DNCLists           []string                      `json:"dnc_lists"`
 	PreviewSeconds     *int                          `json:"preview_seconds"`
 	PreviewAutoDial    *bool                         `json:"preview_auto_dial"`
+	AIAgentID          *string                       `json:"ai_agent_id"`
+	AI                 *campaign.AISettings          `json:"ai"`
+	BestTime           *campaign.BestTimeSettings    `json:"best_time"`
+	ResultsToCRM       *bool                         `json:"results_to_crm"`
+	StartAt            json.RawMessage               `json:"start_at"` // RFC 3339, or null to start at once
+	Source             *string                       `json:"source"`
 }
 
-func (in campaignInput) apply(c *campaign.Campaign) {
+func (in campaignInput) apply(c *campaign.Campaign) error {
 	set := func(dst *string, v *string) {
 		if v != nil {
 			*dst = *v
@@ -334,6 +346,30 @@ func (in campaignInput) apply(c *campaign.Campaign) {
 	if in.PreviewAutoDial != nil {
 		c.PreviewAutoDial = *in.PreviewAutoDial
 	}
+	set(&c.AIAgentID, in.AIAgentID)
+	set(&c.Source, in.Source)
+	if in.AI != nil {
+		c.AI = *in.AI
+	}
+	if in.BestTime != nil {
+		c.BestTime = *in.BestTime
+	}
+	if in.ResultsToCRM != nil {
+		c.ResultsToCRM = *in.ResultsToCRM
+	}
+	if len(in.StartAt) > 0 {
+		var t *time.Time
+		if string(in.StartAt) != "null" {
+			var v time.Time
+			if json.Unmarshal(in.StartAt, &v) != nil || v.IsZero() {
+				return campaign.ValidationError{{Field: "start_at", Message: "Use a date and time with a timezone, or null for immediate start"}}
+			}
+			v = v.UTC()
+			t = &v
+		}
+		c.StartAt = t
+	}
+	return nil
 }
 
 func validateCampaign(c *campaign.Campaign) error {
@@ -369,7 +405,10 @@ func (s *Server) createCampaign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := &campaign.Campaign{}
-	in.apply(c)
+	if err := in.apply(c); err != nil {
+		s.fail(w, err)
+		return
+	}
 	if err := validateCampaign(c); err != nil {
 		s.fail(w, err)
 		return
@@ -406,7 +445,10 @@ func (s *Server) updateCampaign(w http.ResponseWriter, r *http.Request) {
 		problem(w, 409, "running", "Pause the campaign to change its mode or queue", "")
 		return
 	}
-	in.apply(c)
+	if err := in.apply(c); err != nil {
+		s.fail(w, err)
+		return
+	}
 	if err := validateCampaign(c); err != nil {
 		s.fail(w, err)
 		return
@@ -449,7 +491,7 @@ func (s *Server) startChecks(ctx context.Context, tid string, c *campaign.Campai
 	if rules.CallerIDRequired && c.CallerIDNumber == "" {
 		errs = append(errs, campaign.FieldError{Field: "caller_id_number", Message: "the country pack requires a caller id"})
 	}
-	if c.Mode != compliance.ModePreview && rules.AbandonMessageRequired && c.AbandonPrompt == "" {
+	if c.Mode != compliance.ModePreview && c.Mode != compliance.ModeAIAgent && rules.AbandonMessageRequired && c.AbandonPrompt == "" {
 		errs = append(errs, campaign.FieldError{Field: "abandon_prompt", Message: "the country pack requires a message on abandoned calls"})
 	}
 	if (c.Mode == compliance.ModePredictive || c.Mode == compliance.ModePower) && !rules.PredictiveAllowed {
@@ -467,7 +509,27 @@ func (s *Server) startChecks(ctx context.Context, tid string, c *campaign.Campai
 			warns = append(warns, Warning{"amd_eats_connect_time", fmt.Sprintf("The %s pack counts the %d s connect limit from the answer, and answering-machine detection takes about 1.5-2 s of it, so calls will often count as abandoned. Turn AMD off, or use a pack whose rules count from the end of the greeting.", pack.Country, rules.AbandonConnectSeconds)})
 		}
 	}
+	if c.Mode == compliance.ModeAIAgent {
+		if contains(rules.ConsentRequiredFor, compliance.ModeAIVoice) {
+			warns = append(warns, Warning{"ai_consent_required", "The country pack needs recorded consent for AI calls: numbers without consent_ai_voice on the list are skipped."})
+		}
+		if c.QueueNumber == "" {
+			warns = append(warns, Warning{"no_people_queue", "Callers the AI agent cannot take (switched off, down or full) go to the AI agent's own handover queue. Pick a queue to send them to a team of your choice."})
+		}
+	}
+	if c.ResultsToCRM && !s.CRMEnabled {
+		warns = append(warns, Warning{"crm_not_configured", "Results are to be saved to the CRM, but this dialer has no AI gateway or integrations address or signing key: results wait until it is configured."})
+	}
 	return errs, warns, nil
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) statusAction(target string) http.HandlerFunc {
@@ -516,6 +578,17 @@ func (s *Server) statusAction(target string) http.HandlerFunc {
 			if len(errs) > 0 {
 				s.fail(w, campaign.ValidationError(errs))
 				return
+			}
+			if prev != campaign.StatusRunning {
+				counts, err := s.Store.RecordCounts(ctx, tid, id, s.now())
+				if err != nil {
+					s.fail(w, err)
+					return
+				}
+				if counts["due"]+counts["scheduled"]+counts["dialing"] == 0 {
+					problem(w, 409, "no_callable_records", "No pending contacts", "Add contacts before starting. Check rejected rows and do-not-call exclusions.")
+					return
+				}
 			}
 			warns = ws
 			if len(warns) > 0 && !body.AcknowledgeWarnings && prev != campaign.StatusRunning {
@@ -700,6 +773,9 @@ func (s *Server) importList(w http.ResponseWriter, r *http.Request) {
 			rejects = append(rejects, Rejection{row, "invalid_phone"})
 			continue
 		}
+		if strings.EqualFold(x.Timezone, "UTC") {
+			x.Timezone = "Etc/UTC"
+		}
 		if x.Timezone != "" {
 			if _, err := time.LoadLocation(x.Timezone); err != nil || !strings.Contains(x.Timezone, "/") {
 				rejects = append(rejects, Rejection{row, "invalid_timezone"})
@@ -721,7 +797,13 @@ func (s *Server) importList(w http.ResponseWriter, r *http.Request) {
 		recs = append(recs, store.NewRecord{Phone: num, Timezone: x.Timezone, Consent: x.Consent, Fields: x.Fields,
 			ExternalRef: x.ExternalRef, Priority: x.Priority})
 	}
-	l, dupes, err := s.Store.ImportRecords(ctx, tid, id, name, source, recs, len(rejects), s.now())
+	// Do-not-call numbers never enter the list (P4-10); the dial-time check stays for numbers added later.
+	recs, dnc, err := s.dropDNC(ctx, tid, c, recs)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	l, dupes, err := s.Store.ImportRecords(ctx, tid, id, name, source, recs, len(rejects)+dnc, s.now())
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -729,7 +811,78 @@ func (s *Server) importList(w http.ResponseWriter, r *http.Request) {
 	if len(rejects) > 100 {
 		rejects = rejects[:100]
 	}
-	writeJSON(w, 201, map[string]any{"list": l, "added": l.Added, "duplicates": dupes, "rejected": orEmpty(rejects)})
+	writeJSON(w, 201, map[string]any{"list": l, "added": l.Added, "duplicates": dupes, "rejected_count": l.Rejected - dnc - dupes, "do_not_call": dnc, "rejected": orEmpty(rejects)})
+}
+
+// dropDNC removes numbers on the internal list or the campaign's own do-not-call lists and returns how many.
+func (s *Server) dropDNC(ctx context.Context, tid string, c *campaign.Campaign, recs []store.NewRecord) ([]store.NewRecord, int, error) {
+	phones := make([]string, len(recs))
+	for i, r := range recs {
+		phones[i] = r.Phone
+	}
+	hit, err := s.Store.DNCMatches(ctx, tid, phones, append([]string{campaign.InternalDNC}, c.DNCLists...), s.now())
+	if err != nil || len(hit) == 0 {
+		return recs, 0, err
+	}
+	kept := recs[:0]
+	n := 0
+	for _, r := range recs {
+		if hit[r.Phone] {
+			n++
+			continue
+		}
+		kept = append(kept, r)
+	}
+	return kept, n, nil
+}
+
+const maxDNCCount = 50000
+
+// countDNC answers how many of a set of numbers are on do-not-call lists, for the launch preview.
+func (s *Server) countDNC(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Phones         []string `json:"phones"`
+		Lists          []string `json:"lists"`
+		DefaultCountry string   `json:"default_country"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 8<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		problem(w, 422, "invalid", "Invalid JSON", err.Error())
+		return
+	}
+	if len(body.Phones) > maxDNCCount {
+		problem(w, 413, "too_large", fmt.Sprintf("At most %d numbers", maxDNCCount), "")
+		return
+	}
+	lists := []string{campaign.InternalDNC}
+	for _, l := range body.Lists {
+		if !validList(l) {
+			problem(w, 422, "invalid", "Invalid list name", "")
+			return
+		}
+		lists = append(lists, l)
+	}
+	seen := map[string]bool{}
+	var nums []string
+	invalid := 0
+	for _, p := range body.Phones {
+		num, err := phone.Normalize(p, body.DefaultCountry)
+		if err != nil {
+			invalid++
+			continue
+		}
+		if !seen[num] {
+			seen[num] = true
+			nums = append(nums, num)
+		}
+	}
+	hit, err := s.Store.DNCMatches(r.Context(), r.PathValue("tenant_id"), nums, lists, s.now())
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"checked": len(nums), "duplicates": len(body.Phones) - len(nums) - invalid, "invalid": invalid, "do_not_call": len(hit), "lists": lists})
 }
 
 // parseCSV reads a header row: phone (required), timezone, priority,
@@ -922,6 +1075,36 @@ func (s *Server) previewSkip(w http.ResponseWriter, r *http.Request) {
 	s.previewAct(w, r, func(e *campaign.Engine, id, ext string) error { return e.PreviewSkip(r.Context(), id, ext) })
 }
 
+// An agent can check whether an automatic preview dial actually ran, including
+// when the campaign has since been paused. Do not return customer fields here.
+func (s *Server) ownedPreview(r *http.Request, ext string) (*campaign.Attempt, error) {
+	a, err := s.Store.GetAttempt(r.Context(), r.PathValue("tenant_id"), r.PathValue("aid"))
+	if err != nil {
+		return nil, err
+	}
+	if a.CampaignID != r.PathValue("id") || a.Mode != compliance.ModePreview {
+		return nil, campaign.ErrNotFound
+	}
+	if a.PreviewAgent != ext {
+		return nil, campaign.ErrNotYours
+	}
+	return a, nil
+}
+
+func (s *Server) previewStatus(w http.ResponseWriter, r *http.Request) {
+	ext, err := extension(claimsFrom(r.Context()), r.URL.Query().Get("extension"))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	a, err := s.ownedPreview(r, ext)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"dialed_at": a.DialedAt, "outcome": a.Outcome, "ended_at": a.EndedAt})
+}
+
 func (s *Server) previewAct(w http.ResponseWriter, r *http.Request, f func(*campaign.Engine, string, string) error) {
 	var b extBody
 	if err := decode(r, &b); err != nil {
@@ -935,6 +1118,10 @@ func (s *Server) previewAct(w http.ResponseWriter, r *http.Request, f func(*camp
 	}
 	e, err := s.engine(r)
 	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if _, err := s.ownedPreview(r, ext); err != nil {
 		s.fail(w, err)
 		return
 	}

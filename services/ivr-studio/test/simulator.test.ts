@@ -26,6 +26,16 @@ describe("simulator", () => {
     assert.equal(r.steps.filter((s) => s.node_id === "menu").length, 3);
   });
 
+  it("routes only final silence to the optional timeout exit", () => {
+    const flow = menuFlow();
+    node<CollectDtmfNode>(flow, "menu").on_timeout = "support";
+    const silent = simulate(flow, { now: OPEN, events: [{ dtmf: "7" }, { no_input: true }] });
+    assert.equal(silent.target, "queue:support");
+    assert.equal(silent.steps.at(-2)?.port, "on_timeout");
+    assert.equal(simulate(flow, { now: OPEN, events: [{ no_input: true }, { dtmf: "7" }] }).target, "extension:1000");
+    assert.equal(simulate(flow, { now: OPEN, events: [{ no_input: true }, { dtmf: "1" }] }).target, "queue:sales");
+  });
+
   it("uses business hours in the schedule's time zone", () => {
     assert.equal(simulate(menuFlow(), { now: CLOSED, events: [] }).end_node, "bye");
     assert.ok(simulate(menuFlow(), { now: CLOSED, events: [] }).visited_nodes.includes("closed"));

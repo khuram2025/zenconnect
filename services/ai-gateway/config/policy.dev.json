@@ -25,7 +25,7 @@
       "redact_before_local": ["card"],
       "audit_content": "redacted",
       "injection": "block",
-      "deny_topics": ["medical diagnosis", "legal advice", "تشخيص طبي"],
+      "deny_topics": ["medical diagnosis", "legal advice", "تشخيص طبي", "استشارة قانونية", "نصيحة قانونية"],
       "refusal_message": "I'm sorry, I can't help with that here. Would you like me to connect you to a colleague?",
       "limits": {
         "monthly_budget_usd": 50,
@@ -79,7 +79,199 @@
         "tools": {
           "report_query": {
             "effect": "allow",
-            "schema": {"$comment": "services/reporting plain-language analytics, generated from its catalog; services/reporting tests fail if this drifts.","additionalProperties":false,"properties":{"compare":{"enum":["","previous_period"],"type":"string"},"dimensions":{"items":{"enum":["interval_15m","hour","day","week","month","hour_of_day","day_of_week","queue","agent","channel","language","intent","priority","outcome","wait_band","agent_state","away_reason","offer_result","offer_failure_cause","direction","hangup_cause","answered_extension","call_status","duration_band","extension","call_class","trunk","ai_agent","ai_outcome","handoff_reason","handoff_queue","ai_profile","scorecard","evaluator","sentiment"],"type":"string"},"maxItems":3,"type":"array"},"filters":{"items":{"additionalProperties":false,"properties":{"dimension":{"enum":["queue","agent","channel","language","intent","priority","outcome","wait_band","agent_state","away_reason","offer_result","offer_failure_cause","direction","hangup_cause","answered_extension","call_status","duration_band","extension","call_class","trunk","ai_agent","ai_outcome","handoff_reason","handoff_queue","ai_profile","scorecard","evaluator","sentiment"],"type":"string"},"op":{"enum":["in","not_in"],"type":"string"},"values":{"items":{"maxLength":200,"type":"string"},"maxItems":100,"minItems":1,"type":"array"}},"required":["dimension","values"],"type":"object"},"maxItems":10,"type":"array"},"limit":{"maximum":1000,"minimum":1,"type":"integer"},"metrics":{"items":{"enum":["offered","answered","abandoned","short_abandoned","overflowed","answered_within_sla","service_level_pct","abandon_rate_pct","answer_rate_pct","asa_seconds","avg_abandon_wait_seconds","max_wait_seconds","total_wait_seconds","handled","avg_talk_seconds","total_talk_seconds","avg_acw_seconds","aht_seconds","logged_in_seconds","available_seconds","reserved_seconds","on_call_seconds","wrap_up_seconds","away_seconds","occupancy_pct","utilization_pct","offers","offers_answered","offers_missed","offers_rejected","offer_answer_rate_pct","calls","calls_answered","calls_unanswered","calls_inbound","calls_outbound","calls_internal","calls_missed","call_answer_rate_pct","inbound_answer_rate_pct","avg_ring_seconds","avg_call_duration_seconds","avg_call_talk_seconds","max_call_talk_seconds","total_call_talk_seconds","total_call_minutes","calls_recorded","ai_sessions","ai_contained","ai_handoffs","ai_abandoned","ai_errors","containment_rate_pct","handoff_rate_pct","ai_avg_duration_seconds","ai_avg_turns","evaluations","avg_quality_score_pct","quality_pass_rate_pct","quality_auto_fails","negative_sentiment_pct"],"type":"string"},"maxItems":12,"minItems":1,"type":"array"},"period":{"additionalProperties":false,"properties":{"from":{"maxLength":40,"type":"string"},"preset":{"enum":["today","yesterday","this_week","last_week","this_month","last_month","last_7_days","last_30_days","last_90_days","last_6_months","last_12_months","this_year","last_year"],"type":"string"},"to":{"maxLength":40,"type":"string"}},"type":"object"},"sort":{"items":{"additionalProperties":false,"properties":{"desc":{"type":"boolean"},"field":{"maxLength":60,"type":"string"}},"required":["field"],"type":"object"},"maxItems":3,"type":"array"},"time_zone":{"maxLength":64,"type":"string"}},"required":["metrics","period"],"type":"object"}
+            "schema": {"$comment":"services/reporting plain-language analytics, generated from its catalog; services/reporting tests fail if this drifts.","additionalProperties":false,"properties":{"compare":{"enum":["","previous_period"],"type":"string"},"dimensions":{"items":{"enum":["interval_15m","hour","day","week","month","hour_of_day","day_of_week","queue","agent","channel","language","intent","priority","outcome","wait_band","agent_state","away_reason","offer_result","offer_failure_cause","direction","hangup_cause","answered_extension","call_status","duration_band","extension","call_class","trunk","office_hours","ai_agent","ai_outcome","handoff_reason","handoff_queue","ai_profile","handled_by","resolved_by","conversation_outcome","survey_score","contact_reason","wrap_up_outcome","wrap_up_method","scorecard","evaluator","sentiment"],"type":"string"},"maxItems":3,"type":"array"},"filters":{"items":{"additionalProperties":false,"properties":{"dimension":{"enum":["queue","agent","channel","language","intent","priority","outcome","wait_band","agent_state","away_reason","offer_result","offer_failure_cause","direction","hangup_cause","answered_extension","call_status","duration_band","extension","call_class","trunk","office_hours","ai_agent","ai_outcome","handoff_reason","handoff_queue","ai_profile","handled_by","resolved_by","conversation_outcome","survey_score","contact_reason","wrap_up_outcome","wrap_up_method","scorecard","evaluator","sentiment"],"type":"string"},"op":{"enum":["in","not_in"],"type":"string"},"values":{"items":{"maxLength":200,"type":"string"},"maxItems":100,"minItems":1,"type":"array"}},"required":["dimension","values"],"type":"object"},"maxItems":10,"type":"array"},"limit":{"maximum":1000,"minimum":1,"type":"integer"},"metrics":{"items":{"enum":["offered","answered","abandoned","short_abandoned","overflowed","answered_within_sla","service_level_pct","abandon_rate_pct","answer_rate_pct","asa_seconds","avg_abandon_wait_seconds","max_wait_seconds","total_wait_seconds","handled","avg_talk_seconds","total_talk_seconds","avg_acw_seconds","aht_seconds","logged_in_seconds","available_seconds","reserved_seconds","on_call_seconds","wrap_up_seconds","away_seconds","occupancy_pct","utilization_pct","offers","offers_answered","offers_missed","offers_rejected","offer_answer_rate_pct","calls","calls_answered","calls_unanswered","calls_inbound","calls_outbound","calls_internal","calls_missed","calls_outside_hours","calls_answered_outside_hours","call_answer_rate_pct","inbound_answer_rate_pct","avg_ring_seconds","avg_call_duration_seconds","avg_call_talk_seconds","max_call_talk_seconds","total_call_talk_seconds","total_call_minutes","calls_recorded","ai_sessions","ai_contained","ai_handoffs","ai_abandoned","ai_errors","containment_rate_pct","handoff_rate_pct","ai_avg_duration_seconds","ai_avg_turns","conversations","conversations_resolved","resolved_by_ai","resolved_by_agent","ai_resolution_rate_pct","conversation_resolution_rate_pct","conversations_rated","csat_avg","fcr_rate_pct","conversation_avg_handle_seconds","surveys_sent","surveys_answered","survey_response_rate_pct","survey_csat_avg","survey_satisfied_pct","surveys_declined","wrapups_drafted","wrapups_confirmed","wrapups_edited","wrapup_edited_pct","wrapup_ready_avg_seconds","wrapup_ready_5s_pct","evaluations","avg_quality_score_pct","quality_pass_rate_pct","quality_auto_fails","negative_sentiment_pct"],"type":"string"},"maxItems":12,"minItems":1,"type":"array"},"period":{"additionalProperties":false,"properties":{"from":{"maxLength":40,"type":"string"},"preset":{"enum":["today","yesterday","this_week","last_week","this_month","last_month","last_7_days","last_30_days","last_90_days","last_6_months","last_12_months","this_year","last_year"],"type":"string"},"to":{"maxLength":40,"type":"string"}},"type":"object"},"sort":{"items":{"additionalProperties":false,"properties":{"desc":{"type":"boolean"},"field":{"maxLength":60,"type":"string"}},"required":["field"],"type":"object"},"maxItems":3,"type":"array"},"time_zone":{"maxLength":64,"type":"string"}},"required":["metrics","period"],"type":"object"}
+          },
+          "crm_lookup_contact": {
+            "effect": "allow",
+            "max_calls_per_conversation": 5,
+            "schema": {
+              "$comment": "ADR 0023 read action run by services/integrations (kind read, risk low).",
+              "type": "object",
+              "properties": { "phone": { "type": "string", "pattern": "^\\+?[0-9]{6,16}$" } },
+              "required": ["phone"],
+              "additionalProperties": false
+            }
+          },
+          "create_ticket": {
+            "effect": "confirm",
+            "max_calls_per_conversation": 2,
+            "schema": {
+              "$comment": "ADR 0023 write action run by services/integrations (kind write, risk medium): the caller confirms.",
+              "type": "object",
+              "properties": {
+                "subject": { "type": "string", "minLength": 3, "maxLength": 120 },
+                "details": { "type": "string", "maxLength": 1000 },
+                "priority": { "enum": ["normal", "high"] }
+              },
+              "required": ["subject"],
+              "additionalProperties": false
+            }
+          },
+          "get_record": {
+            "effect": "allow",
+            "max_calls_per_conversation": 10,
+            "schema": {
+              "$comment": "P3-02 read action run by services/integrations (kind read, risk low).",
+              "type": "object",
+              "properties": {
+                "object": { "enum": ["booking", "case", "order"] },
+                "id": { "type": "string", "pattern": "^[A-Za-z0-9-]{1,40}$" }
+              },
+              "required": ["object", "id"],
+              "additionalProperties": false
+            }
+          },
+          "search_records": {
+            "effect": "allow",
+            "max_calls_per_conversation": 10,
+            "schema": {
+              "$comment": "P3-02 read action run by services/integrations (kind read, risk low).",
+              "type": "object",
+              "properties": {
+                "object": { "enum": ["booking", "case", "order"] },
+                "customer_phone": { "type": "string", "pattern": "^\\+?[0-9]{6,15}$" },
+                "status": { "type": "string", "maxLength": 30 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 10 }
+              },
+              "required": ["object"],
+              "additionalProperties": false
+            }
+          },
+          "log_call_outcome": {
+            "effect": "allow",
+            "max_calls_per_conversation": 10,
+            "schema": {
+              "$comment": "P4-14 campaign result written by the dialer (one conversation per attempt, retried at most 8 times); services/integrations runs it only for service:dialer.",
+              "type": "object",
+              "properties": {
+                "campaign": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "attempt_id": { "type": "string", "pattern": "^[0-9a-f-]{36}$" },
+                "attempt_no": { "type": "integer", "minimum": 1, "maximum": 50 },
+                "customer_phone": { "type": "string", "pattern": "^\\+?[0-9]{6,15}$" },
+                "customer_ref": { "type": "string", "maxLength": 80 },
+                "customer_name": { "type": "string", "maxLength": 80 },
+                "outcome": { "type": "string", "pattern": "^[a-z_]{2,30}$" },
+                "handled_by": { "enum": ["none", "person", "ai_agent", "ai_agent_then_person"] },
+                "ai_agent": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{1,39}$" },
+                "ai_outcome": { "enum": ["contained", "handoff", "abandoned", "error"] },
+                "disposition": { "type": "string", "pattern": "^[a-z0-9_]{1,40}$" },
+                "agent_extension": { "type": "string", "pattern": "^[0-9]{2,6}$" },
+                "summary": { "type": "string", "minLength": 1, "maxLength": 500 },
+                "ended_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$" },
+                "talk_seconds": { "type": "integer", "minimum": 0, "maximum": 86400 }
+              },
+              "required": ["campaign", "attempt_id", "customer_phone", "outcome", "handled_by", "summary"],
+              "additionalProperties": false
+            }
+          },
+          "create_booking": {
+            "effect": "confirm",
+            "max_calls_per_conversation": 2,
+            "schema": {
+              "$comment": "P3-02 write action run by services/integrations (kind write, risk medium, undo for 24 h): the caller confirms.",
+              "type": "object",
+              "properties": {
+                "customer_phone": { "type": "string", "pattern": "^\\+?[0-9]{6,15}$" },
+                "customer_name": { "type": "string", "maxLength": 80 },
+                "service": { "type": "string", "minLength": 3, "maxLength": 80 },
+                "start": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$" },
+                "duration_min": { "type": "integer", "minimum": 15, "maximum": 480 },
+                "notes": { "type": "string", "maxLength": 500 }
+              },
+              "required": ["customer_phone", "service", "start"],
+              "additionalProperties": false
+            }
+          },
+          "schedule_reminder": {
+            "effect": "confirm",
+            "max_calls_per_conversation": 3,
+            "schema": {
+              "$comment": "P4-06 write action run by services/integrations: a message to the customer later (SMS, WhatsApp template or email), sent by channels with quiet hours, opt-out and do-not-call checks; the caller confirms.",
+              "type": "object",
+              "properties": {
+                "channel": { "enum": ["sms", "whatsapp", "email"] },
+                "customer_phone": { "type": "string", "pattern": "^\\+?[0-9]{6,15}$" },
+                "customer_email": { "type": "string", "maxLength": 254 },
+                "customer_name": { "type": "string", "maxLength": 80 },
+                "send_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$" },
+                "message": { "type": "string", "minLength": 3, "maxLength": 500 },
+                "booking_id": { "type": "string", "pattern": "^[A-Za-z0-9-]{1,40}$" }
+              },
+              "required": ["channel", "send_at", "message"],
+              "additionalProperties": false
+            }
+          },
+          "change_booking": {
+            "effect": "confirm",
+            "max_calls_per_conversation": 2,
+            "schema": {
+              "$comment": "P4-06 write action run by services/integrations (kind write, risk medium, undo for 24 h): moves or cancels a booking and cancels its reminders; the caller confirms.",
+              "type": "object",
+              "properties": {
+                "booking_id": { "type": "string", "pattern": "^[A-Za-z0-9-]{1,40}$" },
+                "start": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$" },
+                "cancel": { "type": "boolean" }
+              },
+              "required": ["booking_id"],
+              "additionalProperties": false
+            }
+          },
+          "update_case": {
+            "effect": "confirm",
+            "max_calls_per_conversation": 3,
+            "schema": {
+              "$comment": "P3-02 write action run by services/integrations (kind write, risk medium, undo for 24 h): the caller confirms.",
+              "type": "object",
+              "properties": {
+                "case_id": { "type": "string", "pattern": "^[A-Za-z0-9-]{1,40}$" },
+                "status": { "enum": ["open", "pending", "resolved", "closed"] },
+                "priority": { "enum": ["normal", "high", "urgent"] },
+                "note": { "type": "string", "maxLength": 500 }
+              },
+              "required": ["case_id"],
+              "additionalProperties": false
+            }
+          },
+          "undo_action": {
+            "effect": "confirm",
+            "max_calls_per_conversation": 2,
+            "schema": {
+              "$comment": "P3-02 write action run by services/integrations: reverses an earlier booking or case change within 24 h; the caller confirms.",
+              "type": "object",
+              "properties": {
+                "run_id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" }
+              },
+              "required": ["run_id"],
+              "additionalProperties": false
+            }
+          },
+          "custom_action_read": {
+            "effect": "allow",
+            "max_calls_per_conversation": 10,
+            "schema": {
+              "$comment": "P3-10 no-code REST read actions run by services/integrations: action names a custom action an administrator built; the action's own input fields are checked there.",
+              "type": "object",
+              "properties": {
+                "action": { "type": "string", "pattern": "^[a-z][a-z0-9_]{2,40}$" },
+                "input": { "type": "object" }
+              },
+              "required": ["action"],
+              "additionalProperties": false
+            }
+          },
+          "custom_action_write": {
+            "effect": "confirm",
+            "max_calls_per_conversation": 3,
+            "schema": {
+              "$comment": "P3-10 no-code REST write actions run by services/integrations (queued when the system is down, P3-14): the caller confirms.",
+              "type": "object",
+              "properties": {
+                "action": { "type": "string", "pattern": "^[a-z][a-z0-9_]{2,40}$" },
+                "input": { "type": "object" }
+              },
+              "required": ["action"],
+              "additionalProperties": false
+            }
           },
           "lookup_order": {
             "effect": "allow",
@@ -133,6 +325,18 @@
                 "summary": { "type": "string", "maxLength": 1000 }
               },
               "required": ["reason"],
+              "additionalProperties": false
+            }
+          },
+          "end_conversation": {
+            "effect": "allow",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "outcome": { "enum": ["resolved"] },
+                "summary": { "type": "string", "maxLength": 500 }
+              },
+              "required": ["outcome"],
               "additionalProperties": false
             }
           },

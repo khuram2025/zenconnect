@@ -1,0 +1,828 @@
+{
+  "$comment": "Appliance agents for the compose stack (P0-10). Same agents and tools as services/voice-agent/config/agents.dev.json, with service addresses inside the compose network. Profile 'appliance' uses the on-site recognizer in conv-intel and a tone voice, so calls work with no API keys; switch an agent to 'cascade_cloud' once an OpenAI key is set in .env. API keys never go here: providers name the environment variable that holds them. P0-07 (ADR 0023): crm_lookup_contact and create_ticket run in services/integrations with the AI gateway's action grant. Tenant 4e4f5254-...-000000000001 is the Northwind Demo company (deploy/demo, P0-04): its four AI agents Noor, Sami, Huda and Rayan.",
+  "speech_providers": {
+    "conv-intel": {
+      "type": "zc-speech",
+      "url": "ws://conv-intel:8102",
+      "locality": "local"
+    },
+    "openai-tts": {
+      "type": "openai-tts",
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-4o-mini-tts",
+      "api_key_env": "OPENAI_API_KEY",
+      "locality": "cloud",
+      "voices": {
+        "en": "alloy",
+        "ar": "alloy"
+      }
+    },
+    "kokoro-local": {
+      "type": "openai-tts",
+      "base_url": "http://127.0.0.1:8880/v1",
+      "model": "kokoro",
+      "locality": "local",
+      "voices": {
+        "en": "af_heart"
+      }
+    },
+    "piper-local": {
+      "type": "openai-tts",
+      "base_url": "http://127.0.0.1:8881/v1",
+      "model": "piper",
+      "locality": "local",
+      "response_format": "wav"
+    },
+    "tone": {
+      "type": "tone"
+    },
+    "sim": {
+      "type": "sim"
+    },
+    "sim-s2s": {
+      "type": "sim-s2s"
+    }
+  },
+  "profiles": {
+    "appliance": {
+      "mode": "cascade",
+      "stt": "conv-intel",
+      "tts": "tone",
+      "route": "voice-fast"
+    },
+    "cascade_cloud": {
+      "mode": "cascade",
+      "stt": "conv-intel",
+      "tts": "openai-tts",
+      "route": "voice-fast"
+    },
+    "cascade_local": {
+      "mode": "cascade",
+      "stt": "conv-intel",
+      "tts": "kokoro-local",
+      "route": "voice-local",
+      "local_only": true
+    },
+    "edge_local": {
+      "mode": "cascade",
+      "stt": "conv-intel",
+      "tts": "piper-local",
+      "route": "voice-edge",
+      "local_only": true
+    },
+    "dual_brain": {
+      "mode": "dual_brain",
+      "stt": "conv-intel",
+      "tts": "openai-tts",
+      "route": "default",
+      "fast_route": "voice-fast",
+      "fast_after_ms": 700
+    },
+    "speech_to_speech": {
+      "mode": "speech_to_speech",
+      "s2s": "sim-s2s",
+      "tts": "tone",
+      "route": "voice-fast"
+    },
+    "dev_sim": {
+      "mode": "cascade",
+      "stt": "sim",
+      "tts": "tone",
+      "route": "voice-fast",
+      "local_only": true
+    }
+  },
+  "tenants": {
+    "default": {
+      "agents": {
+        "support": {
+          "name": "Zen Support",
+          "profile": "appliance",
+          "instructions": "You help callers check orders and request refunds. Verify the caller with their account number before any refund.",
+          "languages": [
+            "en",
+            "ar"
+          ],
+          "default_language": "en",
+          "disclosure": {
+            "en": "You are speaking with an AI assistant. This call may be recorded.",
+            "ar": "أنت تتحدث مع مساعد ذكي. قد يتم تسجيل هذه المكالمة."
+          },
+          "greeting": {
+            "en": "Hello, this is Zen Support. How can I help you today?",
+            "ar": "مرحباً، معك دعم زن. كيف أستطيع مساعدتك اليوم؟"
+          },
+          "tools": [
+            {
+              "name": "lookup_order",
+              "description": "Look up an order by its id (letters, digits and dashes).",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "order_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "order_id"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "mock",
+                "delay_ms": 300,
+                "result": {
+                  "status": "shipped",
+                  "delivery_date": "2026-12-05",
+                  "total": "AED 1,250.50"
+                }
+              }
+            },
+            {
+              "name": "verify_identity",
+              "description": "Verify the caller with the account number they typed on the keypad.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "account_number": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "account_number"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "mock",
+                "result": {
+                  "verified": false
+                },
+                "results_by_argument": {
+                  "argument": "account_number",
+                  "values": {
+                    "123456": {
+                      "verified": true,
+                      "name": "Fatima"
+                    }
+                  }
+                }
+              },
+              "facts": {
+                "identity.verified": "verified"
+              }
+            },
+            {
+              "name": "search_knowledge",
+              "description": "Search the company knowledge base (policies, opening hours, how-tos) before answering such questions.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "lang": {
+                    "enum": [
+                      "en",
+                      "ar"
+                    ]
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "knowledge",
+                "url": "http://conv-intel:8102",
+                "limit": 3
+              }
+            },
+            {
+              "name": "issue_refund",
+              "description": "Refund an order. Needs a verified caller; the caller is asked to confirm.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "amount": {
+                    "type": "number"
+                  },
+                  "currency": {
+                    "enum": [
+                      "USD",
+                      "AED",
+                      "SAR",
+                      "PKR"
+                    ]
+                  },
+                  "order_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "amount"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "mock",
+                "result": {
+                  "ok": true,
+                  "refund_id": "RF-20261202-001"
+                }
+              },
+              "confirm_prompt": {
+                "en": "I'm about to refund {amount} {currency}.",
+                "ar": "سأقوم باسترداد {amount} {currency}."
+              }
+            },
+            {
+              "name": "crm_lookup_contact",
+              "description": "Find the caller's record in the company's CRM by phone number.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "phone": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "phone"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "integration",
+                "url": "http://integrations:8095"
+              }
+            },
+            {
+              "name": "create_ticket",
+              "description": "Open a support ticket for the caller's problem. The caller is asked to confirm.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "subject": {
+                    "type": "string"
+                  },
+                  "details": {
+                    "type": "string"
+                  },
+                  "priority": {
+                    "enum": [
+                      "normal",
+                      "high"
+                    ]
+                  }
+                },
+                "required": [
+                  "subject"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "integration",
+                "url": "http://integrations:8095"
+              },
+              "confirm_prompt": {
+                "en": "I'll open a ticket about {subject}.",
+                "ar": "سأفتح طلب دعم بخصوص {subject}."
+              }
+            }
+          ],
+          "outcomes": {
+            "resolved": {
+              "type": "hangup"
+            },
+            "payment": null,
+            "emergency": null
+          },
+          "handoff": {
+            "queue": "support",
+            "skills_by_language": {
+              "ar": [
+                "lang_ar"
+              ]
+            },
+            "priority": 5,
+            "fallback": {
+              "type": "voicemail",
+              "value": "1000"
+            }
+          },
+          "lexicon": {
+            "en": {
+              "Zen": "Zen"
+            }
+          }
+        },
+        "reception": {
+          "name": "Front Desk",
+          "profile": "appliance",
+          "instructions": "You are the front desk. Find out who the caller wants and transfer them to a person.",
+          "languages": [
+            "en"
+          ],
+          "default_language": "en",
+          "greeting": {
+            "en": "Good day, front desk speaking."
+          },
+          "outcomes": {
+            "resolved": {
+              "type": "hangup"
+            }
+          },
+          "handoff": {
+            "queue": "reception"
+          }
+        }
+      }
+    },
+    "4e4f5254-4857-4e44-8000-000000000001": {
+      "agents": {
+        "noor": {
+          "name": "Noor",
+          "profile": "appliance",
+          "instructions": "You are Noor, Northwind's AI assistant for reception and order tracking. Northwind sells electronics and home appliances in the UAE. Answer questions about orders, deliveries and opening hours, and route other calls. Verify the caller before sharing order details. Hand over to a person when the caller asks or when you are unsure.",
+          "languages": [
+            "en",
+            "ar"
+          ],
+          "default_language": "en",
+          "disclosure": {
+            "en": "You are speaking with Northwind's AI assistant. This call may be recorded.",
+            "ar": "أنت تتحدث مع المساعد الذكي لنورثويند. قد يتم تسجيل هذه المكالمة."
+          },
+          "greeting": {
+            "en": "Hello, this is Noor from Northwind. How can I help you today?",
+            "ar": "مرحباً، معك نور من نورثويند. كيف أستطيع مساعدتك؟"
+          },
+          "tools": [
+            {
+              "name": "crm_lookup_contact",
+              "description": "Find the caller's record in the company's CRM by phone number.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "phone": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "phone"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "integration",
+                "url": "http://integrations:8095"
+              }
+            },
+            {
+              "name": "search_knowledge",
+              "description": "Search the company knowledge base (policies, opening hours, how-tos) before answering such questions.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "lang": {
+                    "enum": [
+                      "en",
+                      "ar"
+                    ]
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "knowledge",
+                "url": "http://conv-intel:8102",
+                "limit": 3
+              }
+            },
+            {
+              "name": "create_ticket",
+              "description": "Open a support ticket for the caller's problem. The caller is asked to confirm.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "subject": {
+                    "type": "string"
+                  },
+                  "details": {
+                    "type": "string"
+                  },
+                  "priority": {
+                    "enum": [
+                      "normal",
+                      "high"
+                    ]
+                  }
+                },
+                "required": [
+                  "subject"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "integration",
+                "url": "http://integrations:8095"
+              },
+              "confirm_prompt": {
+                "en": "I'll open a ticket about {subject}.",
+                "ar": "سأفتح طلب دعم بخصوص {subject}."
+              }
+            },
+            {
+              "name": "lookup_order",
+              "description": "Look up a Northwind order by its number, for example NW-418202.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "order_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "order_id"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "mock",
+                "delay_ms": 250,
+                "result": {
+                  "status": "out_for_delivery",
+                  "delivery_eta": "today before 6 PM",
+                  "items": 1
+                }
+              }
+            }
+          ],
+          "outcomes": {
+            "resolved": {
+              "type": "hangup"
+            }
+          },
+          "handoff": {
+            "queue": "order_tracking",
+            "skills_by_language": {
+              "ar": [
+                "arabic"
+              ]
+            },
+            "priority": 3
+          }
+        },
+        "sami": {
+          "name": "Sami",
+          "profile": "appliance",
+          "instructions": "You are Sami, Northwind's AI assistant for billing and invoices. Northwind sells electronics and home appliances in the UAE. Help with invoice copies, refunds and payment questions. Never take card numbers on the call. Verify the caller before sharing order details. Hand over to a person when the caller asks or when you are unsure.",
+          "languages": [
+            "en",
+            "ar"
+          ],
+          "default_language": "en",
+          "disclosure": {
+            "en": "You are speaking with Northwind's AI assistant. This call may be recorded.",
+            "ar": "أنت تتحدث مع المساعد الذكي لنورثويند. قد يتم تسجيل هذه المكالمة."
+          },
+          "greeting": {
+            "en": "Hello, this is Sami from Northwind billing. How can I help?",
+            "ar": "مرحباً، معك سامي من قسم الفواتير في نورثويند. كيف أساعدك؟"
+          },
+          "tools": [
+            {
+              "name": "crm_lookup_contact",
+              "description": "Find the caller's record in the company's CRM by phone number.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "phone": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "phone"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "integration",
+                "url": "http://integrations:8095"
+              }
+            },
+            {
+              "name": "search_knowledge",
+              "description": "Search the company knowledge base (policies, opening hours, how-tos) before answering such questions.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "lang": {
+                    "enum": [
+                      "en",
+                      "ar"
+                    ]
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "knowledge",
+                "url": "http://conv-intel:8102",
+                "limit": 3
+              }
+            },
+            {
+              "name": "create_ticket",
+              "description": "Open a support ticket for the caller's problem. The caller is asked to confirm.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "subject": {
+                    "type": "string"
+                  },
+                  "details": {
+                    "type": "string"
+                  },
+                  "priority": {
+                    "enum": [
+                      "normal",
+                      "high"
+                    ]
+                  }
+                },
+                "required": [
+                  "subject"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "integration",
+                "url": "http://integrations:8095"
+              },
+              "confirm_prompt": {
+                "en": "I'll open a ticket about {subject}.",
+                "ar": "سأفتح طلب دعم بخصوص {subject}."
+              }
+            }
+          ],
+          "outcomes": {
+            "resolved": {
+              "type": "hangup"
+            }
+          },
+          "handoff": {
+            "queue": "billing",
+            "skills_by_language": {
+              "ar": [
+                "arabic"
+              ]
+            },
+            "priority": 3
+          }
+        },
+        "huda": {
+          "name": "Huda",
+          "profile": "appliance",
+          "instructions": "You are Huda, Northwind's AI assistant for appointments and technician visits. Northwind sells electronics and home appliances in the UAE. Book, move or cancel installation and technician visits. Verify the caller before sharing order details. Hand over to a person when the caller asks or when you are unsure.",
+          "languages": [
+            "en",
+            "ar"
+          ],
+          "default_language": "en",
+          "disclosure": {
+            "en": "You are speaking with Northwind's AI assistant. This call may be recorded.",
+            "ar": "أنت تتحدث مع المساعد الذكي لنورثويند. قد يتم تسجيل هذه المكالمة."
+          },
+          "greeting": {
+            "en": "Hello, this is Huda from Northwind. I can book or change a visit for you.",
+            "ar": "مرحباً، معك هدى من نورثويند. أستطيع حجز أو تعديل موعد الزيارة."
+          },
+          "tools": [
+            {
+              "name": "crm_lookup_contact",
+              "description": "Find the caller's record in the company's CRM by phone number.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "phone": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "phone"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "integration",
+                "url": "http://integrations:8095"
+              }
+            },
+            {
+              "name": "search_knowledge",
+              "description": "Search the company knowledge base (policies, opening hours, how-tos) before answering such questions.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "lang": {
+                    "enum": [
+                      "en",
+                      "ar"
+                    ]
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "knowledge",
+                "url": "http://conv-intel:8102",
+                "limit": 3
+              }
+            },
+            {
+              "name": "create_ticket",
+              "description": "Open a support ticket for the caller's problem. The caller is asked to confirm.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "subject": {
+                    "type": "string"
+                  },
+                  "details": {
+                    "type": "string"
+                  },
+                  "priority": {
+                    "enum": [
+                      "normal",
+                      "high"
+                    ]
+                  }
+                },
+                "required": [
+                  "subject"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "integration",
+                "url": "http://integrations:8095"
+              },
+              "confirm_prompt": {
+                "en": "I'll open a ticket about {subject}.",
+                "ar": "سأفتح طلب دعم بخصوص {subject}."
+              }
+            }
+          ],
+          "outcomes": {
+            "resolved": {
+              "type": "hangup"
+            }
+          },
+          "handoff": {
+            "queue": "customer_support",
+            "skills_by_language": {
+              "ar": [
+                "arabic"
+              ]
+            },
+            "priority": 3
+          }
+        },
+        "rayan": {
+          "name": "Rayan",
+          "profile": "appliance",
+          "instructions": "You are Rayan, Northwind's AI assistant for payment reminders. Northwind sells electronics and home appliances in the UAE. You make outbound reminder calls about installments that are due. Be brief and polite; offer a secure payment link by SMS. Verify the caller before sharing order details. Hand over to a person when the caller asks or when you are unsure.",
+          "languages": [
+            "en",
+            "ar"
+          ],
+          "default_language": "en",
+          "disclosure": {
+            "en": "You are speaking with Northwind's AI assistant. This call may be recorded.",
+            "ar": "أنت تتحدث مع المساعد الذكي لنورثويند. قد يتم تسجيل هذه المكالمة."
+          },
+          "greeting": {
+            "en": "Hello, this is Rayan calling from Northwind about your account.",
+            "ar": "مرحباً، معك ريان من نورثويند بخصوص حسابك."
+          },
+          "tools": [
+            {
+              "name": "crm_lookup_contact",
+              "description": "Find the caller's record in the company's CRM by phone number.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "phone": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "phone"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "integration",
+                "url": "http://integrations:8095"
+              }
+            },
+            {
+              "name": "search_knowledge",
+              "description": "Search the company knowledge base (policies, opening hours, how-tos) before answering such questions.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "lang": {
+                    "enum": [
+                      "en",
+                      "ar"
+                    ]
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "knowledge",
+                "url": "http://conv-intel:8102",
+                "limit": 3
+              }
+            },
+            {
+              "name": "create_ticket",
+              "description": "Open a support ticket for the caller's problem. The caller is asked to confirm.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "subject": {
+                    "type": "string"
+                  },
+                  "details": {
+                    "type": "string"
+                  },
+                  "priority": {
+                    "enum": [
+                      "normal",
+                      "high"
+                    ]
+                  }
+                },
+                "required": [
+                  "subject"
+                ],
+                "additionalProperties": false
+              },
+              "executor": {
+                "type": "integration",
+                "url": "http://integrations:8095"
+              },
+              "confirm_prompt": {
+                "en": "I'll open a ticket about {subject}.",
+                "ar": "سأفتح طلب دعم بخصوص {subject}."
+              }
+            }
+          ],
+          "outcomes": {
+            "resolved": {
+              "type": "hangup"
+            }
+          },
+          "handoff": {
+            "queue": "billing",
+            "skills_by_language": {
+              "ar": [
+                "arabic"
+              ]
+            },
+            "priority": 3
+          }
+        }
+      }
+    }
+  }
+}

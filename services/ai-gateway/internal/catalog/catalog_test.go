@@ -8,7 +8,7 @@ func TestEmbeddedCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Every route other services call has a task with a recommendation.
-	for _, route := range []string{"default", "voice-fast", "chat-fast", "copilot", "call-summary", "call-insights", "qa-score", "analytics", "ivr-author", "stt-live", "stt-batch", "tts"} {
+	for _, route := range []string{"default", "voice-fast", "chat-fast", "copilot", "translate", "call-summary", "call-insights", "qa-score", "analytics", "ivr-author", "stt-live", "stt-batch", "tts"} {
 		if _, ok := c.Task(route); !ok {
 			t.Errorf("no task %s", route)
 		}

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,7 @@ type fakeSF struct {
 	expireNext bool
 	tasks      map[string]map[string]any // by CallObject
 	lastSOSL   string
+	lastSOQL   string
 	jwtKey     *rsa.PublicKey
 }
 
@@ -79,6 +81,29 @@ func (f *fakeSF) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			{"attributes":{"type":"Contact","url":"/x"},"Id":"003000000000001AAA","Name":"Sara Ali","Email":"sara@acme.example",
 			 "Phone":"0501234567","OwnerId":"005000000000001AAA","AccountId":"001000000000001AAA","Account":{"attributes":{"type":"Account"},"Name":"Acme Corp"}},
 			{"attributes":{"type":"Lead","url":"/x"},"Id":"00Q000000000001AAA","Name":"Omar K","Company":"Globex","MobilePhone":"+966501234567"}]}`)
+	case r.URL.Path == "/services/data/v62.0/sobjects/Contact/listviews":
+		_, _ = io.WriteString(w, `{"listviews":[{"id":"00B000000000001AAA","label":"Overdue renewals","soqlCompatible":true},
+			{"id":"00B000000000002AAA","label":"Recently viewed","soqlCompatible":false}]}`)
+	case r.URL.Path == "/services/data/v62.0/sobjects/Lead/listviews":
+		_, _ = io.WriteString(w, `{"listviews":[{"id":"00B000000000003AAA","label":"Open leads","soqlCompatible":true}]}`)
+	case r.URL.Path == "/services/data/v62.0/sobjects/Contact/listviews/00B000000000001AAA/describe":
+		_, _ = io.WriteString(w, `{"query":"SELECT Name, Email, Id FROM Contact WHERE Renewal_Overdue__c = true ORDER BY Name ASC NULLS FIRST, Id ASC NULLS FIRST LIMIT 500"}`)
+	case r.URL.Path == "/services/data/v62.0/query/" && strings.Contains(r.URL.Query().Get("q"), "FROM Contact WHERE Renewal_Overdue__c"):
+		f.lastSOQL = r.URL.Query().Get("q")
+		_, _ = io.WriteString(w, `{"totalSize":4,"done":false,"nextRecordsUrl":"/services/data/v62.0/query/01gD0000002HU6KIAW-2000","records":[
+			{"attributes":{"type":"Contact"},"Id":"003000000000011AAA","Name":"Sara Ali","Phone":"+966 50 123 4567","Account":{"Name":"Acme Corp"}},
+			{"attributes":{"type":"Contact"},"Id":"003000000000012AAA","Name":"No Number","Phone":null,"MobilePhone":null}]}`)
+	case r.URL.Path == "/services/data/v62.0/query/01gD0000002HU6KIAW-2000":
+		_, _ = io.WriteString(w, `{"totalSize":4,"done":true,"records":[
+			{"attributes":{"type":"Contact"},"Id":"003000000000013AAA","Name":"Omar K","MobilePhone":"0501112222"},
+			{"attributes":{"type":"Contact"},"Id":"003000000000014AAA","Name":"Mei Chen","Phone":"+1 212 555 0100"}]}`)
+	case r.URL.Path == "/services/data/v62.0/query/" && strings.Contains(r.URL.Query().Get("q"), "FROM Account WHERE Id"):
+		f.lastSOQL = r.URL.Query().Get("q")
+		_, _ = io.WriteString(w, `{"totalSize":1,"done":true,"records":[{"attributes":{"type":"Account"},"Id":"001000000000001AAA",
+			"Type":"Customer - Direct","Lifetime_Value__c":48250.5,
+			"Cases":{"totalSize":1,"done":true,"records":[{"Id":"500000000000001AAA","CaseNumber":"00001026","Subject":"Invoice disputed","Status":"Escalated","CreatedDate":"2026-12-10T08:15:00.000+0000"}]},
+			"Orders":{"totalSize":2,"done":true,"records":[{"Id":"801000000000002AAA","OrderNumber":"00000102","Status":"Activated","TotalAmount":1200,"EffectiveDate":"2026-12-12"},
+			  {"Id":"801000000000001AAA","OrderNumber":"00000101","Status":"Draft","TotalAmount":null,"EffectiveDate":"2026-11-30"}]}}]}`)
 	case r.URL.Path == "/services/data/v62.0/query/":
 		q := r.URL.Query().Get("q")
 		id := between(q, "CallObject = '", "'")
@@ -254,5 +279,81 @@ func TestConfigErrors(t *testing.T) {
 		Secrets: map[string]string{"private_key_pem": "nope"}}, connector.Deps{})
 	if connector.KindOf(err) != connector.KindConfig {
 		t.Errorf("bad key accepted: %v", err)
+	}
+}
+
+func TestLookupProfile(t *testing.T) {
+	f, ts := newFake(t)
+	ctx := context.Background()
+	p, _ := connector.ParsePhone("+966501234567", "")
+	// Off by default: no account query, no profile.
+	c := build(t, ts, nil, map[string]string{"client_secret": "csecret"})
+	got, err := c.LookupContacts(ctx, p)
+	if err != nil || got[0].Profile != nil || f.lastSOQL != "" {
+		t.Fatalf("profile off: %+v %v %q", got, err, f.lastSOQL)
+	}
+	c = build(t, ts, map[string]any{"profile": true, "value_field": "Lifetime_Value__c", "currency": "SAR"}, map[string]string{"client_secret": "csecret"})
+	got, err = c.LookupContacts(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.lastSOQL, "SELECT Id, Type, Lifetime_Value__c, (SELECT Id, CaseNumber") || !strings.Contains(f.lastSOQL, "WHERE Id = '001000000000001AAA'") {
+		t.Errorf("soql %q", f.lastSOQL)
+	}
+	pr := got[0].Profile // the contact of Acme Corp
+	if pr == nil || got[1].Profile != nil || got[2].Profile != nil {
+		t.Fatalf("profile once, on the account's contact: %+v", got)
+	}
+	if pr.Segment != "Customer - Direct" || pr.LifetimeValue == nil || pr.LifetimeValue.Amount != 48250.5 || pr.LifetimeValue.Currency != "SAR" {
+		t.Errorf("segment/value %+v %+v", pr.Segment, pr.LifetimeValue)
+	}
+	if len(pr.OpenCases) != 1 || pr.OpenCases[0].ID != "00001026" || pr.OpenCases[0].At == nil || pr.OpenCases[0].URL != ts.URL+"/lightning/r/Case/500000000000001AAA/view" {
+		t.Errorf("cases %+v", pr.OpenCases)
+	}
+	if len(pr.RecentOrders) != 2 || pr.RecentOrders[0].Amount.Amount != 1200 || pr.RecentOrders[1].Amount != nil {
+		t.Errorf("orders %+v", pr.RecentOrders)
+	}
+	// A field name that is not an API name is refused; the matches still come back.
+	f.lastSOQL = ""
+	c = build(t, ts, map[string]any{"profile": true, "segment_field": "Type) FROM User --"}, map[string]string{"client_secret": "csecret"})
+	got, err = c.LookupContacts(ctx, p)
+	if err != nil || len(got) != 3 || got[0].Profile != nil || f.lastSOQL != "" {
+		t.Errorf("bad field: %+v %v %q", got, err, f.lastSOQL)
+	}
+}
+
+func TestListViewAudiences(t *testing.T) {
+	f, ts := newFake(t)
+	c := build(t, ts, nil, map[string]string{"client_secret": "csecret"})
+	ctx := context.Background()
+	if !Manifest.Has(connector.CapAudiences) {
+		t.Fatal("manifest lacks audiences")
+	}
+	list, err := c.Audiences(ctx)
+	if err != nil || len(list) != 2 || list[0].ID != "Contact:00B000000000001AAA" || list[0].Name != "Overdue renewals (Contacts)" ||
+		list[1].ID != "Lead:00B000000000003AAA" {
+		t.Fatalf("audiences %+v %v", list, err)
+	}
+	// The list view's filter and order are kept, its LIMIT dropped, and both pages read.
+	ms, total, noPhone, err := c.AudienceMembers(ctx, list[0].ID, 100)
+	if err != nil || total != 4 || noPhone != 1 || len(ms) != 3 {
+		t.Fatalf("members %+v total %d no phone %d %v", ms, total, noPhone, err)
+	}
+	if !strings.HasPrefix(f.lastSOQL, "SELECT Id, Name, Phone, MobilePhone, Account.Name FROM Contact WHERE Renewal_Overdue__c = true ORDER BY") ||
+		strings.Contains(f.lastSOQL, "LIMIT") {
+		t.Fatalf("soql %q", f.lastSOQL)
+	}
+	if ms[0].Phone != "+966 50 123 4567" || ms[0].Fields["Account"] != "Acme Corp" || ms[0].ExternalRef != "003000000000011AAA" ||
+		ms[1].Phone != "0501112222" || ms[2].Name != "Mei Chen" {
+		t.Fatalf("members %+v", ms)
+	}
+	// A limit stops reading early.
+	if ms, _, _, _ = c.AudienceMembers(ctx, list[0].ID, 1); len(ms) != 1 {
+		t.Fatalf("limit: %d", len(ms))
+	}
+	for _, bad := range []string{"Account:00B000000000001AAA", "Contact:00B000000000009AAA", "Contact:x' OR Id != '"} {
+		if _, _, _, err := c.AudienceMembers(ctx, bad, 10); !errors.Is(err, connector.ErrRecordNotFound) {
+			t.Fatalf("%s: %v", bad, err)
+		}
 	}
 }

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import pg from "pg";
 import type { Config } from "../config.js";
 
@@ -5,6 +6,12 @@ export type Tx = pg.PoolClient;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isUuid = (s: unknown): s is string => typeof s === "string" && UUID_RE.test(s);
+
+/**
+ * The signed-in user of the current request (app.ts enters it for every request). Transactions
+ * set it as app.actor, so the settings history (migration 094) records who changed what.
+ */
+export const requestActor = new AsyncLocalStorage<{ actor: () => string | null | undefined }>();
 
 /**
  * PostgreSQL access as the non-superuser role zen_app.
@@ -30,9 +37,13 @@ export class Db {
     const c = await this.pool.connect();
     try {
       await c.query("BEGIN");
+      const actor = requestActor.getStore()?.actor();
+      const who = isUuid(actor) ? actor : null;
       if (tenantId !== null) {
         if (!isUuid(tenantId)) throw new Error("invalid tenant id");
-        await c.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+        await c.query("SELECT set_config('app.tenant_id', $1, true), set_config('app.actor', coalesce($2, ''), true)", [tenantId, who]);
+      } else if (who) {
+        await c.query("SELECT set_config('app.actor', $1, true)", [who]);
       }
       const r = await fn(c);
       await c.query("COMMIT");

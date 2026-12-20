@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+import { api, readJson } from "@/lib/api";
 import { svc, useServiceAvailable } from "@/lib/svc";
 import { getHost } from "@/lib/host-bridge";
 import type { Me } from "@/lib/types";
@@ -94,7 +94,7 @@ export interface Member { user_id: string; role: "owner" | "member"; last_read_s
 
 export interface Conversation {
   id: string;
-  kind: "direct" | "group" | "announcement";
+  kind: "direct" | "group" | "announcement" | "channel";
   title: string | null;
   topic: string | null;
   created_by: string | null;
@@ -105,7 +105,30 @@ export interface Conversation {
   last_message: { id: string; seq: number; sender_id: string | null; kind: string; preview: string; has_files: boolean; deleted: boolean; created_at: string } | null;
   members: Member[];
   me: { role: "owner" | "member"; last_read_seq: number; muted: boolean; pinned: boolean; hidden: boolean; unread: number; mention_unread: number };
+  /** Channels: the team, and whether this is its General channel. */
+  team_id?: string | null;
+  is_general?: boolean;
 }
+
+export type TeamColor = "indigo" | "violet" | "sky" | "teal" | "emerald" | "amber" | "rose" | "slate";
+
+/** A team: people with channels (services/collab, migration 133). */
+export interface Team {
+  id: string;
+  name: string;
+  description: string | null;
+  visibility: "public" | "private";
+  color: TeamColor;
+  created_by: string | null;
+  created_at: string;
+  member_count: number;
+  /** null when the caller is not a member (a public team they can join). */
+  my_role: "owner" | "member" | null;
+  members?: Array<{ user_id: string; role: "owner" | "member"; joined_at: string }>;
+}
+
+export interface ThreadSummary { count: number; last_at: string | null; user_ids: string[]; latest: Message[] }
+export type Priority = "normal" | "important" | "urgent";
 
 export interface FileRef { id: string; filename: string; content_type: string; size: number; width: number | null; height: number | null }
 
@@ -114,7 +137,7 @@ export interface Message {
   conversation_id: string;
   seq: number;
   sender_id: string | null;
-  kind: "text" | "system" | "call";
+  kind: "text" | "system" | "call" | "meeting";
   body: string;
   reply_to: { id: string; sender_id: string | null; preview: string; deleted: boolean } | null;
   mentions: string[];
@@ -125,8 +148,27 @@ export interface Message {
   created_at: string;
   edited_at: string | null;
   deleted_at: string | null;
+  /** Channels: the post a reply answers; a post's subject and thread. */
+  thread_root?: string | null;
+  subject?: string | null;
+  priority?: Priority;
+  /** Orders channel posts (a post with a new reply moves down). Equal to seq elsewhere. */
+  activity_seq?: number;
+  thread?: ThreadSummary | null;
   /** Client-side only: a message being sent or that failed. */
   pending?: "sending" | "failed";
+}
+
+export interface SharedFile extends FileRef { message_id: string; sender_id: string | null; sent_at: string }
+
+export interface ActivityItem {
+  type: "mention" | "reply" | "reaction";
+  at: string;
+  actor_id: string | null;
+  conversation_id: string;
+  emoji?: string | null;
+  message: Message;
+  unread: boolean;
 }
 
 export interface MessagePage { items: Message[]; has_more: boolean }
@@ -275,9 +317,39 @@ export function useCollabMe(tid: string, enabled = true) {
 export function useConversations(tid: string, enabled = true) {
   return useQuery({
     queryKey: collabKey(tid, "conversations"),
-    queryFn: () => collab<{ items: Conversation[] }>(tid, "conversations?limit=200").then((r) => r.items),
+    queryFn: () => collab<{ items: Conversation[] }>(tid, "conversations?limit=200&include_channels=true").then((r) => r.items),
     enabled,
     staleTime: 30_000,
+  });
+}
+
+/** The teams the user is in (with discover: public teams they can join). */
+export function useTeams(tid: string, enabled = true, discover = false) {
+  return useQuery({
+    queryKey: collabKey(tid, "teams", discover ? "discover" : "mine"),
+    queryFn: () => collab<{ items: Team[] }>(tid, `teams${discover ? "?discover=true" : ""}`).then((r) => r.items),
+    enabled,
+    staleTime: 60_000,
+  });
+}
+
+/** The Activity feed: mentions, replies in my threads, reactions to my messages. */
+export function useActivity(tid: string, enabled = true) {
+  return useQuery({
+    queryKey: collabKey(tid, "activity"),
+    queryFn: () => collab<{ items: ActivityItem[]; unread: number }>(tid, "activity?limit=60"),
+    enabled,
+    staleTime: 30_000,
+  });
+}
+
+/** Ids of the messages the user saved. */
+export function useSaved(tid: string, enabled = true) {
+  return useQuery({
+    queryKey: collabKey(tid, "saved"),
+    queryFn: () => collab<{ items: Message[] }>(tid, "saved?limit=200").then((r) => r.items),
+    enabled,
+    staleTime: 60_000,
   });
 }
 
@@ -313,10 +385,15 @@ function chime() {
 
 /** Plain text of a message body for previews: <@id> becomes @Name, markdown marks are dropped. */
 export function plainText(body: string, names: (id: string) => string) {
-  return body.replace(/<@([0-9a-f-]{36})>/g, (_m, id: string) => `@${names(id)}`).replace(/[*_`]{1,3}/g, "");
+  return body
+    .replace(/<@([0-9a-f-]{36})>/g, (_m, id: string) => `@${names(id)}`)
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1")
+    .replace(/^\s*(?:[-*•]|\d{1,3}[.)]|>)\s+/gm, "")
+    .replace(/[*_`~]{1,3}/g, "");
 }
 
 export function conversationTitle(c: Conversation, myId: string, people: Map<string, Person>) {
+  if (c.kind === "channel") return c.title ?? "Channel";
   if (c.kind === "direct") {
     const other = c.members.find((m) => m.user_id !== myId);
     return (other && people.get(other.user_id)?.display_name) ?? "Former colleague";
@@ -337,7 +414,7 @@ export function urlName(s: string) {
 export function chatUrlNames(convs: Conversation[], myId: string, people: Map<string, Person>) {
   const slugOf = new Map<string, string>();
   const idOf = new Map<string, string>();
-  const sorted = [...convs].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+  const sorted = [...convs].filter((c) => c.kind !== "channel").sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
   for (const c of sorted) {
     const base = urlName(conversationTitle(c, myId, people)) || "chat";
     let name = base;
@@ -356,16 +433,36 @@ export function otherMember(c: Conversation, myId: string) {
 
 // ---- cache updates from events ------------------------------------------------------
 
-function upsertMessage(qc: QueryClient, tid: string, m: Message) {
-  qc.setQueryData<MessagePage>(collabKey(tid, "messages", m.conversation_id), (old) => {
+/** Order of a page: channel posts by newest activity, everything else by seq; unsent ones last. */
+export const byActivity = (a: Message, b: Message) =>
+  (a.pending ? 1 : 0) - (b.pending ? 1 : 0) || (a.activity_seq ?? a.seq) - (b.activity_seq ?? b.seq) || a.seq - b.seq;
+
+/** Cache key of a message's page: a channel thread's replies, or the conversation (posts for a channel). */
+export const pageKey = (tid: string, m: Pick<Message, "conversation_id" | "thread_root">) =>
+  m.thread_root ? collabKey(tid, "thread", m.conversation_id, m.thread_root) : collabKey(tid, "messages", m.conversation_id);
+
+export function upsertMessage(qc: QueryClient, tid: string, m: Message) {
+  qc.setQueryData<MessagePage>(pageKey(tid, m), (old) => {
     if (!old) return old;
     const items = old.items.slice();
     const i = items.findIndex((x) => x.id === m.id || (m.client_id && x.client_id === m.client_id && x.pending));
-    if (i >= 0) items[i] = m;
+    // Keep a post's thread summary when an edit or delete event carries none.
+    if (i >= 0) items[i] = { ...m, thread: m.thread ?? items[i]!.thread };
     else {
       items.push(m);
-      items.sort((a, b) => (a.pending ? 1 : 0) - (b.pending ? 1 : 0) || a.seq - b.seq);
+      items.sort(byActivity);
     }
+    return { ...old, items };
+  });
+}
+
+/** A post's thread changed: new summary and newest replies; the post moves to its new place. */
+function putPost(qc: QueryClient, tid: string, post: Message) {
+  qc.setQueryData<MessagePage>(collabKey(tid, "messages", post.conversation_id), (old) => {
+    if (!old) return old;
+    if (!old.items.some((x) => x.id === post.id)) return old;
+    const items = old.items.map((x) => (x.id === post.id ? post : x));
+    items.sort(byActivity);
     return { ...old, items };
   });
 }
@@ -465,12 +562,32 @@ export function CollabProvider({ me, tid, children }: { me: Me; tid: string | un
           refreshConvs();
           qc.removeQueries({ queryKey: collabKey(t, "messages", d.conversation_id) });
           break;
+        case "team.created":
+        case "team.updated":
+        case "team.removed":
+          void qc.invalidateQueries({ queryKey: collabKey(t, "teams") });
+          void qc.invalidateQueries({ queryKey: collabKey(t, "team", d.team_id) });
+          refreshConvs();
+          break;
+        case "thread.updated":
+          putPost(qc, t, d.post as Message);
+          break;
+        case "saved.changed":
+          void qc.invalidateQueries({ queryKey: collabKey(t, "saved") });
+          break;
+        case "activity.seen":
+          qc.setQueryData<{ items: ActivityItem[]; unread: number }>(collabKey(t, "activity"), (old) =>
+            old ? { items: old.items.map((x) => ({ ...x, unread: false })), unread: 0 } : old);
+          break;
         case "message.created": {
           const m = d.message as Message;
           upsertMessage(qc, t, m);
           if (m.sender_id) store.setTyping(m.conversation_id, m.sender_id, false);
           refreshConvs();
-          if (m.sender_id && m.sender_id !== myId && m.kind !== "system") notify(m);
+          if (m.sender_id && m.sender_id !== myId && m.kind !== "system") {
+            notify(m);
+            if (m.mentions.includes(myId) || m.thread_root) activityChanged();
+          }
           break;
         }
         case "message.updated":
@@ -478,11 +595,15 @@ export function CollabProvider({ me, tid, children }: { me: Me; tid: string | un
           upsertMessage(qc, t, d.message as Message);
           refreshConvs();
           break;
-        case "reaction.changed":
-          qc.setQueryData<MessagePage>(collabKey(t, "messages", d.conversation_id), (old) =>
-            old ? { ...old, items: old.items.map((x) => (x.id === d.message_id ? { ...x, reactions: d.reactions } : x)) } : old,
-          );
+        case "reaction.changed": {
+          const patch = (old: MessagePage | undefined) =>
+            old ? { ...old, items: old.items.map((x) => (x.id === d.message_id ? { ...x, reactions: d.reactions } : x)) } : old;
+          qc.setQueryData<MessagePage>(collabKey(t, "messages", d.conversation_id), patch);
+          // A reply in an open thread.
+          for (const [key] of qc.getQueriesData<MessagePage>({ queryKey: collabKey(t, "thread", d.conversation_id) })) qc.setQueryData<MessagePage>(key, patch);
+          if (d.added && d.user_id !== myId) activityChanged();
           break;
+        }
         case "read.updated":
           qc.setQueryData<Conversation[]>(collabKey(t, "conversations"), (old) =>
             old?.map((c) =>
@@ -500,6 +621,15 @@ export function CollabProvider({ me, tid, children }: { me: Me; tid: string | un
     };
     es.onerror = () => setConnected(false);
 
+    let activityTimer: ReturnType<typeof setTimeout> | null = null;
+    function activityChanged() {
+      if (activityTimer) return;
+      activityTimer = setTimeout(() => {
+        activityTimer = null;
+        void qc.invalidateQueries({ queryKey: collabKey(t, "activity") });
+      }, 800);
+    }
+
     function notify(m: Message) {
       const conv = convsRef.current?.find((c) => c.id === m.conversation_id);
       const mentioned = m.mentions.includes(myId);
@@ -512,8 +642,13 @@ export function CollabProvider({ me, tid, children }: { me: Me; tid: string | un
       const names = (id: string) => peopleRef.current.get(id)?.display_name ?? "Someone";
       const sender = names(m.sender_id!);
       const where = conv && conv.kind !== "direct" ? ` in ${conv.title}` : "";
+      if (conv?.kind === "channel" && !mentioned && !m.thread_root && m.priority !== "urgent" && m.priority !== "important") {
+        // Channel posts badge the channel; only mentions and important posts pop up (as in workplace chat apps).
+        return;
+      }
+      if (conv?.kind === "channel" && m.thread_root && !mentioned) return;
       const showText = prefs.previews !== false;
-      const text = !showText ? "New message" : m.kind === "call" ? `Shared a call: ${String(m.meta.name ?? m.meta.number ?? "")}` : m.files.length && !m.body ? `Sent ${m.files.length === 1 ? m.files[0]!.filename : `${m.files.length} files`}` : plainText(m.body, names);
+      const text = !showText ? "New message" : m.kind === "call" ? `Shared a call: ${String(m.meta.name ?? m.meta.number ?? "")}` : m.kind === "meeting" ? `Started a meeting${m.meta.title ? `: ${String(m.meta.title)}` : ""}` : m.files.length && !m.body ? `Sent ${m.files.length === 1 ? m.files[0]!.filename : `${m.files.length} files`}` : plainText(m.body, names);
       if (dnd && !mentioned) return; // DND: badges only, no sound or pop-up (mentions still notify)
       if (prefs.sound !== false) chime();
       const open = () => {
@@ -538,6 +673,7 @@ export function CollabProvider({ me, tid, children }: { me: Me; tid: string | un
       es.close();
       clearInterval(sweep);
       if (refreshTimer) clearTimeout(refreshTimer);
+      if (activityTimer) clearTimeout(activityTimer);
       if (regTimer) clearTimeout(regTimer);
       connectionId.current = null;
       setConnected(false);
@@ -568,7 +704,8 @@ export function CollabProvider({ me, tid, children }: { me: Me; tid: string | un
     };
   }, [enabled, t]);
 
-  const unread = (convs ?? []).reduce((n, c) => n + (c.me.muted ? 0 : c.me.unread), 0);
+  // Chats count every unread message; channels only count @mentions (their posts make the channel bold).
+  const unread = (convs ?? []).reduce((n, c) => n + (c.kind === "channel" ? c.me.mention_unread : c.me.muted ? 0 : c.me.unread), 0);
   const mentions = (convs ?? []).reduce((n, c) => n + c.me.mention_unread, 0);
 
   // Unread count in the tab title.
@@ -600,8 +737,7 @@ export async function uploadFile(tid: string, cid: string, file: File, signal?: 
     body: file,
     signal,
   });
-  const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
+  const data = await readJson(res,"/collab/upload");
   if (!res.ok) throw new Error(data?.detail ?? data?.title ?? "Upload failed");
   return data as FileRef;
 }

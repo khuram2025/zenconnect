@@ -1,0 +1,10 @@
+{
+  "format": "zenconnect-backup-policy/v1",
+  "target_dir": "/mnt/zenconnect-backups",
+  "passphrase_file": "/etc/zenconnect/backup-passphrase",
+  "keep_daily": 7,
+  "keep_monthly": 3,
+  "min_free_pct": 5,
+  "drill_max_minutes": 120,
+  "keep_runs": 400
+}

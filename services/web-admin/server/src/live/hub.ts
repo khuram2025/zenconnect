@@ -13,7 +13,8 @@ export type ControlAction = (typeof CONTROL_ACTIONS)[number];
 const LIVE_DOMAINS = ["call", "queue", "agent", "insight", "ai"];
 
 export interface LiveOptions {
-  simulate: boolean;
+  /** true: simulate every company; "demo": only demo companies (tenants.demo); false: none. */
+  simulate: boolean | "demo";
   /** ACD base URL for the wallboard snapshot at start (ADR 0005 §9); null to skip. */
   acdUrl?: string | null;
   issuer?: TokenIssuer;
@@ -40,14 +41,31 @@ export class LiveHub {
         const parts = subject.split(".");
         // Commands (request/reply) and per-word partial transcripts are not facts for the screens.
         if (parts[3] === "cmd" || subject.endsWith(".live.segment_partial")) return;
+        // A company on simulated traffic (a demo company) shows only the simulation: real ACD and
+        // phone events for its seeded queues and agents would appear next to the simulated ones.
+        if (this.sim?.has(parts[1]!) && !String((env as { source?: string }).source ?? "").startsWith("service/web-admin")) return;
         this.onEvent(parts[1]!, env);
       });
     }
+    // AI handover briefs (P2-06): the projection keeps the brief; the live stream, which every
+    // viewer of the company gets, carries only which call has one (the brief is read via call detail).
+    bus.subscribe("zc.*.voice.handoff_requested", (subject, env) => {
+      const tid = subject.split(".")[1]!;
+      if (this.sim?.has(tid) && !String((env as { source?: string }).source ?? "").startsWith("service/web-admin")) return;
+      this.tenant(tid).apply(env);
+      const d = (env.data ?? {}) as Record<string, unknown>;
+      const slim = { ...env, data: { call_id: d.call_id ?? null, session_id: d.session_id ?? null, handed_over_at: d.handed_over_at ?? env.time } } as Envelope;
+      this.listeners.get(tid)?.forEach((fn) => fn(slim));
+    });
     this.pruneTimer = setInterval(() => this.tenants.forEach((t) => t.prune()), 10_000);
   }
 
-  get simulated() {
-    return this.sim !== null;
+  /** Demo companies seen so far (LIVE_SIMULATOR=demo). */
+  private demo = new Map<string, boolean>();
+
+  /** Whether this company's live views run on simulated calls. */
+  simulatedFor(tid: string) {
+    return this.sim !== null && (this.opts.simulate === true || this.sim.has(tid));
   }
 
   private tenant(tid: string) {
@@ -71,10 +89,34 @@ export class LiveHub {
   async ensure(tid: string) {
     if (!this.sim) return this.seedFromAcd(tid);
     if (this.sim.has(tid)) return;
+    let demo = this.demo.get(tid);
+    if (demo === undefined) {
+      const t = await this.db.tenant(tid, (c) => c.query("SELECT demo FROM tenants WHERE id = $1", [tid]));
+      demo = !!t.rows[0]?.demo;
+      this.demo.set(tid, demo);
+    }
+    if (this.opts.simulate === "demo" && !demo) return this.seedFromAcd(tid);
+    // A demo company: all its people and its own queues; otherwise the first 14 extensions and generic queues.
+    const max = demo ? 60 : 14;
     const r = await this.db.tenant(tid, (c) =>
-      c.query("SELECT username AS ext, coalesce(display_name, 'Ext ' || username) AS name FROM sip_subscribers ORDER BY username LIMIT 14"),
+      c.query("SELECT username AS ext, coalesce(display_name, 'Ext ' || username) AS name FROM sip_subscribers ORDER BY username LIMIT $1", [max]),
     );
-    this.sim.start(tid, r.rows);
+    const rows = demo
+      ? (await this.db.tenant(tid, (c) => c.query<{ display_name: string; goal: number | null; lim: number | null }>(
+        `SELECT display_name, service_level_goal_pct::float8 AS goal, abandon_limit_pct::float8 AS lim
+           FROM acd_queues WHERE enabled AND 'voice' = ANY (channels) ORDER BY number`))).rows
+      : [];
+    const queues = rows.map((x) => x.display_name);
+    // Another viewer may have started it while this one read the database.
+    if (this.sim.has(tid)) return;
+    // Real ACD and phone events that arrived before the simulation started (after a restart, before
+    // anyone opened a live view) are keyed by ACD queue id; the simulation keys queues by name, so the
+    // wallboard would show every queue twice. The simulated company starts from a clean state.
+    this.tenants.set(tid, new TenantLive());
+    // Simulated queues are judged against the company's own targets (P1-10), as the ACD does for real ones.
+    for (const x of rows) this.tenant(tid).setTargets(x.display_name, x.goal, x.lim);
+    // A demo company runs a little below the dev load, so its wallboard shows a well-staffed floor.
+    this.sim.start(tid, r.rows, { queues, maxAgents: max, load: demo ? 0.85 : 1 });
   }
 
   private async seedFromAcd(tid: string) {
@@ -98,7 +140,7 @@ export class LiveHub {
 
   async snapshot(tid: string) {
     await this.ensure(tid);
-    return { simulated: this.simulated, ...this.tenant(tid).snapshot() };
+    return { simulated: this.simulatedFor(tid), ...this.tenant(tid).snapshot() };
   }
 
   callDetail(tid: string, uuid: string) {
@@ -117,7 +159,7 @@ export class LiveHub {
   }
 
   async control(tid: string, ext: string, name: string, actorId: string, action: ControlAction, arg: Record<string, string | undefined>): Promise<boolean> {
-    if (this.sim) return this.sim.control(tid, ext, name, action, arg);
+    if (this.simulatedFor(tid)) return this.sim!.control(tid, ext, name, action, arg);
     // Real PBX: publish a command (ADR 0004 "Agent desktop commands"); pbx-control executes it.
     const data = { agent_extension: ext, actor_user_id: actorId, ...arg, ...(arg.call_uuid ? { call_id: arg.call_uuid } : {}) };
     const ev = makeEvent({ tenantId: tid, domain: "pbx", event: `cmd.${action}`, correlationId: arg.call_uuid, data });

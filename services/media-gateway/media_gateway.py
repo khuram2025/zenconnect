@@ -54,6 +54,14 @@ HTTP_PORT = int(ENV("GW_HTTP_PORT", "8100"))
 PLAYOUT_MAX_MS = int(ENV("PLAYOUT_MAX_MS", "100"))
 L16_ORDER = ENV("L16_RTP_BYTE_ORDER", "be")  # RTP L16 is network byte order (RFC 3551); FreeSWITCH 1.10 complies
 STREAM_TTL_S = 30  # a registered stream must be dialled within this time
+# Liveness of the runtime's WebSocket (build plan P2-07): a runtime that dies closes the socket at once; one that
+# hangs (frozen process, cut network) misses its pongs and the stream ends within interval + timeout seconds, so
+# pbx-control's fallback puts the caller through to a person within about 3 s either way.
+WS_PING_INTERVAL_S = float(ENV("WS_PING_INTERVAL_S", "0.5"))
+WS_PING_TIMEOUT_S = float(ENV("WS_PING_TIMEOUT_S", "1.25"))
+# After a missed pong websockets sends a close frame and waits close_timeout (library default 10 s) for the
+# peer's answer before dropping the socket; a frozen runtime never answers, so keep that wait short.
+WS_CLOSE_TIMEOUT_S = float(ENV("WS_CLOSE_TIMEOUT_S", "0.25"))
 
 # ----------------------------------------------------------------------------- codecs
 def _ulaw_dec(b):
@@ -380,6 +388,8 @@ class Gateway:
         t0 = time.monotonic()
         try:
             async with websockets.connect(url, additional_headers=headers, open_timeout=5,
+                                          ping_interval=WS_PING_INTERVAL_S or None, ping_timeout=WS_PING_TIMEOUT_S or None,
+                                          close_timeout=WS_CLOSE_TIMEOUT_S,
                                           max_size=2 ** 20, compression=None) as ws:
                 st.ws = ws
                 st.stats["ws_connect_ms"] = round((time.monotonic() - t0) * 1000, 1)

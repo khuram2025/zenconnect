@@ -10,13 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/kbtext"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/qa"
 )
 
@@ -27,7 +27,11 @@ var ErrNotFound = errors.New("not found")
 var ErrConflict = errors.New("conflict")
 
 // Store wraps a pool connected as zen_app.
-type Store struct{ Pool *pgxpool.Pool }
+type Store struct {
+	Pool *pgxpool.Pool
+	// Embedder embeds knowledge search queries (nil: the deterministic mock, kbtext.HashEmbedder).
+	Embedder kbtext.Embedder
+}
 
 // Open connects.
 func Open(ctx context.Context, url string) (*Store, error) {
@@ -130,18 +134,32 @@ type Conversation struct {
 	CustomerSentiment *float64       `json:"customer_sentiment"`
 	Redactions        map[string]int `json:"redactions"`
 	PostCallStatus    string         `json:"post_call_status"`
+	AIAgentID         *string        `json:"ai_agent_id"` // registry id of the AI agent that handled it (100)
+	AIFacts           *qa.Facts      `json:"ai_facts,omitempty"`
+}
+
+// HandledByAI is true for a conversation an AI agent handled with no person on it.
+func (c Conversation) HandledByAI() bool {
+	return c.AIAgentID != nil && c.AgentID == nil && c.AgentExtension == nil
 }
 
 const convCols = `id, tenant_id, call_id, channel, status, agent_extension, agent_id, queue_id, contact_id, direction,
-	language, source, started_at, ended_at, customer_sentiment, redactions, post_call_status`
+	language, source, started_at, ended_at, customer_sentiment, redactions, post_call_status, ai_agent_id, ai_facts`
 
 func scanConv(r pgx.Row) (Conversation, error) {
 	var c Conversation
-	var red []byte
+	var red, facts []byte
 	err := r.Scan(&c.ID, &c.TenantID, &c.CallID, &c.Channel, &c.Status, &c.AgentExtension, &c.AgentID, &c.QueueID,
-		&c.ContactID, &c.Direction, &c.Language, &c.Source, &c.StartedAt, &c.EndedAt, &c.CustomerSentiment, &red, &c.PostCallStatus)
+		&c.ContactID, &c.Direction, &c.Language, &c.Source, &c.StartedAt, &c.EndedAt, &c.CustomerSentiment, &red, &c.PostCallStatus,
+		&c.AIAgentID, &facts)
 	if err == nil {
 		_ = json.Unmarshal(red, &c.Redactions)
+		if len(facts) > 0 {
+			var f qa.Facts
+			if json.Unmarshal(facts, &f) == nil {
+				c.AIFacts = &f
+			}
+		}
 	}
 	return c, err
 }
@@ -151,6 +169,8 @@ type NewConversation struct {
 	CallID, Channel, Source            string
 	AgentExtension, QueueID, ContactID string
 	AgentID                            string // acd_agents.id, when known without an extension (digital)
+	AIAgentID                          string // the AI agent's registry id (AI-handled conversations)
+	Language                           string
 	Direction                          string
 	StartedAt                          time.Time
 }
@@ -187,18 +207,21 @@ func (s *Store) UpsertConversation(ctx context.Context, tid string, n NewConvers
 		}
 		var err error
 		c, err = scanConv(tx.QueryRow(ctx, `INSERT INTO insight_conversations
-			(tenant_id, call_id, channel, source, agent_extension, agent_id, queue_id, contact_id, direction, started_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			(tenant_id, call_id, channel, source, agent_extension, agent_id, queue_id, contact_id, direction, started_at,
+			 ai_agent_id, language)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 			ON CONFLICT (tenant_id, call_id) DO UPDATE SET
 			  agent_extension = COALESCE(insight_conversations.agent_extension, EXCLUDED.agent_extension),
 			  agent_id = COALESCE(insight_conversations.agent_id, EXCLUDED.agent_id),
+			  ai_agent_id = COALESCE(insight_conversations.ai_agent_id, EXCLUDED.ai_agent_id),
+			  language = COALESCE(insight_conversations.language, EXCLUDED.language),
 			  queue_id = COALESCE(insight_conversations.queue_id, EXCLUDED.queue_id),
 			  contact_id = COALESCE(insight_conversations.contact_id, EXCLUDED.contact_id),
 			  direction = COALESCE(insight_conversations.direction, EXCLUDED.direction),
 			  updated_at = now()
 			RETURNING `+convCols,
 			tid, n.CallID, n.Channel, n.Source, nullIf(n.AgentExtension), agentID, nullIf(n.QueueID), nullIf(n.ContactID),
-			nullIf(n.Direction), n.StartedAt))
+			nullIf(n.Direction), n.StartedAt, nullIf(n.AIAgentID), nullIf(n.Language)))
 		return err
 	})
 	return c, mapErr(err)
@@ -269,6 +292,23 @@ func (s *Store) ExtensionsForUser(ctx context.Context, tid, userID string) ([]st
 	return out, mapErr(err)
 }
 
+// SupervisorScope reports whether a supervisor is limited to their own queues (the company's "who
+// supervisors see" rule, migration 115) and, if so, the queue ids and agent extensions they see. The
+// database function is the one definition every service shares.
+func (s *Store) SupervisorScope(ctx context.Context, tid, userID string) (limited bool, queues, exts []string, err error) {
+	err = s.Tx(ctx, tid, func(tx pgx.Tx) error {
+		var qs []string
+		e := tx.QueryRow(ctx, `SELECT scoped, coalesce(queue_ids::text[], '{}'), coalesce(extensions, '{}')
+			FROM access_supervisor_scope($1::uuid)`, userID).Scan(&limited, &qs, &exts)
+		queues = qs
+		return e
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil, nil, nil
+	}
+	return limited, queues, exts, mapErr(err)
+}
+
 // ConversationByCall loads by call id.
 func (s *Store) ConversationByCall(ctx context.Context, tid, callID string) (Conversation, error) {
 	var c Conversation
@@ -294,6 +334,7 @@ func (s *Store) ConversationByID(ctx context.Context, tid, id string) (Conversat
 // ConversationFilter lists conversations.
 type ConversationFilter struct {
 	AgentExtensions []string // empty = all
+	OrQueues        []string // with AgentExtensions: also conversations through these queues
 	QueueID         string
 	Status          string
 	Limit           int
@@ -309,7 +350,10 @@ func (s *Store) ListConversations(ctx context.Context, tid string, f Conversatio
 		args = append(args, v)
 		q += fmt.Sprintf(" AND "+cond, len(args))
 	}
-	if f.AgentExtensions != nil {
+	if f.AgentExtensions != nil && len(f.OrQueues) > 0 {
+		args = append(args, f.AgentExtensions, f.OrQueues)
+		q += fmt.Sprintf(" AND (agent_extension = ANY($%d) OR queue_id = ANY($%d))", len(args)-1, len(args))
+	} else if f.AgentExtensions != nil {
 		add("agent_extension = ANY($%d)", f.AgentExtensions)
 	}
 	if f.QueueID != "" {
@@ -474,6 +518,7 @@ func (s *Store) Purge(ctx context.Context, tid string, days int) (int64, error) 
 
 // Segment is one transcript line (text already redacted).
 type Segment struct {
+	VoiceSide  string    `json:"voice_side,omitempty"`
 	Seq        int       `json:"seq"`
 	Speaker    string    `json:"speaker"`
 	Text       string    `json:"text"`
@@ -482,6 +527,10 @@ type Segment struct {
 	EndMS      int64     `json:"end_ms"`
 	Confidence float32   `json:"confidence,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
+	// The live translation (P2-10): the segment in TranslationLang, ready TranslationMS after it arrived.
+	Translation     string `json:"translation,omitempty"`
+	TranslationLang string `json:"translation_lang,omitempty"`
+	TranslationMS   int    `json:"translation_ms,omitempty"`
 }
 
 var longDigits = regexp.MustCompile(`[0-9]{13,}`)
@@ -513,18 +562,33 @@ func (s *Store) AddSegment(ctx context.Context, tid, convID string, seg Segment)
 func (s *Store) Segments(ctx context.Context, tid, convID string) ([]Segment, error) {
 	var out []Segment
 	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT seq, speaker, text, COALESCE(lang, ''), start_ms, end_ms, COALESCE(confidence, 0), created_at
+		rows, err := tx.Query(ctx, `SELECT seq, speaker, text, COALESCE(lang, ''), start_ms, end_ms, COALESCE(confidence, 0), created_at,
+			COALESCE(translation, ''), COALESCE(translation_lang, ''), COALESCE(translation_ms, 0), COALESCE(voice_side,'')
 			FROM insight_segments WHERE conversation_id = $1 ORDER BY seq`, convID)
 		if err != nil {
 			return err
 		}
 		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Segment, error) {
 			var g Segment
-			return g, r.Scan(&g.Seq, &g.Speaker, &g.Text, &g.Lang, &g.StartMS, &g.EndMS, &g.Confidence, &g.CreatedAt)
+			return g, r.Scan(&g.Seq, &g.Speaker, &g.Text, &g.Lang, &g.StartMS, &g.EndMS, &g.Confidence, &g.CreatedAt,
+				&g.Translation, &g.TranslationLang, &g.TranslationMS, &g.VoiceSide)
 		})
 		return err
 	})
 	return out, mapErr(err)
+}
+
+// SetTranslation stores a segment's live translation (P2-10).
+func (s *Store) SetTranslation(ctx context.Context, tid, convID string, seq int, text, lang string, ms int) error {
+	text = SafeText(text)
+	if len(text) > 8000 {
+		text = text[:8000]
+	}
+	return mapErr(s.Tx(ctx, tid, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE insight_segments SET translation = $3, translation_lang = $4, translation_ms = $5
+			WHERE conversation_id = $1 AND seq = $2`, convID, seq, text, lang, ms)
+		return err
+	}))
 }
 
 // ---------- suggestions and alerts ----------
@@ -546,6 +610,20 @@ type Suggestion struct {
 	Useful    *bool      `json:"useful"`
 	CreatedAt time.Time  `json:"created_at"`
 	DedupeKey string     `json:"-"`
+	// Action is the proposal of a kind "action" suggestion (P2-11).
+	Action *ProposedAction `json:"action,omitempty"`
+	// Language of a reply (the customer's) and, when that is not English, the same reply in English (P2-09).
+	Language   string     `json:"language,omitempty"`
+	English    string     `json:"english,omitempty"`
+	RephraseOf string     `json:"rephrase_of,omitempty"`
+	UsedAt     *time.Time `json:"used_at,omitempty"`
+}
+
+// ProposedAction is a catalogue action the copilot proposes, with draft
+// arguments the agent can change before pressing Run.
+type ProposedAction struct {
+	Tool      string          `json:"tool"`
+	Arguments json.RawMessage `json:"arguments"`
 }
 
 // AddSuggestion stores a suggestion; ok is false when the same dedupe key
@@ -555,11 +633,17 @@ func (s *Store) AddSuggestion(ctx context.Context, tid, convID string, g Suggest
 		g.Citations = []Citation{}
 	}
 	cit, _ := json.Marshal(g.Citations)
+	var act []byte
+	if g.Action != nil {
+		act, _ = json.Marshal(g.Action)
+	}
 	ok := false
 	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `INSERT INTO insight_suggestions (tenant_id, conversation_id, kind, source, title, text, citations, dedupe_key)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (conversation_id, dedupe_key) DO NOTHING
-			RETURNING id, created_at`, tid, convID, g.Kind, g.Source, trunc(g.Title, 200), trunc(SafeText(g.Text), 2000), cit, trunc(g.DedupeKey, 200)).
+		err := tx.QueryRow(ctx, `INSERT INTO insight_suggestions (tenant_id, conversation_id, kind, source, title, text, citations, dedupe_key, action,
+			  language, english, rephrase_of)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (conversation_id, dedupe_key) DO NOTHING
+			RETURNING id, created_at`, tid, convID, g.Kind, g.Source, trunc(g.Title, 200), trunc(SafeText(g.Text), 2000), cit, trunc(g.DedupeKey, 200), act,
+			nullIf(g.Language), nullIf(trunc(SafeText(g.English), 2000)), nullIf(g.RephraseOf)).
 			Scan(&g.ID, &g.CreatedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -574,16 +658,22 @@ func (s *Store) AddSuggestion(ctx context.Context, tid, convID string, g Suggest
 func (s *Store) Suggestions(ctx context.Context, tid, convID string) ([]Suggestion, error) {
 	var out []Suggestion
 	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id, kind, source, title, text, citations, useful, created_at FROM insight_suggestions
+		rows, err := tx.Query(ctx, `SELECT id, kind, source, title, text, citations, useful, created_at, action,
+			  coalesce(language, ''), coalesce(english, ''), coalesce(rephrase_of::text, ''), used_at FROM insight_suggestions
 			WHERE conversation_id = $1 ORDER BY created_at`, convID)
 		if err != nil {
 			return err
 		}
 		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Suggestion, error) {
 			var g Suggestion
-			var cit []byte
-			err := r.Scan(&g.ID, &g.Kind, &g.Source, &g.Title, &g.Text, &cit, &g.Useful, &g.CreatedAt)
+			var cit, act []byte
+			err := r.Scan(&g.ID, &g.Kind, &g.Source, &g.Title, &g.Text, &cit, &g.Useful, &g.CreatedAt, &act,
+				&g.Language, &g.English, &g.RephraseOf, &g.UsedAt)
 			_ = json.Unmarshal(cit, &g.Citations)
+			if len(act) > 0 {
+				g.Action = &ProposedAction{}
+				_ = json.Unmarshal(act, g.Action)
+			}
 			return g, err
 		})
 		return err
@@ -600,6 +690,38 @@ func (s *Store) SuggestionFeedback(ctx context.Context, tid, convID, id string, 
 		}
 		return err
 	}))
+}
+
+// UseSuggestion records that the agent used a suggestion (Use reply, P2-09) and returns it.
+func (s *Store) UseSuggestion(ctx context.Context, tid, convID, id, by string) (Suggestion, error) {
+	var g Suggestion
+	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
+		var cit []byte
+		err := tx.QueryRow(ctx, `UPDATE insight_suggestions SET used_at = coalesce(used_at, now()), used_by = coalesce(used_by, $3)
+			WHERE id = $1 AND conversation_id = $2
+			RETURNING id, kind, source, title, text, citations, coalesce(language, ''), coalesce(english, ''), used_at, created_at`,
+			id, convID, trunc(by, 200)).Scan(&g.ID, &g.Kind, &g.Source, &g.Title, &g.Text, &cit, &g.Language, &g.English, &g.UsedAt, &g.CreatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		_ = json.Unmarshal(cit, &g.Citations)
+		return err
+	})
+	return g, mapErr(err)
+}
+
+// Suggestion returns one suggestion of a conversation.
+func (s *Store) Suggestion(ctx context.Context, tid, convID, id string) (Suggestion, error) {
+	all, err := s.Suggestions(ctx, tid, convID)
+	if err != nil {
+		return Suggestion{}, err
+	}
+	for _, g := range all {
+		if g.ID == id {
+			return g, nil
+		}
+	}
+	return Suggestion{}, ErrNotFound
 }
 
 // Alert is a supervisor alert on a live call.
@@ -677,15 +799,20 @@ func (s *Store) Alerts(ctx context.Context, tid, convID string) ([]Alert, error)
 
 // Summary is the after-call summary and wrap-up.
 type Summary struct {
-	Summary     string            `json:"summary"`
-	Disposition *string           `json:"disposition"`
+	Summary     string  `json:"summary"`
+	Disposition *string `json:"disposition"`
+	// Reason is a code from the company's contact reasons (settings.reasons).
+	Reason      *string           `json:"reason"`
 	Fields      map[string]string `json:"fields"`
 	Method      string            `json:"method"`
 	Model       *string           `json:"model"`
 	Status      string            `json:"status"`
 	ConfirmedBy *string           `json:"confirmed_by"`
 	ConfirmedAt *time.Time        `json:"confirmed_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
+	// GeneratedAt is when the draft was written; Edited is set on confirmation (null: no draft to compare).
+	GeneratedAt *time.Time `json:"generated_at"`
+	Edited      *bool      `json:"edited"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // SaveGeneratedSummary stores a generated draft, unless the agent already
@@ -697,13 +824,15 @@ func (s *Store) SaveGeneratedSummary(ctx context.Context, tid, convID string, sm
 	fields, _ := json.Marshal(sm.Fields)
 	saved := false
 	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
-		ct, err := tx.Exec(ctx, `INSERT INTO insight_summaries (conversation_id, tenant_id, summary, disposition, fields, method, model, generated_text)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $3)
+		ct, err := tx.Exec(ctx, `INSERT INTO insight_summaries (conversation_id, tenant_id, summary, disposition, reason, fields, method,
+			  model, generated_text, generated_disposition, generated_reason, generated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $3, $4, $5, now())
 			ON CONFLICT (conversation_id) DO UPDATE SET summary = EXCLUDED.summary, disposition = EXCLUDED.disposition,
-			  fields = EXCLUDED.fields, method = EXCLUDED.method, model = EXCLUDED.model, generated_text = EXCLUDED.generated_text,
-			  updated_at = now()
+			  reason = EXCLUDED.reason, fields = EXCLUDED.fields, method = EXCLUDED.method, model = EXCLUDED.model,
+			  generated_text = EXCLUDED.generated_text, generated_disposition = EXCLUDED.generated_disposition,
+			  generated_reason = EXCLUDED.generated_reason, generated_at = EXCLUDED.generated_at, updated_at = now()
 			WHERE insight_summaries.status = 'draft'`,
-			convID, tid, trunc(SafeText(sm.Summary), 4000), sm.Disposition, fields, sm.Method, sm.Model)
+			convID, tid, trunc(SafeText(sm.Summary), 4000), sm.Disposition, sm.Reason, fields, sm.Method, sm.Model)
 		saved = err == nil && ct.RowsAffected() == 1
 		return err
 	})
@@ -725,13 +854,19 @@ func (s *Store) ConfirmSummary(ctx context.Context, tid, convID string, sm Summa
 		status = "confirmed"
 	}
 	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO insight_summaries (conversation_id, tenant_id, summary, disposition, fields, method, status, confirmed_by, confirmed_at)
-			VALUES ($1, $2, $3, $4, $5, 'human', $6, CASE WHEN $6 = 'confirmed' THEN $7 END, CASE WHEN $6 = 'confirmed' THEN now() END)
+		// edited compares with what the draft proposed (no draft: null); it is only set on confirmation.
+		_, err := tx.Exec(ctx, `INSERT INTO insight_summaries (conversation_id, tenant_id, summary, disposition, reason, fields, method, status,
+			  confirmed_by, confirmed_at)
+			VALUES ($1, $2, $3, $4, $5, $6, 'human', $7, CASE WHEN $7 = 'confirmed' THEN $8 END, CASE WHEN $7 = 'confirmed' THEN now() END)
 			ON CONFLICT (conversation_id) DO UPDATE SET summary = EXCLUDED.summary, disposition = EXCLUDED.disposition,
-			  fields = EXCLUDED.fields, status = EXCLUDED.status,
+			  reason = EXCLUDED.reason, fields = EXCLUDED.fields, status = EXCLUDED.status,
 			  method = CASE WHEN insight_summaries.generated_text IS NOT DISTINCT FROM EXCLUDED.summary THEN insight_summaries.method ELSE 'human' END,
+			  edited = CASE WHEN EXCLUDED.status <> 'confirmed' OR insight_summaries.generated_at IS NULL THEN NULL
+			                ELSE insight_summaries.generated_text IS DISTINCT FROM EXCLUDED.summary
+			                  OR insight_summaries.generated_disposition IS DISTINCT FROM EXCLUDED.disposition
+			                  OR insight_summaries.generated_reason IS DISTINCT FROM EXCLUDED.reason END,
 			  confirmed_by = EXCLUDED.confirmed_by, confirmed_at = EXCLUDED.confirmed_at, updated_at = now()`,
-			convID, tid, trunc(SafeText(sm.Summary), 4000), sm.Disposition, fields, status, by)
+			convID, tid, trunc(SafeText(sm.Summary), 4000), sm.Disposition, sm.Reason, fields, status, by)
 		return err
 	})
 	if err != nil {
@@ -745,9 +880,11 @@ func (s *Store) Summary(ctx context.Context, tid, convID string) (Summary, error
 	var sm Summary
 	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
 		var fields []byte
-		err := tx.QueryRow(ctx, `SELECT summary, disposition, fields, method, model, status, confirmed_by, confirmed_at, updated_at
+		err := tx.QueryRow(ctx, `SELECT summary, disposition, reason, fields, method, model, status, confirmed_by, confirmed_at,
+			  generated_at, edited, updated_at
 			FROM insight_summaries WHERE conversation_id = $1`, convID).
-			Scan(&sm.Summary, &sm.Disposition, &fields, &sm.Method, &sm.Model, &sm.Status, &sm.ConfirmedBy, &sm.ConfirmedAt, &sm.UpdatedAt)
+			Scan(&sm.Summary, &sm.Disposition, &sm.Reason, &fields, &sm.Method, &sm.Model, &sm.Status, &sm.ConfirmedBy, &sm.ConfirmedAt,
+				&sm.GeneratedAt, &sm.Edited, &sm.UpdatedAt)
 		if err == nil {
 			_ = json.Unmarshal(fields, &sm.Fields)
 		}
@@ -844,73 +981,7 @@ func (s *Store) ListArticles(ctx context.Context, tid, q string, limit, offset i
 	return out, mapErr(err)
 }
 
-// SearchHit is a knowledge search result.
-type SearchHit struct {
-	ArticleID string  `json:"article_id"`
-	Title     string  `json:"title"`
-	Snippet   string  `json:"snippet"`
-	Score     float64 `json:"score"`
-	SourceURL *string `json:"source_url"`
-	Lang      string  `json:"lang"`
-}
-
-// Search finds enabled articles matching any of the query's words
-// (PostgreSQL full text with the language-neutral "simple" configuration,
-// so Arabic and English both work), ranked by ts_rank_cd.
-func (s *Store) Search(ctx context.Context, tid, query, lang string, limit int) ([]SearchHit, error) {
-	terms := searchTerms(query)
-	if len(terms) == 0 {
-		return nil, nil
-	}
-	tsq := strings.Join(terms, " | ")
-	var out []SearchHit
-	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id::text, title,
-			  ts_headline('simple', body, q, 'MaxWords=35, MinWords=12, MaxFragments=1, StartSel="", StopSel=""') AS snippet,
-			  ts_rank_cd(search, q, 32) AS score, source_url, lang
-			FROM insight_knowledge_articles, to_tsquery('simple', $1) q
-			WHERE enabled AND search @@ q AND ($2 = '' OR lang = $2 OR lang LIKE $2 || '-%')
-			ORDER BY score DESC, updated_at DESC LIMIT $3`, tsq, lang, limit)
-		if err != nil {
-			return err
-		}
-		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (SearchHit, error) {
-			var h SearchHit
-			return h, r.Scan(&h.ArticleID, &h.Title, &h.Snippet, &h.Score, &h.SourceURL, &h.Lang)
-		})
-		return err
-	})
-	return out, mapErr(err)
-}
-
-var stop = map[string]bool{
-	"the": true, "a": true, "an": true, "and": true, "or": true, "is": true, "are": true, "to": true, "of": true,
-	"in": true, "on": true, "for": true, "my": true, "your": true, "it": true, "i": true, "you": true, "me": true,
-	"we": true, "this": true, "that": true, "with": true, "can": true, "do": true, "does": true, "have": true,
-	"has": true, "be": true, "was": true, "what": true, "how": true, "please": true, "hi": true, "hello": true,
-	"yes": true, "no": true, "not": true, "but": true, "so": true, "just": true, "it's": true, "i'm": true,
-	"في": true, "من": true, "على": true, "عن": true, "الى": true, "إلى": true, "ما": true, "هل": true, "انا": true,
-	"أنا": true, "هذا": true, "هذه": true, "او": true, "أو": true, "و": true, "يا": true, "لو": true, "مع": true,
-}
-
-func searchTerms(q string) []string {
-	var out []string
-	seen := map[string]bool{}
-	for _, w := range strings.FieldsFunc(strings.ToLower(q), func(r rune) bool {
-		return !(r == '\'' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r > 127 && !strings.ContainsRune("،؟؛«»…“”’", r))
-	}) {
-		w = strings.Trim(w, "'")
-		if len([]rune(w)) < 3 || stop[w] || seen[w] {
-			continue
-		}
-		seen[w] = true
-		out = append(out, w+":*")
-		if len(out) == 12 {
-			break
-		}
-	}
-	return out
-}
+// Knowledge search (SearchHit, Search) is in knowledge.go.
 
 // ---------- scorecards ----------
 
@@ -922,39 +993,62 @@ type ScorecardRow struct {
 	IsDefault      bool         `json:"is_default"`
 	CurrentVersion int          `json:"current_version"`
 	QueueIDs       []string     `json:"queue_ids"`
+	AppliesTo      string       `json:"applies_to"`   // agents (people) or ai_agents (100)
+	AIAgentIDs     []string     `json:"ai_agent_ids"` // ai_agents cards: the AI agents it is for (empty: default decides)
 	Definition     qa.Scorecard `json:"definition"`
 	CreatedAt      time.Time    `json:"created_at"`
 	UpdatedAt      time.Time    `json:"updated_at"`
 }
 
-const scCols = `s.id, s.name, s.active, s.is_default, s.current_version, s.queue_ids, v.definition, s.created_at, s.updated_at`
+const scCols = `s.id, s.name, s.active, s.is_default, s.current_version, s.queue_ids, s.applies_to, s.ai_agent_ids, v.definition,
+	s.created_at, s.updated_at`
 const scFrom = ` FROM insight_scorecards s JOIN insight_scorecard_versions v ON v.scorecard_id = s.id AND v.version = s.current_version`
 
 func scanSC(r pgx.Row) (ScorecardRow, error) {
 	var sc ScorecardRow
 	var def []byte
-	err := r.Scan(&sc.ID, &sc.Name, &sc.Active, &sc.IsDefault, &sc.CurrentVersion, &sc.QueueIDs, &def, &sc.CreatedAt, &sc.UpdatedAt)
+	err := r.Scan(&sc.ID, &sc.Name, &sc.Active, &sc.IsDefault, &sc.CurrentVersion, &sc.QueueIDs, &sc.AppliesTo, &sc.AIAgentIDs, &def,
+		&sc.CreatedAt, &sc.UpdatedAt)
 	if err == nil {
 		err = json.Unmarshal(def, &sc.Definition)
 	}
 	return sc, err
 }
 
+// Scorecard kinds (applies_to, migration 100).
+const (
+	ForAgents   = "agents"
+	ForAIAgents = "ai_agents"
+)
+
+// Scope is who a scorecard scores: people (queues) or AI agents.
+type Scope struct {
+	AppliesTo  string   // ForAgents (default) or ForAIAgents
+	AIAgentIDs []string // ForAIAgents only
+}
+
 // CreateScorecard stores version 1.
-func (s *Store) CreateScorecard(ctx context.Context, tid string, def qa.Scorecard, active, isDefault bool, queues []string, by string) (ScorecardRow, error) {
+func (s *Store) CreateScorecard(ctx context.Context, tid string, def qa.Scorecard, active, isDefault bool, queues []string, scope Scope, by string) (ScorecardRow, error) {
 	if queues == nil {
 		queues = []string{}
+	}
+	if scope.AppliesTo == "" {
+		scope.AppliesTo = ForAgents
+	}
+	if scope.AIAgentIDs == nil {
+		scope.AIAgentIDs = []string{}
 	}
 	b, _ := json.Marshal(def)
 	var id string
 	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
 		if isDefault {
-			if _, err := tx.Exec(ctx, `UPDATE insight_scorecards SET is_default = false WHERE is_default`); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE insight_scorecards SET is_default = false WHERE is_default AND applies_to = $1`, scope.AppliesTo); err != nil {
 				return err
 			}
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO insight_scorecards (tenant_id, name, active, is_default, queue_ids)
-			VALUES ($1, $2, $3, $4, $5) RETURNING id`, tid, def.Name, active, isDefault, queues).Scan(&id); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO insight_scorecards (tenant_id, name, active, is_default, queue_ids, applies_to, ai_agent_ids)
+			VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`, tid, def.Name, active, isDefault, queues, scope.AppliesTo,
+			scope.AIAgentIDs).Scan(&id); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO insight_scorecard_versions (tenant_id, scorecard_id, version, definition, created_by)
@@ -968,7 +1062,8 @@ func (s *Store) CreateScorecard(ctx context.Context, tid string, def qa.Scorecar
 }
 
 // UpdateScorecard writes a new version when def is non-nil, and updates flags.
-func (s *Store) UpdateScorecard(ctx context.Context, tid, id string, def *qa.Scorecard, active, isDefault *bool, queues []string, by string) (ScorecardRow, error) {
+// aiAgents, when non-nil, replaces the AI agents of an ai_agents scorecard. The kind never changes.
+func (s *Store) UpdateScorecard(ctx context.Context, tid, id string, def *qa.Scorecard, active, isDefault *bool, queues, aiAgents []string, by string) (ScorecardRow, error) {
 	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
 		var cur int
 		if err := tx.QueryRow(ctx, `SELECT current_version FROM insight_scorecards WHERE id = $1 FOR UPDATE`, id).Scan(&cur); err != nil {
@@ -985,12 +1080,14 @@ func (s *Store) UpdateScorecard(ctx context.Context, tid, id string, def *qa.Sco
 			}
 		}
 		if isDefault != nil && *isDefault {
-			if _, err := tx.Exec(ctx, `UPDATE insight_scorecards SET is_default = false WHERE is_default AND id <> $1`, id); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE insight_scorecards SET is_default = false WHERE is_default AND id <> $1
+				AND applies_to = (SELECT applies_to FROM insight_scorecards WHERE id = $1)`, id); err != nil {
 				return err
 			}
 		}
 		_, err := tx.Exec(ctx, `UPDATE insight_scorecards SET active = COALESCE($2, active), is_default = COALESCE($3, is_default),
-			queue_ids = COALESCE($4, queue_ids), updated_at = now() WHERE id = $1`, id, active, isDefault, queues)
+			queue_ids = COALESCE($4, queue_ids), ai_agent_ids = COALESCE($5, ai_agent_ids), updated_at = now() WHERE id = $1`,
+			id, active, isDefault, queues, aiAgents)
 		return err
 	})
 	if err != nil {
@@ -1048,14 +1145,14 @@ func (s *Store) ListScorecards(ctx context.Context, tid string) ([]ScorecardRow,
 // listing the queue, else the default. With none, the built-in starter
 // scorecard is created as the default.
 func (s *Store) ScorecardsFor(ctx context.Context, tid, queueID string) ([]ScorecardRow, error) {
-	all, err := s.ListScorecards(ctx, tid)
+	all, err := s.scorecardsOf(ctx, tid, ForAgents)
 	if err != nil {
 		return nil, err
 	}
 	if len(all) == 0 {
 		def := qa.Default()
 		_ = def.Validate()
-		sc, err := s.CreateScorecard(ctx, tid, def, true, true, nil, "system")
+		sc, err := s.CreateScorecard(ctx, tid, def, true, true, nil, Scope{AppliesTo: ForAgents}, "system")
 		if errors.Is(err, ErrConflict) { // created concurrently
 			return s.ScorecardsFor(ctx, tid, queueID)
 		}
@@ -1084,6 +1181,82 @@ func (s *Store) ScorecardsFor(ctx context.Context, tid, queueID string) ([]Score
 	return dflt, nil
 }
 
+// scorecardsOf lists the scorecards of one kind.
+func (s *Store) scorecardsOf(ctx context.Context, tid, kind string) ([]ScorecardRow, error) {
+	all, err := s.ListScorecards(ctx, tid)
+	if err != nil {
+		return nil, err
+	}
+	var out []ScorecardRow
+	for _, sc := range all {
+		if sc.AppliesTo == kind {
+			out = append(out, sc)
+		}
+	}
+	return out, nil
+}
+
+// ScorecardsForAI returns the active AI-agent scorecards for one AI agent: those naming it, else the
+// default one. A company with no AI-agent scorecard gets the starter one (qa.DefaultAI) as its default.
+func (s *Store) ScorecardsForAI(ctx context.Context, tid, aiAgentID string) ([]ScorecardRow, error) {
+	all, err := s.scorecardsOf(ctx, tid, ForAIAgents)
+	if err != nil {
+		return nil, err
+	}
+	if len(all) == 0 {
+		def := qa.DefaultAI()
+		_ = def.Validate()
+		sc, err := s.CreateScorecard(ctx, tid, def, true, true, nil, Scope{AppliesTo: ForAIAgents}, "system")
+		if errors.Is(err, ErrConflict) {
+			return s.ScorecardsForAI(ctx, tid, aiAgentID)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return []ScorecardRow{sc}, nil
+	}
+	var forAgent, dflt []ScorecardRow
+	for _, sc := range all {
+		if !sc.Active {
+			continue
+		}
+		for _, a := range sc.AIAgentIDs {
+			if a == aiAgentID {
+				forAgent = append(forAgent, sc)
+				break
+			}
+		}
+		if sc.IsDefault {
+			dflt = append(dflt, sc)
+		}
+	}
+	if len(forAgent) > 0 {
+		return forAgent, nil
+	}
+	return dflt, nil
+}
+
+// MergeAIFacts adds what an AI agent's session reported to its conversation (set keys replace, others stay).
+func (s *Store) MergeAIFacts(ctx context.Context, tid, convID string, facts map[string]any) error {
+	b, _ := json.Marshal(facts)
+	return mapErr(s.Tx(ctx, tid, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE insight_conversations SET ai_facts = coalesce(ai_facts, '{}') || $2::jsonb, updated_at = now()
+			WHERE id = $1`, convID, b)
+		return err
+	}))
+}
+
+// CountAIFact adds one to a counter in the conversation's AI facts (tools_failed, tools_denied, provider_failures).
+func (s *Store) CountAIFact(ctx context.Context, tid, convID, name string) error {
+	return mapErr(s.Tx(ctx, tid, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE insight_conversations
+			SET ai_facts = jsonb_set(coalesce(ai_facts, '{}'), ARRAY[$2::text], to_jsonb(coalesce((ai_facts->>$2)::int, 0) + 1)),
+			    updated_at = now()
+			WHERE id = $1`, convID, name)
+		return err
+	}))
+}
+
 // ---------- evaluations ----------
 
 // Evaluation is a QA evaluation of one conversation.
@@ -1096,6 +1269,7 @@ type Evaluation struct {
 	ScorecardVersion  int               `json:"scorecard_version"`
 	AgentExtension    *string           `json:"agent_extension"`
 	AgentID           *string           `json:"agent_id"`
+	AIAgentID         *string           `json:"ai_agent_id"` // an AI agent's conversation (100)
 	QueueID           *string           `json:"queue_id"`
 	ContactID         *string           `json:"contact_id"`
 	Status            string            `json:"status"`
@@ -1126,7 +1300,7 @@ type EvalEvent struct {
 
 const evCols = `e.id, e.conversation_id, c.call_id, e.scorecard_id, s.name, e.scorecard_version, e.agent_extension, e.agent_id,
 	e.queue_id, c.contact_id, e.status, e.evaluator, e.score_pct, e.passed, e.auto_fail, e.needs_review, e.answers, e.overrides,
-	e.sections, e.model, e.customer_sentiment, e.evaluated_at`
+	e.sections, e.model, e.customer_sentiment, e.evaluated_at, e.ai_agent_id`
 const evFrom = ` FROM insight_evaluations e JOIN insight_conversations c ON c.id = e.conversation_id
 	JOIN insight_scorecards s ON s.id = e.scorecard_id`
 
@@ -1135,7 +1309,7 @@ func scanEval(r pgx.Row) (Evaluation, error) {
 	var ans, ov, sec []byte
 	err := r.Scan(&e.ID, &e.ConversationID, &e.CallID, &e.ScorecardID, &e.ScorecardName, &e.ScorecardVersion, &e.AgentExtension,
 		&e.AgentID, &e.QueueID, &e.ContactID, &e.Status, &e.Evaluator, &e.ScorePct, &e.Passed, &e.AutoFail, &e.NeedsReview,
-		&ans, &ov, &sec, &e.Model, &e.CustomerSentiment, &e.EvaluatedAt)
+		&ans, &ov, &sec, &e.Model, &e.CustomerSentiment, &e.EvaluatedAt, &e.AIAgentID)
 	if err == nil {
 		_ = json.Unmarshal(ans, &e.Answers)
 		_ = json.Unmarshal(ov, &e.Overrides)
@@ -1153,13 +1327,14 @@ func (s *Store) SaveEvaluation(ctx context.Context, tid string, conv Conversatio
 	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
 		var existed bool
 		err := tx.QueryRow(ctx, `INSERT INTO insight_evaluations (tenant_id, conversation_id, scorecard_id, scorecard_version,
-			  agent_extension, agent_id, queue_id, score_pct, passed, auto_fail, needs_review, answers, sections, model, customer_sentiment)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+			  agent_extension, agent_id, queue_id, score_pct, passed, auto_fail, needs_review, answers, sections, model, customer_sentiment,
+			  ai_agent_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 			ON CONFLICT (conversation_id, scorecard_id, scorecard_version) DO UPDATE SET answers = EXCLUDED.answers,
 			  model = EXCLUDED.model, customer_sentiment = EXCLUDED.customer_sentiment, updated_at = now()
 			RETURNING id, (xmax <> 0)`,
 			tid, conv.ID, sc.ID, sc.CurrentVersion, conv.AgentExtension, conv.AgentID, conv.QueueID, res.ScorePct, res.Passed,
-			res.AutoFail, res.NeedsReview, ans, sec, nullIf(model), conv.CustomerSentiment).Scan(&id, &existed)
+			res.AutoFail, res.NeedsReview, ans, sec, nullIf(model), conv.CustomerSentiment, aiAgentOf(conv)).Scan(&id, &existed)
 		if err != nil {
 			return err
 		}
@@ -1178,6 +1353,13 @@ func (s *Store) SaveEvaluation(ctx context.Context, tid string, conv Conversatio
 		return Evaluation{}, err
 	}
 	return s.Evaluation(ctx, tid, id)
+}
+
+func aiAgentOf(c Conversation) *string {
+	if c.HandledByAI() {
+		return c.AIAgentID
+	}
+	return nil
 }
 
 // Rescore recomputes an evaluation from its answers and overrides.
@@ -1237,9 +1419,12 @@ func (s *Store) Evaluation(ctx context.Context, tid, id string) (Evaluation, err
 // EvaluationFilter lists evaluations.
 type EvaluationFilter struct {
 	AgentExtensions []string
+	OrQueues        []string // with AgentExtensions: also evaluations of calls through these queues
 	CallID          string
 	Status          string
 	ScorecardID     string
+	AIAgentID       string // one AI agent's evaluations
+	HandledBy       string // "ai" (AI agents' evaluations) or "people"; "" for both
 	NeedsReview     *bool
 	Limit, Offset   int
 }
@@ -1252,7 +1437,10 @@ func (s *Store) ListEvaluations(ctx context.Context, tid string, f EvaluationFil
 		args = append(args, v)
 		q += fmt.Sprintf(" AND "+cond, len(args))
 	}
-	if f.AgentExtensions != nil {
+	if f.AgentExtensions != nil && len(f.OrQueues) > 0 {
+		args = append(args, f.AgentExtensions, f.OrQueues)
+		q += fmt.Sprintf(" AND (e.agent_extension = ANY($%d) OR e.queue_id = ANY($%d))", len(args)-1, len(args))
+	} else if f.AgentExtensions != nil {
 		add("e.agent_extension = ANY($%d)", f.AgentExtensions)
 	}
 	if f.CallID != "" {
@@ -1266,6 +1454,15 @@ func (s *Store) ListEvaluations(ctx context.Context, tid string, f EvaluationFil
 	}
 	if f.NeedsReview != nil {
 		add("e.needs_review = $%d", *f.NeedsReview)
+	}
+	if f.AIAgentID != "" {
+		add("e.ai_agent_id = $%d", f.AIAgentID)
+	}
+	switch f.HandledBy {
+	case "ai":
+		q += " AND e.ai_agent_id IS NOT NULL"
+	case "people":
+		q += " AND e.ai_agent_id IS NULL"
 	}
 	args = append(args, f.Limit, f.Offset)
 	q += fmt.Sprintf(" ORDER BY e.evaluated_at DESC, e.id LIMIT $%d OFFSET $%d", len(args)-1, len(args))

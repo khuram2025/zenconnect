@@ -16,9 +16,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/actions"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/auth"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/engine"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/events"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/knowledge"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/media"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/qa"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/store"
@@ -26,14 +28,20 @@ import (
 
 // Server serves the API.
 type Server struct {
-	Store    *store.Store
-	Engine   *engine.Engine
-	Pub      events.Publisher
-	Verifier *auth.Verifier
-	Media    *media.Handler
-	STT      *media.STT
-	Log      *slog.Logger
-	Ready    func(context.Context) error
+	Store   *store.Store
+	Engine  *engine.Engine
+	Actions *actions.Client // copilot actions (P2-11); nil: not set up
+	// ApprovalWait is how long an agent's copilot action waits for a supervisor (0: not routed, refused).
+	ApprovalWait time.Duration
+	Pub          events.Publisher
+	Verifier     *auth.Verifier
+	Media        *media.Handler
+	STT          *media.STT
+	Log          *slog.Logger
+	Ready        func(context.Context) error
+	// Knowledge base (ADR 0028): the indexer to wake after an upload, and what "add a web page" may reach.
+	KB          *knowledge.Indexer
+	FetchPolicy knowledge.FetchPolicy
 }
 
 type ctxKey struct{}
@@ -46,15 +54,20 @@ func (s *Server) Handler() http.Handler {
 	if s.Media != nil {
 		mux.Handle("GET /media/v1/streams", s.Media)
 	}
-	mux.HandleFunc("GET /api/v1/scorecards/template", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/v1/scorecards/template", func(w http.ResponseWriter, r *http.Request) {
 		sc := qa.Default()
+		if r.URL.Query().Get("applies_to") == "ai_agents" {
+			sc = qa.DefaultAI()
+		}
 		_ = sc.Validate()
 		writeJSON(w, 200, sc)
 	})
 
 	const t = "/api/v1/tenants/{tenant_id}"
-	people := roles("agent", "supervisor", "tenant_admin")
+	people := roles("agent", "supervisor", "quality", "tenant_admin")
 	sup := roles("supervisor", "tenant_admin")
+	// Quality reviewers (migration 116): reviews, scorecards, quality and insight reports; nothing live, no settings.
+	qa := roles("quality", "supervisor", "tenant_admin")
 	admin := roles("tenant_admin")
 	feeders := roles("tenant_admin", "developer")
 
@@ -70,31 +83,51 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST "+t+"/conversations/{call_id}/segments", s.authed(feeders, s.addSegment))
 	mux.HandleFunc("POST "+t+"/conversations/{call_id}/end", s.authed(feeders, s.endConversation))
 	mux.HandleFunc("PATCH "+t+"/conversations/{call_id}/summary", s.authed(people, s.patchSummary))
+	mux.HandleFunc("GET "+t+"/conversations/{call_id}/wrap-up", s.authed(people, s.wrapUp))
+	mux.HandleFunc("GET "+t+"/conversations/{call_id}/actions", s.authed(people, s.listActions))
+	mux.HandleFunc("POST "+t+"/conversations/{call_id}/actions", s.authed(people, s.runAction))
+	mux.HandleFunc("GET "+t+"/copilot/approvals", s.authed(sup, s.listApprovals))
+	mux.HandleFunc("POST "+t+"/copilot/approvals/{id}/decision", s.authed(sup, s.decideApproval))
 	mux.HandleFunc("POST "+t+"/conversations/{call_id}/suggestions/{id}/feedback", s.authed(people, s.feedback))
-	mux.HandleFunc("POST "+t+"/conversations/{call_id}/evaluations", s.authed(sup, s.rescoreConversation))
+	mux.HandleFunc("POST "+t+"/conversations/{call_id}/suggestions/{id}/use", s.authed(people, s.useSuggestion))
+	mux.HandleFunc("POST "+t+"/conversations/{call_id}/suggestions/{id}/rephrase", s.authed(people, s.rephrase))
+	mux.HandleFunc("GET "+t+"/conversations/{call_id}/detected", s.authed(people, s.detected))
+	mux.HandleFunc("POST "+t+"/conversations/{call_id}/evaluations", s.authed(qa, s.rescoreConversation))
 
 	mux.HandleFunc("GET "+t+"/evaluations", s.authed(people, s.listEvaluations))
 	mux.HandleFunc("GET "+t+"/evaluations/{id}", s.authed(people, s.getEvaluation))
-	mux.HandleFunc("POST "+t+"/evaluations/{id}/reviews", s.authed(sup, s.humanAction("reviewed")))
+	mux.HandleFunc("POST "+t+"/evaluations/{id}/reviews", s.authed(qa, s.humanAction("reviewed")))
 	mux.HandleFunc("POST "+t+"/evaluations/{id}/disputes", s.authed(people, s.humanAction("disputed")))
-	mux.HandleFunc("POST "+t+"/evaluations/{id}/resolutions", s.authed(sup, s.humanAction("resolved")))
+	mux.HandleFunc("POST "+t+"/evaluations/{id}/resolutions", s.authed(qa, s.humanAction("resolved")))
 
-	mux.HandleFunc("GET "+t+"/scorecards", s.authed(sup, s.listScorecards))
-	mux.HandleFunc("POST "+t+"/scorecards", s.authed(sup, s.createScorecard))
-	mux.HandleFunc("GET "+t+"/scorecards/{id}", s.authed(sup, s.getScorecard))
-	mux.HandleFunc("PATCH "+t+"/scorecards/{id}", s.authed(sup, s.patchScorecard))
-	mux.HandleFunc("GET "+t+"/scorecards/{id}/calibration", s.authed(sup, s.calibration))
+	mux.HandleFunc("GET "+t+"/scorecards", s.authed(qa, s.listScorecards))
+	mux.HandleFunc("POST "+t+"/scorecards", s.authed(qa, s.createScorecard))
+	mux.HandleFunc("GET "+t+"/scorecards/{id}", s.authed(qa, s.getScorecard))
+	mux.HandleFunc("PATCH "+t+"/scorecards/{id}", s.authed(qa, s.patchScorecard))
+	mux.HandleFunc("GET "+t+"/scorecards/{id}/calibration", s.authed(qa, notLimited(s.calibration)))
 
 	mux.HandleFunc("GET "+t+"/transcripts/search", s.authed(people, s.searchTranscripts))
 	mux.HandleFunc("GET "+t+"/quality/agents", s.authed(people, s.agentScores))
-	mux.HandleFunc("GET "+t+"/insights/overview", s.authed(sup, s.insightsOverview))
+	mux.HandleFunc("GET "+t+"/quality/coverage", s.authed(qa, notLimited(s.qualityCoverage)))
+	mux.HandleFunc("GET "+t+"/quality/ai-agents", s.authed(qa, notLimited(s.aiAgentScores)))
+	mux.HandleFunc("GET "+t+"/quality/agreement", s.authed(qa, notLimited(s.qualityAgreement)))
+	mux.HandleFunc("GET "+t+"/insights/overview", s.authed(qa, notLimited(s.insightsOverview)))
+	mux.HandleFunc("GET "+t+"/insights/topics", s.authed(qa, notLimited(s.topics)))
+	mux.HandleFunc("GET "+t+"/insights/mood", s.authed(qa, notLimited(s.mood)))
+	mux.HandleFunc("GET "+t+"/insights/topic-signals", s.authed(qa, notLimited(s.topicSignals)))
+	mux.HandleFunc("GET "+t+"/insights/topics/{key}/conversations", s.authed(qa, notLimited(s.topicConversations)))
+	mux.HandleFunc("GET "+t+"/insights/topics/{key}/audience", s.authed(qa, notLimited(s.topicAudience)))
+	mux.HandleFunc("POST "+t+"/ask/why", s.authed(sup, notLimited(s.askWhy)))
+	mux.HandleFunc("GET "+t+"/insights/managed-topics", s.authed(qa, notLimited(s.listManagedTopics)))
+	mux.HandleFunc("PUT "+t+"/insights/managed-topics/{key}", s.authed(admin, s.putManagedTopic))
+	mux.HandleFunc("DELETE "+t+"/insights/managed-topics/{key}", s.authed(admin, s.deleteManagedTopic))
 
 	mux.HandleFunc("GET "+t+"/knowledge/articles", s.authed(people, s.listArticles))
 	mux.HandleFunc("POST "+t+"/knowledge/articles", s.authed(admin, s.createArticle))
 	mux.HandleFunc("GET "+t+"/knowledge/articles/{id}", s.authed(people, s.getArticle))
 	mux.HandleFunc("PUT "+t+"/knowledge/articles/{id}", s.authed(admin, s.putArticle))
 	mux.HandleFunc("DELETE "+t+"/knowledge/articles/{id}", s.authed(admin, s.deleteArticle))
-	mux.HandleFunc("GET "+t+"/knowledge/search", s.authed(people, s.search))
+	s.knowledgeRoutes(mux, t, people, sup, admin)
 	return mux
 }
 
@@ -164,20 +197,65 @@ func (s *Server) authed(allow access, h http.HandlerFunc) http.HandlerFunc {
 			problem(w, 404, "not_found", "Not found", "")
 			return
 		}
-		h(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, c)))
+		ctx := context.WithValue(r.Context(), ctxKey{}, c)
+		if limitable(c) {
+			// A supervisor may be limited to their own queues (migration 115): look it up once per request.
+			limited, queues, exts, err := s.Store.SupervisorScope(ctx, tid, c.Subject)
+			if err != nil {
+				s.fail(w, err)
+				return
+			}
+			if limited {
+				ctx = context.WithValue(ctx, scopeKey{}, &supScope{queues: queues, exts: exts})
+			}
+		}
+		h(w, r.WithContext(ctx))
+	}
+}
+
+type scopeKey struct{}
+
+// supScope is what a supervisor limited to their own queues sees: conversations through their queues or
+// handled by their agents' extensions (and their own), the same rule as the wallboard and reports.
+type supScope struct{ queues, exts []string }
+
+// limitable reports whether the caller is a person who may be limited to their own queues: a supervisor
+// who is not an administrator. Whether they are is the company's rule, read per request.
+func limitable(c *auth.Claims) bool {
+	return !c.IsService() && c.HasRole("supervisor") && !c.HasRole("tenant_admin") && !c.HasRole("platform_admin") &&
+		uuidRe.MatchString(c.Subject)
+}
+
+func scopeFrom(ctx context.Context) *supScope {
+	sc, _ := ctx.Value(scopeKey{}).(*supScope)
+	return sc
+}
+
+// notLimited refuses company-wide figures (insights, calibration, coverage) to a supervisor limited to
+// their own queues: they cannot be cut down to a queue yet, and showing company totals would leak.
+func notLimited(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if scopeFrom(r.Context()) != nil {
+			problem(w, 403, "forbidden", "Not available to supervisors limited to their own queues", "")
+			return
+		}
+		h(w, r)
 	}
 }
 
 // agentOnly reports whether the caller sees only their own conversations
 // (an agent without a supervisor or admin role).
 func agentOnly(c *auth.Claims) bool {
-	return !c.IsService() && !c.HasRole("platform_admin") && !c.HasRole("tenant_admin") && !c.HasRole("supervisor")
+	return !c.IsService() && !c.HasRole("platform_admin") && !c.HasRole("tenant_admin") && !c.HasRole("supervisor") && !c.HasRole("quality")
 }
 
 // ownExtensions returns the caller's extensions when they are limited to
 // their own conversations, or nil for unrestricted callers.
 func (s *Server) ownExtensions(r *http.Request) ([]string, error) {
 	c := claimsFrom(r.Context())
+	if sc := scopeFrom(r.Context()); sc != nil {
+		return append([]string{}, sc.exts...), nil
+	}
 	if !agentOnly(c) {
 		return nil, nil
 	}
@@ -188,10 +266,21 @@ func (s *Server) ownExtensions(r *http.Request) ([]string, error) {
 	return exts, err
 }
 
-func (s *Server) canSee(r *http.Request, agentExt *string) (bool, error) {
+// ownQueues returns the queues a limited supervisor also sees (beyond their agents' extensions), else nil.
+func ownQueues(r *http.Request) []string {
+	if sc := scopeFrom(r.Context()); sc != nil && len(sc.queues) > 0 {
+		return sc.queues
+	}
+	return nil
+}
+
+func (s *Server) canSee(r *http.Request, agentExt, queueID *string) (bool, error) {
 	exts, err := s.ownExtensions(r)
 	if err != nil || exts == nil {
 		return err == nil, err
+	}
+	if queueID != nil && slices.Contains(ownQueues(r), *queueID) {
+		return true, nil
 	}
 	return agentExt != nil && slices.Contains(exts, *agentExt), nil
 }
@@ -269,7 +358,7 @@ func (s *Server) conversation(w http.ResponseWriter, r *http.Request) (store.Con
 		s.fail(w, err)
 		return conv, false
 	}
-	ok, err := s.canSee(r, conv.AgentExtension)
+	ok, err := s.canSee(r, conv.AgentExtension, conv.QueueID)
 	if err != nil {
 		s.fail(w, err)
 		return conv, false
@@ -375,12 +464,14 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	f.OrQueues = ownQueues(r)
 	if ext := q.Get("agent_extension"); ext != "" {
 		if own != nil && !slices.Contains(own, ext) {
 			own = []string{}
 		} else {
 			own = []string{ext}
 		}
+		f.OrQueues = nil
 	}
 	f.AgentExtensions = own
 	if c := q.Get("cursor"); c != "" {
@@ -524,6 +615,7 @@ func (s *Server) endConversation(w http.ResponseWriter, r *http.Request) {
 type summaryIn struct {
 	Summary     *string           `json:"summary"`
 	Disposition *string           `json:"disposition"`
+	Reason      *string           `json:"reason"`
 	Fields      map[string]string `json:"fields"`
 	Status      string            `json:"status"`
 }
@@ -553,6 +645,12 @@ func (s *Server) patchSummary(w http.ResponseWriter, r *http.Request) {
 	if in.Disposition != nil {
 		cur.Disposition = in.Disposition
 	}
+	if in.Reason != nil {
+		cur.Reason = in.Reason
+		if *in.Reason == "" {
+			cur.Reason = nil
+		}
+	}
 	if in.Fields != nil {
 		cur.Fields = in.Fields
 	}
@@ -570,30 +668,84 @@ func (s *Server) patchSummary(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if cur.Disposition != nil {
+	if cur.Disposition != nil || cur.Reason != nil {
 		st, err := s.Store.Settings(r.Context(), tid)
 		if err != nil {
 			s.fail(w, err)
 			return
 		}
-		known := false
-		for _, d := range st.Dispositions {
-			known = known || d.Code == *cur.Disposition
-		}
-		if !known {
+		if cur.Disposition != nil && !hasCode(st.Dispositions, *cur.Disposition) {
 			problem(w, 422, "invalid", "disposition: not one of the tenant's codes", "")
+			return
+		}
+		if cur.Reason != nil && !hasCode(st.Reasons, *cur.Reason) {
+			problem(w, 422, "invalid", "reason: not one of the tenant's reason codes", "")
 			return
 		}
 	}
 	confirm := in.Status == "confirmed"
 	out, err := s.Store.ConfirmSummary(r.Context(), tid, conv.ID, cur, claimsFrom(r.Context()).Subject, confirm)
 	if err == nil && confirm {
-		data := map[string]any{"call_id": conv.CallID, "summary": out.Summary, "disposition": out.Disposition, "fields": out.Fields,
+		data := map[string]any{"call_id": conv.CallID, "summary": out.Summary, "disposition": out.Disposition, "reason": out.Reason,
+			"edited": out.Edited, "fields": out.Fields,
 			"status": out.Status, "method": out.Method, "confirmed_by": out.ConfirmedBy, "agent_extension": conv.AgentExtension,
 			"queue_id": conv.QueueID, "contact_id": conv.ContactID}
 		s.Pub.Publish(tid, events.Event{Name: "summary_confirmed", CallID: conv.CallID, Data: data})
 	}
 	s.respond(w, 200, out, err)
+}
+
+func hasCode(list []store.Disposition, c string) bool {
+	for _, d := range list {
+		if d.Code == c {
+			return true
+		}
+	}
+	return false
+}
+
+type wrapOption struct {
+	Code  string `json:"code"`
+	Label string `json:"label"`
+}
+
+// wrapUp is what the agent desktop shows when a call ends (P2-12): the draft (null until conv-intel has written
+// it) and the company's outcome and reason lists, which agents may not read from the settings.
+func (s *Server) wrapUp(w http.ResponseWriter, r *http.Request) {
+	conv, ok := s.conversation(w, r)
+	if !ok {
+		return
+	}
+	ctx, tid := r.Context(), r.PathValue("tenant_id")
+	st, err := s.Store.Settings(ctx, tid)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	opts := func(list []store.Disposition) []wrapOption {
+		out := make([]wrapOption, 0, len(list))
+		for _, d := range list {
+			out = append(out, wrapOption{Code: d.Code, Label: d.Label})
+		}
+		return out
+	}
+	v := struct {
+		CallID       string         `json:"call_id"`
+		Status       string         `json:"status"`
+		EndedAt      *time.Time     `json:"ended_at"`
+		PostCall     string         `json:"post_call_status"`
+		Summary      *store.Summary `json:"summary"`
+		Dispositions []wrapOption   `json:"dispositions"`
+		Reasons      []wrapOption   `json:"reasons"`
+	}{CallID: conv.CallID, Status: conv.Status, EndedAt: conv.EndedAt, PostCall: conv.PostCallStatus,
+		Dispositions: opts(st.Dispositions), Reasons: opts(st.Reasons)}
+	if sm, err := s.Store.Summary(ctx, tid, conv.ID); err == nil {
+		v.Summary = &sm
+	} else if !errors.Is(err, store.ErrNotFound) {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, 200, v)
 }
 
 func (s *Server) feedback(w http.ResponseWriter, r *http.Request) {
@@ -617,6 +769,49 @@ func (s *Server) feedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(204)
+}
+
+// useSuggestion: the agent pressed Use reply (P2-09).
+func (s *Server) useSuggestion(w http.ResponseWriter, r *http.Request) {
+	conv, ok := s.conversation(w, r)
+	if !ok {
+		return
+	}
+	g, err := s.Engine.UseReply(r.Context(), r.PathValue("tenant_id"), conv, r.PathValue("id"), claimsFrom(r.Context()).Subject)
+	s.respond(w, 200, g, err)
+}
+
+// rephrase: another wording of a suggested reply on a live call (P2-09).
+func (s *Server) rephrase(w http.ResponseWriter, r *http.Request) {
+	conv, ok := s.conversation(w, r)
+	if !ok {
+		return
+	}
+	g, err := s.Engine.Rephrase(r.Context(), r.PathValue("tenant_id"), conv.CallID, r.PathValue("id"))
+	switch {
+	case errors.Is(err, engine.ErrNotLive):
+		problem(w, 409, "conversation_ended", "The call has ended", "")
+	case errors.Is(err, engine.ErrNotReply):
+		problem(w, 422, "not_a_reply", "Only a suggested reply can be rephrased", "")
+	case errors.Is(err, engine.ErrNoOtherWording):
+		problem(w, 404, "no_other_wording", "No other wording was found", "Without a model, rephrasing uses the next passage of the knowledge base.")
+	default:
+		s.respond(w, 201, g, err)
+	}
+}
+
+// detected: what the copilot has detected so far on a live call (P2-09).
+func (s *Server) detected(w http.ResponseWriter, r *http.Request) {
+	conv, ok := s.conversation(w, r)
+	if !ok {
+		return
+	}
+	chips := s.Engine.Detected(r.PathValue("tenant_id"), conv.CallID)
+	if chips == nil {
+		chips = []engine.Chip{}
+	}
+	writeJSON(w, 200, map[string]any{"live": conv.Status != "ended", "chips": chips,
+		"translation": s.Engine.Translation(r.PathValue("tenant_id"), conv.CallID)})
 }
 
 func (s *Server) rescoreConversation(w http.ResponseWriter, r *http.Request) {
@@ -653,17 +848,28 @@ func (s *Server) listEvaluations(w http.ResponseWriter, r *http.Request) {
 		b := v == "true"
 		f.NeedsReview = &b
 	}
+	f.AIAgentID, f.HandledBy = q.Get("ai_agent_id"), q.Get("handled_by")
+	if f.HandledBy != "" && f.HandledBy != "ai" && f.HandledBy != "people" {
+		problem(w, 400, "invalid", "handled_by: ai or people", "")
+		return
+	}
+	if len(f.AIAgentID) > 100 {
+		problem(w, 400, "invalid", "ai_agent_id: at most 100 characters", "")
+		return
+	}
 	own, err := s.ownExtensions(r)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
+	f.OrQueues = ownQueues(r)
 	if ext := q.Get("agent_extension"); ext != "" {
 		if own != nil && !slices.Contains(own, ext) {
 			own = []string{}
 		} else {
 			own = []string{ext}
 		}
+		f.OrQueues = nil
 	}
 	f.AgentExtensions = own
 	if c := q.Get("cursor"); c != "" {
@@ -696,7 +902,7 @@ func (s *Server) evaluation(w http.ResponseWriter, r *http.Request) (store.Evalu
 		s.fail(w, err)
 		return ev, false
 	}
-	ok, err := s.canSee(r, ev.AgentExtension)
+	ok, err := s.canSee(r, ev.AgentExtension, ev.QueueID)
 	if err != nil {
 		s.fail(w, err)
 		return ev, false
@@ -762,7 +968,7 @@ func (s *Server) humanAction(kind string) http.HandlerFunc {
 			return
 		}
 		role := "agent"
-		for _, r := range []string{"tenant_admin", "supervisor", "platform_admin"} {
+		for _, r := range []string{"tenant_admin", "supervisor", "quality", "platform_admin"} {
 			if c.HasRole(r) {
 				role = r
 				break
@@ -840,6 +1046,20 @@ type scorecardIn struct {
 	Active     *bool         `json:"active"`
 	IsDefault  *bool         `json:"is_default"`
 	QueueIDs   []string      `json:"queue_ids"`
+	AppliesTo  *string       `json:"applies_to"`   // agents (default) or ai_agents; fixed at creation
+	AIAgentIDs []string      `json:"ai_agent_ids"` // ai_agents scorecards only
+}
+
+func checkAIAgentIDs(ids []string) string {
+	if len(ids) > 100 {
+		return "ai_agent_ids: at most 100"
+	}
+	for _, id := range ids {
+		if id == "" || len(id) > 100 {
+			return "ai_agent_ids: 1-100 characters each"
+		}
+	}
+	return ""
 }
 
 func (s *Server) listScorecards(w http.ResponseWriter, r *http.Request) {
@@ -867,9 +1087,28 @@ func (s *Server) createScorecard(w http.ResponseWriter, r *http.Request) {
 		problem(w, 422, "invalid", "queue_ids: at most 100", "")
 		return
 	}
+	scope := store.Scope{AppliesTo: store.ForAgents, AIAgentIDs: in.AIAgentIDs}
+	if in.AppliesTo != nil {
+		scope.AppliesTo = *in.AppliesTo
+	}
+	switch {
+	case scope.AppliesTo != store.ForAgents && scope.AppliesTo != store.ForAIAgents:
+		problem(w, 422, "invalid", "applies_to: agents or ai_agents", "")
+		return
+	case scope.AppliesTo == store.ForAgents && len(in.AIAgentIDs) > 0:
+		problem(w, 422, "invalid", "ai_agent_ids: only for applies_to ai_agents", "")
+		return
+	case scope.AppliesTo == store.ForAIAgents && len(in.QueueIDs) > 0:
+		problem(w, 422, "invalid", "queue_ids: only for applies_to agents (AI agent scorecards use ai_agent_ids)", "")
+		return
+	}
+	if msg := checkAIAgentIDs(in.AIAgentIDs); msg != "" {
+		problem(w, 422, "invalid", msg, "")
+		return
+	}
 	active := in.Active == nil || *in.Active
 	isDefault := in.IsDefault != nil && *in.IsDefault
-	out, err := s.Store.CreateScorecard(r.Context(), r.PathValue("tenant_id"), *in.Definition, active, isDefault, in.QueueIDs, claimsFrom(r.Context()).Subject)
+	out, err := s.Store.CreateScorecard(r.Context(), r.PathValue("tenant_id"), *in.Definition, active, isDefault, in.QueueIDs, scope, claimsFrom(r.Context()).Subject)
 	if errors.Is(err, store.ErrConflict) {
 		problem(w, 409, "scorecard_exists", "A scorecard with this name exists", "")
 		return
@@ -893,7 +1132,30 @@ func (s *Server) patchScorecard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	out, err := s.Store.UpdateScorecard(r.Context(), r.PathValue("tenant_id"), r.PathValue("id"), in.Definition, in.Active, in.IsDefault, in.QueueIDs, claimsFrom(r.Context()).Subject)
+	tid, id := r.PathValue("tenant_id"), r.PathValue("id")
+	if in.AppliesTo != nil || in.AIAgentIDs != nil || in.QueueIDs != nil {
+		cur, err := s.Store.Scorecard(r.Context(), tid, id)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		switch {
+		case in.AppliesTo != nil && *in.AppliesTo != cur.AppliesTo:
+			problem(w, 422, "invalid", "applies_to cannot change: create a new scorecard", "")
+			return
+		case cur.AppliesTo == store.ForAgents && len(in.AIAgentIDs) > 0:
+			problem(w, 422, "invalid", "ai_agent_ids: only for applies_to ai_agents", "")
+			return
+		case cur.AppliesTo == store.ForAIAgents && len(in.QueueIDs) > 0:
+			problem(w, 422, "invalid", "queue_ids: only for applies_to agents", "")
+			return
+		}
+		if msg := checkAIAgentIDs(in.AIAgentIDs); msg != "" {
+			problem(w, 422, "invalid", msg, "")
+			return
+		}
+	}
+	out, err := s.Store.UpdateScorecard(r.Context(), tid, id, in.Definition, in.Active, in.IsDefault, in.QueueIDs, in.AIAgentIDs, claimsFrom(r.Context()).Subject)
 	if errors.Is(err, store.ErrConflict) {
 		problem(w, 409, "scorecard_exists", "A scorecard with this name exists", "")
 		return
@@ -984,6 +1246,9 @@ func (s *Server) createArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := s.Store.SaveArticle(r.Context(), r.PathValue("tenant_id"), a)
+	if err == nil {
+		s.indexArticle(r, r.PathValue("tenant_id"), out.ID)
+	}
 	s.respond(w, 201, out, err)
 }
 
@@ -1004,6 +1269,9 @@ func (s *Server) putArticle(w http.ResponseWriter, r *http.Request) {
 	}
 	a.ID = r.PathValue("id")
 	out, err := s.Store.SaveArticle(r.Context(), r.PathValue("tenant_id"), a)
+	if err == nil {
+		s.indexArticle(r, r.PathValue("tenant_id"), out.ID)
+	}
 	s.respond(w, 200, out, err)
 }
 
@@ -1013,24 +1281,6 @@ func (s *Server) deleteArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(204)
-}
-
-func (s *Server) search(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	query := q.Get("q")
-	if strings.TrimSpace(query) == "" || len(query) > 1000 {
-		problem(w, 400, "invalid", "q: 1-1000 characters", "")
-		return
-	}
-	lim := 5
-	if l, err := strconv.Atoi(q.Get("limit")); err == nil && l > 0 && l <= 20 {
-		lim = l
-	}
-	items, err := s.Store.Search(r.Context(), r.PathValue("tenant_id"), query, q.Get("lang"), lim)
-	if items == nil {
-		items = []store.SearchHit{}
-	}
-	s.respond(w, 200, map[string]any{"items": items}, err)
 }
 
 // ---------- helpers ----------

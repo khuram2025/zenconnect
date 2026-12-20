@@ -5,8 +5,10 @@ The ZenConnect web app and the platform's sign-in service:
 - **Admin console**: tenants (platform admins), extensions, users and roles, call history, audit log.
 - **Agent desktop**: status, incoming call, answer / hold / transfer / end, live transcript (Arabic
   and English, right-to-left aware), AI suggestions, wrap-up with disposition and an AI-drafted note.
-- **Supervisor wallboard**: queues with service level, agents with live state and timers, customer
-  sentiment, AI alert feed, and listen / whisper / barge.
+- **Supervisor wallboard**: six figures for today, queues with service level and AI share, every
+  conversation in progress with its mood, today by the hour with a forecast, everyone on shift, AI
+  alerts, and listen / whisper / barge. All queues, Voice, Messaging or AI agents; full screen for a
+  wall display.
 - **Identity** for the other services (ADR 0003 §5): Argon2id passwords, server-side sessions in
   Valkey, and short-lived Ed25519 JWTs with a public JWKS.
 
@@ -49,6 +51,11 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
   from the ACD (ADR 0005) and `insight.*` from conv-intel (ADR 0010). When a live screen first
   opens, the queues, agents and waiting callers are loaded from the ACD's `GET /wallboard`
   (`ACD_URL`, `http://acd:8093` in compose).
+- The wallboard's counts for today come from `GET /tenants/{tid}/wallboard/board?view=all|voice|messaging|ai`
+  (`server/src/live/board.ts`): reporting's conversation facts and the channels tables read in the
+  company's reporting time zone, the hourly forecast (same weekday, last 8 weeks), and the AI and
+  messaging conversations in progress. A demo company whose sample history has ended replays the
+  same weekday of that history and says so on the page.
 - **Softphone:** the agent desktop has a WebRTC phone (JsSIP) and dial pad. It registers the
   signed-in user's own extension over `wss://<console host>/sip/ws` (or `SIP_WSS_URL`), using
   the extension's HA1 from `GET /tenants/{tid}/agent/sip` (own extension only, `no-store`), so the

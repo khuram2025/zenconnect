@@ -1,0 +1,38 @@
+# Central logs (build plan P6-04), opt in:
+#   docker compose -f docker-compose.yml -f docker-compose.logging.yml up -d
+# Every service's output also goes by syslog to the ops service (127.0.0.1:5514/udp), which removes
+# secrets, keeps OPS_LOG_RETENTION_DAYS days and serves System > Logs and the support bundle.
+# `docker logs` keeps working (Docker's local cache, dual logging). If ops is down, lines sent
+# meanwhile are only in `docker logs`.
+x-zc-logging: &zc-logging
+  driver: syslog
+  options:
+    syslog-address: "udp://127.0.0.1:5514"
+    syslog-format: rfc5424
+    tag: "{{.Name}}"
+
+services:
+  postgres: { logging: *zc-logging }
+  valkey: { logging: *zc-logging }
+  nats: { logging: *zc-logging }
+  web-admin: { logging: *zc-logging }
+  acd: { logging: *zc-logging }
+  dialer: { logging: *zc-logging }
+  ivr-studio: { logging: *zc-logging }
+  channels: { logging: *zc-logging }
+  reporting: { logging: *zc-logging }
+  recordings: { logging: *zc-logging }
+  device-provisioning: { logging: *zc-logging }
+  ai-gateway: { logging: *zc-logging }
+  conv-intel: { logging: *zc-logging }
+  voice-agent: { logging: *zc-logging }
+  integrations: { logging: *zc-logging }
+  collab: { logging: *zc-logging }
+  pbx-control: { logging: *zc-logging }
+  pbx-provisioner: { logging: *zc-logging }
+  kamailio: { logging: *zc-logging }
+  freeswitch: { logging: *zc-logging }
+  rtpengine: { logging: *zc-logging }
+  media-gateway: { logging: *zc-logging }
+  livekit: { logging: *zc-logging }
+  webphone: { logging: *zc-logging }

@@ -9,6 +9,8 @@
 //	zenctl start | stop                                            start (after recover) or stop the stack
 //	zenctl status                                                  installed version, phase, history
 //	zenctl backup  --out <file.zcbackup> [--passphrase-file <f> | --no-encrypt]
+//	zenctl backup  --scheduled [--policy <file>]                  encrypted backup to the policy's target, prune, status file
+//	zenctl restore-test [--policy <file>] [--file <f.zcbackup>]   restore the newest backup into a scratch database and check it
 //	zenctl restore <file.zcbackup> [--passphrase-file <f>] [--set KEY=VALUE ...]
 //
 // Global flags (before the command): --root (default /opt/zenconnect, env ZC_ROOT),
@@ -61,7 +63,7 @@ func main() {
 }
 
 func usage() error {
-	return errors.New("usage: zenctl [--root DIR] [--keys-dir DIR] [--bin-dir DIR] <keygen|bundle|verify|install|update|recover|start|stop|status|backup|restore|version> ...")
+	return errors.New("usage: zenctl [--root DIR] [--keys-dir DIR] [--bin-dir DIR] <keygen|bundle|verify|install|update|recover|start|stop|status|backup|restore-test|restore|version> ...")
 }
 
 func run(args []string) error {
@@ -160,8 +162,25 @@ func run(args []string) error {
 		out := fs.String("out", "", "backup file to write (*.zcbackup)")
 		pf := fs.String("passphrase-file", "", "file holding the encryption passphrase (or env ZC_BACKUP_PASSPHRASE)")
 		plain := fs.Bool("no-encrypt", false, "write an unencrypted backup (it contains secrets)")
+		sched := fs.Bool("scheduled", false, "run the scheduled backup of the backup policy (timer)")
+		policy := fs.String("policy", "", "backup policy file (default <root>/backup-policy.json)")
 		if err := fs.Parse(rest); err != nil {
 			return err
+		}
+		if *sched {
+			if *out != "" || *pf != "" || *plain || fs.NArg() != 0 {
+				return errors.New("usage: zenctl backup --scheduled [--policy <file>]")
+			}
+			p, err := appliance.LoadPolicy(orDefault(*policy, m.PolicyPath()))
+			if err != nil {
+				return err
+			}
+			rs, err := m.ScheduledBackup(ctx, p)
+			if err != nil {
+				return fmt.Errorf("scheduled backup failed (status %s): %w", rs.ID, err)
+			}
+			fmt.Printf("scheduled backup %s written to %s (%d bytes, sha256 %s)\n", rs.File, p.TargetDir, rs.SizeBytes, rs.SHA256)
+			return nil
 		}
 		if *out == "" || fs.NArg() != 0 {
 			return errors.New("usage: zenctl backup --out <file.zcbackup> [--passphrase-file <f> | --no-encrypt]")
@@ -178,6 +197,28 @@ func run(args []string) error {
 			return err
 		}
 		fmt.Printf("backup of %s written to %s (%d files, encrypted=%v)\n", bm.Version, *out, len(bm.Files), bm.Encrypted)
+		return nil
+	case "restore-test":
+		fs := flag.NewFlagSet("restore-test", flag.ContinueOnError)
+		policy := fs.String("policy", "", "backup policy file (default <root>/backup-policy.json)")
+		file := fs.String("file", "", "backup to test (default: the newest scheduled backup)")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("usage: zenctl restore-test [--policy <file>] [--file <f.zcbackup>]")
+		}
+		p, err := appliance.LoadPolicy(orDefault(*policy, m.PolicyPath()))
+		if err != nil {
+			return err
+		}
+		rs, err := m.RestoreTest(ctx, p, *file)
+		rep, _ := json.MarshalIndent(rs.Report, "", "  ")
+		fmt.Println(string(rep))
+		if err != nil {
+			return fmt.Errorf("restore drill failed (status %s): %w", rs.ID, err)
+		}
+		fmt.Printf("restore drill passed: %s restored and checked in %s\n", rs.File, (time.Duration(rs.DurationMS) * time.Millisecond).Round(time.Second))
 		return nil
 	case "restore":
 		fs := flag.NewFlagSet("restore", flag.ContinueOnError)
@@ -225,6 +266,13 @@ func passphrase(file string) (string, error) {
 		return strings.TrimRight(string(b), "\r\n"), nil
 	}
 	return os.Getenv("ZC_BACKUP_PASSPHRASE"), nil
+}
+
+func orDefault(v, d string) string {
+	if v == "" {
+		return d
+	}
+	return v
 }
 
 func envOr(k, d string) string {

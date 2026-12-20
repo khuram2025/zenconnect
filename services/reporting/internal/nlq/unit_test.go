@@ -96,19 +96,20 @@ func TestHTTPGateway(t *testing.T) {
 	if _, err := g.Chat(context.Background(), "t1", "", nlq.ChatRequest{}); err == nil {
 		t.Fatal("no token accepted")
 	}
-	g.Token = "dev-token"
+	var signedFor string
+	g.Sign = func(_ context.Context, tid string) (string, error) { signedFor = tid; return "own-token", nil }
 	resp, err := g.Chat(context.Background(), "t 1", "", nlq.ChatRequest{ConversationID: "analytics-1", Route: "analytics",
 		Messages: []nlq.Message{{Role: "user", Content: "hi"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotPath != "/api/v1/tenants/t 1/ai/chat" || gotAuth != "Bearer dev-token" || gotCorr != "analytics-1" || gotBody.Route != "analytics" {
+	if gotPath != "/api/v1/tenants/t 1/ai/chat" || gotAuth != "Bearer own-token" || signedFor != "t 1" || gotCorr != "analytics-1" || gotBody.Route != "analytics" {
 		t.Fatalf("request: %s %s %s %+v", gotPath, gotAuth, gotCorr, gotBody)
 	}
 	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Policy.Decision != "allow" || string(resp.ToolCalls[0].Policy.Arguments) != `{"metrics":["offered"]}` {
 		t.Fatalf("response: %+v", resp)
 	}
-	// The forwarded token wins over the dev fallback.
+	// The token web-admin forwards for the asking user wins over reporting's own.
 	if _, err := g.Chat(context.Background(), "t1", "svc-token", nlq.ChatRequest{}); err != nil || gotAuth != "Bearer svc-token" {
 		t.Fatalf("forwarded token: %v %s", err, gotAuth)
 	}

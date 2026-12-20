@@ -8,6 +8,13 @@ info:
     endpoint. Conventions follow ADR 0003; the contract is ADR 0010.
     All transcript and summary text is already card-redacted.
 
+    Supervisors limited to their own queues (the company's "who supervisors
+    see" rule, ADR 0035 s11) see only conversations and evaluations through
+    their queues or handled by their agents' extensions (lists, transcript
+    search, agent scores, copilot approvals; others answer 404). Company-wide
+    insights, quality coverage, agreement, calibration, managed topics and
+    "why" questions answer 403 for them.
+
     WebSocket endpoints (not described by OpenAPI):
     - `GET /media/v1/streams`: the phone system's media gateway streams a
       call's audio (ADR 0010 section 2). Auth: per-call HMAC token from
@@ -35,8 +42,10 @@ paths:
         "503": { description: Not ready }
   /api/v1/scorecards/template:
     get:
-      summary: The starter scorecard (English and Arabic phrases)
+      summary: The starter scorecard (English and Arabic phrases); applies_to=ai_agents gives the AI agents' one
       security: []
+      parameters:
+        - { name: applies_to, in: query, schema: { type: string, enum: [agents, ai_agents] } }
       responses:
         "200": { description: Scorecard definition, content: { application/json: { schema: { $ref: "#/components/schemas/ScorecardDefinition" } } } }
 
@@ -180,12 +189,141 @@ paths:
               type: object
               properties:
                 summary: { type: string, maxLength: 4000 }
-                disposition: { type: string, description: One of the tenant's disposition codes }
+                disposition: { type: string, description: One of the tenant's disposition (outcome) codes }
+                reason: { type: string, description: "One of the tenant's contact reason codes (settings.reasons); empty clears it" }
                 fields: { type: object, additionalProperties: { type: string } }
                 status: { type: string, enum: [draft, confirmed] }
       responses:
         "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/Summary" } } } }
         "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/conversations/{call_id}/wrap-up:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }]
+    get:
+      summary: The wrap-up for the agent desktop (the agent of the call, supervisor, tenant_admin)
+      description: >-
+        The draft conv-intel writes when the conversation ends (null until it is ready) and the company's outcome
+        (dispositions) and contact reason lists, which agents cannot read from the settings.
+      responses:
+        "200":
+          description: Wrap-up
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [call_id, status, dispositions, reasons]
+                properties:
+                  call_id: { type: string }
+                  status: { type: string, enum: [live, ended] }
+                  ended_at: { type: [string, "null"], format: date-time }
+                  post_call_status: { type: string, enum: [none, pending, done, failed] }
+                  summary: { oneOf: [{ $ref: "#/components/schemas/Summary" }, { type: "null" }] }
+                  dispositions: { type: array, items: { $ref: "#/components/schemas/WrapOption" } }
+                  reasons: { type: array, items: { $ref: "#/components/schemas/WrapOption" } }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/copilot/approvals:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Copilot actions waiting for a supervisor (supervisor, tenant_admin; ADR 0023 section 9)
+      description: Pending, unexpired requests, oldest first, with their arguments. Overdue requests are expired first.
+      responses:
+        "200":
+          description: Waiting requests
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/CopilotApproval" } }
+                  wait_s: { type: integer }
+  /api/v1/tenants/{tenant_id}/copilot/approvals/{id}/decision:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: id, in: path, required: true, schema: { type: string } }]
+    post:
+      summary: Approve or refuse a waiting copilot action (a person holding one of its approver roles, not the requester)
+      description: >-
+        On approval the action runs for the agent with the approver's approval (the run is returned); a refusal is
+        recorded as a refused run with the note. One decision only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approved]
+              properties:
+                approved: { type: boolean }
+                note: { type: string, maxLength: 500 }
+      responses:
+        "200":
+          description: The decided request and the resulting run
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  approval: { $ref: "#/components/schemas/CopilotApproval" }
+                  run: { oneOf: [{ $ref: "#/components/schemas/CopilotAction" }, { type: "null" }] }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{call_id}/actions:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }]
+    get:
+      summary: Copilot actions of a conversation (the agent of the call, supervisor, tenant_admin; P2-11)
+      description: >-
+        The action catalogue (from services/integrations), the copilot's proposals (suggestions of kind action)
+        and every decided run, oldest first. available is false when no integrations service or AI gateway is set up.
+      responses:
+        "200":
+          description: Catalogue, proposals and runs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [available, catalogue, proposals, runs]
+                properties:
+                  available: { type: boolean }
+                  note: { type: string }
+                  catalogue:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string }
+                        description: { type: string }
+                        input_schema: { type: object }
+                        kind: { type: string, enum: [read, write] }
+                        risk: { type: string }
+                        reversible: { type: boolean }
+                        default_effect: { type: string }
+                  proposals: { type: array, items: { $ref: "#/components/schemas/Suggestion" } }
+                  runs: { type: array, items: { $ref: "#/components/schemas/CopilotAction" } }
+                  approvals: { type: array, items: { $ref: "#/components/schemas/CopilotApproval" }, description: This call's requests sent to a supervisor (no arguments) }
+        "404": { $ref: "#/components/responses/Problem" }
+    post:
+      summary: Run a catalogue action under the person's permission (people only; ADR 0023 section 9)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tool]
+              properties:
+                tool: { type: string }
+                arguments: { type: object }
+                customer_confirmed: { type: boolean, description: The agent ticked "Customer agreed" (meets a confirm effect) }
+                suggestion_id: { type: string, description: The proposal this run came from }
+      responses:
+        "200":
+          description: The decided run (any status; the reason says why it did not run)
+          content: { application/json: { schema: { $ref: "#/components/schemas/CopilotAction" } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
 
   /api/v1/tenants/{tenant_id}/conversations/{call_id}/suggestions/{id}/feedback:
     parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }, { $ref: "#/components/parameters/Id" }]
@@ -194,6 +332,52 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [useful], properties: { useful: { type: boolean } } } } } }
       responses:
         "204": { description: Recorded }
+
+  /api/v1/tenants/{tenant_id}/conversations/{call_id}/suggestions/{id}/use:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: The agent used a suggested reply (P2-09); stamps used_at once and publishes suggestion_used
+      responses:
+        "200":
+          description: The suggestion
+          content: { application/json: { schema: { $ref: "#/components/schemas/Suggestion" } } }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/conversations/{call_id}/suggestions/{id}/rephrase:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Another wording of a suggested reply on a live call (P2-09)
+      responses:
+        "201":
+          description: The new suggestion (rephrase_of names the first)
+          content: { application/json: { schema: { $ref: "#/components/schemas/Suggestion" } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/conversations/{call_id}/detected:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }]
+    get:
+      summary: What the copilot has detected so far on a live call (P2-09)
+      responses:
+        "200":
+          description: Detected chips (empty once the call has ended and the service restarted)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  live: { type: boolean }
+                  translation: { type: string, enum: ["", "on", "no_model", "off"], description: "Live translation on this call (P2-10): no_model when only the offline mock is set up" }
+                  chips:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        kind: { type: string, enum: [language, reference, email, sentiment, wants_person, topic] }
+                        label: { type: string }
+                        value: { type: string }
+        "404": { $ref: "#/components/responses/Problem" }
 
   /api/v1/tenants/{tenant_id}/conversations/{call_id}/evaluations:
     parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/CallId" }]
@@ -221,6 +405,8 @@ paths:
         - { name: scorecard_id, in: query, schema: { type: string } }
         - { name: status, in: query, schema: { type: string, enum: [auto, reviewed, disputed, resolved] } }
         - { name: needs_review, in: query, schema: { type: boolean } }
+        - { name: handled_by, in: query, schema: { type: string, enum: [ai, people] }, description: "ai: AI agents' evaluations; people: the rest" }
+        - { name: ai_agent_id, in: query, schema: { type: string }, description: One AI agent's evaluations }
         - { $ref: "#/components/parameters/Limit" }
         - { $ref: "#/components/parameters/Cursor" }
       responses:
@@ -372,30 +558,158 @@ paths:
   /api/v1/tenants/{tenant_id}/knowledge/search:
     parameters: [{ $ref: "#/components/parameters/TenantId" }]
     get:
-      summary: Full-text search over enabled articles (copilot, voice agents' tool)
+      summary: Hybrid search over published knowledge (copilot, AI agents, the console's "Try a search")
+      description: >
+        Full text (Arabic and English stemming, inverse document frequency), trigram word similarity for
+        misspellings and embeddings, fused by reciprocal rank; one hit per document (its best section), each
+        with a citation. Only published documents are searched. Scope: agent=<AI agent id> searches the sets
+        for every AI agent and the sets that list it; audience=ai_agents the sets for every AI agent (the
+        default for the voice agent's service token); audience=any every set (supervisors, administrators and
+        services only, else 403); otherwise the sets the copilot uses. collection_id narrows to those sets.
+        See ADR 0028.
       parameters:
         - { name: q, in: query, required: true, schema: { type: string, maxLength: 1000 } }
-        - { name: lang, in: query, schema: { type: string } }
+        - { name: lang, in: query, schema: { type: string }, description: "Language code; boosts nothing yet, validated" }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 20, default: 5 } }
+        - { name: agent, in: query, schema: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$" } }
+        - { name: audience, in: query, schema: { type: string, enum: [copilot, ai_agents, any] } }
+        - { name: collection_id, in: query, schema: { type: array, items: { type: string, format: uuid } }, explode: true }
       responses:
         "200":
-          description: Hits
+          description: Hits, best first
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  items:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        article_id: { type: string }
-                        title: { type: string }
-                        snippet: { type: string }
-                        score: { type: number }
-                        source_url: { type: [string, "null"] }
-                        lang: { type: string }
+                  items: { type: array, items: { $ref: "#/components/schemas/KnowledgeHit" } }
+        "403": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/knowledge/collections:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Knowledge sets (the default set "General" is created on first use)
+      responses:
+        "200":
+          description: Sets, default first
+          content:
+            application/json:
+              schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/KnowledgeSet" } } } }
+    post:
+      summary: Create a knowledge set (tenant_admin)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/KnowledgeSetInput" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/KnowledgeSet" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/knowledge/collections/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    put:
+      summary: Replace a knowledge set, its AI agent list included (tenant_admin)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/KnowledgeSetInput" } } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/KnowledgeSet" } } } }
+    delete:
+      summary: Delete an empty, non-default knowledge set (tenant_admin)
+      responses:
+        "204": { description: Deleted }
+        "409": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/knowledge/documents:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Documents (supervisor, tenant_admin); archived ones only with status=archived
+      parameters:
+        - { name: collection_id, in: query, schema: { type: string, format: uuid } }
+        - { name: status, in: query, schema: { type: string, enum: [draft, published, archived] } }
+        - { name: q, in: query, schema: { type: string, maxLength: 200 }, description: Title contains }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Page, most recently changed first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/KnowledgeDocument" } }
+                  next_cursor: { type: [string, "null"] }
+    post:
+      summary: Add a document (tenant_admin)
+      description: >
+        Either a file as the raw body (PDF, Word .docx, HTML, Markdown or text, up to 10 MB; the format is
+        found from the bytes and the file name) with its details in the query string, or JSON with a web
+        page address (fetched once; private addresses are refused unless KB_WEB_ALLOW_HOSTS lists the host)
+        or typed text. The document is read into sections at once when it is small, else by the indexer.
+        Drafts (publish=false, the default) are never searched.
+      parameters:
+        - { name: collection_id, in: query, schema: { type: string, format: uuid }, description: "File upload: the knowledge set (default set when empty)" }
+        - { name: file_name, in: query, schema: { type: string } }
+        - { name: title, in: query, schema: { type: string } }
+        - { name: lang, in: query, schema: { type: string } }
+        - { name: publish, in: query, schema: { type: boolean, default: false } }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/KnowledgeDocumentInput" } }
+          application/octet-stream: { schema: { type: string, format: binary } }
+          application/pdf: { schema: { type: string, format: binary } }
+          text/html: { schema: { type: string } }
+          text/markdown: { schema: { type: string } }
+      responses:
+        "201": { description: Added, content: { application/json: { schema: { $ref: "#/components/schemas/KnowledgeDocument" } } } }
+        "413": { $ref: "#/components/responses/Problem" }
+        "415": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/knowledge/documents/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: A document and its sections with citations (supervisor, tenant_admin)
+      responses:
+        "200":
+          description: Document
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  document: { $ref: "#/components/schemas/KnowledgeDocument" }
+                  sections: { type: array, items: { $ref: "#/components/schemas/KnowledgeSection" } }
+    patch:
+      summary: Change title, set, language or tags (tenant_admin); a document from an article only moves sets
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                collection_id: { type: string, format: uuid }
+                lang: { type: string }
+                tags: { type: array, items: { type: string } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/KnowledgeDocument" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete a document (tenant_admin); for an article's document, the article too
+      responses:
+        "204": { description: Deleted }
+
+  /api/v1/tenants/{tenant_id}/knowledge/documents/{id}/{action}:
+    parameters:
+      - { $ref: "#/components/parameters/TenantId" }
+      - { $ref: "#/components/parameters/Id" }
+      - { name: action, in: path, required: true, schema: { type: string, enum: [publish, unpublish, archive, reindex] } }
+    post:
+      summary: Publish, back to draft, archive or read again (tenant_admin)
+      description: An article's document follows the article's enabled flag and cannot be archived (409).
+      responses:
+        "200": { description: Document, content: { application/json: { schema: { $ref: "#/components/schemas/KnowledgeDocument" } } } }
+        "409": { $ref: "#/components/responses/Problem" }
 
   /api/v1/tenants/{tenant_id}/transcripts/search:
     parameters: [{ $ref: "#/components/parameters/TenantId" }]
@@ -448,6 +762,7 @@ paths:
     get:
       summary: Agent scorecards (QA per agent over a period; agents get only their own row)
       parameters:
+        - { name: language, in: query, schema: { type: string }, description: "Only conversations in this language (en, ar); all when empty" }
         - { name: from, in: query, schema: { type: string, format: date-time }, description: Default 30 days before to }
         - { name: to, in: query, schema: { type: string, format: date-time }, description: Default now }
         - { name: agent_extension, in: query, schema: { type: string }, description: Supervisors only }
@@ -479,6 +794,283 @@ paths:
                         prev_avg_score_pct: { type: [number, "null"], description: The same length of time just before from }
         "400": { $ref: "#/components/responses/Problem" }
 
+  /api/v1/tenants/{tenant_id}/quality/coverage:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: >-
+        Scoring coverage (P2-13, supervisors): conversations that ended in the period, how many could be scored (they
+        have a transcript), how many were scored and how many within target_seconds (600) of the end, latency
+        percentiles of the first evaluation, and one reason for each unscored conversation. Overall and per language.
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time }, description: Default 30 days before to }
+        - { name: to, in: query, schema: { type: string, format: date-time }, description: Default now }
+      responses:
+        "200":
+          description: Coverage
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  from: { type: string, format: date-time }
+                  to: { type: string, format: date-time }
+                  target_seconds: { type: integer }
+                  overall: { $ref: "#/components/schemas/Coverage" }
+                  languages: { type: array, items: { $ref: "#/components/schemas/Coverage" } }
+                  ai_handled:
+                    type: object
+                    description: Conversations an AI agent handled with no person (part of overall)
+                    properties:
+                      ended: { type: integer }
+                      scored: { type: integer }
+                      scored_pct: { type: [number, "null"] }
+                      within_target: { type: integer }
+                      within_target_pct: { type: [number, "null"] }
+        "400": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/quality/ai-agents:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: >-
+        AI agents' quality (supervisors): conversations an AI agent handled alone (AI voice sessions, call id
+        "ai:<session id>", and chats the messaging AI agent answered with no person) are scored with the AI agents'
+        scorecards (applies_to ai_agents). One row per AI agent (registry id) over the period.
+      parameters:
+        - { name: language, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: One row per AI agent
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  from: { type: string, format: date-time }
+                  to: { type: string, format: date-time }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        ai_agent_id: { type: string }
+                        evaluations: { type: integer }
+                        conversations: { type: integer }
+                        avg_score_pct: { type: number }
+                        pass_rate: { type: number }
+                        auto_fails: { type: integer }
+                        needs_review: { type: integer }
+                        contained: { type: integer, description: Finished by the AI agent }
+                        handed_over: { type: integer, description: Handed to a person }
+                        abandoned: { type: integer, description: Customer left or the session failed }
+                        avg_customer_sentiment: { type: [number, "null"] }
+                        sections: { type: object, additionalProperties: { type: number } }
+                        prev_avg_score_pct: { type: [number, "null"] }
+        "400": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/quality/agreement:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: >-
+        AI against human scores (P2-13, supervisors): for evaluations a person reviewed or resolved in the period, the
+        AI's last score before the first human action against the score after the last one. within_points counts
+        those within `points` (10). Overall and per language, each language with its largest differences.
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: Agreement
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  from: { type: string, format: date-time }
+                  to: { type: string, format: date-time }
+                  points: { type: number }
+                  overall: { $ref: "#/components/schemas/Agreement" }
+                  languages: { type: array, items: { $ref: "#/components/schemas/Agreement" } }
+        "400": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/insights/topics:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: >-
+        Why customers call (P2-14, supervisors): topics found per conversation, folded (lower case, single spaces) and
+        passed through the company's managed list (merged topics count under their target, hidden ones are left out),
+        with the count in the period before of the same length. signal: new_spike (at least 20 and new or doubled, or an
+        hourly surge raised in the period), rising (+20% or more), falling (-20% or more), opportunity (kind), steady.
+      parameters:
+        - { name: language, in: query, schema: { type: string }, description: "Only conversations in this language (en, ar); all when empty" }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: Topics
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  from: { type: string, format: date-time }
+                  to: { type: string, format: date-time }
+                  previous_from: { type: string, format: date-time }
+                  previous_complete: { type: boolean, description: "true when the company has data for the whole previous period; when false, change_pct is null and signals are steady (or opportunity)" }
+                  conversations: { type: integer, description: conversations with insights in the period }
+                  hidden: { type: array, items: { type: string } }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        key: { type: string }
+                        label: { type: string }
+                        kind: { type: string, enum: [normal, opportunity] }
+                        count: { type: integer }
+                        share_pct: { type: [number, "null"] }
+                        previous: { type: integer }
+                        change_pct: { type: [number, "null"] }
+                        signal: { type: string, enum: [new_spike, rising, falling, steady, opportunity] }
+                        merged_from: { type: array, items: { type: string } }
+                        surge_at: { type: [string, "null"], format: date-time }
+        "403": { description: Not a supervisor of this company }
+  /api/v1/tenants/{tenant_id}/insights/mood:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Customer mood per local day (supervisors) - share of conversations with a positive (>= 0.25) or negative (<= -0.25) customer sentiment
+      parameters:
+        - { name: language, in: query, schema: { type: string }, description: "Only conversations in this language (en, ar); all when empty" }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: time_zone, in: query, schema: { type: string, default: UTC }, description: IANA time zone for the days }
+      responses:
+        "200":
+          description: Days
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  time_zone: { type: string }
+                  days:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        day: { type: string, format: date }
+                        conversations: { type: integer }
+                        with_mood: { type: integer }
+                        positive_pct: { type: [number, "null"] }
+                        negative_pct: { type: [number, "null"] }
+  /api/v1/tenants/{tenant_id}/insights/topic-signals:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: >-
+        Surges raised by the hourly check (supervisors), newest first. Every INSIGHT_TOPIC_CHECK_SECONDS (300; 0 = off)
+        each topic's last hour is compared with the same hour on the 7 days before: new_spike at 10 or more and three times
+        the usual level (or usually absent), rising at 8 or more and twice. Raised once per topic and hour and published as
+        zc.<tid>.insight.topic_signal {signal_id, topic, label, signal, window_count, baseline, window_end, hour_start}.
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200": { description: "{items: [{id, topic, signal, hour_start, window_count, baseline, raised_at}]}" }
+  /api/v1/tenants/{tenant_id}/insights/topics/{key}/conversations:
+    parameters:
+      - { $ref: "#/components/parameters/TenantId" }
+      - { name: key, in: path, required: true, schema: { type: string, maxLength: 60 }, description: "topic key (folded); topics merged into it are included" }
+    get:
+      summary: >-
+        The conversations of a topic in a period (supervisors): detail {conversations, negative, positive, resolved,
+        customers, callable (customers with a phone number), languages, top_queue, examples (up to 200)}. The source
+        behind the numbers of an "Ask your contact center" topic answer.
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200": { description: "{key, from, to, detail}" }
+        "403": { description: Not a supervisor }
+  /api/v1/tenants/{tenant_id}/insights/topics/{key}/audience:
+    parameters:
+      - { $ref: "#/components/parameters/TenantId" }
+      - { name: key, in: path, required: true, schema: { type: string, maxLength: 60 }, description: "topic key (folded); topics merged into it are included" }
+    get:
+      summary: >-
+        The campaign audience of a topic (P4-15, supervisors and admins; it returns phone numbers): the customers behind
+        the topic's conversations in [from, to) who have a phone number (their newest), a merged customer counted as
+        the one it was merged into, newest contact first. customers equals the "callable" count and the customers of
+        the Ask answer's next step for the same period, so the campaign launch shows the number the answer showed.
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50000, default: 5000 } }
+      responses:
+        "200":
+          description: The audience
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key, label, from, to, customers, truncated, items]
+                properties:
+                  key: { type: string }
+                  label: { type: string }
+                  from: { type: string, format: date-time }
+                  to: { type: string, format: date-time }
+                  customers: { type: integer, description: all customers with a phone number }
+                  truncated: { type: boolean, description: more customers than limit }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [customer_id, phone, conversations, last_contact_at]
+                      properties:
+                        customer_id: { type: string, format: uuid }
+                        name: { type: [string, "null"] }
+                        language: { type: [string, "null"] }
+                        phone: { type: string }
+                        conversations: { type: integer, description: about the topic in the period }
+                        last_contact_at: { type: string, format: date-time }
+        "400": { description: Bad period or limit }
+        "403": { description: Not a supervisor }
+  /api/v1/tenants/{tenant_id}/insights/managed-topics:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: The company's topic changes (supervisors) - {items:[{key, display_name, kind, merged_into, hidden, updated_by, updated_at}]}
+      responses:
+        "200": { description: Managed topics }
+  /api/v1/tenants/{tenant_id}/insights/managed-topics/{key}:
+    parameters:
+      - { $ref: "#/components/parameters/TenantId" }
+      - { name: key, in: path, required: true, schema: { type: string, maxLength: 60 }, description: "folded topic (lower case, single spaces)" }
+    put:
+      summary: >-
+        Rename, merge, mark as an opportunity or hide a topic (tenant admins). Fields left out keep their value; an empty
+        display_name or merged_into clears it. Merges are one level deep (409 merge_chain otherwise).
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                display_name: { type: string, maxLength: 60 }
+                kind: { type: string, enum: [normal, opportunity] }
+                merged_into: { type: string, maxLength: 60 }
+                hidden: { type: boolean }
+      responses:
+        "200": { description: The saved change }
+        "400": { description: Key not folded }
+        "403": { description: Not a tenant admin }
+        "409": { description: The merge would chain }
+        "422": { description: Invalid field }
+    delete:
+      summary: Put a topic back as found (tenant admins); topics merged into it are un-merged
+      responses:
+        "204": { description: Removed }
+        "404": { description: No change for this topic }
   /api/v1/tenants/{tenant_id}/insights/overview:
     parameters: [{ $ref: "#/components/parameters/TenantId" }]
     get:
@@ -531,6 +1123,40 @@ components:
       description: RFC 9457 problem
       content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
   schemas:
+    Coverage:
+      type: object
+      properties:
+        language: { type: string, description: Empty for overall; "unknown" when no language was detected }
+        ended: { type: integer }
+        scorable: { type: integer, description: Ended with a transcript (or scored anyway) }
+        scored: { type: integer }
+        scored_pct: { type: [number, "null"] }
+        within_target: { type: integer }
+        within_target_pct: { type: [number, "null"], description: Of the scored }
+        p50_seconds: { type: [number, "null"] }
+        p95_seconds: { type: [number, "null"] }
+        no_transcript: { type: integer }
+        waiting: { type: integer, description: Post-call job pending or retrying }
+        failed: { type: integer, description: Post-call job failed after its retries }
+        post_call_off: { type: integer }
+        no_scorecard: { type: integer, description: Processed but no active scorecard applied }
+    Agreement:
+      type: object
+      properties:
+        language: { type: string }
+        reviewed: { type: integer }
+        within_points: { type: integer }
+        within_points_pct: { type: [number, "null"] }
+        mean_abs_diff: { type: [number, "null"] }
+        mean_diff: { type: [number, "null"], description: AI minus human; positive when the AI scores higher }
+        largest_diffs:
+          type: array
+          items:
+            type: object
+            properties:
+              evaluation_id: { type: string }
+              ai_score: { type: number }
+              human_score: { type: number }
     Status: { type: object, properties: { status: { type: string } } }
     Problem:
       type: object
@@ -548,8 +1174,20 @@ components:
         retention_days: { type: integer, default: 90 }
         on_prem_only: { type: boolean, description: Never send audio to cloud speech providers }
         model_suggestions: { type: boolean, default: true }
+        live_translation: { type: boolean, default: true, description: "Translate live transcript lines through the AI gateway route translate (P2-10)" }
+        translate_to: { type: string, default: en, description: "The agents' language: customer lines are translated into it, agent lines into the customer's" }
         dispositions:
           type: array
+          items:
+            type: object
+            required: [code]
+            properties:
+              code: { type: string }
+              label: { type: string }
+              keywords: { type: array, items: { type: string } }
+        reasons:
+          type: array
+          description: Contact reasons the wrap-up proposes one of (keywords pick one when there is no model)
           items:
             type: object
             required: [code]
@@ -663,6 +1301,19 @@ components:
         customer_sentiment: { type: [number, "null"] }
         redactions: { type: object, additionalProperties: { type: integer }, description: "e.g. {\"card\": 1}" }
         post_call_status: { type: string, enum: [none, pending, done, failed] }
+        ai_agent_id: { type: [string, "null"], description: The AI agent (registry id) that handled it }
+        ai_facts:
+          type: object
+          description: What the AI session reported (AI-handled conversations)
+          properties:
+            outcome: { type: string, enum: [contained, handoff, abandoned, error] }
+            handoff_reason: { type: string }
+            disclosed: { type: boolean }
+            turns: { type: integer }
+            tools_called: { type: integer }
+            tools_failed: { type: integer }
+            tools_denied: { type: integer }
+            provider_failures: { type: integer }
     Segment:
       type: object
       properties:
@@ -674,16 +1325,74 @@ components:
         end_ms: { type: integer }
         confidence: { type: number }
         created_at: { type: string, format: date-time }
+        translation: { type: string, description: "Live translation (P2-10) into translation_lang; absent when not translated" }
+        translation_lang: { type: string }
+        translation_ms: { type: integer, description: Milliseconds from the segment arriving to its translation }
     Suggestion:
       type: object
       properties:
         id: { type: string }
-        kind: { type: string, enum: [reply, next_action, knowledge, compliance] }
+        kind: { type: string, enum: [reply, next_action, knowledge, compliance, action] }
         source: { type: string, enum: [rule, knowledge, model] }
         title: { type: string }
         text: { type: string }
         citations: { type: array, items: { type: object, properties: { article_id: { type: string }, title: { type: string } } } }
         useful: { type: [boolean, "null"] }
+        created_at: { type: string, format: date-time }
+        language: { type: string, description: "kind reply (P2-09): the customer's language, e.g. ar, en" }
+        english: { type: string, description: The reply in English when language is not en (model replies only) }
+        rephrase_of: { type: string, description: The suggestion this one rewords }
+        used_at: { type: string, format: date-time, description: When the agent pressed Use reply }
+        action:
+          type: object
+          description: kind action only, the proposed catalogue action and draft arguments
+          properties: { tool: { type: string }, arguments: { type: object } }
+    CopilotAction:
+      type: object
+      properties:
+        id: { type: string }
+        suggestion_id: { type: [string, "null"] }
+        tool: { type: string }
+        args_sha256: { type: string }
+        status: { type: string, enum: [succeeded, failed, refused, needs_approval, needs_confirmation] }
+        reason: { type: [string, "null"] }
+        summary: { type: string, description: The transcript chip text }
+        result: { description: The action's result (succeeded runs) }
+        run_id: { type: [string, "null"], description: services/integrations action run (write actions) }
+        grant_id: { type: [string, "null"] }
+        tool_call_id: { type: string }
+        by: { type: string }
+        by_roles: { type: array, items: { type: string } }
+        customer_confirmed: { type: boolean }
+        duration_ms: { type: integer }
+        approval_id: { type: [string, "null"], description: The approval request this run was made on }
+        approved_by: { type: [string, "null"] }
+        approval: { $ref: "#/components/schemas/CopilotApproval", description: Set on a Run that was sent to a supervisor }
+        created_at: { type: string, format: date-time }
+    CopilotApproval:
+      type: object
+      description: An agent's copilot action waiting for (or decided by) a supervisor (migration 082)
+      properties:
+        id: { type: string }
+        conversation_id: { type: string }
+        call_id: { type: string }
+        agent_extension: { type: [string, "null"] }
+        suggestion_id: { type: [string, "null"] }
+        tool: { type: string }
+        arguments: { type: [object, "null"], description: Only while pending }
+        args_sha256: { type: string }
+        reasons: { type: array, items: { type: string } }
+        approver_roles: { type: array, items: { type: string } }
+        customer_confirmed: { type: boolean }
+        requested_by: { type: string }
+        requested_roles: { type: array, items: { type: string } }
+        status: { type: string, enum: [pending, approved, refused, expired] }
+        decided_by: { type: [string, "null"] }
+        decided_role: { type: [string, "null"] }
+        decided_at: { type: [string, "null"], format: date-time }
+        note: { type: [string, "null"] }
+        copilot_action_id: { type: [string, "null"] }
+        expires_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }
     Alert:
       type: object
@@ -699,20 +1408,29 @@ components:
       properties:
         summary: { type: string }
         disposition: { type: [string, "null"] }
+        reason: { type: [string, "null"], description: A code from the tenant's contact reasons }
         fields: { type: object, additionalProperties: { type: string } }
         method: { type: string, enum: [model, extractive, human] }
         model: { type: [string, "null"] }
         status: { type: string, enum: [draft, confirmed] }
         confirmed_by: { type: [string, "null"] }
         confirmed_at: { type: [string, "null"], format: date-time }
+        generated_at: { type: [string, "null"], format: date-time, description: When the draft was written }
+        edited: { type: [boolean, "null"], description: "Set on confirmation: the agent changed the draft's text, outcome or reason (null: no draft)" }
         updated_at: { type: string, format: date-time }
+    WrapOption:
+      type: object
+      required: [code, label]
+      properties:
+        code: { type: string }
+        label: { type: string }
     Criterion:
       type: object
       required: [id, label, method, weight]
       properties:
         id: { type: string, pattern: "^[a-z][a-z0-9_]{0,39}$" }
         label: { type: string }
-        method: { type: string, enum: [phrase, phrase_absent, silence, talk_ratio, sentiment_end, ai] }
+        method: { type: string, enum: [phrase, phrase_absent, silence, talk_ratio, sentiment_end, fact, ai] }
         type: { type: string, enum: [yes_no, scale], default: yes_no }
         scale_max: { type: integer, minimum: 2, maximum: 10 }
         weight: { type: number }
@@ -724,6 +1442,10 @@ components:
         max_silence_seconds: { type: integer }
         max_agent_talk_pct: { type: number }
         min_sentiment: { type: number, description: Customer sentiment at the end of the call }
+        fact:
+          type: string
+          enum: [disclosed, contained, ended_well, handoff_explained, no_tool_errors, no_tool_denied]
+          description: "Method fact (AI agents' scorecards): a check on what the AI session reported"
         question: { type: string, description: For method ai }
         guidance: { type: string }
     ScorecardDefinition:
@@ -750,6 +1472,8 @@ components:
         active: { type: boolean }
         is_default: { type: boolean }
         queue_ids: { type: array, items: { type: string }, description: Queues this scorecard applies to (else the default applies) }
+        applies_to: { type: string, enum: [agents, ai_agents], description: "Set at creation: people's conversations (default) or AI agents'. Each kind has its own default." }
+        ai_agent_ids: { type: array, items: { type: string }, maxItems: 100, description: "ai_agents scorecards: the AI agents it is for (else the default applies)" }
     Scorecard:
       type: object
       properties:
@@ -759,6 +1483,8 @@ components:
         is_default: { type: boolean }
         current_version: { type: integer }
         queue_ids: { type: array, items: { type: string } }
+        applies_to: { type: string, enum: [agents, ai_agents] }
+        ai_agent_ids: { type: array, items: { type: string } }
         definition: { $ref: "#/components/schemas/ScorecardDefinition" }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
@@ -783,6 +1509,7 @@ components:
         scorecard_version: { type: integer }
         agent_extension: { type: [string, "null"] }
         agent_id: { type: [string, "null"] }
+        ai_agent_id: { type: [string, "null"], description: "Set for an AI agent's conversation" }
         queue_id: { type: [string, "null"] }
         contact_id: { type: [string, "null"] }
         status: { type: string, enum: [auto, reviewed, disputed, resolved] }
@@ -822,6 +1549,103 @@ components:
               criterion_id: { type: string }
               value: { type: string, description: "yes, no, na, or 0..scale_max" }
               reason: { type: string }
+    KnowledgeSetInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, maxLength: 120 }
+        description: { type: string, maxLength: 500 }
+        all_agents: { type: boolean, description: Every AI agent answers from this set }
+        copilot: { type: boolean, description: The agent copilot suggests from this set }
+        agent_ids: { type: array, items: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$" } }
+    KnowledgeSet:
+      allOf:
+        - { $ref: "#/components/schemas/KnowledgeSetInput" }
+        - type: object
+          properties:
+            id: { type: string, format: uuid }
+            is_default: { type: boolean }
+            documents: { type: integer, description: Not archived }
+            published: { type: integer }
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
+    KnowledgeDocumentInput:
+      type: object
+      properties:
+        collection_id: { type: string, format: uuid }
+        title: { type: string, maxLength: 300 }
+        url: { type: string, description: A web page to fetch (http or https) }
+        text: { type: string, description: Typed text (url or text) }
+        format: { type: string, enum: [text, markdown], default: text }
+        lang: { type: string }
+        tags: { type: array, items: { type: string } }
+        publish: { type: boolean, default: false }
+    KnowledgeDocument:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        collection_id: { type: string, format: uuid }
+        collection_name: { type: string }
+        title: { type: string }
+        source_kind: { type: string, enum: [upload, web, text, article] }
+        format: { type: string, enum: [pdf, docx, html, text, markdown] }
+        file_name: { type: [string, "null"] }
+        source_url: { type: [string, "null"] }
+        size_bytes: { type: integer }
+        sha256: { type: [string, "null"] }
+        lang: { type: string, description: "ar, en or mul" }
+        tags: { type: array, items: { type: string } }
+        content_chars: { type: integer }
+        status: { type: string, enum: [draft, published, archived] }
+        index_status: { type: string, enum: [pending, indexing, ready, failed] }
+        index_error: { type: [string, "null"] }
+        section_count: { type: integer }
+        embedding_model: { type: [string, "null"] }
+        indexed_at: { type: [string, "null"], format: date-time }
+        version: { type: integer }
+        article_id: { type: [string, "null"], description: Set when the document mirrors a knowledge article }
+        created_by: { type: [string, "null"] }
+        updated_by: { type: [string, "null"] }
+        published_by: { type: [string, "null"] }
+        published_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    KnowledgeSection:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        ord: { type: integer }
+        heading: { type: string }
+        content: { type: string }
+        page: { type: [integer, "null"] }
+        lang: { type: string }
+        embedded: { type: boolean }
+        citation: { type: string, description: "Title › Heading, p. N" }
+    KnowledgeHit:
+      type: object
+      properties:
+        article_id: { type: string, description: "The article's id for an article's document (copilot), else the document id" }
+        document_id: { type: string, format: uuid }
+        section_id: { type: string, format: uuid }
+        collection_id: { type: string, format: uuid }
+        title: { type: string }
+        heading: { type: string }
+        snippet: { type: string }
+        citation: { type: string }
+        score: { type: number, minimum: 0, maximum: 1 }
+        source_url: { type: [string, "null"] }
+        file_name: { type: [string, "null"] }
+        format: { type: string }
+        page: { type: [integer, "null"] }
+        lang: { type: string }
+        signals:
+          type: object
+          description: Rank of the section in each search that found it, and its embedding similarity
+          properties:
+            keyword: { type: integer }
+            fuzzy: { type: integer }
+            meaning: { type: integer }
+            similarity: { type: number }
     ArticleInput:
       type: object
       required: [title, body]

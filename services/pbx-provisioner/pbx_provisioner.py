@@ -22,6 +22,7 @@ import signal
 import ipaddress
 import socket
 import tempfile
+import urllib.error
 import urllib.request
 import threading
 import time
@@ -57,10 +58,10 @@ EDGE = f"{SIP_IP}:5060"
 KAM_RPC = ENV("KAMAILIO_RPC_URL", "http://127.0.0.1:8088/RPC")
 TRIGGER_DURABLE = "pbx-provisioner-trunk-did"
 TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*", "zc.*.pbx.group.*", "zc.*.pbx.routing.*")
-# IVR flows a DID points at (ivr-studio owns ZC_IVR): published flow, shared schedules, recordings
+# IVR flows (ivr-studio owns ZC_IVR): published flows, shared schedules, recordings, dialable IVR numbers (044)
 IVR_STREAM = "ZC_IVR"
 IVR_DURABLE = "pbx-provisioner-ivr"
-IVR_FILTERS = ("zc.*.ivr.flow.*", "zc.*.ivr.schedule.*", "zc.*.ivr.prompt.*")
+IVR_FILTERS = ("zc.*.ivr.flow.*", "zc.*.ivr.schedule.*", "zc.*.ivr.prompt.*", "zc.*.ivr.number.*", "zc.*.ivr.survey.*")
 PROMPT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 PROMPT_LANG_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -81,6 +82,15 @@ TRUNK_V2 = ("kind", "template_id", "auth_username", "sip_domain", "outbound_prox
             "register_expiry_s", "tls_verify", "srtp", "dtmf_mode", "t38", "allow_refer", "allow_replaces",
             "send_diversion", "identity_header", "privacy", "public_address", "allow_inbound", "allow_outbound",
             "max_inbound", "max_outbound", "max_cps", "max_call_s", "inbound_e164")
+
+
+# dedicated carrier interface (050, docs/carrier-interface.md): local bind address, static peers, media networks
+TRUNK_CARRIER = ("local_bind", "peer_addresses", "media_cidrs")
+TRUNK_CARRIER_SQL = ("host(local_bind), ARRAY(SELECT host(p) FROM unnest(peer_addresses) WITH ORDINALITY AS u(p, n) "
+                     "ORDER BY n), media_cidrs::text[]")
+# The appliance's carrier interface addresses (comma separated IPv4; empty = the feature is off). A trunk
+# bound to an address that is not listed here is never used: no gateway, no edge rows, status failed.
+CARRIER_IPS = render.carrier_ips(ENV("ZC_CARRIER_IPS", ""), SIP_IP)
 
 
 def warn_unsupported(trunks):
@@ -110,11 +120,12 @@ def read_db():
         read_ext_settings(cur, by_sid)
         cols = ("id", "tenant_id", "name", "host", "port", "transport", "auth_mode", "username", "register",
                 "inbound_cidrs", "codecs", "caller_id_mode", "caller_id_number", "is_default_outbound",
-                "outbound_prefix", "max_channels", "enabled", "failover_order", "caller_id_name") + TRUNK_V2
+                "outbound_prefix", "max_channels", "enabled", "failover_order", "caller_id_name") + TRUNK_V2 \
+            + TRUNK_CARRIER
         cur.execute("SELECT id::text, tenant_id::text, name, host, port, transport, auth_mode, username, register, "
                     "inbound_cidrs::text[], codecs, caller_id_mode, caller_id_number, is_default_outbound, "
                     "outbound_prefix, max_channels, enabled, failover_order, caller_id_name, "
-                    + ", ".join(TRUNK_V2) + " FROM sip_trunks ORDER BY name, id")
+                    + ", ".join(TRUNK_V2) + ", " + TRUNK_CARRIER_SQL + " FROM sip_trunks ORDER BY name, id")
         trunks = [dict(zip(cols, row)) for row in cur if row[1] in tenants]
         cur.execute("SELECT trunk_id::text, password FROM sip_trunk_secrets")
         secrets_ = dict(cur.fetchall())
@@ -133,6 +144,10 @@ def read_db():
                                                        "emergency_caller_id"), row[1:]))
         read_call_policy(cur, tenants)
         read_groups(cur, tenants)
+        read_ivr_numbers(cur, tenants)
+        read_feature_codes(cur, tenants)
+        read_vm_policy(cur, tenants)
+        read_csat_surveys(cur, tenants)
     for tr in trunks:
         tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
     for d in dids:
@@ -272,18 +287,74 @@ def read_groups(cur, tenants):
                 e["record_calls"] = True
 
 
-def read_ivr(dids):
-    """Published flows of DIDs with target ivr -> files for the IVR runtime (pbx-control):
-    ivr/<flow_id>.json = ivr_published_flow() (shared schedules inlined), and the recordings it uses at
+def read_ivr_numbers(cur, tenants):
+    """Dialable IVR numbers (044) -> t["ivr_numbers"], rendered by render.ivr_numbers_xml()."""
+    cur.execute("SELECT to_regclass('public.ivr_numbers') IS NOT NULL")
+    if not cur.fetchone()[0]:  # 044 not applied yet: no IVR numbers
+        return
+    cur.execute("SELECT tenant_id::text, number, flow_id::text, start_node, language, name, enabled, schedule_override "
+                "FROM ivr_numbers ORDER BY number")
+    cols = ("tenant_id", "number", "flow_id", "start_node", "language", "name", "enabled", "schedule_override")
+    for row in cur:
+        n = dict(zip(cols, row))
+        if n["tenant_id"] in tenants:
+            tenants[n["tenant_id"]].setdefault("ivr_numbers", []).append(n)
+
+
+def read_feature_codes(cur, tenants):
+    """Feature codes per tenant (048, view pbx_feature_codes_v) -> tenant["feature_codes"] (features.py).
+    Tenants without settings and databases without 048 keep the ZenConnect codes."""
+    cur.execute("SELECT to_regclass('public.pbx_feature_codes_v') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return
+    cur.execute("SELECT tenant_id::text, profile, key, code, operator_extension, status_map, version FROM pbx_feature_codes_v")
+    for tid, profile, key, code, oper, smap, version in cur:
+        t = tenants.get(tid)
+        if t is None or not version:  # version 0 = no settings row: leave the defaults alone
+            continue
+        fc = t.setdefault("feature_codes", {"profile": profile, "codes": {}, "operator_extension": oper,
+                                            "status_map": smap or {}, "version": version})
+        fc["codes"][key] = code
+
+
+def read_vm_policy(cur, tenants):
+    """Voicemail policy per tenant (057, pbx_voicemail_policy) -> tenant["vm_policy"] (features.py: mailbox
+    quota in the directory, operator key). Tenants without a row and databases without 057 are unchanged."""
+    cur.execute("SELECT to_regclass('public.pbx_voicemail_policy') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return
+    cur.execute("SELECT tenant_id::text, operator_transfer, mailbox_limit_mb, retention_days, version FROM pbx_voicemail_policy")
+    for tid, op, mb, days, version in cur:
+        t = tenants.get(tid)
+        if t is not None:
+            t["vm_policy"] = {"operator_transfer": bool(op), "mailbox_limit_mb": mb, "retention_days": days, "version": version}
+
+
+def read_csat_surveys(cur, tenants):
+    """Switched-on post-call surveys with a transfer alias (054) -> t["csat_surveys"], rendered by
+    render.csat_aliases_xml()."""
+    cur.execute("SELECT to_regclass('public.csat_surveys') IS NOT NULL")
+    if not cur.fetchone()[0]:  # 054 not applied yet
+        return
+    cur.execute("SELECT tenant_id::text, flow_id::text, transfer_alias FROM csat_surveys "
+                "WHERE enabled AND transfer_alias IS NOT NULL ORDER BY transfer_alias")
+    for tid, fid, alias in cur.fetchall():
+        if tid in tenants:
+            tenants[tid].setdefault("csat_surveys", []).append({"flow_id": fid, "transfer_alias": alias})
+
+
+def read_ivr():
+    """Every published flow -> files for the IVR runtime (pbx-control): ivr/<flow_id>.json =
+    ivr_published_flow() (shared schedules inlined), and the recordings it uses at
     ivr/prompts/<tid>/<lang>/<name>.wav, rewritten only when their sha256 changes. Returns the set of
-    (tenant_id, flow_id) that are ready; a DID of another tenant than its flow is never ready."""
-    want = {(d["tenant_id"], d["target_value"]) for d in dids
-            if d["target_type"] == "ivr" and d["enabled"] and UUID_RE.match(str(d["target_value"] or ""))}
+    (tenant_id, flow_id) that are ready. All published flows, not only those a DID points at: IVR numbers
+    (044), inbound rules, queue overflow {type: ivr}, transfers between flows and on_timeout returns
+    all start flows by id. A DID/number of another tenant than its flow is never ready."""
     ready, files, prompts = set(), {}, set()
-    if not want:
-        return ready, files, prompts
     with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
-        for tid, fid in sorted(want):
+        cur.execute("SELECT tenant_id::text, id::text FROM ivr_flows WHERE published_version IS NOT NULL ORDER BY id")
+        want = cur.fetchall()
+        for tid, fid in want:
             cur.execute("SELECT ivr_published_flow(%s::uuid)", (fid,))
             row = cur.fetchone()
             doc = row[0] if row else None
@@ -320,10 +391,10 @@ def write_atomic_bytes(path, data, mode=0o644):
     os.replace(tmp, path)
 
 
-def sync_ivr(dids):
-    """Write the IVR runtime files, drop the ones no DID needs. Not part of the FreeSWITCH config:
-    pbx-control reads them per call, so they never need a reloadxml."""
-    ready, files, prompts = read_ivr(dids)
+def sync_ivr():
+    """Write the IVR runtime files, drop the ones of flows no longer published. Not part of the
+    FreeSWITCH config: pbx-control reads them per call, so they never need a reloadxml."""
+    ready, files, prompts = read_ivr()
     for path, text in files.items():
         if not path.exists() or path.read_text() != text:
             write_atomic(path, text)
@@ -333,11 +404,92 @@ def sync_ivr(dids):
     for old in root.glob("*.json"):
         if old not in files:
             old.unlink()
-            log.info("IVR flow %s removed (unpublished or no DID)", old.stem)
+            log.info("IVR flow %s removed (unpublished)", old.stem)
     for old in (root / "prompts").glob("*/*/*.wav"):
         if old not in prompts:
             old.unlink()
     return ready
+
+
+def sync_queue_prompts():
+    """Recordings that ACD queues play (intro and comfort prompts, ADR 0005 section 12, acd_queue_prompts() from
+    migration 046) -> queue/prompts/<tid>/<lang>/<name>.wav for pbx-control, rewritten only when their sha256
+    changes; files no queue uses any more are removed. Before 046 is applied there is nothing to write."""
+    root = OUT / "queue" / "prompts"
+    want = set()
+    with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regprocedure('acd_queue_prompts()') IS NOT NULL")
+        if not cur.fetchone()[0]:
+            return 0
+        cur.execute("SELECT tenant_id::text, name, language, sha256 FROM acd_queue_prompts()")
+        for tid, name, lang, sha in cur.fetchall():
+            if not UUID_RE.match(tid) or not PROMPT_NAME_RE.match(name) or not PROMPT_LANG_RE.match(lang):
+                continue
+            path = root / tid / lang / f"{name}.wav"
+            want.add(path)
+            try:
+                if hashlib.sha256(path.read_bytes()).hexdigest() == sha:
+                    continue
+            except OSError:
+                pass
+            cur.execute("SELECT audio FROM ivr_prompts WHERE tenant_id = %s AND name = %s AND language = %s",
+                        (tid, name, lang))
+            r = cur.fetchone()
+            if r:
+                write_atomic_bytes(path, bytes(r[0]))
+                log.info("queue recording %s/%s/%s written", tid, lang, name)
+    for old in root.glob("*/*/*.wav"):
+        if old not in want:
+            old.unlink()
+    return len(want)
+
+
+def sync_queue_notify():
+    """Queue notification settings pbx-control needs without asking the ACD (ADR 0005 section 13, migration 052):
+    voicemail left by callers of a queue (overflow target voicemail <box>) and the e-mail of the user linked to each
+    supervisor extension -> queue/notify.json, rewritten only when it changes. Before 052 there is nothing to write.
+    {"tenants": {"<tid>": {"voicemail": [{queue_id, name, display_name, number, box, mode, emails,
+    supervisor_extensions}], "supervisor_emails": {"<ext>": "<email>"}}}}"""
+    path = OUT / "queue" / "notify.json"
+    doc = {"tenants": {}}
+    with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
+        cur.execute("""SELECT count(*) FROM information_schema.columns
+                        WHERE table_name = 'acd_queues' AND column_name = 'notify_voicemail'""")
+        if not cur.fetchone()[0]:
+            return 0
+        cur.execute("""SELECT tenant_id::text, id::text, name, display_name, coalesce(number, ''),
+                              coalesce(overflow_type, ''), coalesce(overflow_value, ''), notify_voicemail,
+                              notify_emails, supervisor_extensions, notify_supervisors
+                         FROM acd_queues WHERE enabled ORDER BY tenant_id, name""")
+        sups = {}
+        for tid, qid, name, disp, number, otype, oval, mode, emails, sup_exts, notify_sups in cur.fetchall():
+            if not UUID_RE.match(tid):
+                continue
+            t = doc["tenants"].setdefault(tid, {"voicemail": [], "supervisor_emails": {}})
+            if notify_sups:
+                for x in sup_exts or []:
+                    sups.setdefault(tid, set()).add(x)
+            if mode != "off" and otype == "voicemail" and re.match(r"^[0-9]{2,8}$", oval):
+                t["voicemail"].append({"queue_id": qid, "name": name, "display_name": disp, "number": number,
+                                       "box": oval, "mode": mode, "emails": list(emails or []),
+                                       "supervisor_extensions": list(sup_exts or []) if notify_sups else []})
+        for tid, exts in sups.items():
+            # Same read as read_ext_settings: the web user linked to the extension's SIP account.
+            cur.execute("""SELECT s.username, w.email FROM sip_subscribers s
+                             JOIN web_users w ON w.sip_subscriber_id = s.id
+                            WHERE s.tenant_id = %s AND s.username = ANY(%s) AND w.email IS NOT NULL""",
+                        (tid, sorted(exts)))
+            for ext, email in cur.fetchall():
+                doc["tenants"][tid]["supervisor_emails"][ext] = email
+    text = json.dumps(doc, indent=1, sort_keys=True) + "\n"
+    try:
+        if path.read_text() == text:
+            return len(doc["tenants"])
+    except OSError:
+        pass
+    write_atomic(path, text)
+    log.info("queue notification settings written (%d tenants)", len(doc["tenants"]))
+    return len(doc["tenants"])
 
 
 def read_ext_settings(cur, by_sid):
@@ -413,7 +565,7 @@ def sync_greetings(tenants):
 
 def ext_status_doc(tenants):
     """What pbx-control needs to keep each handled extension's status in FreeSWITCH (no secrets: no
-    PIN). E-mail only for extensions that send voicemail by e-mail."""
+    PIN). Only include a mailbox address when a notification setting needs it."""
     exts = {}
     for t in tenants.values():
         for e in t["extensions"]:
@@ -431,9 +583,11 @@ def ext_status_doc(tenants):
                 "tenant_id": t["id"], "domain": t["sip_domain"], "extension": e["ext"], "user_id": e.get("user_id"),
                 "manual_status": s.get("manual_status") or "auto", "status_until": s.get("status_until"),
                 "hours": hours, "after_hours_status": s.get("after_hours_status") or "out_of_office",
+                "log_out_queues": {st: fwd[st].get("log_out_queues") is True for st in render.STATUSES},
                 "ring_groups": {st: bool(fwd[st].get("ring_groups")) for st in render.STATUSES},
                 "chat": e.get("chat"),
-                "voicemail_email": mail, "email": e.get("email") if mail else None,
+                "voicemail_email": mail, "missed_call_email": s.get("missed_call_email") is True,
+                "email": e.get("email") if mail or s.get("missed_call_email") is True else None,
             }
     # business-hours schedules that inbound rules follow (call rules, 030): pbx-control keeps
     # zc_sch_<id without dashes> = open | closed | holiday
@@ -453,6 +607,7 @@ def load_features():
     except FileNotFoundError:
         return {}
     return {t["sip_domain"]: {"ring_groups": t.get("ring_groups", []),
+                              "shared_voicemail_bytes": t.get("shared_voicemail_bytes"),
                               "time_conditions": t.get("time_conditions", [])} for t in spec.get("tenants", [])}
 
 
@@ -484,11 +639,19 @@ def render_all():
     """Read DB, render every tenant. Returns True if any file changed."""
     tenants, trunks, trunk_secrets, dids = read_db()
     try:
-        ivr_ready = sync_ivr(dids)
+        ivr_ready = sync_ivr()
         STATE["ivr_ready"] = ivr_ready
     except Exception as e:  # noqa: BLE001  (keep the last known state; the DIDs still route)
         log.error("IVR flow sync failed: %s", e)
         ivr_ready = STATE.get("ivr_ready", set())
+    try:
+        sync_queue_prompts()
+    except Exception as e:  # noqa: BLE001  (queue prompts are optional: callers still hear the hold music)
+        log.error("queue recording sync failed: %s", e)
+    try:
+        sync_queue_notify()
+    except Exception as e:  # noqa: BLE001  (notifications are optional: calls route without them)
+        log.error("queue notification settings sync failed: %s", e)
     features = load_features()
     pins = ensure_pins(tenants)
     try:
@@ -496,18 +659,27 @@ def render_all():
     except Exception as e:  # noqa: BLE001  (greetings are optional: the default prompt plays)
         log.error("voicemail greeting sync failed: %s", e)
     wanted = {}
+    if any(f.get("shared_voicemail_bytes") is not None for f in features.values()):
+        wanted[OUT / "vm_deposit.lua"] = Path(__file__).with_name("vm_deposit.lua").read_text()
     for t in tenants.values():
         t.update(features.get(t["sip_domain"], {"ring_groups": [], "time_conditions": []}))
         dom = t["sip_domain"]
         wanted[OUT / "directory" / f"{dom}.xml"] = render.directory_xml(t, pins.get(dom, {}))
-        wanted[OUT / "dialplan" / f"{dom}.xml"] = render.dialplan_xml(t, ivr_ready)
+        tracks = set()
+        if re.fullmatch(r"[a-f0-9-]{36}", str(t["id"])):
+            for track in ("hold", "queue"):
+                path = OUT / "tenant-audio" / t["id"] / f"{track}_music.wav"
+                if path.is_file() and path.stat().st_size > 44:
+                    tracks.add(track)
+        wanted[OUT / "dialplan" / f"{dom}.xml"] = render.dialplan_xml(t, ivr_ready, tracks)
         wanted[OUT / "public" / f"{dom}.xml"] = render.public_xml(t)
     # ADR 0014: carrier calls first in public, then by DID in zen_trunk_in; one gateway per enabled trunk
     wanted[OUT / "public" / "000_zen_carrier.xml"] = render.carrier_public_xml()
     wanted[OUT / "dialplan" / "000_zen_trunk_in.xml"] = render.trunk_in_xml(dids, tenants, trunks, ivr_ready)
     gateways = {}
     for tr in trunks:
-        if tr["enabled"]:
+        # a trunk bound to an address that is not a carrier interface here gets no gateway: nothing is sent
+        if tr["enabled"] and render.carrier_state(tr, CARRIER_IPS) != "missing":
             path = OUT / "gateways" / f"{render.gateway_name(tr)}.xml"
             wanted[path] = render.gateway_xml(tr, trunk_secrets.get(tr["id"]), EDGE)
             gateways[path] = render.gateway_name(tr)
@@ -520,7 +692,9 @@ def render_all():
         "caller_id_number": tr["caller_id_number"], "max_channels": tr["max_channels"],
         "failover_order": tr["failover_order"], "transport": tr["transport"], "host": tr["host"], "port": tr["port"],
         **{k: tr[k] for k in ("kind", "sip_domain", "outbound_proxy", "outbound_proxy_port", "tls_verify",
-                              "allow_inbound", "allow_outbound", "max_inbound", "max_outbound", "max_cps")}}
+                              "allow_inbound", "allow_outbound", "max_inbound", "max_outbound", "max_cps")},
+        "local_bind": tr["local_bind"], "peer_addresses": tr["peer_addresses"],
+        "carrier": render.carrier_state(tr, CARRIER_IPS)}
         for tr in trunks}, indent=1, sort_keys=True) + "\n"
     # for pbx-control: inputs of each extension's status (manual, team chat, office hours)
     doc = ext_status_doc(tenants)
@@ -530,7 +704,10 @@ def render_all():
         STATE["ext_status"] = (doc["extensions"], doc["schedules"])
     STATE["edge_rows"] = edge_rows(trunks)
     STATE["gw_info"] = {render.gateway_name(tr): (tr["tenant_id"], tr["id"])
-                        for tr in trunks if tr["enabled"] and tr["auth_mode"] == "register" and tr["register"]}
+                        for tr in trunks if tr["enabled"] and tr["auth_mode"] == "register" and tr["register"]
+                        and render.carrier_state(tr, CARRIER_IPS) != "missing"}
+    STATE["bind_missing"] = {(tr["tenant_id"], tr["id"], tr["local_bind"]) for tr in trunks
+                             if tr["enabled"] and render.carrier_state(tr, CARRIER_IPS) == "missing"}
     gw_changed = set()
     changed = False
     for path, text in wanted.items():
@@ -555,18 +732,41 @@ def render_all():
     return changed
 
 
-def edge_rows(trunks):
-    """(ip, mask, port, tag) rows of kamailio_trunk_address: ip-mode trunks' inbound_cidrs (any port)
-    plus every trunk's resolved host at its SIP port (a registered trunk's carrier sends calls from
-    its registrar). Disabled trunks are tagged disabled:<id> so the edge refuses them instead of
-    challenging them like a phone, trunks that take no incoming calls noinbound:<id>, others
-    <id>[|flags] (edge_tag)."""
+def edge_rows(trunks, carrier_ips_=None):
+    """(grp, ip, mask, port, tag) rows of kamailio_trunk_address.
+
+    grp 1, signalling sources: ip-mode trunks' inbound_cidrs (any port) plus every trunk's resolved host
+    at its SIP port (a registered trunk's carrier sends calls from its registrar). Disabled trunks are
+    tagged disabled:<id> so the edge refuses them instead of challenging them like a phone, trunks that
+    take no incoming calls noinbound:<id>, others <id>[|flags] (edge_tag).
+    A disabled trunk's host name is never looked up (no DNS for disabled trunks).
+
+    Trunks bound to a carrier interface (050) add @<local address> to the tag and use only their static
+    peer addresses and inbound_cidrs, never DNS; grp 2 holds their media networks (media_cidrs, or the
+    peers). A bound trunk that is disabled, or whose address is not a carrier interface here, gets no rows
+    at all: the edge drops whatever it sends on the carrier interface without an answer."""
+    carrier_ips_ = CARRIER_IPS if carrier_ips_ is None else carrier_ips_
     rows = set()
     for tr in trunks:
         tag = edge_tag(tr)
+        state = render.carrier_state(tr, carrier_ips_)
+        if state is not None:
+            if state != "ready" or not tr["enabled"]:
+                continue
+            tag = f"{tag}@{tr['local_bind']}"
+            port = tr["port"] if (tr.get("transport") or "udp") == "udp" else 0
+            for ip in tr["peer_addresses"]:
+                rows.add((1, ip, 32, port, tag))
+            for c in tr["inbound_cidrs"] or []:
+                net = ipaddress.ip_network(c, strict=False)
+                rows.add((1, str(net.network_address), net.prefixlen, 0, tag))
+            for c in (tr.get("media_cidrs") or [f"{ip}/32" for ip in tr["peer_addresses"]]):
+                net = ipaddress.ip_network(c, strict=False)
+                rows.add((2, str(net.network_address), net.prefixlen, 0, tr["id"]))
+            continue
         for c in tr["inbound_cidrs"] or []:
             net = ipaddress.ip_network(c, strict=False)
-            rows.add((str(net.network_address), net.prefixlen, 0, tag))
+            rows.add((1, str(net.network_address), net.prefixlen, 0, tag))
         # over TCP/TLS the carrier's calls come from any source port (a new connection), so any port
         port = tr["port"] if (tr.get("transport") or "udp") == "udp" else 0
         hosts = [(tr["host"], port)]
@@ -574,13 +774,22 @@ def edge_rows(trunks):
             hosts.append((tr["outbound_proxy"], 0))
         for host, hport in hosts:
             try:
+                literal = ipaddress.ip_address(host)
+            except ValueError:
+                literal = None
+            if literal is not None:
+                rows.add((1, str(literal), 128 if literal.version == 6 else 32, hport, tag))
+                continue
+            if not tr["enabled"]:
+                continue
+            try:
                 infos = socket.getaddrinfo(host, None, type=socket.SOCK_DGRAM)
             except OSError as e:
                 log.warning("trunk %s: cannot resolve %s (%s)", tr["id"], host, e)
                 continue
             for info in infos:
                 ip = info[4][0]
-                rows.add((ip, 128 if ":" in ip else 32, hport, tag))
+                rows.add((1, ip, 128 if ":" in ip else 32, hport, tag))
     return sorted(rows)
 
 
@@ -600,24 +809,39 @@ def edge_tag(tr):
 def write_edge(rows):
     """Replace the edge's trunk address table; True if it changed."""
     with psycopg.connect(db_conninfo()) as conn, conn.cursor() as cur:
-        cur.execute("SELECT ip_addr, mask, port, tag FROM kamailio_trunk_address ORDER BY 1, 2, 3, 4")
+        cur.execute("SELECT grp, ip_addr, mask, port, tag FROM kamailio_trunk_address ORDER BY 1, 2, 3, 4, 5")
         if sorted(tuple(r) for r in cur.fetchall()) == rows:
             return False
         cur.execute("DELETE FROM kamailio_trunk_address")
-        for ip, mask, port, tag in rows:
-            cur.execute("INSERT INTO kamailio_trunk_address (grp, ip_addr, mask, port, tag) VALUES (1, %s, %s, %s, %s)",
-                        (ip, mask, port, tag))
+        for grp, ip, mask, port, tag in rows:
+            cur.execute("INSERT INTO kamailio_trunk_address (grp, ip_addr, mask, port, tag) VALUES (%s, %s, %s, %s, %s)",
+                        (grp, ip, mask, port, tag))
         conn.commit()
     return True
 
 
-def kamailio_reload():
-    req = urllib.request.Request(KAM_RPC, data=json.dumps({"jsonrpc": "2.0", "method": "permissions.addressReload",
-                                                          "id": 1}).encode(), headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=5) as r:
-        body = json.loads(r.read() or b"{}")
-    if "error" in body:
-        raise RuntimeError(f"kamailio addressReload: {body['error']}")
+def kamailio_reload(tries=8, pause=1.0):
+    """Reload the edge's address table. Kamailio refuses a reload that comes within a few seconds of
+    the previous one (HTTP 500 "ongoing reload"); wait and try again rather than leave the edge on the
+    old table until the next resync (a deleted trunk would keep its carrier rows for a minute)."""
+    for attempt in range(tries):
+        req = urllib.request.Request(KAM_RPC, data=json.dumps({"jsonrpc": "2.0", "method": "permissions.addressReload",
+                                                              "id": 1}).encode(), headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            reason = e.read().decode(errors="replace") if e.fp else ""
+            if e.code == 500 and attempt + 1 < tries and ("ongoing reload" in str(e) or "ongoing reload" in reason):
+                time.sleep(pause)
+                continue
+            raise
+        if "error" in body:
+            if "ongoing reload" in json.dumps(body["error"]) and attempt + 1 < tries:
+                time.sleep(pause)
+                continue
+            raise RuntimeError(f"kamailio addressReload: {body['error']}")
+        return
 
 
 TRUNK_STATES = {"up", "down", "registering", "failed", "unknown"}
@@ -697,6 +921,15 @@ async def apply(deleted=()):
                 except Exception as e:  # noqa: BLE001
                     log.warning("trunk status write failed: %s", e)
         STATE["gw_changed"] = set()
+    # bound trunks whose address is not a carrier interface here: say why nothing is sent (once per change)
+    for tid, trunk_id, bind in sorted(STATE.get("bind_missing", set()) - STATE.get("bind_reported", set())):
+        try:
+            await loop.run_in_executor(None, write_trunk_status, tid, trunk_id, "failed",
+                                       f"local address {bind} is not a carrier interface on this appliance")
+            log.warning("trunk %s: local address %s is not in ZC_CARRIER_IPS; the trunk is not used", trunk_id, bind)
+        except Exception as e:  # noqa: BLE001
+            log.warning("trunk status write failed: %s", e)
+    STATE["bind_reported"] = set(STATE.get("bind_missing", set()))
     if STATE.get("edge_rows") is not None and (await loop.run_in_executor(None, write_edge, STATE["edge_rows"])
                                                or STATE.get("edge_reload_pending")):
         STATE["edge_reload_pending"] = True
@@ -735,7 +968,7 @@ def validate(msg):
 
 
 async def on_ivr(m):
-    """ivr-studio events (flow published/deleted, shared schedule or recording changed) -> resync."""
+    """ivr-studio events (flow published/deleted, shared schedule, recording or IVR number changed) -> resync."""
     parts = m.subject.split(".")
     try:
         ev = json.loads(m.data)
@@ -743,7 +976,7 @@ async def on_ivr(m):
         ev = None
     await m.ack()
     if (ev and len(parts) == 5 and parts[2] == "ivr" and ev.get("tenantid") == parts[1] and UUID_RE.match(parts[1])
-            and parts[3] in ("flow", "schedule", "prompt")):
+            and parts[3] in ("flow", "schedule", "prompt", "number")):
         log.info("event zc.%s.ivr.%s.%s", parts[1], parts[3], parts[4])
         return "resync"
     return None

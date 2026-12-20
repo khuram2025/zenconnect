@@ -1,0 +1,5 @@
+tags:
+  screenshots:
+    # Renders every screen to test/screens/*.png. Text rendering differs between machines, so CI renders them
+    # (flutter test --tags screenshots --update-goldens) as an artifact instead of comparing pixels.
+    skip: "Run with --run-skipped --tags screenshots --update-goldens to render the screens"

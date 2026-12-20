@@ -344,3 +344,33 @@ func TestSimulatedHourOnPostgres(t *testing.T) {
 		t.Fatalf("window after restart %+v vs %+v", st2.Abandon, st.Abandon)
 	}
 }
+
+func TestDNCMatchesForImportAndPreview(t *testing.T) {
+	s, a := open(t)
+	ctx := context.Background()
+	ta, tb := tenant(t, a), tenant(t, a)
+	past, future := t0.Add(-time.Hour), t0.Add(time.Hour)
+	es := []campaign.DNCEntry{
+		{List: campaign.InternalDNC, Phone: "+447700900101", Source: "api", CreatedAt: t0},
+		{List: "regulator", Phone: "+447700900102", Source: "api", CreatedAt: t0},
+		{List: campaign.InternalDNC, Phone: "+447700900103", Source: "api", CreatedAt: t0, ExpiresAt: &past},
+		{List: campaign.InternalDNC, Phone: "+447700900104", Source: "api", CreatedAt: t0, ExpiresAt: &future},
+	}
+	if _, err := s.AddDNCBatch(ctx, ta, es); err != nil {
+		t.Fatal(err)
+	}
+	phones := []string{"+447700900101", "+447700900102", "+447700900103", "+447700900104", "+447700900105"}
+	hit, err := s.DNCMatches(ctx, ta, phones, []string{campaign.InternalDNC}, t0)
+	if err != nil || len(hit) != 2 || !hit["+447700900101"] || !hit["+447700900104"] {
+		t.Fatalf("internal only: %v %v", hit, err)
+	}
+	if hit, _ = s.DNCMatches(ctx, ta, phones, []string{campaign.InternalDNC, "regulator"}, t0); len(hit) != 3 {
+		t.Fatalf("with campaign list: %v", hit)
+	}
+	if hit, _ = s.DNCMatches(ctx, tb, phones, []string{campaign.InternalDNC, "regulator"}, t0); len(hit) != 0 {
+		t.Fatalf("other tenant sees entries: %v", hit)
+	}
+	if hit, _ = s.DNCMatches(ctx, ta, nil, []string{campaign.InternalDNC}, t0); len(hit) != 0 {
+		t.Fatal("empty input")
+	}
+}

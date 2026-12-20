@@ -56,6 +56,8 @@ class ToolSpec:
     facts: dict[str, str] = field(default_factory=dict)  # fact path -> key in the tool's result
     confirm_prompt: dict[str, str] = field(default_factory=dict)
     slow_ok: bool = False  # don't play a holding phrase even when slow
+    # Runs for real in a test call from the console (P2-04); otherwise a test call makes it a dry run.
+    safe_for_tests: bool = False
 
     def wire(self) -> dict[str, Any]:
         return {"name": self.name, "description": self.description, "parameters": self.parameters}
@@ -73,6 +75,24 @@ class Handoff:
     })
     on_caller_request: bool = True
     fallback: dict[str, Any] | None = None  # transfer target if the queue transfer fails
+    # Topics that always go to a person (P2-05): the gateway blocks them before any model call and the
+    # agent hands over at once. They add to the company's own list.
+    topics: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Survey:
+    """The satisfaction question at the end of a call the agent resolved (build plan P1-03). Answers go to
+    the channels service, which keeps opt-outs: a caller who said stop is never asked again."""
+
+    enabled: bool = False
+    question: dict[str, str] = field(default_factory=lambda: {
+        "en": "Before you go: how happy are you with this call? Say a number from 1 to 5, where 5 is very happy.",
+        "ar": "قبل أن تغادر: ما مدى رضاك عن هذه المكالمة؟ قل رقماً من 1 إلى 5، حيث 5 تعني راضٍ جداً.",
+    })
+    thanks: dict[str, str] = field(default_factory=lambda: {
+        "en": "Thank you for your feedback. Goodbye!", "ar": "شكراً لتقييمك. مع السلامة!",
+    })
 
 
 @dataclass
@@ -90,6 +110,7 @@ class Agent:
     tools: list[ToolSpec] = field(default_factory=list)
     outcomes: dict[str, dict[str, Any] | None] = field(default_factory=lambda: {"resolved": {"type": "hangup"}})
     handoff: Handoff = field(default_factory=Handoff)
+    survey: Survey = field(default_factory=Survey)
     holding_phrases: dict[str, list[str]] = field(default_factory=lambda: {
         "en": ["One moment while I check that.", "Just a second, please."],
         "ar": ["لحظة من فضلك، أتحقق من ذلك.", "ثانية واحدة من فضلك."],
@@ -127,6 +148,31 @@ class NodeOverrides:
     timeout_s: int | None = None
     outcomes: list[str] | None = None
     outputs: list[str] | None = None
+    # Outbound campaign calls (build plan P4-08, ADR 0012 section 10), set by the dialer through pbx-control:
+    # the opening line per language, the pack's "say you are automated" rule and the campaign's brief.
+    greeting: dict[str, str] | None = None
+    disclosure_required: bool | None = None
+    campaign_brief: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.greeting is not None and not (
+                isinstance(self.greeting, dict) and len(self.greeting) <= 8
+                and all(isinstance(k, str) and isinstance(v, str) and 0 < len(v) <= 500
+                        for k, v in self.greeting.items())):
+            raise TypeError("greeting must map languages to texts of at most 500 characters")
+        if self.disclosure_required is not None and not isinstance(self.disclosure_required, bool):
+            raise TypeError("disclosure_required must be true or false")
+        if self.campaign_brief is not None and not (isinstance(self.campaign_brief, str)
+                                                    and len(self.campaign_brief) <= 2000):
+            raise TypeError("campaign_brief must be text of at most 2000 characters")
+
+
+# Said first, and not interruptible, when a call must state that an AI is speaking and the agent has no
+# disclosure of its own (compliance packs with ai_disclosure_required). The Arabic needs native review.
+DEFAULT_DISCLOSURE = {
+    "en": "This call is handled by an automated AI assistant.",
+    "ar": "تتم معالجة هذه المكالمة بواسطة مساعد آلي يعمل بالذكاء الاصطناعي.",
+}
 
 
 def handoff_target(agent: Agent, lang: str, *, queue: str | None = None,
@@ -158,6 +204,12 @@ def apply_overrides(agent: Agent, o: NodeOverrides) -> Agent:
         a.timeout_s = o.timeout_s
     if o.outcomes:
         a.outcomes = {name: a.outcomes.get(name) for name in o.outcomes}
+    if o.greeting:
+        a.greeting = dict(o.greeting)
+    if o.disclosure_required and not a.disclosure:
+        a.disclosure = dict(DEFAULT_DISCLOSURE)
+    if o.campaign_brief:
+        a.instructions = (a.instructions + "\n\nCampaign brief: " + o.campaign_brief.strip()).strip()
     return a
 
 
@@ -169,18 +221,52 @@ def _build(cls: type, raw: dict[str, Any], where: str, **extra: Any) -> Any:
     return cls(**{**raw, **extra})
 
 
+def build_agent(aid: str, raw: dict[str, Any], profiles: dict[str, Profile]) -> Agent:
+    """One agent from its definition (the file's shape, also the registry's; ADR 0026)."""
+    a = dict(raw)
+    a.pop("$comment", None)
+    tools = [_build(ToolSpec, x, f"agent {aid} tool") for x in a.pop("tools", None) or []]
+    handoff = _build(Handoff, a.pop("handoff", None) or {}, f"agent {aid} handoff")
+    survey = _build(Survey, a.pop("survey", None) or {}, f"agent {aid} survey")
+    agent = _build(Agent, a, f"agent {aid}", id=aid, tools=tools, handoff=handoff, survey=survey)
+    if agent.profile not in profiles:
+        raise ConfigError(f"agent {aid}: unknown profile {agent.profile!r}")
+    if agent.default_language not in agent.languages:
+        raise ConfigError(f"agent {aid}: default_language must be one of languages")
+    for name in agent.outcomes:
+        if name in ("handoff",):
+            raise ConfigError(f"agent {aid}: outcome {name!r} is reserved")
+    return agent
+
+
 @dataclass
 class AgentCatalog:
     profiles: dict[str, Profile]
     tenants: dict[str, dict[str, Agent]]
     speech_providers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Agents a company published in the console (registry.py, ADR 0026): tenant -> agent id -> (version, agent).
+    # They come before the file's agents of the same id.
+    registry: dict[str, dict[str, tuple[int, Agent]]] = field(default_factory=dict)
 
     def agent(self, tenant_id: str, agent_id: str) -> Agent | None:
+        hit = self.registry.get(tenant_id, {}).get(agent_id)
+        if hit:
+            return hit[1]
         for key in (tenant_id, "default"):
             a = self.tenants.get(key, {}).get(agent_id)
             if a:
                 return a
         return None
+
+    def agents_for(self, tenant_id: str) -> dict[str, tuple[Agent, str, int | None]]:
+        """Every agent a company can use: (agent, source "file" or "registry", registry version)."""
+        out: dict[str, tuple[Agent, str, int | None]] = {}
+        for key in ("default", tenant_id):
+            for aid, a in self.tenants.get(key, {}).items():
+                out[aid] = (a, "file", None)
+        for aid, (version, a) in self.registry.get(tenant_id, {}).items():
+            out[aid] = (a, "registry", version)
+        return out
 
     def profile(self, name: str) -> Profile:
         p = self.profiles.get(name)
@@ -204,19 +290,7 @@ class AgentCatalog:
         for tid, t in (raw.get("tenants") or {}).items():
             agents = {}
             for aid, a in (t.get("agents") or {}).items():
-                a = dict(a)
-                a.pop("$comment", None)
-                tools = [_build(ToolSpec, x, f"agent {aid} tool") for x in a.pop("tools", [])]
-                handoff = _build(Handoff, a.pop("handoff", {}), f"agent {aid} handoff")
-                agent = _build(Agent, a, f"agent {aid}", id=aid, tools=tools, handoff=handoff)
-                if agent.profile not in profiles:
-                    raise ConfigError(f"agent {aid}: unknown profile {agent.profile!r}")
-                if agent.default_language not in agent.languages:
-                    raise ConfigError(f"agent {aid}: default_language must be one of languages")
-                for name in agent.outcomes:
-                    if name in ("handoff",):
-                        raise ConfigError(f"agent {aid}: outcome {name!r} is reserved")
-                agents[aid] = agent
+                agents[aid] = build_agent(aid, a, profiles)
             tenants[tid] = agents
         cat = cls(profiles, tenants, providers)
         cat.check_localities()

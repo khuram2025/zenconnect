@@ -1,3 +1,8 @@
+import { Operations } from "@/components/Operations";
+import {publicPilot} from "@/lib/pilot";
+import { Link,useSearchParams } from "react-router-dom";
+import { outcomes,sortRows } from "@/lib/workspaceData";
+import { tenantPath } from "@/lib/session";
 import { useMemo, useState, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
 import { AlertTriangle, ArrowUpRight, BarChart3, Download, FileSpreadsheet, LayoutDashboard, Loader2, MessageSquareText, Sparkles, TrendingDown, TrendingUp } from "lucide-react";
@@ -57,34 +62,39 @@ function cell(v: unknown, unit?: string) {
   return String(v);
 }
 
-type Tab = "dashboards" | "reports" | "ask";
+type Tab = "dashboards" | "reports" | "ask" | "daily";
 
 export function ReportsPage() {
   const tid = useTenantId();
-  const [tab, setTab] = useState<Tab>("dashboards");
-  const [preset, setPreset] = useState("today");
+  const [params,update]=useSearchParams();
+  const tab:Tab=publicPilot&&params.get("view")==="daily"?"daily":params.get("view")==="reports"?"reports":params.get("view")==="ask"?"ask":"dashboards";
+  const preset=PRESETS.find(item=>item[0]===params.get("preset"))?.[0]??"today";
+  const setTab=(view:Tab)=>{const next=new URLSearchParams(params);next.set("view",view);next.delete("focus");update(next)};
+  const setPreset=(preset:string)=>update({...Object.fromEntries(params),preset});
   const catalog = useQuery({ queryKey: ["rpt", tid, "catalog"], queryFn: () => svc<{ analytics_enabled?: boolean }>("reporting", `${rp(tid)}/catalog`), staleTime: 5 * 60_000 });
 
   return (
-    <div className="mx-auto max-w-7xl px-6 py-8">
-      <PageHeader title="Reports" description="How the contact center is doing over time: service level, waiting and abandoned calls, agent performance, AI agents and quality. Live figures are on the wallboard." />
+    <div className="mx-auto max-w-[1520px] px-3 py-6 sm:px-6">
+      <PageHeader title="Reports" description="Compare performance, explore queue outcomes and export detailed results." actions={<Link className="zc-action" to={tenantPath(tid,"wallboard")}>Live wallboard <ArrowUpRight size={16}/></Link>}/>
       <ServiceGate service="reporting">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <Tabs
+          <div className="max-w-full overflow-auto scroll-thin"><Tabs<Tab>
             value={tab}
             onChange={setTab}
             tabs={[
               { id: "dashboards", label: <><LayoutDashboard className="h-3.5 w-3.5" />Dashboards</> },
+              ...(publicPilot?[{id:"daily" as const,label:<>Daily briefing</>}]:[]),
               { id: "reports", label: <><BarChart3 className="h-3.5 w-3.5" />Reports</> },
               { id: "ask", label: <><Sparkles className="h-3.5 w-3.5" />Ask a question</> },
             ]}
-          />
-          {tab !== "ask" && (
+          /></div>
+          {tab !== "ask" && tab !== "daily" && (
             <div className="mb-4 w-44">
               <Select value={preset} onValueChange={setPreset} options={PRESETS.map(([v, l]) => ({ value: v, label: l }))} />
             </div>
           )}
         </div>
+        {tab==="daily"&&<Operations tid={tid}/>}
         {tab === "dashboards" && <DashboardsTab tid={tid} preset={preset} />}
         {tab === "reports" && <ReportsTab tid={tid} preset={preset} />}
         {tab === "ask" && <AskTab tid={tid} enabled={catalog.data?.analytics_enabled !== false} />}
@@ -98,7 +108,9 @@ export function ReportsPage() {
 function DashboardsTab({ tid, preset }: { tid: string; preset: string }) {
   const list = useQuery({ queryKey: ["rpt", tid, "dashboards"], queryFn: () => svc<{ builtin: Dashboard[]; custom: Array<{ id: string; name: string }> }>("reporting", `${rp(tid)}/dashboards`) });
   const options = [...(list.data?.builtin ?? []).map((d) => ({ value: d.key!, label: d.title })), ...(list.data?.custom ?? []).map((d) => ({ value: d.id, label: d.name }))];
-  const [key, setKey] = useState("contact_center");
+  const [params,update]=useSearchParams();
+  const key=options.find(o=>o.value===params.get("dashboard"))?.value??"contact_center";
+  const setKey=(dashboard:string)=>update({...Object.fromEntries(params),dashboard});
   const data = useQuery({
     queryKey: ["rpt", tid, "dashboard", key, preset],
     queryFn: () => svc<{ dashboard: Dashboard; widgets: Widget[] | null }>("reporting", `${rp(tid)}/dashboards/${encodeURIComponent(key)}?preset=${preset}`)
@@ -106,14 +118,22 @@ function DashboardsTab({ tid, preset }: { tid: string; preset: string }) {
     refetchInterval: preset === "today" ? 60_000 : false,
   });
 
+  const widgets=data.data?.widgets??[];
+  const breakdown=key==="contact_center"&&!!outcomes(widgets.find(w=>w.key==="by_queue")?.result?.rows??[]).length;
+  const order=["kpis","by_queue","by_hour","queues","sl_trend"];
+  const visible=breakdown?[...widgets].sort((a,b)=>order.indexOf(a.key)-order.indexOf(b.key)):widgets;
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-1.5">
         {options.map((o) => (
-          <button key={o.value} type="button" onClick={() => setKey(o.value)} className={cn("rounded-full border px-3 py-1 text-[12.5px] font-medium transition-colors", key === o.value ? "border-primary bg-primary/10 text-primary" : "border-border text-muted-fg hover:text-fg")}>
+          <button key={o.value} type="button" aria-pressed={key===o.value} onClick={() => setKey(o.value)} className={cn("rounded-full border px-3 py-1 text-[12.5px] font-medium transition-colors", key === o.value ? "border-primary bg-primary/10 text-primary" : "border-border text-muted-fg hover:text-fg")}>
             {o.label}
           </button>
         ))}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-fg">
+        <span>{data.data?.dashboard?.description} {data.data?.widgets.find(w=>w.viz==="kpi")?.result?.period?.time_zone}</span>
+        <Button size="sm" variant="ghost" disabled={data.isFetching} onClick={()=>void data.refetch()}>{data.isFetching?"Refreshing…":"Refresh"}{data.dataUpdatedAt>0?" · "+new Date(data.dataUpdatedAt).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}):""}</Button>
       </div>
       {data.isLoading ? (
         <div className="grid gap-4 md:grid-cols-12">{[12, 8, 4].map((w, i) => <Skeleton key={i} className={cn("col-span-12", i === 0 ? "h-28" : "h-72", w === 8 ? "md:col-span-8" : w === 4 ? "md:col-span-4" : "")} />)}</div>
@@ -121,15 +141,81 @@ function DashboardsTab({ tid, preset }: { tid: string; preset: string }) {
         <Card><EmptyState icon={<AlertTriangle />} title="This dashboard could not be loaded" description={errorText(data.error)} /></Card>
       ) : (
         <div className="grid gap-4 md:grid-cols-12">
-          {data.data?.widgets.map((w) => (
-            <div key={w.key} className="col-span-12 min-w-0 md:[grid-column:span_var(--w)/span_var(--w)]" style={{ ["--w" as string]: String(w.width || 12) }}>
+          {visible.map((w) => {
+            if(breakdown&&w.key==="by_queue")return <QueueBreakdown widgets={widgets} preset={preset} key="outcomes"/>;
+            const width=breakdown?(w.key==="sl_trend"?12:w.key==="queues"?7:w.key==="by_hour"?5:w.width):w.width;
+            return (
+            <div key={w.key} className="col-span-12 min-w-0 md:[grid-column:span_var(--w)/span_var(--w)]" style={{ ["--w" as string]: String(width || 12) }}>
               <WidgetCard w={w} />
             </div>
-          ))}
+          )})}
         </div>
       )}
     </div>
   );
+}
+
+function QueueBreakdown({widgets,preset}:{widgets:Widget[];preset:string}){
+  const tid=useTenantId();
+  const get=(key:string)=>widgets.find(w=>w.key===key)?.result;
+  const data=get("by_queue");
+  const queues=outcomes(data?.rows??[]);
+  const [chosen,choose]=useState("");
+  const [order,rank]=useState<"offered"|"abandoned"|"answered">("offered");
+  const [q,search]=useState("");
+  const sorted=queues.filter(r=>r.name.toLowerCase().includes(q.trim().toLowerCase()))
+    .sort((a,b)=>b[order]-a[order]||b.offered-a.offered||a.name.localeCompare(b.name));
+  const selected=sorted.find(x=>x.id===chosen)??sorted[0];
+  const high=Math.max(1,...queues.map(x=>x.offered));
+  const details=get("queues")?.rows.find(row=>row.queue===selected?.id);
+  const total=queues.reduce((n,x)=>n+x.offered,0);
+  const peak=sortRows(get("by_hour")?.rows??[],"offered",true)[0];
+  const worst=[...queues].sort((a,b)=>b.abandoned-a.abandoned)[0];
+  if(!queues.length)return null;
+  const peakLabel=peak&&peak.hour_of_day!=null?String(peak.hour_of_day):"";
+  return <Card className="col-span-12 min-w-0">
+    <div className="flex flex-wrap items-center justify-between gap-3 px-5 pt-4">
+      <div><h2 className="text-base font-semibold">Queue outcomes</h2>
+        <p className="mt-1 text-xs text-muted-fg">{data?.period?.label} · {queues.length} queues · Select a queue to inspect its results</p></div>
+      <div className="flex flex-wrap gap-2">
+        <Input type="search" className="w-40" placeholder="Find a queue" aria-label="Find a queue" value={q} onChange={e=>search(e.target.value)}/>
+        <select className="zc-select" value={order} aria-label="Rank queues by" onChange={e=>{rank(e.target.value as typeof order);choose("")}}>
+          <option value="offered">Most offered</option><option value="abandoned">Most abandoned</option><option value="answered">Most answered</option>
+        </select>
+      </div>
+    </div>
+    <div className="grid min-w-0 items-start gap-5 p-4 lg:grid-cols-[minmax(0,1fr)_302px]">
+      <div className="min-w-0">
+        <div className="mb-3 flex flex-wrap gap-x-4 gap-y-1 px-2 text-xs text-muted-fg">
+          {["Answered","Abandoned","Other"].map((k,i)=><span className="flex items-center gap-1.5" key={k}><i className={cn("h-2.5 w-2.5 rounded-sm",["bg-teal-500","bg-rose-400","bg-slate-300"][i])}/>{k}</span>)}
+        </div>
+        <div className="max-h-80 overflow-auto scroll-thin p-1">
+        {sorted.map(row=><button type="button" key={row.id} aria-pressed={row===selected} onClick={()=>choose(row.id)}
+          className={cn("grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 rounded-lg px-2.5 py-2.5 text-left text-[13px] sm:grid-cols-[minmax(145px,37%)_minmax(0,1fr)_62px]",row===selected?"bg-primary/10 text-primary":"hover:bg-muted")}>
+          <span className="break-words font-medium">{row.name}</span>
+          <span aria-hidden="true" className="col-span-2 row-start-2 flex h-2.5 overflow-hidden rounded-full bg-muted/70 sm:col-span-1 sm:col-start-2 sm:row-start-1">
+            {[row.answered,row.abandoned,row.other].map((n,i)=><i key={i} style={{width:100*n/high+"%"}} className={["bg-teal-500","bg-rose-400","bg-slate-300"][i]}/>)}
+          </span>
+          <span className="text-right font-semibold tabular">{row.offered} <span className="text-xs font-normal text-muted-fg">offered</span></span>
+        </button>)}
+        {!sorted.length&&<div className="p-8 text-center text-sm text-muted-fg">No matching queues</div>}
+        </div>
+      </div>
+      {selected&&<div className="rounded-xl border border-border bg-subtle/70 p-4" aria-live="polite">
+        <div className="text-xs font-semibold text-primary">{total?Math.round(100*selected.offered/total)+"% of all offers":"No offers"}</div>
+        <h3 className="mt-1 break-words text-base font-semibold">{selected.name}</h3>
+        <dl className="mt-3 grid grid-cols-2 gap-3">
+          {[["Answered",selected.answered],["Abandoned",selected.abandoned],["Service level",cell(details?.service_level_pct,"percent")],["Abandon rate",cell(details?.abandon_rate_pct,"percent")],["Avg. answer",cell(details?.asa_seconds,"seconds")],["Other",selected.other]].map(([label,value])=><div key={label}><dt className="text-xs text-muted-fg">{label}</dt><dd className="mt-0.5 text-xl font-semibold tabular">{value}</dd></div>)}
+        </dl>
+        <p className="mt-3 border-t pt-3 text-xs leading-relaxed text-muted-fg">Other includes offers that were neither answered nor abandoned. Short abandons count in the bars and are excluded from both rates.</p>
+        <Link className="zc-link mt-3" to={tenantPath(tid,"reports?"+new URLSearchParams({view:"reports",report:"queue_performance",preset,focus:selected.id}))}>View queue details <ArrowUpRight size={15}/></Link>
+      </div>}
+    </div>
+    <div className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3 text-[13px]">
+      {worst.abandoned>0?<button className="text-left font-medium text-primary hover:underline" onClick={()=>{search("");choose(worst.id);rank("abandoned")}}>Most abandoned · {worst.name} ({worst.abandoned}) ↗</button>:<span>No abandoned contacts in these queues</span>}
+      {peakLabel&&!!peak.offered&&<span>Busiest hour · <b>{/^\d{1,2}$/.test(peakLabel)?peakLabel.padStart(2,"0")+":00":peakLabel}</b> {get("by_hour")?.period?.time_zone}{get("by_hour")?.period?.time_zone==="UTC"&&/^([01]?\d|2[0-3])(:00)?$/.test(peakLabel)&&" ("+String((parseInt(peakLabel,10)+3)%24).padStart(2,"0")+":00 Riyadh)"} · {String(peak.offered)} offered</span>}
+    </div>
+  </Card>
 }
 
 function WidgetCard({ w }: { w: Widget }) {
@@ -147,8 +233,8 @@ function WidgetCard({ w }: { w: Widget }) {
           const change = at(`${m.key}_change`);
           const hasCompare = r?.columns.some((c) => c.key === `${m.key}_previous`);
           return (
-            <Card key={m.key} className="p-4">
-              <div className="truncate text-[12px] font-medium text-muted-fg" title={m.label}>{m.label}</div>
+            <Card key={m.key} className={cn("border-t-[3px] p-4",m.key==="abandon_rate_pct"?"border-t-rose-400":m.key==="service_level_pct"?"border-t-teal-500":m.key==="offered"?"border-t-blue-500":"border-t-indigo-300")}>
+              <div className="text-[12px] font-medium text-muted-fg" title={m.label}>{m.label}</div>
               <div className="mt-1.5 text-[26px] font-semibold leading-none tracking-tight tabular">{formatValue(v, m.unit)}</div>
               {hasCompare && (
                 <div className="mt-2 flex items-center gap-1 text-[11.5px] text-muted-fg" title={`Previous period: ${formatValue(prev, m.unit)}`}>
@@ -186,14 +272,16 @@ function WidgetCard({ w }: { w: Widget }) {
 }
 
 function ResultTable({ r, compact }: { r: Result; compact?: boolean }) {
+  const [sort,setSort]=useState<{key:string;desc:boolean}|null>(null);
+  const rows=useMemo(()=>sort?sortRows(r.rows,sort.key,sort.desc):r.rows,[sort,r.rows]);
   return (
     <div className={cn("overflow-x-auto scroll-thin", compact && "max-h-80 overflow-y-auto")}>
       <Table>
-        <thead><tr>{r.columns.map((c) => <Th key={c.key} className={cn(c.kind === "metric" && "text-right")}>{c.label}</Th>)}</tr></thead>
+        <thead><tr>{r.columns.map((c) => <Th key={c.key} aria-sort={sort?.key===c.key?(sort.desc?"descending":"ascending"):"none"} className={cn(c.kind === "metric" && "text-right")}><button className="whitespace-nowrap hover:text-primary" onClick={()=>setSort({key:c.key,desc:sort?.key===c.key?!sort.desc:c.kind==="metric"})}>{c.label} <span aria-hidden="true">{sort?.key===c.key?(sort.desc?"↓":"↑"):"↕"}</span></button></Th>)}</tr></thead>
         <tbody>
-          {r.rows.map((row, i) => (
+          {rows.map((row, i) => (
             <tr key={i} className="hover:bg-subtle/60">
-              {r.columns.map((c) => <Td key={c.key} className={cn(c.kind === "metric" ? "text-right tabular" : "whitespace-nowrap")}>{cell(row[c.key], c.unit)}</Td>)}
+              {r.columns.map((c) => <Td key={c.key} className={cn(c.kind === "metric" ? "text-right tabular" : "whitespace-nowrap")}>{c.key==="queue"?cell(row[c.key],c.unit).replaceAll("_"," "):cell(row[c.key], c.unit)}</Td>)}
             </tr>
           ))}
           {r.totals && Object.keys(r.totals).length > 0 && r.rows.length > 1 && (
@@ -212,18 +300,21 @@ function ResultTable({ r, compact }: { r: Result; compact?: boolean }) {
 function ReportsTab({ tid, preset }: { tid: string; preset: string }) {
   const list = useQuery({ queryKey: ["rpt", tid, "standard"], queryFn: () => svc<{ items: StandardReport[] }>("reporting", `${rp(tid)}/standard`) });
   const items = list.data?.items ?? [];
-  const [key, setKey] = useState<string | null>(null);
+  const [params,update]=useSearchParams();
+  const [term,search]=useState("");
+  const key=params.get("report");
+  const setKey=(report:string)=>{const next=new URLSearchParams(params);next.set("report",report);next.delete("focus");update(next)};
   const current = items.find((r) => r.key === key) ?? items[0];
   const groups = useMemo(() => {
     const m = new Map<string, StandardReport[]>();
-    for (const r of items) m.set(r.category, [...(m.get(r.category) ?? []), r]);
+    for (const r of items) if([r.title,r.description,CATEGORY[r.category]].join(" ").toLowerCase().includes(term.trim().toLowerCase())) m.set(r.category, [...(m.get(r.category) ?? []), r]);
     return [...m.entries()];
-  }, [items]);
+  }, [items,term]);
 
   if (list.isLoading) return <div className="grid gap-4 md:grid-cols-[240px_1fr]"><Skeleton className="h-96" /><Skeleton className="h-96" /></div>;
   return (
     <div className="grid gap-4 md:grid-cols-[240px_minmax(0,1fr)]">
-      <Card className="h-fit p-2">
+      <Card className="h-fit max-h-80 overflow-y-auto p-2 md:max-h-[72vh]"><Input className="mb-2" type="search" aria-label="Find a report" placeholder="Find a report" value={term} onChange={e=>search(e.target.value)}/>{list.isError?<p role="alert">{errorText(list.error)}</p>:!groups.length&&<p className="p-3 text-sm">No matching reports</p>}
         {groups.map(([cat, reps]) => (
           <div key={cat} className="mb-1">
             <div className="px-2.5 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted-fg">{CATEGORY[cat] ?? cat}</div>
@@ -241,6 +332,8 @@ function ReportsTab({ tid, preset }: { tid: string; preset: string }) {
 }
 
 function ReportView({ tid, report, preset }: { tid: string; report: StandardReport; preset: string }) {
+  const [params,update]=useSearchParams();
+  const focus=report.key==="queue_performance"?params.get("focus"):null;
   const [grain, setGrain] = useState(report.grains?.[0] ?? "");
   const qs = `preset=${preset}${grain ? `&grain=${grain}` : ""}`;
   const url = `${rp(tid)}/standard/${report.key}?${qs}`;
@@ -259,6 +352,7 @@ function ReportView({ tid, report, preset }: { tid: string; report: StandardRepo
   });
   const file = (format: "csv" | "xlsx") => `/api/v1/svc/reporting/${url}&format=${format}`;
   const r = agg.data?.result;
+  const queue=focus?r?.rows.find(row=>row.queue===focus):undefined;
   const loading = report.list ? listQ.isLoading : agg.isLoading;
   const error = report.list ? listQ.error : agg.error;
   const listRows = listQ.data?.pages.flatMap((p) => p.items) ?? [];
@@ -287,6 +381,14 @@ function ReportView({ tid, report, preset }: { tid: string; report: StandardRepo
           </div>
         )}
       </Card>
+      {focus&&r&&<Card className="p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="break-words text-base font-semibold">{focus.replaceAll("_"," ")}</h3>
+          <Button size="sm" variant="secondary" onClick={()=>{const next=new URLSearchParams(params);next.delete("focus");update(next)}}>Clear selection</Button>
+        </div>
+        {queue?<dl className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-4">{r.columns.filter(col=>col.kind==="metric").map(col=><div key={col.key} className="rounded-lg bg-muted/60 p-3"><dt className="text-xs text-muted-fg">{col.label}</dt><dd className="mt-1 text-lg font-semibold tabular">{cell(queue[col.key],col.unit)}</dd></div>)}</dl>:<p className="my-3 text-sm">No results for the selected queue in this period.</p>}
+        <p className="mt-3 text-xs text-muted-fg">The table and file exports cover all queues for this period. Short abandons are excluded from service level and abandon rate.</p>
+      </Card>}
       <Card>
         {loading ? <div className="space-y-2 p-5">{[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-9" />)}</div>
           : error ? <EmptyState icon={<AlertTriangle />} title="This report could not run" description={errorText(error)} />

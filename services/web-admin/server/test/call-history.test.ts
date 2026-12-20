@@ -116,6 +116,69 @@ suite("my call history, favourites and phone prefs", () => {
     expect(b.body.items[2]).toMatchObject({ direction: "incoming", party: { name: "Alice Agent" } });
   });
 
+  it("shows the connected user after an IVR or queue without counting the greeting as talk", async () => {
+    const keys = ["afterIvr", "viaQueue", "abandonedQueue", "overflow"];
+    for (const key of keys) {
+      await call(key, acme, { from: "1001", to: key === "overflow" ? "1002" : key === "afterIvr" ? "zc_ivr" : "zc_ivr_queued",
+        ago: 18, talk: 25, rpt: { direction: "internal", extensions: key === "abandonedQueue" ? ["1001"] : ["1001", "1002"],
+          dialled: key === "overflow" ? "8003" : "8013" } });
+      if (key === "afterIvr") {
+        await dbi.admin.query(`UPDATE rpt_calls r SET bridge_at = c.end_stamp - interval '7 seconds', bridge_extension='1002'
+          FROM cdrs c WHERE r.call_id = c.call_uuid::text AND c.id=$1`, [cdr[key]]);
+      } else {
+        await dbi.admin.query(`INSERT INTO rpt_queue_legs (tenant_id,contact_id,call_id,queue_id,leg_started_at,contact_enqueued_at,
+            answered_at,extension,ended_at,outcome,overflow_target)
+          SELECT tenant_id,gen_random_uuid(),call_uuid::text,gen_random_uuid(),answer_stamp,answer_stamp,
+            CASE WHEN $2='viaQueue' THEN end_stamp - interval '9 seconds' END,CASE WHEN $2='viaQueue' THEN '1002' END,
+            end_stamp,CASE WHEN $2='viaQueue' THEN 'completed' WHEN $2='overflow' THEN 'overflowed' ELSE 'abandoned' END,
+            CASE WHEN $2='overflow' THEN '{"type":"extension","value":"1002"}'::jsonb END FROM cdrs WHERE id=$1`, [cdr[key],key]);
+      }
+    }
+    try {
+      const idx = async (c: typeof bob, path: string) => {
+        const res = await c.get(`/tenants/${acme}/${path}`);
+        expect(res.status).toBe(200);
+        return new Map<string, any>(res.body.items.map((v: any) => [v.id, v]));
+      };
+      const own = await idx(bob, "me/calls");
+      const admin = await idx(root, "analytics/calls");
+      for (const [key, seconds] of [["afterIvr",7],["viaQueue",9],["overflow",0]] as const) {
+        expect(own.get(cdr[key]!)).toMatchObject({ status: "answered", answered_by: "1002", talk_seconds: seconds });
+        expect(admin.get(cdr[key]!)).toMatchObject({ status: "answered", answered_by: {extension: "1002"},
+          to: {number: key === "overflow" ? "8003" : "8013"}, talk_seconds: seconds });
+      }
+      expect(own.has(cdr.abandonedQueue!)).toBe(false);
+      expect((await idx(alice, "me/calls")).get(cdr.abandonedQueue!)).toMatchObject({status:"no_answer",talk_seconds:0});
+    } finally {
+      for (const key of keys) {
+        await alice.del(`/tenants/${acme}/me/calls/${cdr[key]}`);
+        if (key !== "abandonedQueue") await bob.del(`/tenants/${acme}/me/calls/${cdr[key]}`);
+      }
+    }
+  });
+
+  it("keeps the dialled IVR and voicemail recipient in history after PBX transfers", async () => {
+    await call("ivrPath", acme, { from: "1001", to: "zc_ivr_queued", ago: 6, talk: 4,
+      rpt: { direction: "internal", extensions: ["1001"], dialled: "8013" } });
+    await call("vmPath", acme, { from: "1001", to: "zxd_42", route: "voicemail", ago: 4, talk: 2,
+      rpt: { direction: "internal", extensions: ["1001"], dialled: "1002" } });
+    try {
+      const admin = await root.get(`/tenants/${acme}/cdrs?q=8013`);
+      expect(admin.body.items[0]).toMatchObject({ id: cdr.ivrPath, destination_number: "8013", raw_destination: "zc_ivr_queued" });
+      const overview = await root.get(`/tenants/${acme}/overview`);
+      expect(overview.body.recent_calls[0]).toMatchObject({ id: cdr.vmPath, destination_number: "1002" });
+      const a = await alice.get(`/tenants/${acme}/me/calls?limit=2`);
+      expect(a.body.items[0]).toMatchObject({ id: cdr.vmPath, party: { number: "1002" } });
+      expect(a.body.items[1]).toMatchObject({ id: cdr.ivrPath, scope: "internal", party: { number: "8013" } });
+      const b = await bob.get(`/tenants/${acme}/me/calls?limit=1`);
+      expect(b.body.items[0]).toMatchObject({ id: cdr.vmPath, direction: "incoming", status: "missed", party: { number: "1001" } });
+    } finally {
+      await alice.del(`/tenants/${acme}/me/calls/${cdr.ivrPath}`);
+      await alice.del(`/tenants/${acme}/me/calls/${cdr.vmPath}`);
+      await bob.del(`/tenants/${acme}/me/calls/${cdr.vmPath}`);
+    }
+  });
+
   it("shows the DID a caller dialled (from rpt_calls; the CDR has the extension after the transfer)", async () => {
     await call("didAnswered", acme, { from: "+971507777777", to: "1001", ago: 8, talk: 20, rpt: { extensions: ["1001"], answered_by: "1001", dialled: "+97145550001" } });
     const r = await alice.get(`/tenants/${acme}/me/calls?limit=1`);
@@ -181,6 +244,9 @@ suite("my call history, favourites and phone prefs", () => {
   });
 
   it("hides one call or clears the whole history for me only", async () => {
+    const originalIds = async () => (await dbi.admin.query("SELECT id FROM cdrs WHERE tenant_id = $1 ORDER BY id", [acme])).rows;
+    const before = await originalIds();
+    expect(before.length).toBeGreaterThan(0);
     expect((await alice.del(`/tenants/${acme}/me/calls/${cdr.externalOut}`)).status).toBe(204);
     expect((await alice.del(`/tenants/${acme}/me/calls/${cdr.bobOnly}`)).status).toBe(404);
     const after = (await alice.get(`/tenants/${acme}/me/calls`)).body.items.map((i: any) => i.id);
@@ -190,8 +256,7 @@ suite("my call history, favourites and phone prefs", () => {
     expect((await alice.del(`/tenants/${acme}/me/calls`)).status).toBe(204);
     expect((await alice.get(`/tenants/${acme}/me/calls`)).body.items).toEqual([]);
     expect((await bob.get(`/tenants/${acme}/me/calls`)).body.items.length).toBeGreaterThan(0);
-    const n = await dbi.admin.query("SELECT count(*)::int AS n FROM cdrs WHERE tenant_id = $1", [acme]);
-    expect(n.rows[0].n).toBe(10);
+    expect(await originalIds()).toEqual(before);
   });
 
   it("keeps view choices per section and favourites for lines and numbers", async () => {

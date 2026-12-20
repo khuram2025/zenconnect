@@ -13,6 +13,10 @@ info:
     they are serving; supervisors and tenant_admin see every conversation of the
     tenant. Supervisors merge customers and read channel accounts; tenant_admin
     manages channel accounts. platform_admin may act on any tenant.
+    A supervisor limited to their own queues (migration 115, ADR 0035 s16) sees and acts on
+    conversations through the queues they supervise or handled or offered to those queues'
+    agents (and their own); inbox figures count only those; the live stream gives them
+    refresh hints only; surveys and reminders lists and customer merges answer 403.
 
     Lists return `{items, next_cursor}`; pass `cursor` to get the next page.
     Errors are RFC 9457 problem+json with a `code`; 422 responses list
@@ -208,9 +212,127 @@ paths:
   /api/v1/tenants/{tenant_id}/conversations/{id}/typing:
     parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
     post:
-      summary: Show "agent is typing" to a web chat visitor
+      summary: Show "agent is typing" to a web chat visitor, and pause the AI agent (ADR 0030 s3)
+      description: >
+        In a conversation the AI agent is answering, the first keystroke pauses it at once: a turn in flight is
+        stopped and its reply withheld. The AI resumes AIPause (30 s) after the last keystroke if the person sent nothing.
       responses:
         "204": { description: Sent }
+
+  # ---------------------------------------------------------------- inbox and the AI agent (ADR 0030)
+  /api/v1/tenants/{tenant_id}/inbox:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: The inbox list across channels, newest activity first, with one status chip per conversation
+      description: Agents get only conversations offered or assigned to them, in every view.
+      parameters:
+        - { name: view, in: query, schema: { enum: [all, needs_person, mine, closed], default: all } }
+        - { name: channel, in: query, schema: { type: string } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Rows
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/InboxItem" } }
+                  next_cursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/inbox/stats:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Header numbers (open, need a person, mine, with AI, closed and resolved by AI today, median first reply)
+      parameters:
+        - { name: tz, in: query, description: "IANA time zone for 'today' (default UTC)", schema: { type: string, maxLength: 64 } }
+      responses:
+        "200":
+          description: Numbers
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  open: { type: integer }
+                  needs_person: { type: integer }
+                  mine: { type: integer }
+                  with_ai: { type: integer }
+                  closed_today: { type: integer }
+                  ai_resolved_today: { type: integer }
+                  ai_resolved_pct: { type: [number, "null"] }
+                  first_reply_seconds: { type: [number, "null"], description: "median, conversations started today" }
+                  day_start: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/inbox/stream:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Live inbox events (server-sent events, 20 s pings, closes after 30 min)
+      description: >
+        Supervisors get {type, conversation_id, status?, channel?, author?, state?, kind?} for every conversation event
+        of the company; agents get {"type":"refresh"} hints only. The console refetches on each event.
+      responses:
+        "200": { description: text/event-stream }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/ai:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: What the AI used and did (P4-07) - session, steps with their audit row ids, email drafts
+      responses:
+        "200":
+          description: Panel
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  resolved_by: { type: string, enum: ["", ai, agent, none] }
+                  session: { oneOf: [{ $ref: "#/components/schemas/AISession" }, { type: "null" }] }
+                  steps: { type: array, items: { $ref: "#/components/schemas/AIStep" } }
+                  drafts: { type: array, items: { $ref: "#/components/schemas/AIDraft" } }
+                  chip: { $ref: "#/components/schemas/Chip" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/takeover:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: A supervisor takes a conversation from the AI agent (assigned to them; the AI stops at once)
+      responses:
+        "200": { description: Taken over, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/release:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: The person who holds the conversation gives it back to the account's AI agent
+      responses:
+        "200": { description: Back with the AI, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/drafts/{did}/approve:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }, { name: did, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: Send an AI email draft as the approving person's reply (P4-05), optionally edited
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                text: { type: string, maxLength: 65536 }
+                subject: { type: string, maxLength: 300 }
+      responses:
+        "200": { description: Sent, content: { application/json: { schema: { type: object, properties: { draft: { $ref: "#/components/schemas/AIDraft" }, message: { $ref: "#/components/schemas/Message" } } } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/drafts/{did}/discard:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }, { name: did, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: Discard an AI email draft
+      responses:
+        "200": { description: Discarded, content: { application/json: { schema: { $ref: "#/components/schemas/AIDraft" } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
 
   # ---------------------------------------------------------------- customers
   /api/v1/tenants/{tenant_id}/customers:
@@ -250,13 +372,14 @@ paths:
                 display_name: { type: string, maxLength: 200 }
                 language: { type: string, example: ar }
                 add_identity: { $ref: "#/components/schemas/Identity" }
+                messages_opt_out: { type: boolean, description: "true: no reminders or other outbound messages (channel staff); false clears it" }
       responses:
         "200": { description: Customer, content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } } }
         "422": { $ref: "#/components/responses/Problem" }
   /api/v1/tenants/{tenant_id}/customers/{id}/merge:
     parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
     post:
-      summary: Merge another customer into this one (supervisor)
+      summary: Merge another customer into this one (supervisor); recorded so it can be undone, with an audit row
       requestBody:
         required: true
         content:
@@ -269,6 +392,68 @@ paths:
       responses:
         "200": { description: Merged customer, content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } } }
         "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/customers/{id}/unmerge:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Undo a merge into this customer (supervisor; P1-02, migration 079)
+      description: >-
+        What the merge moved and is still on this customer (identities, conversations, survey answers) goes back
+        to the merged customer, which is a customer of its own again. Writes an audit_log row (customer.unmerged).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [merge_id]
+              properties:
+                merge_id: { type: string, format: uuid, description: "From GET .../merges" }
+      responses:
+        "200":
+          description: Both customers and the merge record
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  customer: { $ref: "#/components/schemas/Customer" }
+                  restored: { $ref: "#/components/schemas/Customer" }
+                  merge: { $ref: "#/components/schemas/Merge" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/customers/{id}/merges:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: Merges into this customer, newest first, undone ones included (supervisor)
+      responses:
+        "200":
+          description: Merges
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Merge" } }
+  /api/v1/tenants/{tenant_id}/customers/{id}/card:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: Customer 360 card (P1-08); a merged-away id gives the customer it was merged into
+      parameters:
+        - { name: timeline, in: query, description: "Timeline entries, 0-50 (default 8)", schema: { type: integer, minimum: 0, maximum: 50 } }
+      responses:
+        "200": { description: Card (Server-Timing header card;dur=ms), content: { application/json: { schema: { $ref: "#/components/schemas/Card" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/customers/card:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Customer 360 card by phone number (any spelling, e.g. 00971..., +971 ...) or e-mail address
+      parameters:
+        - { name: phone, in: query, schema: { type: string } }
+        - { name: email, in: query, schema: { type: string } }
+        - { name: timeline, in: query, schema: { type: integer, minimum: 0, maximum: 50 } }
+      responses:
+        "200": { description: Card, content: { application/json: { schema: { $ref: "#/components/schemas/Card" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
   /api/v1/tenants/{tenant_id}/customers/{id}/timeline:
     parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
     get:
@@ -286,6 +471,135 @@ paths:
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/TimelineItem" } }
                   next_before: { type: [string, "null"], format: date-time }
+
+  # ---------------------------------------------------------------- surveys (P1-03, migration 078)
+  /api/v1/tenants/{tenant_id}/surveys:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Surveys sent in a period, newest first (tenant_admin, supervisor); at most 200
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time }, description: Default 30 days ago }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: status, in: query, schema: { type: string, enum: [sent, answered, declined, expired] } }
+        - { name: channel, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Surveys
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Survey" } }
+        "400": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/surveys/voice/check:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: May the voice agent ask this caller (service tokens)? No when they opted out or the call has a survey
+      parameters:
+        - { name: caller, in: query, schema: { type: string } }
+        - { name: call_id, in: query, schema: { type: string } }
+      responses:
+        "200": { description: "{ask: boolean}" }
+  /api/v1/tenants/{tenant_id}/surveys/voice:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: Record the answer the voice agent collected after an AI-handled call (service tokens)
+      description: Exactly one of score (1-5), declined or opt_out. The first answer for a call stands (200 on a repeat).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [call_id, ai_agent_id]
+              properties:
+                call_id: { type: string }
+                caller: { type: string, description: E.164 caller number (finds the customer and their opt-out) }
+                ai_agent_id: { type: string }
+                queue_id: { type: string }
+                queue_name: { type: string }
+                language: { type: string }
+                score: { type: integer, minimum: 1, maximum: 5 }
+                declined: { type: boolean }
+                opt_out: { type: boolean }
+      responses:
+        "201": { description: Stored, content: { application/json: { schema: { $ref: "#/components/schemas/Survey" } } } }
+        "200": { description: The call already had an answer (returned) }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/reminders:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Reminders, newest send time first (tenant_admin, supervisor); at most 200
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [scheduled, sent, cancelled, skipped, failed] } }
+        - { name: ref_object, in: query, schema: { type: string }, description: "Business record kind, such as booking" }
+        - { name: ref_id, in: query, schema: { type: string } }
+        - { name: to, in: query, schema: { type: string }, description: Phone number or e-mail address (normalised) }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: Reminders
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Reminder" } }
+        "400": { $ref: "#/components/responses/Problem" }
+    post:
+      summary: Schedule a reminder (agents and above, or a service token)
+      description: >-
+        Sent within seconds of its due time over SMS, the company's WhatsApp template or e-mail. A send time in
+        quiet hours (reminder settings, company time zone) moves to the end of quiet hours; when that is after
+        not_after the request is refused (422 on send_at). At send time a customer who opted out of messages
+        (STOP on any channel, or staff) or a number on a do-not-call list is skipped with a reason. The same
+        idempotency_key returns the first reminder with 200. The integrations service's schedule_reminder action
+        writes the same table directly with source ai (ADR 0009 section 12).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel, to, text, send_at]
+              properties:
+                channel: { type: string, enum: [sms, whatsapp, email] }
+                to: { type: string, description: "E.164 number, or an e-mail address for email" }
+                customer_name: { type: string, maxLength: 200 }
+                subject: { type: string, maxLength: 200, description: E-mail only }
+                text: { type: string, minLength: 1, maxLength: 1000, description: No card-like 13-19 digit runs }
+                send_at: { type: string, format: date-time }
+                not_after: { type: string, format: date-time, description: Latest acceptable send time (for example a booking's start) }
+                ref_object: { type: string, pattern: "^[a-z_]{1,40}$" }
+                ref_id: { type: string, maxLength: 200 }
+                idempotency_key: { type: string, maxLength: 200 }
+      responses:
+        "201": { description: Scheduled, content: { application/json: { schema: { $ref: "#/components/schemas/Reminder" } } } }
+        "200": { description: Same idempotency_key (the first reminder) }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/reminders/{id}/cancel:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    post:
+      summary: Cancel a scheduled reminder (agents and above)
+      responses:
+        "200": { description: Cancelled, content: { application/json: { schema: { $ref: "#/components/schemas/Reminder" } } } }
+        "409": { description: "not_scheduled: already sent, skipped or cancelled", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+  /api/v1/tenants/{tenant_id}/reminder_settings:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Reminder settings (tenant_admin, supervisor); defaults when never saved
+      responses:
+        "200": { description: Settings, content: { application/json: { schema: { $ref: "#/components/schemas/ReminderSettings" } } } }
+    put:
+      summary: Replace the reminder settings (tenant_admin)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ReminderSettings" } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/ReminderSettings" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
 
   # ---------------------------------------------------------------- channel accounts
   /api/v1/tenants/{tenant_id}/channel_accounts:
@@ -352,7 +666,7 @@ paths:
       summary: Meta subscription handshake (hub.mode, hub.verify_token, hub.challenge)
       security: []
       responses:
-        "200": { description: The challenge, as text }
+        "200": { description: "The challenge, as text" }
         "403": { description: Wrong verify token }
     post:
       summary: Meta webhook (messages and statuses), signed with X-Hub-Signature-256
@@ -379,6 +693,69 @@ paths:
   /webhooks/sms/{key}/status:
     parameters: [{ name: key, in: path, required: true, schema: { type: string } }]
     post: { summary: Delivery reports, security: [], responses: { "200": { description: Accepted }, "403": { description: Bad signature } } }
+
+  # ---------------------------------------------------------------- chat links (053)
+  /api/v1/tenants/{tenant_id}/chat_links:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: List branded chat links (supervisor)
+      responses:
+        "200":
+          description: Links
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/ChatLink" } }
+                  next_cursor: { type: "null" }
+    post:
+      summary: Create a chat link (tenant_admin). Private (published false) unless the request says otherwise.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ChatLinkInput" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/ChatLink" } } } }
+        "409": { description: "alias_taken: aliases are unique on the whole appliance", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/chat_links/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    get:
+      summary: One chat link (supervisor)
+      responses:
+        "200": { description: Link, content: { application/json: { schema: { $ref: "#/components/schemas/ChatLink" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+    patch:
+      summary: Update (tenant_admin); absent fields keep their value
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ChatLinkInput" } } }
+      responses:
+        "200": { description: Link, content: { application/json: { schema: { $ref: "#/components/schemas/ChatLink" } } } }
+        "409": { description: alias_taken }
+        "422": { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete (tenant_admin). Conversations started from it keep their history.
+      responses: { "204": { description: Deleted }, "404": { $ref: "#/components/responses/Problem" } }
+  /l/{alias}:
+    get:
+      summary: >-
+        Hosted chat page (same HTML for every alias; branding comes from the config call). Strict CSP, noindex,
+        no-referrer, no framing. Unknown, unpublished and expired links and links of a disabled account answer the same 404.
+      security: []
+      parameters: [{ name: alias, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$" } }]
+      responses: { "200": { description: HTML }, "404": { description: Not found } }
+  /public/v1/links/{alias}/{rest}:
+    get:
+      summary: >-
+        The web chat visitor API (config, sessions, messages, conversations/{cid}/messages|stream|typing|close) for a
+        chat link, same origin only (a foreign Origin gets 403; no CORS). Visitor tokens are bound to the link. The first
+        message needs name and a valid email (400 name_required / email_required). Same 404 rules as /l/{alias}.
+      security: []
+      parameters:
+        - { name: alias, in: path, required: true, schema: { type: string } }
+        - { name: rest, in: path, required: true, schema: { type: string } }
+      responses: { "200": { description: As the widget API }, "404": { description: Not found } }
 
   # ---------------------------------------------------------------- web chat visitor API
   /widget.js:
@@ -494,6 +871,89 @@ components:
       description: RFC 9457 problem
       content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
   schemas:
+    Reminder:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        channel: { type: string, enum: [sms, whatsapp, email] }
+        to: { type: string }
+        customer_name: { type: string }
+        subject: { type: string }
+        text: { type: string }
+        send_at: { type: string, format: date-time }
+        due_at: { type: string, format: date-time, description: send_at moved past quiet hours }
+        not_after: { type: string, format: date-time }
+        ref_object: { type: string }
+        ref_id: { type: string }
+        status: { type: string, enum: [scheduled, sent, cancelled, skipped, failed] }
+        reason: { type: string, description: "Why skipped, failed or cancelled; skips start with a code such as opted_out: or do_not_call:" }
+        conversation_id: { type: string, description: Conversation the message went into (a closed one with close_reason reminder when none was open) }
+        message_id: { type: string }
+        source: { type: string, enum: [ai, person, api] }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        sent_at: { type: string, format: date-time }
+    ReminderSettings:
+      type: object
+      required: [enabled, time_zone, quiet_start, quiet_end]
+      properties:
+        enabled: { type: boolean, description: "When false, due reminders are skipped" }
+        time_zone: { type: string, example: Asia/Riyadh }
+        quiet_start: { type: string, pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$", example: "21:00" }
+        quiet_end: { type: string, example: "08:00", description: Equal to quiet_start means no quiet hours }
+        sms_account_id: { type: string, description: Empty means the only switched-on SMS account }
+        whatsapp_account_id: { type: string }
+        email_account_id: { type: string }
+        whatsapp_template: { type: string, description: "Approved template; body parameters {{1}} customer name, {{2}} reminder text" }
+        whatsapp_language: { type: string, example: en }
+    Survey:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        channel: { type: string, enum: [chat, whatsapp, email, sms, messenger, instagram, telegram, voice] }
+        conversation_id: { type: string, description: "Conversation id, or the call id for voice" }
+        customer_id: { type: string }
+        handled_by: { type: string, enum: [agent, ai_agent, chat_bot] }
+        agent_id: { type: string, description: ACD agent id }
+        user_id: { type: string }
+        ai_agent_id: { type: string }
+        queue_id: { type: string }
+        queue_name: { type: string }
+        language: { type: string }
+        status: { type: string, enum: [sent, answered, declined, expired] }
+        score: { type: [integer, "null"], minimum: 1, maximum: 5 }
+        sent_at: { type: string, format: date-time }
+        expires_at: { type: [string, "null"], format: date-time }
+        answered_at: { type: [string, "null"], format: date-time }
+    ChatLinkInput:
+      type: object
+      additionalProperties: false
+      properties:
+        account_id: { type: string, format: uuid, description: "a web chat account (offline text, history)" }
+        alias: { type: string, pattern: "^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$", description: "no '--'; reserved words (admin, api, login, widget...) refused" }
+        target_type: { type: string, enum: [queue, department], default: queue }
+        queue_name: { type: string, pattern: "^[a-z][a-z0-9_]{0,39}$", description: "ACD queue the chats go to" }
+        department_id: { type: string, format: uuid, description: "required when target_type is department" }
+        title: { type: string, minLength: 1, maxLength: 80, description: "plain text; control characters, < and > refused" }
+        subtitle: { type: string, maxLength: 160 }
+        greeting_text: { type: string, maxLength: 500, description: "shown on the page and as the chat's first message (replaces the account greeting)" }
+        color: { type: string, pattern: "^#[0-9a-fA-F]{6}$", default: "#2563eb" }
+        language: { type: string, pattern: "^([a-z]{2,3})?$" }
+        published: { type: boolean, default: false }
+        expires_at: { type: string, format: date-time, description: "a published link must expire in the future" }
+        clear_expiry: { type: boolean, description: "remove expires_at" }
+    ChatLink:
+      allOf:
+        - $ref: "#/components/schemas/ChatLinkInput"
+        - type: object
+          properties:
+            id: { type: string, format: uuid }
+            published_at: { type: [string, "null"], format: date-time }
+            url: { type: string, description: "CHANNELS_PUBLIC_URL/l/<alias>" }
+            live: { type: boolean, description: "published and not expired" }
+            created_by: { type: string, format: uuid }
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
     Problem:
       type: object
       properties:
@@ -527,8 +987,58 @@ components:
         language: { type: string }
         identities: { type: array, items: { $ref: "#/components/schemas/Identity" } }
         merged_into: { type: string, format: uuid }
+        messages_opted_out_at: { type: string, format: date-time, description: "Asked for no messages (STOP over SMS/WhatsApp, or staff); START clears it" }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    Merge:
+      type: object
+      description: One merge of a customer into another (079), with what moved
+      properties:
+        id: { type: string, format: uuid }
+        survivor_id: { type: string, format: uuid }
+        merged_id: { type: string, format: uuid }
+        merged_name: { type: string }
+        identities: { type: array, items: { $ref: "#/components/schemas/Identity" } }
+        conversations: { type: integer }
+        surveys: { type: integer }
+        merged_by: { type: string }
+        merged_at: { type: string, format: date-time }
+        unmerged_by: { type: string }
+        unmerged_at: { type: [string, "null"], format: date-time }
+    Card:
+      type: object
+      description: The ZenConnect part of the Customer 360 card; the console adds CRM and ERP fields from integrations
+      properties:
+        customer: { $ref: "#/components/schemas/Customer" }
+        last_contact: { description: "Newest timeline entry, or null", type: [object, "null"] }
+        open_conversations:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              channel: { type: string }
+              status: { type: string }
+              subject: { type: string }
+              queue_name: { type: string }
+              created_at: { type: string, format: date-time }
+              last_message_at: { type: [string, "null"], format: date-time }
+        satisfaction:
+          type: object
+          properties:
+            answers: { type: integer }
+            average: { type: [number, "null"] }
+            last_score: { type: [integer, "null"] }
+            last_at: { type: [string, "null"], format: date-time }
+            last_channel: { type: string }
+            opted_out_at: { type: [string, "null"], format: date-time }
+        counts_90d:
+          type: object
+          properties:
+            conversations: { type: integer }
+            calls: { type: integer }
+        timeline: { type: array, items: { $ref: "#/components/schemas/TimelineItem" } }
+        merges: { type: integer, description: "Merges into this customer that still stand" }
     Template:
       type: object
       description: An approved WhatsApp template
@@ -537,6 +1047,68 @@ components:
         name: { type: string }
         language: { type: string, example: en }
         params: { type: array, items: { type: string }, description: "Body parameters {{1}}, {{2}}, ..." }
+    Chip:
+      type: object
+      description: "The one chip rule (ADR 0030 s4): ai_replying | ai_handling | ai_paused | ai_resolved | resolved | closed | draft_ready | needs_person | offered | with_person"
+      properties:
+        kind: { type: string }
+        label: { type: string }
+        tone: { enum: [ai, good, warn, blue, neutral] }
+    InboxItem:
+      allOf:
+        - { $ref: "#/components/schemas/Conversation" }
+        - type: object
+          properties:
+            preview: { type: [object, "null"], properties: { text: { type: string }, author: { type: string }, direction: { type: string }, at: { type: string, format: date-time } } }
+            ai: { type: [object, "null"], properties: { agent_id: { type: string }, agent_name: { type: string }, state: { type: string }, outcome: { type: string }, turns: { type: integer }, tool_calls: { type: integer } } }
+            draft_ready: { type: boolean }
+            chip: { $ref: "#/components/schemas/Chip" }
+            mine: { type: boolean }
+    AISession:
+      type: object
+      properties:
+        agent_id: { type: string }
+        agent_version: { type: [integer, "null"] }
+        agent_name: { type: string }
+        state: { enum: [active, paused, taken_over, handed_over, ended] }
+        paused_until: { type: [string, "null"], format: date-time }
+        taken_over_by: { type: string }
+        language: { type: string }
+        turns: { type: integer }
+        tool_calls: { type: integer }
+        outcome: { enum: [resolved, handed_over, taken_over, abandoned, failed] }
+        handover_reason: { type: string }
+        summary: { type: string }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: [string, "null"], format: date-time }
+    AIStep:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        turn: { type: integer }
+        kind: { enum: [source, action, control] }
+        tool: { type: string }
+        label: { type: string }
+        system: { enum: [crm, records, knowledge, history, test_data, zenconnect] }
+        status: { enum: [done, failed, denied, declined, needs_confirmation, confirmed, needs_approval, simulated, discarded] }
+        summary: { type: string }
+        grant_id: { type: string }
+        run_id: { type: string }
+        args_sha256: { type: string }
+        audit_id: { type: integer, description: "audit_log row (ai.chat.source_used | ai.chat.action_taken | ai.chat.control)" }
+        ms: { type: [integer, "null"] }
+        created_at: { type: string, format: date-time }
+    AIDraft:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        subject: { type: string }
+        text: { type: string }
+        status: { enum: [ready, sent, discarded, superseded] }
+        edited: { type: boolean }
+        decided_by: { type: string }
+        decided_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
     Conversation:
       type: object
       properties:
@@ -568,6 +1140,7 @@ components:
         disposition: { type: string }
         note: { type: string }
         bot_turns: { type: integer }
+        resolved_by: { enum: [ai, agent, none], description: "who resolved it, set when it closes (ADR 0030 s4)" }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
         customer: { $ref: "#/components/schemas/Customer" }
@@ -623,6 +1196,7 @@ components:
         number: { type: string }
         duration_sec: { type: integer }
         answered: { type: boolean }
+        ai_agent: { type: string, description: "The AI agent that took part in the call (from reporting AI sessions)" }
     AccountInput:
       type: object
       properties:
@@ -637,7 +1211,11 @@ components:
             language; only when agents have those skills), bot {enabled, route,
             system_prompt, max_turns},
             greeting_text, queued_text, offline_text, closed_text,
-            reopen_window_hours, idle_close_minutes.
+            reopen_window_hours, idle_close_minutes,
+            survey {enabled, question, question_ar, thanks, thanks_ar, answer_window_hours (default 24)}:
+            ask for a 1-5 score when a chat or messaging conversation that a person or the
+            bot answered closes (P1-03; not email). A reply that is only a score answers it
+            without reopening; STOP / توقف opts the customer out of every survey.
             chat: title, subtitle, color, position, ask_name, ask_email, allowed_origins.
             whatsapp: phone_number_id (required), api_base, graph_version.
             messenger: page_id (required), graph_version, api_base.

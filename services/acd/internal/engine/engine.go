@@ -22,6 +22,14 @@ const commandRetryDelay = 2 * time.Second
 // maxHops limits overflow chains between ACD queues (a -> b -> a ...).
 const maxHops = 5
 
+// ringAllPause keeps a ring_all contact out of routing for a moment after
+// every leg of a round failed, so agents who are busy or reject do not get
+// a new ring at once (and the ACD and pbx-control do not spin).
+const ringAllPause = 2 * time.Second
+
+// minRingSeconds is the shortest ring pbx-control accepts.
+const minRingSeconds = 5
+
 type agent struct {
 	cfg            AgentConfig
 	state          AgentState
@@ -68,6 +76,24 @@ type contact struct {
 	hops            int
 	timeoutHandled  bool // max wait reached with nowhere to go: stop re-checking
 	noAgentsHandled bool
+	// group is set while a ring_all round rings several agents at once
+	// (agent is nil until one answers); groupBase is the round's first attempt.
+	group     []*ringLeg
+	groupBase int
+	// callback: the caller asked to be called back and hung up (ADR 0005 section 13).
+	callback      bool
+	cbRequestedAt time.Time
+	cbAttempts    int    // calls to the caller that did not connect
+	cbCallID      string // the call the agent made back, once the agent answered
+	cbCause       string
+	cbDialing     bool // the agent answered; the caller's number is ringing
+	slaNotified   bool
+}
+
+// ringLeg is one agent ringing in a ring_all round, with its own attempt.
+type ringLeg struct {
+	a       *agent
+	attempt int
 }
 
 type queue struct {
@@ -76,7 +102,19 @@ type queue struct {
 	day       DayCounters
 	dirty     bool
 	lastStats time.Time
-	removed   bool // deleted from config; kept until its contacts are gone
+	removed   bool           // deleted from config; kept until its contacts are gone
+	pos       map[string]int // agent id -> member position (1 = first)
+	rrPos     int            // round_robin: position of the last member offered (0 = none yet)
+	below     string         // targets missed at the last stats ("service_level,abandon"), for below/on target events
+}
+
+// position of an agent in the queue's member order (members missing from the
+// order come after the ordered ones).
+func (q *queue) memberPos(a *agent) int {
+	if p, ok := q.pos[a.cfg.ID]; ok {
+		return p
+	}
+	return 1 << 30
 }
 
 // Engine routes contacts for one tenant. All methods are safe for concurrent use.
@@ -145,6 +183,12 @@ func (e *Engine) applyConfig(cfg Config) {
 			e.queues[qc.ID] = q
 		}
 		q.cfg, q.removed, q.dirty = qc, false, true
+		q.pos = map[string]int{}
+		for _, id := range qc.MemberOrder {
+			if qc.Members[id] && q.pos[id] == 0 {
+				q.pos[id] = len(q.pos) + 1
+			}
+		}
 	}
 	for id, q := range e.queues {
 		if !seenQ[id] {
@@ -219,8 +263,42 @@ func normalizeQueue(q QueueConfig) QueueConfig {
 	if q.RingTimeoutSeconds <= 0 {
 		q.RingTimeoutSeconds = 20
 	}
-	if q.SLASeconds <= 0 {
-		q.SLASeconds = 20
+	if q.SLASeconds < 0 {
+		q.SLASeconds = 0 // 0 = no service level
+	}
+	if !ValidRecording(q.Recording) {
+		q.Recording = RecordingPolicy
+	}
+	if len(q.OptOutDigit) != 1 || q.OptOutDigit[0] < '0' || q.OptOutDigit[0] > '9' {
+		q.OptOutDigit = "3"
+	}
+	if q.PromptLanguage == "" {
+		q.PromptLanguage = "en"
+	}
+	if q.ComfortIntervalSeconds < 0 {
+		q.ComfortIntervalSeconds = 0
+	}
+	if q.NotifyCallbacks != "failed" && q.NotifyCallbacks != "all" {
+		q.NotifyCallbacks = "off"
+	}
+	switch q.NotifyVoicemail {
+	case "notify", "attach", "attach_delete":
+	default:
+		q.NotifyVoicemail = "off"
+	}
+	if len(q.CallbackDigit) != 1 || q.CallbackDigit[0] < '0' || q.CallbackDigit[0] > '9' {
+		q.CallbackDigit = "2"
+	}
+	if q.CallbackMaxAttempts <= 0 {
+		q.CallbackMaxAttempts = 3
+	}
+	q.CallbackMaxAttempts = clamp(q.CallbackMaxAttempts, 1, 10)
+	if q.CallbackRetrySeconds <= 0 {
+		q.CallbackRetrySeconds = 120
+	}
+	q.CallbackRetrySeconds = clamp(q.CallbackRetrySeconds, 30, 3600)
+	if q.ChatAssignment != ChatAssignFirstResponder {
+		q.ChatAssignment = ChatAssignACD
 	}
 	if q.Skills == nil {
 		q.Skills = map[string]int{}
@@ -276,7 +354,7 @@ func (e *Engine) Enqueue(req EnqueueRequest) EnqueueResult {
 		}
 	}
 	if c := e.byCall[contactKey(ch, req.CallID, req.ConversationID)]; c != nil {
-		return EnqueueResult{OK: true, ContactID: c.id, QueueID: c.q.cfg.ID, Position: e.position(c)}
+		return EnqueueResult{OK: true, ContactID: c.id, QueueID: c.q.cfg.ID, Position: e.position(c), Media: c.media()}
 	}
 	var q *queue
 	n := 0
@@ -359,7 +437,33 @@ func (e *Engine) Enqueue(req EnqueueRequest) EnqueueResult {
 	} else {
 		pos = 0
 	}
-	return EnqueueResult{OK: true, ContactID: c.id, QueueID: q.cfg.ID, Position: pos}
+	return EnqueueResult{OK: true, ContactID: c.id, QueueID: q.cfg.ID, Position: pos, Media: c.media()}
+}
+
+// media is what pbx-control plays to a waiting caller and its recording rule
+// (nil for digital contacts).
+func (c *contact) media() *QueueMedia {
+	if c.digital() {
+		return nil
+	}
+	q := c.q.cfg
+	m := &QueueMedia{IntroPrompt: q.IntroPrompt, ComfortPrompt: q.ComfortPrompt, Recording: q.Recording}
+	if q.ComfortPrompt != "" {
+		m.ComfortIntervalSeconds = q.ComfortIntervalSeconds
+	}
+	if q.IntroPrompt != "" || q.ComfortPrompt != "" {
+		if c.language != "" && c.language != q.PromptLanguage {
+			m.Languages = append(m.Languages, c.language)
+		}
+		m.Languages = append(m.Languages, q.PromptLanguage)
+	}
+	if q.Recording == RecordingOptOut {
+		m.OptOutDigit = q.OptOutDigit
+	}
+	if q.CallbackEnabled && (q.Recording != RecordingOptOut || q.CallbackDigit != q.OptOutDigit) {
+		m.CallbackDigit, m.CallbackPrompt = q.CallbackDigit, q.CallbackPrompt
+	}
+	return m
 }
 
 // contactKey is the byCall key of a call or conversation.
@@ -384,6 +488,9 @@ func (e *Engine) removeContact(c *contact) {
 	delete(e.contacts, c.id)
 	if e.byCall[c.key()] == c {
 		delete(e.byCall, c.key())
+	}
+	if k := contactKey(ChannelVoice, c.cbCallID, ""); c.cbCallID != "" && e.byCall[k] == c {
+		delete(e.byCall, k)
 	}
 	delete(c.q.contacts, c.id)
 	if c.q.removed && len(c.q.contacts) == 0 {
@@ -549,31 +656,98 @@ func (e *Engine) dispatch() {
 	}
 	sort.Slice(waiting, func(i, j int) bool { return before(waiting[i], waiting[j]) })
 	free := len(avail)
+	var cands []candidate
 	for _, c := range waiting {
 		if free == 0 {
 			return
 		}
-		var best *agent
-		bestScore := 0
+		cands = cands[:0]
 		for _, a := range avail {
 			if !a.hasRoom(c.channel) {
 				continue
 			}
-			score, ok := e.eligible(c, a, now)
-			if !ok {
-				continue
-			}
-			if best == nil || better(c.q.cfg.Strategy, a, score, best, bestScore) {
-				best, bestScore = a, score
+			if score, ok := e.eligible(c, a, now); ok {
+				cands = append(cands, candidate{a, score})
 			}
 		}
-		if best != nil {
-			e.offer(c, best, now)
-			if !best.hasAnyRoom() {
-				free--
+		if len(cands) == 0 {
+			continue
+		}
+		if c.digital() && c.q.cfg.ChatAssignment == ChatAssignFirstResponder && !c.q.cfg.AutoAnswer && len(cands) > 1 {
+			agents := e.byIdle(cands)
+			e.offerDigitalGroup(c, agents, now)
+			continue
+		}
+		if c.q.cfg.Strategy == RingAll && !c.digital() && !c.callback {
+			q := c.q
+			sort.Slice(cands, func(i, j int) bool {
+				pi, pj := q.memberPos(cands[i].a), q.memberPos(cands[j].a)
+				if pi != pj {
+					return pi < pj
+				}
+				return cands[i].a.cfg.ID < cands[j].a.cfg.ID
+			})
+			agents := make([]*agent, len(cands))
+			for i, x := range cands {
+				agents[i] = x.a
 			}
+			e.offerGroup(c, agents, now)
+			for _, a := range agents {
+				if !a.hasAnyRoom() {
+					free--
+				}
+			}
+			continue
+		}
+		best := pick(c.q, cands)
+		e.offer(c, best, now)
+		if !best.hasAnyRoom() {
+			free--
 		}
 	}
+}
+
+// candidate is an eligible agent and its skill score for one contact.
+type candidate struct {
+	a     *agent
+	score int
+}
+
+// pick chooses one agent among eligible candidates by the queue's strategy.
+func pick(q *queue, cands []candidate) *agent {
+	switch q.cfg.Strategy {
+	case Hunt:
+		best := cands[0].a
+		for _, x := range cands[1:] {
+			if p, bp := q.memberPos(x.a), q.memberPos(best); p < bp || (p == bp && x.a.cfg.ID < best.cfg.ID) {
+				best = x.a
+			}
+		}
+		return best
+	case RoundRobin:
+		// The first member after the last one offered, wrapping round to the top.
+		var next, first *agent
+		for _, x := range cands {
+			p := q.memberPos(x.a)
+			if p > q.rrPos && (next == nil || p < q.memberPos(next) || (p == q.memberPos(next) && x.a.cfg.ID < next.cfg.ID)) {
+				next = x.a
+			}
+			if first == nil || p < q.memberPos(first) || (p == q.memberPos(first) && x.a.cfg.ID < first.cfg.ID) {
+				first = x.a
+			}
+		}
+		if next != nil {
+			return next
+		}
+		return first
+	}
+	best, bestScore := cands[0].a, cands[0].score
+	for _, x := range cands[1:] {
+		if better(q.cfg.Strategy, x.a, x.score, best, bestScore) {
+			best, bestScore = x.a, x.score
+		}
+	}
+	return best
 }
 
 // preferred returns the agent a contact is sticky to, if that agent is logged
@@ -649,12 +823,54 @@ func better(s Strategy, a *agent, as int, b *agent, bs int) bool {
 	return a.cfg.ID < b.cfg.ID
 }
 
+// ringSeconds is how long an offer rings: the queue's ring timeout, cut to
+// the time left before the contact's wait limit (never under 5 s) when that
+// limit has somewhere to send the caller, so a ringing caller still leaves
+// close to the limit.
+func (e *Engine) ringSeconds(c *contact, now time.Time) int {
+	ring := c.q.cfg.RingTimeoutSeconds
+	if left, ok := e.waitLeft(c, now); ok {
+		s := int(math.Ceil(left.Seconds()))
+		if s < minRingSeconds {
+			s = minRingSeconds
+		}
+		if s < ring {
+			ring = s
+		}
+	}
+	return ring
+}
+
+// waitLeft is the time before c's wait limit sends it to an overflow target;
+// ok is false when no limit with a target applies.
+func (e *Engine) waitLeft(c *contact, now time.Time) (time.Duration, bool) {
+	var left time.Duration
+	ok := false
+	if c.maxWait > 0 && !c.timeoutHandled && (c.onTimeout != nil || c.q.cfg.Overflow != nil) {
+		left, ok = time.Duration(c.maxWait)*time.Second-now.Sub(c.enqueuedAt), true
+	}
+	if q := c.q.cfg; q.MaxWaitSeconds > 0 && !c.timeoutHandled && q.Overflow != nil {
+		l := time.Duration(q.MaxWaitSeconds)*time.Second - now.Sub(c.queueEnteredAt)
+		if !ok || l < left {
+			left, ok = l, true
+		}
+	}
+	return left, ok
+}
+
 func (e *Engine) offer(c *contact, a *agent, now time.Time) {
 	q := c.q
 	c.status, c.agent = StatusOffered, a
 	c.attempts++
-	c.offerDeadline = now.Add(time.Duration(q.cfg.RingTimeoutSeconds)*time.Second + offerGrace)
+	ring := q.cfg.RingTimeoutSeconds
+	if !c.digital() && !c.callback {
+		ring = e.ringSeconds(c, now)
+	}
+	c.offerDeadline = now.Add(time.Duration(ring)*time.Second + offerGrace)
 	a.lastOfferAt = now
+	if q.cfg.Strategy == RoundRobin {
+		q.rrPos = q.memberPos(a)
+	}
 	e.emit("queue.contact.offered", c, map[string]any{
 		"contact_id": c.id, "queue_id": q.cfg.ID, "agent_id": a.cfg.ID,
 		"extension": nullStr(a.cfg.Extension), "attempt": c.attempts, "wait_seconds": secs(now.Sub(c.enqueuedAt)),
@@ -668,22 +884,136 @@ func (e *Engine) offer(c *contact, a *agent, now time.Time) {
 			AgentID: a.cfg.ID, UserID: a.cfg.UserID, OfferTimeoutSeconds: q.cfg.RingTimeoutSeconds,
 			AutoAccept: q.cfg.AutoAnswer,
 		}})
+	} else if c.callback {
+		a.contact = c
+		e.setState(a, Reserved, "", c)
+		e.sink.Command(e.tenantID, Command{Domain: "call", Action: "callback", Data: CommandData{
+			ContactID: c.id, QueueID: q.cfg.ID, Attempt: c.attempts, Number: c.callerNumber,
+			Target: &Target{Type: "extension", Value: a.cfg.Extension}, RingTimeoutSeconds: q.cfg.RingTimeoutSeconds,
+			CallerIDName: callbackName(c),
+		}})
 	} else {
 		a.contact = c
 		e.setState(a, Reserved, "", c)
-		name := q.cfg.Name
-		if c.callerName != "" {
-			name = "[" + q.cfg.Name + "] " + c.callerName
-		} else if c.callerNumber != "" {
-			name = "[" + q.cfg.Name + "] " + c.callerNumber
-		}
 		e.sink.Command(e.tenantID, Command{Domain: "call", Action: "bridge", Data: CommandData{
 			CallID: c.callID, ContactID: c.id, QueueID: q.cfg.ID, Attempt: c.attempts,
-			Target: &Target{Type: "extension", Value: a.cfg.Extension}, RingTimeoutSeconds: q.cfg.RingTimeoutSeconds,
-			CallerIDName: name, AutoAnswer: q.cfg.AutoAnswer,
+			Target: &Target{Type: "extension", Value: a.cfg.Extension}, RingTimeoutSeconds: ring,
+			CallerIDName: callerIDName(c), AutoAnswer: q.cfg.AutoAnswer,
 		}})
 	}
 	q.dirty = true
+	e.save(c)
+}
+
+// callerIDName is what the agent's phone shows: "[queue] caller".
+func callerIDName(c *contact) string {
+	name := c.q.cfg.Name
+	if c.callerName != "" {
+		name = "[" + c.q.cfg.Name + "] " + c.callerName
+	} else if c.callerNumber != "" {
+		name = "[" + c.q.cfg.Name + "] " + c.callerNumber
+	}
+	return name
+}
+
+// offerGroup rings every agent in agents at once (ring_all): each gets its
+// own attempt, one bridge command carries them all, and the first to answer
+// gets the call (ADR 0005 section 12).
+func (e *Engine) offerGroup(c *contact, agents []*agent, now time.Time) {
+	q := c.q
+	ring := e.ringSeconds(c, now)
+	c.status, c.agent, c.group = StatusOffered, nil, nil
+	c.groupBase = c.attempts + 1
+	c.offerDeadline = now.Add(time.Duration(ring)*time.Second + offerGrace)
+	targets := make([]BridgeTarget, 0, len(agents))
+	for _, a := range agents {
+		c.attempts++
+		c.group = append(c.group, &ringLeg{a: a, attempt: c.attempts})
+		a.lastOfferAt = now
+		a.contact = c
+		e.emit("queue.contact.offered", c, map[string]any{
+			"contact_id": c.id, "queue_id": q.cfg.ID, "agent_id": a.cfg.ID,
+			"extension": nullStr(a.cfg.Extension), "attempt": c.attempts, "wait_seconds": secs(now.Sub(c.enqueuedAt)),
+			"ring_all": true,
+		})
+		e.setState(a, Reserved, "", c)
+		targets = append(targets, BridgeTarget{Type: "extension", Value: a.cfg.Extension, Attempt: c.attempts})
+	}
+	e.sink.Command(e.tenantID, Command{Domain: "call", Action: "bridge", Data: CommandData{
+		CallID: c.callID, ContactID: c.id, QueueID: q.cfg.ID, Attempt: c.groupBase,
+		Target:  &Target{Type: "extension", Value: targets[0].Value},
+		Targets: targets, RingTimeoutSeconds: ring, CallerIDName: callerIDName(c), AutoAnswer: q.cfg.AutoAnswer,
+	}})
+	q.dirty = true
+	e.save(c)
+}
+
+// groupLeg finds the ringing leg a call event is about: by the leg's own
+// attempt, or by extension when the event carries the round's first attempt
+// (or none).
+func (c *contact) groupLeg(attempt int, ext string) *ringLeg {
+	for _, l := range c.group {
+		if attempt != 0 && attempt == l.attempt && (ext == "" || ext == l.a.cfg.Extension) {
+			return l
+		}
+	}
+	if ext == "" || (attempt != 0 && attempt != c.groupBase) {
+		return nil
+	}
+	for _, l := range c.group {
+		if l.a.cfg.Extension == ext {
+			return l
+		}
+	}
+	return nil
+}
+
+// releaseRinger frees an agent whose ring_all leg ended without the call:
+// back to available (a ring nobody picked up is not the agent's fault), away
+// when the phone is not registered, or its pending state.
+func (e *Engine) releaseRinger(a *agent, c *contact, cause string) {
+	if a.contact == c {
+		a.contact = nil
+	}
+	switch {
+	case a.pending != "":
+		e.applyPending(a, nil)
+	case cause == "unregistered":
+		e.setState(a, Away, "unregistered", nil)
+	default:
+		e.setState(a, Available, "", nil)
+	}
+}
+
+// dropLeg ends one ring_all leg with an offer_failed event.
+func (e *Engine) dropLeg(c *contact, l *ringLeg, now time.Time, cause string) {
+	for i, x := range c.group {
+		if x == l {
+			c.group = append(c.group[:i], c.group[i+1:]...)
+			break
+		}
+	}
+	e.emit("queue.contact.offer_failed", c, map[string]any{
+		"contact_id": c.id, "queue_id": c.q.cfg.ID, "agent_id": l.a.cfg.ID,
+		"extension": nullStr(l.a.cfg.Extension), "attempt": l.attempt, "cause": cause, "wait_seconds": secs(now.Sub(c.enqueuedAt)),
+	})
+	e.releaseRinger(l.a, c, cause)
+}
+
+// groupFailed ends a ring_all round in which nobody answered: every leg still
+// ringing is dropped and the contact waits again (after a short pause).
+func (e *Engine) groupFailed(c *contact, now time.Time, cause string) {
+	for len(c.group) > 0 {
+		e.dropLeg(c, c.group[0], now, cause)
+	}
+	e.groupEmpty(c, now)
+}
+
+// groupEmpty puts a contact whose ring_all round has no leg left back to waiting.
+func (e *Engine) groupEmpty(c *contact, now time.Time) {
+	c.group, c.status = nil, StatusWaiting
+	c.notBefore = now.Add(ringAllPause)
+	c.q.dirty = true
 	e.save(c)
 }
 
@@ -701,6 +1031,9 @@ func (e *Engine) findContact(callID, contactID string) *contact {
 	}
 	if c == nil || c.digital() {
 		return nil
+	}
+	if c.callback && (c.cbCallID == "" || (callID != "" && callID != c.cbCallID)) {
+		return nil // events of the caller's first call, which is over
 	}
 	return c
 }
@@ -727,7 +1060,37 @@ func (e *Engine) CallBridged(callID, contactID string, attempt int, extension st
 	now := e.clock.Now()
 	e.rollDay(now)
 	c := e.findContact(callID, contactID)
-	if c == nil || c.status != StatusOffered || (attempt != 0 && attempt != c.attempts) {
+	if c == nil || c.status != StatusOffered || c.callback {
+		return false
+	}
+	if c.group != nil {
+		l := c.groupLeg(attempt, extension)
+		if l == nil {
+			return false
+		}
+		a := l.a
+		losers := make([]*ringLeg, 0, len(c.group)-1)
+		for _, x := range c.group {
+			if x != l {
+				losers = append(losers, x)
+			}
+		}
+		c.group, c.agent = nil, a
+		e.answered(c, a, now)
+		e.setState(a, OnCall, "", c)
+		// pbx-control drops the other legs itself when one answers.
+		for _, x := range losers {
+			c.group = append(c.group, x)
+		}
+		for len(c.group) > 0 {
+			e.dropLeg(c, c.group[0], now, "answered_elsewhere")
+		}
+		c.group = nil
+		e.save(c)
+		e.dispatch()
+		return true
+	}
+	if attempt != 0 && attempt != c.attempts {
 		return false
 	}
 	a := c.agent
@@ -744,12 +1107,16 @@ func (e *Engine) answered(c *contact, a *agent, now time.Time) {
 	q := c.q
 	c.status, c.answeredAt = StatusConnected, now
 	wait := now.Sub(c.enqueuedAt)
-	within := wait <= time.Duration(q.cfg.SLASeconds)*time.Second
+	var within any // null when the queue has no service level (and for callbacks)
+	if q.cfg.SLASeconds > 0 && !c.callback {
+		w := wait <= time.Duration(q.cfg.SLASeconds)*time.Second
+		within = w
+		if w {
+			q.day.AnsweredWithinSLA++
+		}
+	}
 	q.day.Answered++
 	q.day.WaitSecondsAnswered += wait.Seconds()
-	if within {
-		q.day.AnsweredWithinSLA++
-	}
 	q.dirty = true
 	a.answeredToday++
 	e.emit("queue.contact.answered", c, map[string]any{
@@ -766,7 +1133,32 @@ func (e *Engine) BridgeFailed(callID, contactID string, attempt int, extension, 
 	now := e.clock.Now()
 	e.rollDay(now)
 	c := e.findContact(callID, contactID)
-	if c == nil || c.status != StatusOffered || (attempt != 0 && attempt != c.attempts) {
+	if c == nil || c.status != StatusOffered || c.callback {
+		return false
+	}
+	if c.group != nil {
+		if cause == "call_gone" {
+			e.endContact(c, now, "call_gone")
+			e.dispatch()
+			return true
+		}
+		if extension == "" && (attempt == 0 || attempt == c.groupBase) && len(c.group) > 1 {
+			e.groupFailed(c, now, cause) // the whole round failed
+			e.dispatch()
+			return true
+		}
+		l := c.groupLeg(attempt, extension)
+		if l == nil {
+			return false
+		}
+		e.dropLeg(c, l, now, cause)
+		if len(c.group) == 0 {
+			e.groupEmpty(c, now)
+		}
+		e.dispatch()
+		return true
+	}
+	if attempt != 0 && attempt != c.attempts {
 		return false
 	}
 	if c.agent == nil || (extension != "" && c.agent.cfg.Extension != extension) {
@@ -848,6 +1240,24 @@ func (e *Engine) digitalOfferMissed(a *agent, c *contact, cause string, retryLat
 	e.markAgentQueuesDirty(a)
 }
 
+// AgentReleased ends only the original agent's connected queue contact.
+// A transfer can leave the caller talking to a different extension.
+func (e *Engine) AgentReleased(callID, contactID, extension string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c := e.contacts[contactID]
+	if c == nil || callID == "" || contactID == "" || extension == "" ||
+		c.callID != callID || c.callback || c.digital() || c.status != StatusConnected ||
+		c.agent == nil || c.agent.cfg.Extension != extension {
+		return false
+	}
+	now := e.clock.Now()
+	e.rollDay(now)
+	e.endContact(c, now, "agent_released")
+	e.dispatch()
+	return true
+}
+
 // CallEnded handles zc.<tid>.call.ended for the caller's leg.
 func (e *Engine) CallEnded(callID, contactID, cause string) bool {
 	e.mu.Lock()
@@ -855,8 +1265,8 @@ func (e *Engine) CallEnded(callID, contactID, cause string) bool {
 	now := e.clock.Now()
 	e.rollDay(now)
 	c := e.findContact(callID, contactID)
-	if c == nil {
-		return false
+	if c == nil || (c.callback && c.status != StatusConnected) {
+		return false // a callback that has not connected ends with call.callback_result
 	}
 	e.endContact(c, now, cause)
 	e.dispatch()
@@ -875,6 +1285,9 @@ func (e *Engine) ConversationAccepted(convID, contactID string, attempt int, age
 	now := e.clock.Now()
 	e.rollDay(now)
 	c := e.findConversation(convID, contactID)
+	if c != nil && c.status == StatusOffered && c.group != nil {
+		return e.digitalGroupAccepted(c, attempt, agentID, now)
+	}
 	if c == nil || c.status != StatusOffered || (attempt != 0 && attempt != c.attempts) {
 		return false
 	}
@@ -896,6 +1309,9 @@ func (e *Engine) ConversationOfferDeclined(convID, contactID string, attempt int
 	now := e.clock.Now()
 	e.rollDay(now)
 	c := e.findConversation(convID, contactID)
+	if c != nil && c.status == StatusOffered && c.group != nil {
+		return e.digitalGroupDeclined(c, attempt, agentID, cause, now)
+	}
 	if c == nil || c.status != StatusOffered || (attempt != 0 && attempt != c.attempts) {
 		return false
 	}
@@ -930,6 +1346,15 @@ func (e *Engine) endContact(c *contact, now time.Time, cause string) {
 	q := c.q
 	switch c.status {
 	case StatusWaiting, StatusOffered:
+		for _, l := range c.group {
+			if c.digital() {
+				l.a.removeDigital(c)
+				e.loadChanged(l.a, c)
+			} else {
+				e.releaseRinger(l.a, c, "")
+			}
+		}
+		c.group = nil
 		if c.status == StatusOffered && c.agent != nil {
 			a := c.agent
 			if c.digital() {
@@ -951,11 +1376,18 @@ func (e *Engine) endContact(c *contact, now time.Time, cause string) {
 			q.day.ShortAbandoned++
 		}
 		c.status = StatusEnded
-		e.emit("queue.contact.abandoned", c, map[string]any{
+		data := map[string]any{
 			"contact_id": c.id, "queue_id": q.cfg.ID,
 			"wait_seconds": secs(wait), "short_abandon": short,
-		})
+		}
+		if c.callback {
+			data["callback"], data["cause"] = true, cause
+		}
+		e.emit("queue.contact.abandoned", c, data)
 		e.saveEnd(c, now, OutcomeAbandoned, nil, short)
+		if !c.digital() && !short && !c.callback {
+			e.notify(c, NotifyLostCall, now, nil)
+		}
 	case StatusConnected:
 		a := c.agent
 		talk := now.Sub(c.answeredAt)
@@ -1018,7 +1450,39 @@ func (e *Engine) CommandFailed(cmd Command, code string) {
 		return
 	}
 	switch cmd.Action {
+	case "callback":
+		if !c.callback || c.status != StatusOffered || c.attempts != cmd.Data.Attempt {
+			return
+		}
+		switch code {
+		case "no_route", "invalid":
+			// The number cannot be dialled: retrying will not help.
+			e.releaseCallbackAgent(c)
+			e.callbackGiveUp(c, now, code)
+		default:
+			e.offerFailed(c, now, "command_failed", true)
+		}
+		e.dispatch()
 	case "bridge", "offer":
+		if c.group != nil && c.digital() && c.status == StatusOffered && cmd.Data.Attempt == c.groupBase {
+			if code == "conversation_gone" {
+				e.endContact(c, now, code)
+			} else {
+				e.digitalGroupFailed(c, now)
+				c.notBefore = now.Add(commandRetryDelay)
+			}
+			e.dispatch()
+			return
+		}
+		if c.group != nil && c.status == StatusOffered && cmd.Data.Attempt == c.groupBase {
+			if code == "call_gone" {
+				e.endContact(c, now, code)
+			} else {
+				e.groupFailed(c, now, "command_failed")
+			}
+			e.dispatch()
+			return
+		}
 		if c.status != StatusOffered || c.attempts != cmd.Data.Attempt {
 			return
 		}
@@ -1195,10 +1659,23 @@ func (e *Engine) Tick() {
 		case StatusOffered:
 			if !now.Before(c.offerDeadline) {
 				e.sink.Command(e.tenantID, e.cancelOffer(c))
-				e.offerFailed(c, now, "timeout", false)
+				if c.callback && c.cbDialing {
+					e.callbackMissed(c, now, "timeout")
+				} else if c.group != nil && c.digital() {
+					e.digitalGroupFailed(c, now)
+				} else if c.group != nil {
+					e.groupFailed(c, now, "timeout")
+				} else {
+					e.offerFailed(c, now, "timeout", false)
+				}
 			}
 		case StatusWaiting:
-			e.checkOverflow(c, now)
+			if !c.callback {
+				e.checkOverflow(c, now)
+			}
+		}
+		if c.status == StatusWaiting || c.status == StatusOffered {
+			e.checkSLA(c, now)
 		}
 	}
 	e.dispatch()
@@ -1208,12 +1685,26 @@ func (e *Engine) Tick() {
 // cancelOffer is the command that withdraws c's current offer.
 func (e *Engine) cancelOffer(c *contact) Command {
 	if c.digital() {
+		attempt := c.attempts
+		if c.group != nil {
+			attempt = c.groupBase
+		}
 		return Command{Domain: "conversation", Action: "cancel_offer", Data: CommandData{
-			ConversationID: c.convID, ContactID: c.id, QueueID: c.q.cfg.ID, Attempt: c.attempts,
+			ConversationID: c.convID, ContactID: c.id, QueueID: c.q.cfg.ID, Attempt: attempt,
 		}}
 	}
+	if c.callback {
+		// No caller call to name: pbx-control finds the callback by contact and attempt.
+		return Command{Domain: "call", Action: "cancel_bridge", Data: CommandData{
+			CallID: c.cbCallID, ContactID: c.id, QueueID: c.q.cfg.ID, Attempt: c.attempts,
+		}}
+	}
+	attempt := c.attempts
+	if c.group != nil {
+		attempt = c.groupBase // pbx-control drops every leg of the round
+	}
 	return Command{Domain: "call", Action: "cancel_bridge", Data: CommandData{
-		CallID: c.callID, ContactID: c.id, QueueID: c.q.cfg.ID, Attempt: c.attempts,
+		CallID: c.callID, ContactID: c.id, QueueID: c.q.cfg.ID, Attempt: attempt,
 	}}
 }
 
@@ -1284,6 +1775,12 @@ func (e *Engine) overflow(c *contact, now time.Time, t *Target, reason string) b
 			"priority": c.priority, "language": nullStr(c.language), "intent": nullStr(c.intent),
 			"required_skills": nonNil(c.requiredSkills), "position": e.position(c), "enqueued_at": c.enqueuedAt,
 		})
+		if !c.digital() {
+			// The caller now hears the new queue's prompts under its recording rule.
+			e.sink.Command(e.tenantID, Command{Domain: "call", Action: "queue_media", Data: CommandData{
+				CallID: c.callID, ContactID: c.id, QueueID: to.cfg.ID, Attempt: c.attempts, Media: c.media(),
+			}})
+		}
 		e.save(c)
 		return true
 	}
@@ -1340,9 +1837,11 @@ func (e *Engine) publishStats(now time.Time, force bool) {
 			continue
 		}
 		q.dirty, q.lastStats = false, now
+		st := e.stats(q, now)
 		e.sink.Event(e.tenantID, Event{
-			Type: "queue.stats_updated", Subject: "queue/" + q.cfg.ID, Data: e.stats(q, now), CoreOnly: true,
+			Type: "queue.stats_updated", Subject: "queue/" + q.cfg.ID, Data: st, CoreOnly: true,
 		})
+		e.targetEvents(q, st)
 	}
 }
 
@@ -1350,6 +1849,7 @@ func (e *Engine) stats(q *queue, now time.Time) QueueStats {
 	s := QueueStats{
 		QueueID: q.cfg.ID, Name: q.cfg.Name, DisplayName: q.cfg.DisplayName, Number: q.cfg.Number,
 		Today: q.day, SLASeconds: q.cfg.SLASeconds, At: now,
+		ServiceLevelGoalPct: q.cfg.ServiceLevelGoalPct, AbandonLimitPct: q.cfg.AbandonLimitPct, BelowTarget: []string{},
 	}
 	for _, c := range q.contacts {
 		if c.status == StatusWaiting || c.status == StatusOffered {
@@ -1379,10 +1879,15 @@ func (e *Engine) stats(q *queue, now time.Time) QueueStats {
 		}
 	}
 	d := q.day
-	if den := d.Answered + d.Abandoned - d.ShortAbandoned; den > 0 {
+	if den := d.Answered + d.Abandoned - d.ShortAbandoned; den > 0 && q.cfg.SLASeconds > 0 {
 		v := round1(100 * float64(d.AnsweredWithinSLA) / float64(den))
 		s.ServiceLevelPct = &v
 	}
+	if den := d.Answered + d.Abandoned - d.ShortAbandoned; den > 0 {
+		v := round1(100 * float64(d.Abandoned-d.ShortAbandoned) / float64(den))
+		s.AbandonRatePct = &v
+	}
+	s.BelowTarget = belowTarget(s, d)
 	if d.Answered > 0 {
 		v := round1(d.WaitSecondsAnswered / float64(d.Answered))
 		s.AvgWaitSeconds = &v
@@ -1454,6 +1959,7 @@ type ContactView struct {
 	Status         string    `json:"status"`
 	Position       int       `json:"position"`
 	AgentID        *string   `json:"agent_id"`
+	RingingAgents  []string  `json:"ringing_agent_ids"` // ring_all: agents ringing now
 	EnqueuedAt     time.Time `json:"enqueued_at"`
 	WaitSeconds    int       `json:"wait_seconds"`
 }
@@ -1494,6 +2000,10 @@ func (e *Engine) Snapshot() Snapshot {
 		}
 		if c.agent != nil {
 			v.AgentID = strPtr(c.agent.cfg.ID)
+		}
+		v.RingingAgents = []string{}
+		for _, l := range c.group {
+			v.RingingAgents = append(v.RingingAgents, l.a.cfg.ID)
 		}
 		s.Contacts = append(s.Contacts, v)
 	}
@@ -1629,6 +2139,27 @@ func (e *Engine) RestoreContact(r ContactRecord) bool {
 	if r.StickyUntil != nil {
 		c.stickyUntil = *r.StickyUntil
 	}
+	if r.Callback && !c.digital() {
+		c.callback, c.cbAttempts, c.cbCause = true, r.CallbackAttempts, r.CallbackLastCause
+		c.timeoutHandled, c.noAgentsHandled = true, true
+		if r.CallbackRequestedAt != nil {
+			c.cbRequestedAt = *r.CallbackRequestedAt
+		}
+		if r.CallbackNotBefore != nil {
+			c.notBefore = *r.CallbackNotBefore
+		}
+		if r.Status == StatusOffered {
+			// The ring (or call) may still be on: withdraw it and dial again later.
+			c.cbCallID = r.CallbackCallID
+			e.sink.Command(e.tenantID, e.cancelOffer(c))
+			c.cbCallID = ""
+		}
+		e.addContact(c)
+		delete(e.byCall, c.key()) // the caller's own call is over
+		q.dirty = true
+		e.save(c)
+		return true
+	}
 	switch {
 	case r.Status == StatusConnected && c.digital():
 		// Open conversations stay with their agent.
@@ -1708,13 +2239,24 @@ func (e *Engine) record(c *contact) ContactRecord {
 	if c.agent != nil {
 		r.AgentID = c.agent.cfg.ID
 	}
+	if c.callback {
+		t := c.cbRequestedAt
+		r.Callback, r.CallbackRequestedAt, r.CallbackAttempts = true, &t, c.cbAttempts
+		r.CallbackCallID, r.CallbackLastCause = c.cbCallID, c.cbCause
+		if c.notBefore.After(c.cbRequestedAt) {
+			nb := c.notBefore
+			r.CallbackNotBefore = &nb
+		}
+	}
 	if !c.answeredAt.IsZero() {
 		t := c.answeredAt
 		r.AnsweredAt = &t
 		w := c.answeredAt.Sub(c.enqueuedAt).Seconds()
 		r.WaitSeconds = &w
-		within := c.answeredAt.Sub(c.enqueuedAt) <= time.Duration(c.q.cfg.SLASeconds)*time.Second
-		r.WithinSLA = &within
+		if c.q.cfg.SLASeconds > 0 && !c.callback {
+			within := c.answeredAt.Sub(c.enqueuedAt) <= time.Duration(c.q.cfg.SLASeconds)*time.Second
+			r.WithinSLA = &within
+		}
 	}
 	return r
 }

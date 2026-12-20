@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -56,6 +57,9 @@ type Conversation struct {
 	LastMessage   *LastMessage `json:"last_message"`
 	Members       []Member     `json:"members"`
 	Me            MyState      `json:"me"`
+	// Channels only: the team and whether this is the team's General channel.
+	TeamID    *string `json:"team_id"`
+	IsGeneral bool    `json:"is_general"`
 }
 
 // MemberIDs returns the member user ids.
@@ -86,7 +90,8 @@ const convSelect = `
 	       EXISTS (SELECT 1 FROM collab_files f WHERE f.message_id = lm.id),
 	       (SELECT coalesce(json_agg(json_build_object('user_id', mm.user_id, 'role', mm.role, 'last_read_seq', mm.last_read_seq,
 	                'last_read_at', mm.last_read_at) ORDER BY mm.joined_at, mm.user_id), '[]')
-	          FROM collab_members mm WHERE mm.conversation_id = c.id)
+	          FROM collab_members mm WHERE mm.conversation_id = c.id),
+	       c.team_id::text, c.is_general
 	FROM collab_conversations c
 	JOIN collab_members me ON me.conversation_id = c.id AND me.user_id = $1::uuid
 	LEFT JOIN LATERAL (SELECT * FROM collab_messages m WHERE m.conversation_id = c.id ORDER BY m.seq DESC LIMIT 1) lm ON true`
@@ -102,7 +107,7 @@ func scanConv(r pgx.Row) (Conversation, error) {
 	var members []byte
 	err := r.Scan(&c.ID, &c.Kind, &c.Title, &c.Topic, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt, &c.LastSeq, &c.LastMessageAt,
 		&c.Me.Role, &c.Me.LastReadSeq, &c.Me.Muted, &c.Me.Pinned, &c.Me.Hidden, &c.Me.Unread, &c.Me.MentionUnread,
-		&lmID, &lmSeq, &lmSender, &lmKind, &lmPrev, &lmDel, &lmAt, &hasFiles, &members)
+		&lmID, &lmSeq, &lmSender, &lmKind, &lmPrev, &lmDel, &lmAt, &hasFiles, &members, &c.TeamID, &c.IsGeneral)
 	if err != nil {
 		return c, mapErr(err)
 	}
@@ -120,12 +125,13 @@ func scanConv(r pgx.Row) (Conversation, error) {
 	return c, nil
 }
 
-// Conversations lists the caller's conversations, pinned first, newest activity first.
-func (t *Tx) Conversations(ctx context.Context, user string, includeHidden bool, limit int) ([]Conversation, error) {
+// Conversations lists the caller's conversations, pinned first, newest activity first. Channels are
+// listed only when includeChannels is set (apps that predate teams show chats only).
+func (t *Tx) Conversations(ctx context.Context, user string, includeHidden, includeChannels bool, limit int) ([]Conversation, error) {
 	rows, err := t.tx.Query(ctx, convSelect+`
-		WHERE ($2 OR NOT me.hidden)
+		WHERE ($2 OR NOT me.hidden) AND ($4 OR c.kind <> 'channel')
 		ORDER BY me.pinned DESC, coalesce(c.last_message_at, c.created_at) DESC, c.id
-		LIMIT $3`, user, includeHidden, limit)
+		LIMIT $3`, user, includeHidden, limit, includeChannels)
 	if err != nil {
 		return nil, err
 	}
@@ -320,6 +326,22 @@ type Message struct {
 	CreatedAt      time.Time      `json:"created_at"`
 	EditedAt       *time.Time     `json:"edited_at"`
 	DeletedAt      *time.Time     `json:"deleted_at"`
+	// Channel threads: a reply names its post; a post carries its thread summary.
+	ThreadRoot *string `json:"thread_root"`
+	Subject    *string `json:"subject"`
+	Priority   string  `json:"priority"`
+	// ActivitySeq orders channel posts: the post's seq, or its newest reply's.
+	ActivitySeq int64          `json:"activity_seq"`
+	Thread      *ThreadSummary `json:"thread,omitempty"`
+}
+
+// ThreadSummary describes the replies to a channel post.
+type ThreadSummary struct {
+	Count   int        `json:"count"`
+	LastAt  *time.Time `json:"last_at"`
+	UserIDs []string   `json:"user_ids"`
+	// Latest holds the newest replies (up to two), oldest first, when the page asks for them.
+	Latest []Message `json:"latest"`
 }
 
 const msgSelect = `
@@ -331,7 +353,15 @@ const msgSelect = `
 	          FROM collab_files f WHERE f.message_id = m.id),
 	       (SELECT coalesce(json_agg(json_build_object('emoji', x.emoji, 'user_ids', x.users) ORDER BY x.first), '[]')
 	          FROM (SELECT emoji, array_agg(user_id ORDER BY created_at) AS users, min(created_at) AS first
-	                FROM collab_reactions WHERE message_id = m.id GROUP BY emoji) x)
+	                FROM collab_reactions WHERE message_id = m.id GROUP BY emoji) x),
+	       m.thread_root::text, m.subject, m.priority, coalesce(m.bumped_seq, m.seq),
+	       CASE WHEN m.thread_root IS NULL AND m.bumped_seq IS NOT NULL THEN
+	         (SELECT json_build_object('count', count(*), 'last_at', max(t.created_at),
+	                 'user_ids', (SELECT coalesce(json_agg(u.sender_id ORDER BY u.at DESC), '[]') FROM
+	                   (SELECT sender_id, max(created_at) AS at FROM collab_messages
+	                     WHERE thread_root = m.id AND deleted_at IS NULL AND sender_id IS NOT NULL
+	                     GROUP BY sender_id ORDER BY at DESC LIMIT 5) u))
+	            FROM collab_messages t WHERE t.thread_root = m.id AND t.deleted_at IS NULL) END
 	FROM collab_messages m
 	LEFT JOIN collab_messages r ON r.id = m.reply_to`
 
@@ -339,11 +369,22 @@ func scanMsg(r pgx.Row) (Message, error) {
 	var m Message
 	var rID, rSender, rPrev *string
 	var rDel *bool
-	var files, reactions []byte
+	var files, reactions, thread []byte
 	err := r.Scan(&m.ID, &m.ConversationID, &m.Seq, &m.SenderID, &m.Kind, &m.Body, &m.Mentions, &m.Meta, &m.ClientID,
-		&m.CreatedAt, &m.EditedAt, &m.DeletedAt, &rID, &rSender, &rPrev, &rDel, &files, &reactions)
+		&m.CreatedAt, &m.EditedAt, &m.DeletedAt, &rID, &rSender, &rPrev, &rDel, &files, &reactions,
+		&m.ThreadRoot, &m.Subject, &m.Priority, &m.ActivitySeq, &thread)
 	if err != nil {
 		return m, mapErr(err)
+	}
+	if thread != nil {
+		m.Thread = &ThreadSummary{}
+		if err := json.Unmarshal(thread, m.Thread); err != nil {
+			return m, err
+		}
+		if m.Thread.UserIDs == nil {
+			m.Thread.UserIDs = []string{}
+		}
+		m.Thread.Latest = []Message{}
 	}
 	if rID != nil {
 		m.ReplyTo = &ReplyRef{ID: *rID, SenderID: rSender, Deleted: *rDel}
@@ -358,7 +399,7 @@ func scanMsg(r pgx.Row) (Message, error) {
 		return m, err
 	}
 	if m.DeletedAt != nil {
-		m.Body, m.Files, m.Mentions, m.Meta = "", []FileRef{}, []string{}, map[string]any{}
+		m.Body, m.Files, m.Mentions, m.Meta, m.Subject = "", []FileRef{}, []string{}, map[string]any{}, nil
 	}
 	if m.Mentions == nil {
 		m.Mentions = []string{}
@@ -366,22 +407,55 @@ func scanMsg(r pgx.Row) (Message, error) {
 	return m, nil
 }
 
-// Messages pages through a conversation: before (older than seq) or after (newer than seq), oldest first.
-func (t *Tx) Messages(ctx context.Context, conv string, before, after int64, limit int) ([]Message, error) {
+// Page selects which messages of a conversation to read.
+type Page struct {
+	Before, After int64 // older than / newer than this seq (posts mode: this activity seq)
+	Limit         int
+	// Posts lists only channel posts (no thread replies), ordered by their newest activity, each with its
+	// thread summary and newest replies.
+	Posts bool
+	// Thread lists the replies to this post, oldest first.
+	Thread string
+}
+
+// Messages pages through a conversation, oldest first: before (older than seq) or after (newer than seq).
+func (t *Tx) Messages(ctx context.Context, conv string, p Page) ([]Message, error) {
 	var rows pgx.Rows
 	var err error
-	if after > 0 {
-		rows, err = t.tx.Query(ctx, msgSelect+` WHERE m.conversation_id = $1 AND m.seq > $2 ORDER BY m.seq LIMIT $3`, conv, after, limit)
+	where, order, col := ``, `m.seq`, `3`
+	args := []any{conv}
+	switch {
+	case p.Thread != "":
+		args = append(args, p.Thread)
+		where = ` AND m.thread_root = $2::uuid`
+	case p.Posts:
+		where, order, col = ` AND m.thread_root IS NULL`, `coalesce(m.bumped_seq, m.seq)`, `22`
+	}
+	n := len(args)
+	if p.After > 0 {
+		args = append(args, p.After, p.Limit)
+		rows, err = t.tx.Query(ctx, msgSelect+fmt.Sprintf(` WHERE m.conversation_id = $1%s AND %s > $%d ORDER BY %s LIMIT $%d`,
+			where, order, n+1, order, n+2), args...)
 	} else {
+		before := p.Before
 		if before <= 0 {
 			before = 1 << 62
 		}
-		rows, err = t.tx.Query(ctx, `SELECT * FROM (`+msgSelect+` WHERE m.conversation_id = $1 AND m.seq < $2 ORDER BY m.seq DESC LIMIT $3) x ORDER BY 3`,
-			conv, before, limit)
+		args = append(args, before, p.Limit)
+		rows, err = t.tx.Query(ctx, `SELECT * FROM (`+msgSelect+fmt.Sprintf(` WHERE m.conversation_id = $1%s AND %s < $%d ORDER BY %s DESC LIMIT $%d) x ORDER BY %s`,
+			where, order, n+1, order, n+2, col), args...)
 	}
 	if err != nil {
 		return nil, err
 	}
+	out, err := collectMsgs(rows)
+	if err != nil || !p.Posts {
+		return out, err
+	}
+	return out, t.attachLatest(ctx, out)
+}
+
+func collectMsgs(rows pgx.Rows) ([]Message, error) {
 	defer rows.Close()
 	out := []Message{}
 	for rows.Next() {
@@ -392,6 +466,49 @@ func (t *Tx) Messages(ctx context.Context, conv string, before, after int64, lim
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// attachLatest adds the newest two replies to every post that has replies.
+func (t *Tx) attachLatest(ctx context.Context, posts []Message) error {
+	var ids []string
+	at := map[string]int{}
+	for i, m := range posts {
+		if m.Thread != nil && m.Thread.Count > 0 {
+			ids = append(ids, m.ID)
+			at[m.ID] = i
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := t.tx.Query(ctx, `SELECT x.* FROM unnest($1::uuid[]) roots(id) CROSS JOIN LATERAL (`+msgSelect+`
+		WHERE m.thread_root = roots.id ORDER BY m.seq DESC LIMIT 2) x ORDER BY x.seq`, ids)
+	if err != nil {
+		return err
+	}
+	replies, err := collectMsgs(rows)
+	if err != nil {
+		return err
+	}
+	for _, r := range replies {
+		if i, ok := at[*r.ThreadRoot]; ok {
+			posts[i].Thread.Latest = append(posts[i].Thread.Latest, r)
+		}
+	}
+	return nil
+}
+
+// Post returns a channel post with its thread summary and newest replies.
+func (t *Tx) Post(ctx context.Context, conv, id string) (Message, error) {
+	m, err := t.Message(ctx, conv, id)
+	if err != nil {
+		return m, err
+	}
+	list := []Message{m}
+	if err := t.attachLatest(ctx, list); err != nil {
+		return m, err
+	}
+	return list[0], nil
 }
 
 // Message returns one message of a conversation.
@@ -420,6 +537,9 @@ type NewMessage struct {
 	Meta         map[string]any
 	ClientID     *string
 	FileIDs      []string
+	ThreadRoot   *string
+	Subject      *string
+	Priority     string
 }
 
 // InsertMessage takes the next sequence number, inserts the message, attaches files and
@@ -429,6 +549,21 @@ func (t *Tx) InsertMessage(ctx context.Context, n NewMessage) (string, error) {
 	if err := t.tx.QueryRow(ctx, `UPDATE collab_conversations SET last_seq = last_seq + 1, last_message_at = now(), updated_at = now()
 		WHERE id = $1 RETURNING last_seq`, n.Conversation).Scan(&seq); err != nil {
 		return "", mapErr(err)
+	}
+	if n.ThreadRoot != nil {
+		// A reply goes to a post of the same channel that is not itself a reply, and moves the post down.
+		tag, err := t.tx.Exec(ctx, `UPDATE collab_messages p SET bumped_seq = $3 FROM collab_conversations c
+			WHERE p.id = $1::uuid AND p.conversation_id = $2 AND p.thread_root IS NULL AND p.kind <> 'system'
+			  AND p.deleted_at IS NULL AND c.id = p.conversation_id AND c.kind = 'channel'`, *n.ThreadRoot, n.Conversation, seq)
+		if err != nil {
+			return "", mapErr(err)
+		}
+		if tag.RowsAffected() != 1 {
+			return "", ErrBadThread
+		}
+	}
+	if n.Priority == "" {
+		n.Priority = "normal"
 	}
 	if n.ReplyTo != nil {
 		var ok bool
@@ -447,9 +582,11 @@ func (t *Tx) InsertMessage(ctx context.Context, n NewMessage) (string, error) {
 		n.Mentions = []string{}
 	}
 	var id string
-	err := t.tx.QueryRow(ctx, `INSERT INTO collab_messages (tenant_id, conversation_id, seq, sender_id, kind, body, reply_to, mentions, meta, client_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::uuid[], $9, $10) RETURNING id::text`,
-		t.TenantID, n.Conversation, seq, n.Sender, n.Kind, n.Body, n.ReplyTo, n.Mentions, n.Meta, n.ClientID).Scan(&id)
+	err := t.tx.QueryRow(ctx, `INSERT INTO collab_messages (tenant_id, conversation_id, seq, sender_id, kind, body, reply_to, mentions, meta, client_id,
+			thread_root, subject, priority)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::uuid[], $9, $10, $11, $12, $13) RETURNING id::text`,
+		t.TenantID, n.Conversation, seq, n.Sender, n.Kind, n.Body, n.ReplyTo, n.Mentions, n.Meta, n.ClientID,
+		n.ThreadRoot, n.Subject, n.Priority).Scan(&id)
 	if err != nil {
 		return "", mapErr(err)
 	}
@@ -479,13 +616,17 @@ func (t *Tx) InsertMessage(ctx context.Context, n NewMessage) (string, error) {
 // ErrBadReply means reply_to is not a message of this conversation.
 var ErrBadReply = errors.New("reply_to is not a message in this conversation")
 
+// ErrBadThread means thread_root is not a post of this channel that can take replies.
+var ErrBadThread = errors.New("thread_root is not a post in this channel")
+
 // ErrBadFiles means a file id is unknown, already sent or not the sender's upload.
 var ErrBadFiles = errors.New("a file is unknown, already sent, or not uploaded by you to this conversation")
 
-// EditMessage replaces the body of the sender's own message.
-func (t *Tx) EditMessage(ctx context.Context, conv, id, sender, body string, mentions []string) error {
-	tag, err := t.tx.Exec(ctx, `UPDATE collab_messages SET body = $4, mentions = $5::uuid[], edited_at = now()
-		WHERE id = $1 AND conversation_id = $2 AND sender_id = $3 AND kind = 'text' AND deleted_at IS NULL`, id, conv, sender, body, mentions)
+// EditMessage replaces the body (and, for a channel post, the subject when setSubject) of the sender's own message.
+func (t *Tx) EditMessage(ctx context.Context, conv, id, sender, body string, mentions []string, subject *string, setSubject bool) error {
+	tag, err := t.tx.Exec(ctx, `UPDATE collab_messages SET body = $4, mentions = $5::uuid[], edited_at = now(),
+		subject = CASE WHEN $7 THEN $6 ELSE subject END
+		WHERE id = $1 AND conversation_id = $2 AND sender_id = $3 AND kind = 'text' AND deleted_at IS NULL`, id, conv, sender, body, mentions, subject, setSubject)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}

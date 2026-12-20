@@ -43,7 +43,7 @@ the TypeScript types are `src/flow/types.ts`.
 |------|--------|-------|
 | `answer` | | `next` |
 | `play` | `prompt` | `next` |
-| `collect_dtmf` | `mode` (`menu`/`input`), `prompt`, `retry_prompt?`, `min_digits`, `max_digits`, `timeout_ms`, `inter_digit_timeout_ms?` (default 2000), `terminator?`, `max_attempts`, `save_as?`, `pattern?`, `sensitive?`, `direct_dial?` (menu only) | menu: `options{digits: {next, set?}}`, `direct_dial.on_failure`; input: `next`; both: `on_failure` |
+| `collect_dtmf` | `mode` (`menu`/`input`), `prompt`, `retry_prompt?`, `min_digits`, `max_digits`, `timeout_ms`, `inter_digit_timeout_ms?` (default 2000), `terminator?`, `max_attempts`, `save_as?`, `pattern?`, `sensitive?`, `direct_dial?` (menu only) | menu: `options{digits: {next, set?}}`, `direct_dial.on_failure`; input: `next`; both: `on_failure`, optional `on_timeout` when the last try yields no digits (defaults to `on_failure`). Invalid digits still use `on_failure`. |
 | `condition` | `branches[{when}]` | `branches[].next`, `else` |
 | `route` | `target` (`{kind: queue, queue}`, `{kind: extension, extension}` or `{kind: voicemail, extension}`), `timeout_s`, `priority?` (0-9), `required_skills?` (e.g. `["lang_ar"]`, queues only), `intent?` | success leaves the flow; `on_failure` |
 | `ai_agent` | `agent` (profile id), `instructions?`, `language?`, `max_turns`, `timeout_s`, `inputs?`, `outputs?` | `outcomes{name: node}`, `on_error` |

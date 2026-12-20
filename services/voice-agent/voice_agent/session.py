@@ -32,6 +32,7 @@ from .agents import Agent, Profile, handoff_target
 from .brain import Brain, BrainUnavailable, ToolCall
 from .chunker import SentenceChunker
 from .events import CallControl, CallControlError, EventSink, now_iso
+from .language import LanguageTracker
 from .normalize import speakable
 from .providers.base import (
     ProviderError,
@@ -42,6 +43,7 @@ from .providers.base import (
     Synthesizer,
 )
 from .speaker import PlayResult, Segment, Speaker
+from .surveys import SpokenAnswer, parse_spoken
 from .tools import (
     COLLECT_DTMF,
     END_CALL,
@@ -56,6 +58,9 @@ from .transport import AudioIn, AudioTransport, Dtmf, MarkPlayed, Paused, Resume
 from .turns import EndOfTurnPolicy, asks_for_human, fold, is_backchannel, is_emergency, yes_no
 from .vad import VAD, EnergyVAD, VadEvent
 
+# How long the AI keeps the caller waiting for a supervisor's approval before a person takes over (P3-04).
+APPROVAL_TIMEOUT_S = 90.0
+
 log = logging.getLogger("voice_agent.session")
 
 LANG_NAMES = {"en": "English", "ar": "Arabic"}
@@ -66,6 +71,11 @@ NEGATIVE = {fold(w) for w in (
     "تعبت", "أسوأ", "اسوأ", "مزعج")}
 POSITIVE = {fold(w) for w in ("thank you", "thanks", "great", "perfect", "excellent", "شكرا", "ممتاز", "رائع",
                               "مشكور", "يعطيك العافية")}
+
+
+# Tool errors -> the outcome the human agent reads in the handover brief (P2-06).
+ACTION_OUTCOMES = {"denied": "not allowed", "caller_declined": "caller said no", "not_approved": "not approved",
+                   "tool_failed": "failed"}
 
 
 @dataclass
@@ -81,6 +91,9 @@ class SessionInfo:
     flow_id: str | None = None
     inputs: dict[str, Any] = field(default_factory=dict)
     facts: dict[str, Any] = field(default_factory=dict)  # verified facts established before the AI (IVR)
+    # A test call from the console (P2-04): tools run as dry runs unless marked safe_for_tests, and each
+    # step is kept in trace (in memory only) for the debug view.
+    test: bool = False
 
 
 @dataclass
@@ -103,6 +116,8 @@ class Deps:
     tools: ToolRunner
     s2s: SpeechToSpeech | None = None
     speed: float = 1.0  # >1 only in simulations
+    # The channels service's voice survey API (P1-03); None = agents never ask for a score.
+    surveys: Any = None
 
 
 @dataclass
@@ -136,8 +151,12 @@ class VoiceSession:
         self.eot = eot or EndOfTurnPolicy()
         self.lang = info.language if info.language in agent.languages else agent.default_language
         self.languages_used = [self.lang]
+        # P5-07: follows the caller's language from the words and the recognizer's label, per finished turn.
+        self.language = LanguageTracker(agent.languages, self.lang, known=info.language in agent.languages)
+        self._turn_labels: list[str] = []
         self.history: list[dict[str, Any]] = []
         self.transcript: list[dict[str, Any]] = []
+        self.trace: list[dict[str, Any]] = []  # test calls only (P2-04): tool steps with arguments and results
         self.facts: dict[str, Any] = json.loads(json.dumps(info.facts))
         self.guidance: list[str] = []
         self.state = "starting"
@@ -148,7 +167,11 @@ class VoiceSession:
         self.turns = 0
         self.tools_called = 0
         self.tool_denials = 0
+        # What the AI did with each action it tried (P2-06 handover brief): tool name + outcome only.
+        self.actions: list[dict[str, str]] = []
         self.barge_ins = 0
+        self.disclosed = False  # the AI disclosure was said (outbound campaign rules, P4-08)
+        self.rev = 0  # bumped on every change a checkpoint holds (P2-07)
         self.intent = agent.intent
         self.taken_over_by: str | None = None
         self.pending_approvals: dict[str, dict[str, Any]] = {}
@@ -173,8 +196,18 @@ class VoiceSession:
         self._collector: _DigitCollector | None = None
         self._loose_digits = ""
         self._loose_digit_task: asyncio.Task[None] | None = None
+        # stage timings for each caller turn (ms): end of speech -> final text -> model's first text -> first audio
+        self._eot_at: float | None = None
+        self._endpoint_ms: float | None = None  # caller silence before the turn was judged finished
+        self._turn_t: dict[str, float] = {}
+        self._turn_endpoint: int | None = None
+        self.latencies: list[dict[str, Any]] = []
         self._approval_futs: dict[str, asyncio.Future[tuple[bool, dict[str, Any]]]] = {}
         self._pending_end: tuple[str, str] | None = None
+        # The end-of-call satisfaction question is out (P1-03): (outcome, summary) to finish with.
+        self._survey: tuple[str, str] | None = None
+        self.survey_result: str | None = None  # answered | declined | opted_out | not_stored
+        self.survey_score: int | None = None
         self._pending_handoff: tuple[str, str] | None = None
         self._pci = False
         self._finished = asyncio.Event()
@@ -222,12 +255,17 @@ class VoiceSession:
                                     subject=f"call/{self.info.call_id}")
 
     def _context(self, *, confirmed: bool = False, approvals: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        ctx: dict[str, Any] = {"facts": self.facts}
+        # agent_id: the company's per-agent AI action permissions (P3-03) apply to this agent.
+        ctx: dict[str, Any] = {"facts": self.facts, "agent_id": self.agent.id}
         if confirmed:
             ctx["caller_confirmed"] = True
         if approvals:
             ctx["approvals"] = approvals
         return ctx
+
+    def _trace(self, kind: str, **data: Any) -> None:
+        if self.info.test:
+            self.trace.append({"kind": kind, "turn": self.turns, "at": now_iso(), **data})
 
     def _lexicon(self, lang: str) -> dict[str, str]:
         return self.agent.lexicon.get(lang) or self.agent.lexicon.get(lang.split("-")[0]) or {}
@@ -250,7 +288,25 @@ class VoiceSession:
         spoken = speakable(text, lang, self._lexicon(lang), self.agent.date_order)
         voice = self.agent.voices.get(lang)
         audio = self.d.synthesizer.synthesize(spoken, lang=lang, voice=voice, sample_rate=self.t.sample_rate)
+        if self._turn_t and "audio" not in self._turn_t:
+            self._turn_t["audio"] = time.monotonic()
+            self._log_latency()
         return self.speaker.enqueue(text, audio, interruptible=interruptible)
+
+    def _log_latency(self) -> None:
+        """Record how long each stage of the current turn took, once its first reply audio is queued."""
+        t = self._turn_t
+
+        def ms(a: str, b: str) -> int | None:
+            return round((t[b] - t[a]) * 1000) if a in t and b in t else None
+        lat = {"turn": self.turns, "endpoint_ms": self._turn_endpoint, "stt_final_ms": ms("eot", "text"),
+               "model_first_text_ms": ms("text", "model"), "tts_ms": ms("model", "audio"),
+               "eot_to_first_audio_ms": ms("eot", "audio")}
+        self.latencies.append(lat)
+        log.info("session %s turn %d latency: endpoint=%sms stt_final=%sms model_first_text=%sms tts=%sms "
+                 "after_endpoint=%sms", self.info.session_id, self.turns, lat["endpoint_ms"], lat["stt_final_ms"],
+                 lat["model_first_text_ms"], lat["tts_ms"], lat["eot_to_first_audio_ms"])
+        self._bg(self._publish("turn_latency", lat))
 
     async def _say_and_wait(self, text: str, *, interruptible: bool = True) -> PlayResult | None:
         seg = self._say(text, interruptible=interruptible)
@@ -264,6 +320,7 @@ class VoiceSession:
     def _record(self, role: str, text: str, **extra: Any) -> None:
         entry = {"role": role, "text": text, "lang": self.lang, "at": now_iso(), **extra}
         self.transcript.append(entry)
+        self.rev += 1
         if role in ("caller", "agent"):
             self._bg(self._publish("utterance", {"role": role, "text": text, "language": self.lang,
                                                               "interrupted": bool(extra.get("interrupted"))}))
@@ -271,8 +328,11 @@ class VoiceSession:
     def _system_prompt(self) -> str:
         a = self.agent
         outcomes = ", ".join(sorted(o for o in a.outcomes if o != "handoff")) or "resolved"
+        outbound = self.info.inputs.get("direction") == "outbound"
         lines = [
-            f"You are {a.name}, an AI voice agent answering a phone call.",
+            f"You are {a.name}, an AI voice agent "
+            + ("calling a customer on behalf of the company (an outbound campaign call): say who you are and "
+               "why you call, and respect a no at once." if outbound else "answering a phone call."),
             a.instructions.strip(),
             "This is a live phone call: answer in one to three short spoken sentences, no lists, markdown, "
             "emojis or URLs. Ask one question at a time.",
@@ -285,7 +345,8 @@ class VoiceSession:
             lines.append(f"Caller number: {self.info.caller_number}.")
         safe_inputs = {k: v for k, v in self.info.inputs.items() if isinstance(v, str | int | float | bool)}
         if safe_inputs:
-            lines.append(f"Details from the phone menu: {json.dumps(safe_inputs, ensure_ascii=False)}.")
+            what = "Details about this customer from the campaign list" if outbound else "Details from the phone menu"
+            lines.append(f"{what}: {json.dumps(safe_inputs, ensure_ascii=False)}.")
         if self.facts:
             lines.append(f"Verified facts: {json.dumps(self.facts, ensure_ascii=False)}.")
         for g in self.guidance:
@@ -302,14 +363,15 @@ class VoiceSession:
         await self._publish("started", {"agent_id": self.agent.id, "agent_name": self.agent.name,
                                         "language": self.lang, "ai_profile": self.profile.name,
                                         "mode": self.mode, "contact_id": self.info.contact_id,
-                                        "flow_id": self.info.flow_id})
+                                        "flow_id": self.info.flow_id,
+                                        "direction": "outbound" if self.info.inputs.get("direction") == "outbound"
+                                        else "inbound"})
         reader = self._spawn(self._read_transport())
         watchdog = self._spawn(self._watchdog())
+        # The opening runs beside the end wait: a caller who hangs up while the greeting is paused for a possible
+        # barge-in leaves that greeting unfinished, and the session must still end (cleanup cancels the opening).
+        self._spawn(self._run_s2s() if self.mode == "speech_to_speech" else self._run_cascade())
         try:
-            if self.mode == "speech_to_speech":
-                await self._run_s2s()
-            else:
-                await self._run_cascade()
             await self._finished.wait()
         finally:
             reader.cancel()
@@ -333,6 +395,7 @@ class VoiceSession:
     async def _opening(self) -> None:
         if self.agent.disclosure:
             self._say(self.agent.text(self.agent.disclosure, self.lang), interruptible=False)
+            self.disclosed = True
         greeting = self.agent.text(self.agent.greeting, self.lang) if self.agent.greeting else ""
         if greeting:
             seg = self._say(greeting)
@@ -392,6 +455,11 @@ class VoiceSession:
             "barge_ins": self.barge_ins,
             "ai_profile": self.profile.name,
             "outputs": r.outputs,
+            "latency_ms": self.latencies,
+            "survey": self.survey_result,
+            "csat": self.survey_score,
+            "summary": (r.summary or "")[:2000],
+            "disclosed": self.disclosed,
         }
 
     async def _finish(self, outcome: str, flow_outcome: str, *, reason: str | None = None, queue: str | None = None,
@@ -540,12 +608,53 @@ class VoiceSession:
             self._spawn(self._on_no_input())
 
     async def _on_no_input(self) -> None:
+        if self._survey is not None:
+            await self._survey_done(SpokenAnswer(declined=True))
+            return
         if self.reprompts >= self.agent.max_reprompts:
             await self._say_and_wait(self.agent.text(self.agent.goodbye, self.lang), interruptible=False)
             await self._finish("abandoned", "no_input", action=self.agent.outcomes.get("no_input"))
             return
         self.reprompts += 1
         self._say(self.agent.text(self.agent.reprompt, self.lang))
+
+    # ------------------------------------------------------------------ satisfaction survey (P1-03)
+    async def _maybe_survey(self, outcome: str, summary: str) -> bool:
+        """Ask for a 1-5 score before hanging up a call the agent resolved, when the agent has the survey on
+        and channels says this caller may be asked. Test calls from the console never ask."""
+        sv = self.agent.survey
+        if (not sv.enabled or self.d.surveys is None or self.info.test
+                or outcome in ("emergency", "payment") or self.agent.outcomes.get(outcome, {}) not in (None, {"type": "hangup"})):
+            return False
+        if not await self.d.surveys.may_ask(self.info.tenant_id, self.info.call_id, self.info.caller_number):
+            return False
+        self._pending_end = None
+        self._survey = (outcome, summary)
+        q = self.agent.text(sv.question, self.lang)
+        self.history.append({"role": "assistant", "content": q})
+        self._record("agent", q, survey=True)
+        self.idle_ms = 0.0
+        self._say(q)
+        return True
+
+    async def _survey_done(self, ans: SpokenAnswer) -> None:
+        if self._survey is None:
+            return
+        outcome, summary = self._survey
+        self._survey = None
+        body: dict[str, Any] = {"call_id": self.info.call_id, "caller": self.info.caller_number or "",
+                                "ai_agent_id": self.agent.id, "language": self.lang}
+        if ans.score is not None:
+            body["score"], self.survey_result = ans.score, "answered"
+        elif ans.opt_out:
+            body["opt_out"], self.survey_result = True, "opted_out"
+        else:
+            body["declined"], self.survey_result = True, "declined"
+        self.survey_score = ans.score
+        if not await self.d.surveys.record(self.info.tenant_id, body):
+            self.survey_result = "not_stored"
+        await self._say_and_wait(self.agent.text(self.agent.survey.thanks, self.lang), interruptible=False)
+        await self._finish("contained", outcome, summary=summary, action=self.agent.outcomes.get(outcome))
 
     async def _confirm_barge(self) -> None:
         self.barge_ins += 1
@@ -595,20 +704,31 @@ class VoiceSession:
         if text:
             self.turn_text = (self.turn_text + " " + text).strip()
             if r.lang:
-                self._maybe_switch_language(r.lang)
+                self._turn_labels.append(r.lang)
         self._finals.set()
+
+    def _follow_language(self, text: str, label: str | None) -> None:
+        """One finished caller turn: switch before replying when the caller changed language (P5-07)."""
+        before = self.lang
+        new = self.language.observe(text, label)
+        if new:
+            self._maybe_switch_language(new)
+            self._trace("language", **{"from": before, "to": self.lang, **self.language.last})
 
     def _maybe_switch_language(self, lang: str) -> None:
         base = lang.split("-")[0].lower()
         if base == self.lang or base not in self.agent.languages:
             return
         self.lang = base
+        self.language.lang = base
         if base not in self.languages_used:
             self.languages_used.append(base)
         if self.stt is not None:
             self._bg(self.stt.set_languages(self._lang_hints()))
 
     async def _end_of_turn(self) -> None:
+        self._eot_at = time.monotonic()
+        self._endpoint_ms = self.audio_ms - self.last_speech_end_ms
         try:
             if self.stt is not None and (self.partial or not self.turn_text):
                 self._finals.clear()
@@ -622,7 +742,9 @@ class VoiceSession:
                 self.turn_text = text
                 self.turn_open = True
                 return
+            labels, self._turn_labels = self._turn_labels, []
             if text:
+                self._follow_language(text, labels[-1] if labels else None)
                 await self._dispatch(text)
         finally:
             self._turn_ending = False
@@ -667,6 +789,9 @@ class VoiceSession:
         if is_emergency(text):
             await self._emergency()
             return
+        if self._survey is not None:
+            self._responder = self._spawn(self._survey_done(parse_spoken(text)))
+            return
         if self.agent.handoff.on_caller_request and not keypad and asks_for_human(text):
             self.history.append({"role": "user", "content": text})
             await self._handoff("caller_request", f"Caller asked for a person: {text}", from_responder=False)
@@ -682,6 +807,12 @@ class VoiceSession:
                     await self._responder
         self._stop_after_tools = False
         self.turns += 1
+        now = time.monotonic()
+        eot = self._eot_at if self._eot_at is not None and not keypad else now
+        self._eot_at = None
+        self._turn_t = {"eot": eot, "text": now}
+        self._turn_endpoint = None if keypad or self._endpoint_ms is None else round(self._endpoint_ms)
+        self._endpoint_ms = None
         if self.turns > self.agent.max_turns:
             await self._handoff("other", "The AI conversation reached its turn limit.", from_responder=False)
             return
@@ -708,6 +839,8 @@ class VoiceSession:
             if self._pending_end:
                 outcome, summary = self._pending_end
                 await self.speaker.drain()
+                if await self._maybe_survey(outcome, summary):
+                    return
                 await self._finish("contained" if outcome not in ("emergency", "payment") else "handoff", outcome,
                                    reason="policy" if outcome in ("emergency", "payment") else None,
                                    summary=summary, action=self.agent.outcomes.get(outcome))
@@ -732,8 +865,10 @@ class VoiceSession:
         try:
             async for ev in self.d.brain.respond(
                     self.info.tenant_id, self.info.call_id, system=self._system_prompt(), messages=self.history,
-                    tools=self._tool_wires(), context=self._context(), route=self.profile.route):
+                    tools=self._tool_wires(), context=self._context(), route=self.profile.route,
+                    deny_topics=self.agent.handoff.topics or None):
                 if ev.kind == "delta":
+                    self._turn_t.setdefault("model", time.monotonic())
                     parts.append(ev.text)
                     for s in chunker.push(ev.text):
                         seg = self._say(s)
@@ -744,6 +879,11 @@ class VoiceSession:
                 else:
                     calls = ev.tool_calls
                     provider_state = ev.provider_state
+                    if ev.stop_reason == "blocked":
+                        # A topic that always goes to a person (the company's or this agent's): hand over now.
+                        self._trace("topic_blocked", topic=ev.blocked_topic)
+                        self._pending_handoff = ("policy", f"The caller raised a topic that always goes to a person: "
+                                                           f"{ev.blocked_topic or 'not named'}.")
         finally:
             if fast_task:
                 fast_task.cancel()
@@ -806,6 +946,7 @@ class VoiceSession:
                                                  messages=recent, tools=[], context={},
                                                  route=self.profile.fast_route, max_output_tokens=40):
                 if ev.kind == "delta":
+                    self._turn_t.setdefault("model", time.monotonic())
                     parts.append(ev.text)
             text = " ".join("".join(parts).split()[:10])
         except BrainUnavailable:
@@ -823,15 +964,32 @@ class VoiceSession:
                 result: Any = {"skipped": "the call is ending"}
             else:
                 result = await self._authorize_and_run(call)
+                self._note_action(call.name, result)
             msgs.append({"role": "tool", "tool_call_id": call.id, "name": call.name,
                          "content": json.dumps(result, ensure_ascii=False)})
         return msgs
+
+    def _note_action(self, name: str, result: Any) -> None:
+        if name in (END_CALL, TRANSFER, COLLECT_DTMF) or self.agent.tool(name) is None:
+            return
+        self.rev += 1
+        err = result.get("error") if isinstance(result, dict) else None
+        if err:
+            outcome = ACTION_OUTCOMES.get(str(err), "failed")
+        elif isinstance(result, dict) and result.get("test_call"):
+            outcome = "simulated"
+        else:
+            outcome = "done"
+        spec = self.agent.tool(name)
+        label = (spec.description.split(".")[0].strip() if spec and spec.description else "") or name
+        self.actions.append({"tool": name, "label": label[:80], "outcome": outcome})
 
     async def _authorize_and_run(self, call: ToolCall) -> Any:
         decision = (call.policy or {}).get("decision", "allow" if call.policy is None else "deny")
         confirmed = False
         approvals: list[dict[str, Any]] = []
         policy = call.policy or {}
+        self._trace("proposed", tool=call.name, arguments=call.arguments, decision=decision, reasons=policy.get("reasons", []))
         for _ in range(4):
             if decision == "deny":
                 self.tool_denials += 1
@@ -844,17 +1002,23 @@ class VoiceSession:
             elif decision == "needs_approval" and not approvals:
                 ok, approval = await self._supervisor_approval(call, policy)
                 if not ok:
+                    if approval.get("expired"):
+                        return {"error": "not_approved", "reasons": ["no supervisor answered in time"], "status": "transferring"}
                     return {"error": "not_approved", "reasons": policy.get("reasons", [])}
                 approvals = [approval]
             # Binding check with the current, trusted context.
             policy = await self.d.brain.authorize(self.info.tenant_id, self.info.call_id, call,
                                                   self._context(confirmed=confirmed, approvals=approvals))
             decision = policy.get("decision", "deny")
+            self._trace("checked", tool=call.name, decision=decision, reasons=policy.get("reasons", []),
+                        confirmed=confirmed, approvals=len(approvals))
             if decision == "allow":
-                return await self._run_tool(call.name, policy.get("arguments") or call.arguments)
+                return await self._run_tool(call.name, policy.get("arguments") or call.arguments,
+                                            grant=policy.get("grant"), tool_call_id=call.id)
         return {"error": "denied", "reasons": ["authorization did not converge"]}
 
-    async def _run_tool(self, name: str, args: dict[str, Any]) -> Any:
+    async def _run_tool(self, name: str, args: dict[str, Any], *, grant: str | None = None,
+                        tool_call_id: str = "") -> Any:
         if name == END_CALL:
             self._pending_end = (str(args.get("outcome") or "resolved"), str(args.get("summary") or ""))
             return {"ok": True}
@@ -868,8 +1032,11 @@ class VoiceSession:
         if spec is None:
             return {"error": "unknown_tool"}
         self.tools_called += 1
+        t0 = time.monotonic()
+        dry = self.info.test and not spec.safe_for_tests
         task = asyncio.ensure_future(self.d.tools.run(spec, args, tenant_id=self.info.tenant_id,
-                                                      call_id=self.info.call_id))
+                                                      call_id=self.info.call_id, grant=grant,
+                                                      tool_call_id=tool_call_id, dry_run=dry))
         try:
             await asyncio.wait_for(asyncio.shield(task), self._scaled(self.agent.hold_after_ms / 1000))
         except TimeoutError:
@@ -883,8 +1050,15 @@ class VoiceSession:
         try:
             result = await task
         except ToolExecutionError as e:
+            self._trace("failed", tool=name, arguments=args, dry_run=dry, error=str(e)[:200],
+                        ms=round((time.monotonic() - t0) * 1000))
             await self._publish("tool_failed", {"tool": name, "error": str(e)[:200]})
             return {"error": "tool_failed"}
+        ms = round((time.monotonic() - t0) * 1000)
+        self._trace("ran", tool=name, arguments=args, dry_run=dry, result=result, ms=ms)
+        log.info("session %s tool %s done in %dms", self.info.session_id, name, ms)
+        # names and timing only: arguments and results can hold customer data
+        self._bg(self._publish("tool_called", {"tool": name, "ms": ms, "turn": self.turns}))
         merge_facts(self.facts, facts_from_result(spec, result))
         if spec.name.startswith("classify") and isinstance(result, dict) and result.get("intent"):
             self.intent = str(result["intent"])
@@ -910,6 +1084,8 @@ class VoiceSession:
         for _attempt in range(2):
             loop = asyncio.get_running_loop()
             self._awaiting = _Awaiting("confirm", loop.create_future())
+            # In the transcript too: supervisors and the test call's debug view see what the caller was asked.
+            self._record("agent", prompt, confirm=True)
             try:
                 await self._say_and_wait(prompt)
                 kind, value = await asyncio.wait_for(self._awaiting.fut, self._scaled(12.0))
@@ -928,23 +1104,35 @@ class VoiceSession:
         return False
 
     async def _supervisor_approval(self, call: ToolCall, policy: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        """Asks a supervisor (P3-04). The request shows in the console's approvals list (GET /sessions and
+        the approval_requested event); a decision is published as approval_decided. With no decision in
+        APPROVAL_TIMEOUT_S the action does not run and a person takes the conversation (approval_expired)."""
         approval_id = call.id
         fut: asyncio.Future[tuple[bool, dict[str, Any]]] = asyncio.get_running_loop().create_future()
         self._approval_futs[approval_id] = fut
         req = {"approval_id": approval_id, "tool": call.name, "arguments": call.arguments,
-               "approver_roles": policy.get("approver_roles") or ["supervisor"], "reasons": policy.get("reasons", [])}
+               "approver_roles": policy.get("approver_roles") or ["supervisor"], "reasons": policy.get("reasons", []),
+               "requested_at": now_iso(), "timeout_s": APPROVAL_TIMEOUT_S}
         self.pending_approvals[approval_id] = req
+        t0 = time.monotonic()
         await self._publish("approval_requested", req)
         wait = {"en": "I need a supervisor to approve this. Please hold for a moment.",
                 "ar": "أحتاج إلى موافقة المشرف على ذلك. يرجى الانتظار لحظة."}
         self._say(self.agent.text(wait, self.lang))
         try:
-            return await asyncio.wait_for(fut, self._scaled(90.0))
+            ok, approval = await asyncio.wait_for(fut, self._scaled(APPROVAL_TIMEOUT_S))
         except TimeoutError:
-            return False, {}
+            waited = int((time.monotonic() - t0) * 1000 * self.d.speed)
+            await self._publish("approval_expired", {"approval_id": approval_id, "tool": call.name, "waited_ms": waited})
+            self._pending_handoff = ("policy", f"No supervisor approved {call.name} in time; the caller is waiting for it.")
+            return False, {"expired": True}
         finally:
             self._approval_futs.pop(approval_id, None)
             self.pending_approvals.pop(approval_id, None)
+        waited = int((time.monotonic() - t0) * 1000 * self.d.speed)
+        await self._publish("approval_decided", {"approval_id": approval_id, "tool": call.name, "approved": ok,
+                                                 "by": approval.get("by"), "role": approval.get("role"), "waited_ms": waited})
+        return ok, approval
 
     async def _collect_digits(self, max_digits: int) -> str:
         fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
@@ -1002,6 +1190,15 @@ class VoiceSession:
         ident = self.facts.get("identity")
         return ident if isinstance(ident, dict) else {"verified": False}
 
+    @staticmethod
+    def _rule_summary(hint: str, caller_lines: list[str]) -> str:
+        """The written summary when the model gives none: the reason for the handover, then what the caller
+        said before it (the last line is usually the request for a person, which the hint already holds)."""
+        earlier = [x for x in caller_lines if x not in hint][-2:]
+        if not hint:
+            return " / ".join(caller_lines[-3:])[:600]
+        return (hint + (" Before that the caller said: " + " / ".join(earlier) if earlier else ""))[:600]
+
     async def build_brief(self, reason: str, hint: str) -> dict[str, Any]:
         """The handoff brief for the human agent: a ~3 second spoken line plus a written summary."""
         caller_lines = [e["text"] for e in self.transcript if e["role"] == "caller"]
@@ -1015,7 +1212,7 @@ class VoiceSession:
         brief = {
             "brief": f"{lang_name}-speaking caller, {'verified' if ident.get('verified') else 'not verified'}, "
                      f"about {topic}.",
-            "summary": hint or (" / ".join(caller_lines[-3:])[:600] if caller_lines else ""),
+            "summary": self._rule_summary(hint, caller_lines),
             "sentiment": self._sentiment(),
             "intent": self.intent,
         }
@@ -1037,7 +1234,9 @@ class VoiceSession:
                 brief["sentiment"] = self._sentiment()
         except (BrainUnavailable, ValueError, TypeError) as e:
             log.info("brief from rules (AI summary unavailable: %s)", e)
-        brief.update({"identity": ident, "tried": tried, "reason": reason, "language": self.lang})
+        brief.update({"identity": ident, "tried": tried, "actions": list(self.actions[-10:]), "reason": reason,
+                      "language": self.lang, "agent": {"id": self.agent.id, "name": self.agent.name},
+                      "turns": self.turns, "handed_over_at": now_iso()})
         if brief.get("intent"):
             self.intent = brief["intent"]
         return brief
@@ -1130,6 +1329,24 @@ class VoiceSession:
         """Shutdown drain: the runtime is going away, so give the caller to a human now."""
         await self._handoff(reason, "The AI service is restarting; continue the call.", from_responder=False)
 
+    def checkpoint(self) -> dict[str, Any]:
+        """What another runtime needs to hand this caller over if this process dies (P2-07, ADR 0011 s.9):
+        who, which agent and queue, and enough of the conversation for a rule-made brief. While a card
+        number may be spoken (payment step) the conversation is left out."""
+        caller = [] if self._pci else [e["text"][:300] for e in self.transcript if e["role"] == "caller"][-5:]
+        tried = [c["name"] for m in self.history for c in (m.get("tool_calls") or [])][-10:]
+        target, enqueue = handoff_target(self.agent, self.lang, intent=self.intent)
+        ident = self._identity()
+        return {
+            "v": 1, "session_id": self.info.session_id, "tenant_id": self.info.tenant_id, "call_id": self.info.call_id,
+            "agent_id": self.agent.id, "agent_name": self.agent.name, "language": self.lang, "intent": self.intent,
+            "contact_id": self.info.contact_id, "flow_id": self.info.flow_id, "started_at": self.started_at,
+            "turns": self.turns, "state": self.state, "caller_lines": caller, "tried": tried,
+            "actions": list(self.actions[-10:]), "identity_verified": bool(ident.get("verified")),
+            "sentiment": self._sentiment(), "disclosed": self.disclosed, "queue": self.agent.handoff.queue,
+            "target": target, "enqueue": enqueue, "ai_profile": self.profile.name,
+        }
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "session_id": self.info.session_id,
@@ -1164,6 +1381,7 @@ class VoiceSession:
         self._spawn(self._read_s2s())
         if self.agent.disclosure:
             await self._s2s_stream.say(self.agent.text(self.agent.disclosure, self.lang))
+            self.disclosed = True
 
     def _s2s_segment(self, text: str) -> None:
         q: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -1206,8 +1424,7 @@ class VoiceSession:
                     self.barge_ins += 1
                     await self.speaker.interrupt()
             elif ev.kind == "caller_text":
-                if ev.lang:
-                    self._maybe_switch_language(ev.lang)
+                self._follow_language(ev.text, ev.lang)
                 self.turns += 1
                 self._record("caller", ev.text)
                 self.history.append({"role": "user", "content": ev.text})

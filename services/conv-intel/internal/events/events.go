@@ -334,17 +334,32 @@ type ConversationEvent struct {
 
 // ConversationData holds the fields of conversation.* events used here.
 type ConversationData struct {
-	ConversationID string `json:"conversation_id"`
-	MessageID      string `json:"message_id"`
-	Channel        string `json:"channel"`
-	Author         string `json:"author"`
-	Text           string `json:"text"`
-	Subject        string `json:"subject"`
-	SentAt         string `json:"sent_at"`
-	ContactID      string `json:"contact_id"`
-	QueueID        string `json:"queue_id"`
+	ConversationID string          `json:"conversation_id"`
+	MessageID      string          `json:"message_id"`
+	Channel        string          `json:"channel"`
+	Author         string          `json:"author"`
+	Text           string          `json:"text"`
+	Subject        string          `json:"subject"`
+	SentAt         string          `json:"sent_at"`
+	ContactID      string          `json:"contact_id"`
+	QueueID        string          `json:"queue_id"`
+	AgentID        string          `json:"agent_id"`
+	Reason         string          `json:"reason"`
+	AIAgentID      string          `json:"ai_agent_id"` // message_sent by the AI agent: its registry id
+	AI             *ConversationAI `json:"ai"`          // ended: the AI agent's session on it, if one worked on it
+}
+
+// ConversationAI is the AI agent's session summary on conversation.ended (channels, migration 100).
+type ConversationAI struct {
 	AgentID        string `json:"agent_id"`
-	Reason         string `json:"reason"`
+	State          string `json:"state"`
+	Outcome        string `json:"outcome"` // resolved, handed_over, taken_over, abandoned
+	HandoverReason string `json:"handover_reason"`
+	Language       string `json:"language"`
+	Turns          int    `json:"turns"`
+	ToolCalls      int    `json:"tool_calls"`
+	ToolsDenied    int    `json:"tools_denied"`
+	ToolsFailed    int    `json:"tools_failed"`
 }
 
 // ConversationSubjects are the conversation events consumed.
@@ -386,4 +401,62 @@ func (b *Bus) Request(ctx context.Context, tid, action, callID string, data any,
 		return err
 	}
 	return json.Unmarshal(msg.Data, reply)
+}
+
+// ---------- AI voice sessions (ADR 0011 section 4) ----------
+
+// VoiceEvent is the part of a voice runtime event used to score AI-handled calls.
+type VoiceEvent struct {
+	TenantID string
+	Name     string // started, utterance, ended, tool_failed, tool_denied, provider_failed
+	EventID  string
+	Time     time.Time
+	Data     VoiceData
+}
+
+// VoiceData holds the fields of voice.* events used here (no tool arguments: the runtime never sends them).
+type VoiceData struct {
+	SessionID     string `json:"session_id"`
+	CallID        string `json:"call_id"`
+	AgentID       string `json:"agent_id"`
+	Role          string `json:"role"` // utterance: caller or agent
+	Text          string `json:"text"`
+	Language      string `json:"language"`
+	ContactID     string `json:"contact_id"`
+	Direction     string `json:"direction"`
+	StartedAt     string `json:"started_at"`
+	EndedAt       string `json:"ended_at"`
+	Outcome       string `json:"outcome"` // contained, handoff, abandoned, error
+	HandoffReason string `json:"handoff_reason"`
+	HandoffQueue  string `json:"handoff_queue"`
+	Disclosed     *bool  `json:"disclosed"`
+	Turns         int    `json:"turns"`
+	ToolsCalled   int    `json:"tools_called"`
+}
+
+// VoiceSubjects are the voice runtime events consumed.
+var VoiceSubjects = []string{"zc.*.voice.started", "zc.*.voice.utterance", "zc.*.voice.ended",
+	"zc.*.voice.tool_failed", "zc.*.voice.tool_denied", "zc.*.voice.provider_failed"}
+
+// ParseVoiceEvent checks the envelope and decodes it like ParseCallEvent.
+func ParseVoiceEvent(subject string, body []byte) (VoiceEvent, bool) {
+	parts := strings.Split(subject, ".")
+	if len(parts) != 4 || parts[0] != "zc" || parts[2] != "voice" || !tidRe.MatchString(parts[1]) {
+		return VoiceEvent{}, false
+	}
+	var env Envelope
+	if err := json.Unmarshal(body, &env); err != nil || env.TenantID != parts[1] || env.Type != "zc.voice."+parts[3] {
+		return VoiceEvent{}, false
+	}
+	var d VoiceData
+	if err := json.Unmarshal(env.Data, &d); err != nil || d.SessionID == "" || len(d.SessionID) > 90 {
+		return VoiceEvent{}, false
+	}
+	return VoiceEvent{TenantID: parts[1], Name: parts[3], EventID: env.ID, Time: env.Time, Data: d}, true
+}
+
+// ConsumeVoice delivers AI voice session events from ZC_VOICE (created by the voice runtime) with
+// durable consumer "conv-intel-voice", the same way as ConsumeCalls.
+func (b *Bus) ConsumeVoice(ctx context.Context, handle func(VoiceEvent) bool) {
+	consume(ctx, b, "ZC_VOICE", "conv-intel-voice", VoiceSubjects, ParseVoiceEvent, handle)
 }

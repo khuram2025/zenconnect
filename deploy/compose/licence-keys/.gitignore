@@ -1,0 +1,4 @@
+# Trusted licence signing keys are local to each appliance.
+*
+!.gitignore
+!README.md

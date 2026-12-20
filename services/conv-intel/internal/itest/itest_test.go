@@ -30,10 +30,12 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/actions"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/auth"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/engine"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/events"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/gateway"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/knowledge"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/media"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/server"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/speech"
@@ -58,7 +60,13 @@ type env struct {
 	eng      *engine.Engine
 	gwBodies chan string
 	events   chan *nats.Msg
+	acts     *actions.Client // copilot actions; tests set BaseURL to a fake integrations service
+	st       *store.Store
+	kb       *knowledge.Indexer
 }
+
+// startApprovalWait is the copilot approval wait of servers that start() makes (0: not routed).
+var startApprovalWait time.Duration
 
 func seedTenant(t *testing.T, ctx context.Context, admin *pgx.Conn, slug string) tenant {
 	t.Helper()
@@ -121,6 +129,14 @@ func (e *env) do(method, path, tok string, body any) (int, map[string]any) {
 	return resp.StatusCode, out
 }
 
+var translateRe = regexp.MustCompile(`(?s)<to>([a-z-]+)</to>\s*<text>(.*)</text>`)
+
+// fakeTranslations: what the fake model answers for the live translation test (P2-10).
+var fakeTranslations = map[string]string{
+	"الانترنت عندي يقطع من الصبح، رقم الطلب ORD-12345":  "My internet has been dropping since the morning, order number ORD-12345",
+	"I'm sorry about that, let me check your line now.": "أنا آسف على ذلك، دعني أفحص خطك الآن.",
+}
+
 // fakeGateway answers like services/ai-gateway: a real-looking provider for
 // tenant "real", the offline mock for everyone else. It records every
 // request body so the test can prove no card number reached a model.
@@ -134,11 +150,16 @@ func fakeGateway(realTenant string, bodies chan string) *httptest.Server {
 		}
 		var req struct {
 			Route    string `json:"route"`
+			System   string `json:"system"`
 			Messages []struct {
 				Content string `json:"content"`
 			} `json:"messages"`
 		}
 		_ = json.Unmarshal(b, &req)
+		if strings.HasSuffix(r.URL.Path, "/ai/tool_authorizations") {
+			fakeAuthorize(w, b)
+			return
+		}
 		if os.Getenv("CONV_INTEL_IT_VERBOSE") != "" && req.Route == "copilot" {
 			fmt.Fprintln(os.Stderr, "COPILOT REQUEST:", req.Messages[0].Content)
 		}
@@ -149,10 +170,31 @@ func fakeGateway(realTenant string, bodies chan string) *httptest.Server {
 		}
 		var out any
 		switch req.Route {
+		case "translate": // live translation (P2-10)
+			m := translateRe.FindStringSubmatch(req.Messages[0].Content)
+			if m == nil {
+				break
+			}
+			if strings.Contains(m[2], "SLOW") {
+				time.Sleep(2 * time.Second)
+			}
+			t, ok := fakeTranslations[m[2]]
+			if !ok {
+				t = "[" + m[1] + "] " + m[2]
+			}
+			out = map[string]any{"translation": t}
 		case "copilot":
 			cites := []string{"not-offered"}
 			if m := artRe.FindStringSubmatch(req.Messages[0].Content); m != nil {
 				cites = append(cites, m[1])
+			}
+			if strings.Contains(req.System, "Write ONE short reply") { // copilot reply (P2-09)
+				if strings.Contains(req.Messages[0].Content, "<language>ar</language>") {
+					out = map[string]any{"reply": "أعتذر عن الانقطاع، سأحجز لك زيارة فني.", "english": "Sorry about the drops, I will book a technician visit for you.", "citations": cites}
+				} else {
+					out = map[string]any{"reply": "Sorry about the drops. I will book a technician visit for you.", "english": "ignored for English", "citations": cites}
+				}
+				break
 			}
 			out = map[string]any{"suggestions": []map[string]any{
 				{"kind": "reply", "title": "Offer a router restart", "text": "Ask the customer to restart the router for 30 seconds while you check the line.", "citations": cites},
@@ -160,7 +202,7 @@ func fakeGateway(realTenant string, bodies chan string) *httptest.Server {
 			}}
 		case "call-summary":
 			out = map[string]any{"summary": "Customer reported repeated internet drops and threatened to cancel. Agent booked an engineer for tomorrow 9-11.",
-				"disposition": "follow_up", "fields": map[string]string{"reason": "Internet drops", "resolution": "Engineer booked", "follow_up": "Engineer visit tomorrow 9-11", "customer_sentiment": "negative"}}
+				"disposition": "follow_up", "reason": "technical", "fields": map[string]string{"reason": "Internet drops", "resolution": "Engineer booked", "follow_up": "Engineer visit tomorrow 9-11", "customer_sentiment": "negative"}}
 		case "call-insights":
 			out = map[string]any{"reason": "Repeated internet drops", "topics": []string{"Internet Outage", "Engineer Visit", "Internet Outage"},
 				"action_items": []map[string]any{{"owner": "company", "text": "Engineer visit tomorrow 9-11", "due": "tomorrow"}, {"owner": "boss", "text": "x"}}}
@@ -210,6 +252,10 @@ func start(t *testing.T, realTenant string, dbURL string, recDir string) *env {
 		"zc.*.conversation.ended"}}); err != nil {
 		t.Fatal(err)
 	}
+	// The voice runtime owns ZC_VOICE (ADR 0011 section 4).
+	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{Name: "ZC_VOICE", Subjects: []string{"zc.*.voice.*"}}); err != nil {
+		t.Fatal(err)
+	}
 	st, err := store.Open(ctx, dbURL)
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +267,8 @@ func start(t *testing.T, realTenant string, dbURL string, recDir string) *env {
 	}
 	bus.Start(ctx)
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	e := &env{t: t, ctx: ctx, priv: priv, nc: nc, js: js, mock: speech.NewMock(nil), gwBodies: make(chan string, 1000), events: make(chan *nats.Msg, 5000)}
+	e := &env{t: t, ctx: ctx, priv: priv, nc: nc, js: js, mock: speech.NewMock(nil), gwBodies: make(chan string, 1000), events: make(chan *nats.Msg, 5000),
+		acts: &actions.Client{Token: gateway.StaticToken("svc"), CacheFor: time.Millisecond}}
 	gw := fakeGateway(realTenant, e.gwBodies)
 	t.Cleanup(gw.Close)
 
@@ -231,17 +278,23 @@ func start(t *testing.T, realTenant string, dbURL string, recDir string) *env {
 	eng.TokenKey = []byte("test-media-key")
 	eng.RecordingsDir = recDir
 	eng.ModelInterval = 0
+	eng.Actions = e.acts
 	e.eng = eng
 	ver := &auth.Verifier{Issuer: "zenconnect", Audience: "conv-intel", Keys: auth.StaticKeys{"k1": pub}}
-	srv := &server.Server{Store: st, Engine: eng, Pub: bus, Verifier: ver, Log: log,
+	e.st = st
+	e.kb = &knowledge.Indexer{Store: st, Log: log, Interval: 200 * time.Millisecond}
+	go e.kb.Run(ctx)
+	srv := &server.Server{Store: st, Engine: eng, Actions: e.acts, Pub: bus, Verifier: ver, Log: log, ApprovalWait: startApprovalWait,
 		Media: &media.Handler{Engine: eng, Speech: eng.Speech, Log: log},
-		STT:   &media.STT{Speech: eng.Speech, Log: log}}
+		STT:   &media.STT{Speech: eng.Speech, Log: log},
+		KB:    e.kb, FetchPolicy: knowledge.FetchPolicy{AllowPrivate: true}}
 	e.srv = httptest.NewServer(srv.Handler())
 	t.Cleanup(e.srv.Close)
 	eng.MediaURL = "ws" + strings.TrimPrefix(e.srv.URL, "http") + "/media/v1/streams"
 	eng.Media = testMedia{bus: bus}
 	bus.ConsumeCalls(ctx, func(ev events.CallEvent) bool { return eng.OnCallEvent(ctx, ev) })
 	bus.ConsumeConversations(ctx, func(ev events.ConversationEvent) bool { return eng.OnConversationEvent(ctx, ev) })
+	bus.ConsumeVoice(ctx, func(ev events.VoiceEvent) bool { return eng.OnVoiceEvent(ctx, ev) })
 	go eng.Run(ctx)
 	if _, err := nc.ChanSubscribe("zc.*.insight.>", e.events); err != nil {
 		t.Fatal(err)
@@ -284,6 +337,21 @@ func (e *env) publishConversation(tid, name string, data map[string]any) {
 		"dataschema": "zc.conversation." + name + "/v1", "data": data}
 	b, _ := json.Marshal(env)
 	if _, err := e.js.Publish(e.ctx, "zc."+tid+".conversation."+name, b); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// publishVoice publishes a voice runtime event (id "" for a new one).
+func (e *env) publishVoice(tid, name, id string, data map[string]any) {
+	e.t.Helper()
+	if id == "" {
+		id = events.UUIDv7()
+	}
+	env := map[string]any{"specversion": "1.0", "id": id, "type": "zc.voice." + name, "source": "service/voice-agent",
+		"time": time.Now().UTC(), "tenantid": tid, "correlationid": data["call_id"], "datacontenttype": "application/json",
+		"dataschema": "zc.voice." + name + "/v1", "data": data}
+	b, _ := json.Marshal(env)
+	if _, err := e.js.Publish(e.ctx, "zc."+tid+".voice."+name, b); err != nil {
 		e.t.Fatal(err)
 	}
 }
@@ -551,6 +619,9 @@ func TestConversationIntelligence(t *testing.T) {
 			kinds = append(kinds, m["source"].(string)+":"+m["kind"].(string))
 			if m["source"] == "model" {
 				cites := m["citations"].([]any)
+				if m["language"] != nil && len(cites) == 0 {
+					continue // a P2-09 reply without a matching article: nothing to cite (TestCopilotReply checks citations)
+				}
 				if len(cites) != 1 || cites[0].(map[string]any)["article_id"] != artID {
 					t.Fatalf("model citations must be limited to offered articles: %+v", cites)
 				}
@@ -575,7 +646,8 @@ func TestConversationIntelligence(t *testing.T) {
 
 		// Summary from the model; QA with rules and AI answers.
 		sm := conv["summary"].(map[string]any)
-		if sm["method"] != "model" || sm["disposition"] != "follow_up" || sm["status"] != "draft" {
+		if sm["method"] != "model" || sm["disposition"] != "follow_up" || sm["reason"] != "technical" || sm["status"] != "draft" ||
+			sm["generated_at"] == nil || sm["edited"] != nil {
 			t.Fatalf("summary %+v", sm)
 		}
 		evID := conv["evaluations"].([]any)[0].(map[string]any)["id"].(string)
@@ -657,10 +729,23 @@ func TestConversationIntelligence(t *testing.T) {
 			t.Fatal("agent 1002 sees 1001's evaluations")
 		}
 
-		// Wrap-up: the agent confirms an edited summary.
+		// Wrap-up (P2-12): the agent's view has the draft and the company's lists; another agent gets nothing.
+		code, wu := e.do("GET", "/api/v1/tenants/"+a.id+"/conversations/"+callID+"/wrap-up", agent1001, nil)
+		if code != 200 || wu["summary"].(map[string]any)["reason"] != "technical" || len(wu["dispositions"].([]any)) != 6 ||
+			len(wu["reasons"].([]any)) != 7 || wu["reasons"].([]any)[0].(map[string]any)["label"] != "Billing and payments" {
+			t.Fatalf("wrap-up %d %+v", code, wu)
+		}
+		if code, _ := e.do("GET", "/api/v1/tenants/"+a.id+"/conversations/"+callID+"/wrap-up", agent1002, nil); code != 404 {
+			t.Fatalf("another agent's wrap-up: %d", code)
+		}
+		if code, _ := e.do("PATCH", "/api/v1/tenants/"+a.id+"/conversations/"+callID+"/summary", agent1001,
+			map[string]any{"reason": "made_up"}); code != 422 {
+			t.Fatalf("unknown reason accepted: %d", code)
+		}
+		// The agent confirms an edited summary with another reason: edited.
 		code, out := e.do("PATCH", "/api/v1/tenants/"+a.id+"/conversations/"+callID+"/summary", agent1001,
-			map[string]any{"summary": "Internet drops; engineer booked for tomorrow 9-11.", "disposition": "follow_up", "status": "confirmed"})
-		if code != 200 || out["status"] != "confirmed" || out["method"] != "human" {
+			map[string]any{"summary": "Internet drops; engineer booked for tomorrow 9-11.", "disposition": "follow_up", "reason": "cancellation", "status": "confirmed"})
+		if code != 200 || out["status"] != "confirmed" || out["method"] != "human" || out["reason"] != "cancellation" || out["edited"] != true {
 			t.Fatalf("confirm summary %d %+v", code, out)
 		}
 		if code, _ := e.do("PATCH", "/api/v1/tenants/"+a.id+"/conversations/"+callID+"/summary", agent1001,
@@ -742,8 +827,13 @@ func TestConversationIntelligence(t *testing.T) {
 			return conv["summary"] != nil && len(evs) == 1
 		})
 		sm := conv["summary"].(map[string]any)
-		if sm["method"] != "extractive" || sm["disposition"] != "follow_up" || !strings.Contains(sm["summary"].(string), "overcharged") {
+		if sm["method"] != "extractive" || sm["disposition"] != "follow_up" || sm["reason"] != "billing" || !strings.Contains(sm["summary"].(string), "overcharged") {
 			t.Fatalf("summary %+v", sm)
+		}
+		// Accepted as drafted: not edited.
+		if code, out := e.do("PATCH", "/api/v1/tenants/"+b.id+"/conversations/"+callID+"/summary", supB,
+			map[string]any{"status": "confirmed"}); code != 200 || out["edited"] != false || out["method"] != "extractive" {
+			t.Fatalf("accept as drafted %d %+v", code, out)
 		}
 		ev := conv["evaluations"].([]any)[0].(map[string]any)
 		if ev["needs_review"] != true {

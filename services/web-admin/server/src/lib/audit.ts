@@ -1,7 +1,7 @@
 import type { Tx } from "./db.js";
 
 /** Appends to audit_log inside the caller's tenant transaction (RLS checks the tenant). */
-export function audit(c: Tx, tenantId: string, actor: string, action: string, target: string, detail: Record<string, unknown> = {}) {
+export function audit(c: Tx, tenantId: string, actor: string | null, action: string, target: string, detail: Record<string, unknown> = {}) {
   return c.query(
     "INSERT INTO audit_log (tenant_id, actor_user_id, action, target, detail) VALUES ($1, $2, $3, $4, $5)",
     [tenantId, actor, action, target, JSON.stringify(detail)],

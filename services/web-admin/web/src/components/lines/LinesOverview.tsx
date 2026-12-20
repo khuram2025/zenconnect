@@ -67,7 +67,7 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
 
   const list = trunks ?? [];
   const enabled = list.filter((t) => t.enabled);
-  const up = enabled.filter((t) => ["up", "accepting"].includes(stateOf(t))).length;
+  const up = enabled.filter((t) => stateOf(t)==="up").length;
   const problems = enabled.filter((t) => ["down", "failed"].includes(stateOf(t)));
   const chs = channels.data?.items ?? [];
   const chProblems = chs.filter((c) => c.enabled && (c.status === "down" || c.status === "degraded"));
@@ -86,7 +86,7 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
       )}
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-        <Tile icon={<Cable className="h-4 w-4" />} label="Trunks connected" value={trunks ? `${up} of ${enabled.length}` : "–"} tone={problems.length ? "danger" : enabled.length && up === enabled.length ? "success" : undefined} />
+        <Tile icon={<Cable className="h-4 w-4" />} label="Confirmed up" value={trunks ? `${up} of ${enabled.length}` : "–"} tone={problems.length ? "danger" : enabled.length && up === enabled.length ? "success" : undefined} />
         <Tile icon={<Activity className="h-4 w-4" />} label="Outside calls, 24 h" value={t ? formatValue(t.attempted) : "–"} sub={t ? `${t.inbound} in · ${t.outbound} out` : undefined} />
         <Tile icon={<Radio className="h-4 w-4" />} label="Answered (ASR)" value={t?.asr != null ? `${t.asr}%` : "–"} sub={t ? `${t.answered} of ${t.attempted}` : undefined} tone={t?.asr != null && t.attempted >= 10 && t.asr < 40 ? "danger" : undefined} />
         <Tile icon={<Clock className="h-4 w-4" />} label="Average talk (ACD)" value={t?.acd_sec != null ? formatValue(t.acd_sec, "seconds") : "–"} />
@@ -152,7 +152,7 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
                     {liveOf(tr.id) ? `${liveOf(tr.id)!.total}${tr.max_channels ? ` / ${tr.max_channels}` : ""} in use` : tr.max_channels ? `${tr.max_channels} channels` : "No channel limit"}
                     {tr.status?.updated_at && tr.enabled && <span className="block">{relative(tr.status.updated_at)}</span>}
                   </span>
-                  <Badge tone={s.tone}>{stateOf(tr) === "accepting" ? "Accepting calls" : s.label}</Badge>
+                  <Badge tone={s.tone}>{stateOf(tr) === "accepting" ? "IP authentication" : s.label}</Badge>
                 </button>
               );
             })}

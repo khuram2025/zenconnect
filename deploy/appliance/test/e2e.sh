@@ -152,6 +152,30 @@ addr=$(grep '^SITE_ADDR=' "$ROOT2/stack/.env" | cut -d= -f2)
 [ "$addr" != 192.0.2.10 ] && pass "old host address replaced (now $addr)" || fail "old host address replaced"
 [ "$(state .phase "$ROOT2")" = idle ] && pass "new appliance idle" || fail "new appliance idle"
 
+step "scheduled encrypted backup, pruning, and the monthly restore drill (P6-03)"
+mkdir -p "$WORK/nas"
+touch "$WORK/nas/zenconnect-old-20200101T000000Z.zcbackup" "$WORK/nas/zenconnect-old-20200102T000000Z.zcbackup" "$WORK/nas/notes.txt"
+cat > "$ROOT2/backup-policy.json" <<POL
+{"format": "zenconnect-backup-policy/v1", "target_dir": "$WORK/nas", "passphrase_file": "$WORK/pass", "keep_daily": 1, "keep_monthly": 0}
+POL
+runs="$ROOT2/backups/status/runs"
+if zc2 backup --scheduled; then pass "scheduled backup"; else fail "scheduled backup"; fi
+f=$(ls "$WORK/nas"/zenconnect-*.zcbackup 2>/dev/null)
+[ "$(echo "$f" | wc -l)" = 1 ] && [ -f "$WORK/nas/notes.txt" ] && pass "old backups pruned, other files kept" || fail "old backups pruned, other files kept ($f)"
+head -c 21 "$f" | grep -q 'age-encryption.org/v1' && pass "scheduled backup is encrypted" || fail "scheduled backup is encrypted"
+[ "$(jq -s '[.[] | select(.kind == "backup" and .ok)] | length' "$runs"/*.json)" = 1 ] && pass "backup status file written" || fail "backup status file written"
+t0=$(date +%s)
+if zc2 restore-test >"$WORK/drill.json"; then pass "restore drill passed in $(( $(date +%s) - t0 ))s (target 2 h)"; else fail "restore drill"; cat "$WORK/drill.json"; fi
+drill=$(ls -t "$runs"/*restore_test*.json | head -1)
+[ "$(jq -r '.ok and .report.within_target' "$drill")" = true ] && [ "$(jq -r '.report.tables' "$drill")" -ge 1 ] && pass "drill status: restored $(jq -r .report.tables "$drill") table(s), checked" || fail "drill status"
+[ -z "$(docker ps -aq --filter label=zenconnect.restore-drill=1)" ] && pass "scratch database removed" || fail "scratch database removed"
+[ "$(psql1 "SELECT count(*) FROM notes")" = 4 ] && pass "running appliance untouched by the drill" || fail "running appliance untouched by the drill"
+# A failed backup is reported (ops raises backup_failed from this file).
+mv "$WORK/nas" "$WORK/nas-unmounted"
+if zc2 backup --scheduled >/dev/null 2>&1; then fail "missing target fails"; else pass "missing target fails"; fi
+last=$(ls -t "$runs"/*backup*.json | grep -v restore_test | head -1)
+[ "$(jq -r .ok "$last")" = false ] && jq -r .error "$last" | grep -q "not mounted" && pass "failed backup status written" || fail "failed backup status written"
+
 echo
 echo "================ appliance e2e summary ================"
 printf '%s\n' "${SUMMARY[@]}"

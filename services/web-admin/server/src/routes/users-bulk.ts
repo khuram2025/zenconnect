@@ -1,7 +1,8 @@
 import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
-import { generatePassword, hashPassword } from "../auth/password.js";
+import { hashPassword } from "../auth/password.js";
+import { DEFAULT_RULES, generateFor, type SignInRules } from "../auth/policy.js";
 import { audit } from "../lib/audit.js";
 import { badRequest } from "../lib/problem.js";
 import type { Tx } from "../lib/db.js";
@@ -73,7 +74,7 @@ function plainIssue(x: { path: PropertyKey[]; message: string }): string {
   const col = String(x.path[0] ?? "row");
   switch (col) {
     case "email": return "email: not a valid e-mail address";
-    case "roles": return "roles: use admin, supervisor, agent or developer, separated by ;";
+    case "roles": return "roles: use admin, supervisor, agent, developer, quality, integration_admin or auditor, separated by ;";
     case "ring_seconds": return "ring_seconds: a number from 5 to 120";
     case "voicemail_email": return "voicemail_email: off, notify, attach or attach_delete";
     case "disabled": return "disabled: yes or no";
@@ -92,7 +93,7 @@ function toRecord(header: string[], cells: string[]): Record<string, unknown> {
     // Undo the ' that export puts before cells starting with = + - @ (spreadsheet formula guard).
     const v = (cells[i] ?? "").trim().replace(/^'(?=[=+\-@])/, "");
     if (v === "") return;
-    if (h === "roles") o.roles = v.split(/[;|]/).map((x) => x.trim().toLowerCase().replace(/^admin$/, "tenant_admin")).filter(Boolean);
+    if (h === "roles") o.roles = v.split(/[;|]/).map((x) => x.trim().toLowerCase().replace(/[ -]+/g, "_").replace(/^admin$/, "tenant_admin")).filter(Boolean);
     else o[h] = v;
   });
   return o;
@@ -134,7 +135,7 @@ export async function bulkUserRoutes(api: FastifyInstance, ctx: Ctx) {
   api.post<P>("/tenants/:tid/users/import", { bodyLimit: 2 * 1024 * 1024 }, async (req, reply) => {
     const { tid } = req.params;
     const { principal } = await requireTenant(req, ctx.db, tid, ["tenant_admin"]);
-    const b = parse(z.object({ csv: z.string().min(1).max(2_000_000), dry_run: z.boolean().default(true) }), req.body);
+    const b = parse(z.object({ csv: z.string().min(1).max(2_000_000), create_only: z.boolean().default(false), dry_run: z.boolean().default(true) }), req.body);
     const table = parseCsv(b.csv);
     if (table.length < 2) throw badRequest("The file needs a header row and at least one user", [{ field: "csv", message: "No rows" }]);
     if (table.length - 1 > MAX_ROWS) throw badRequest(`At most ${MAX_ROWS} users per file`, [{ field: "csv", message: "Too many rows" }]);
@@ -149,6 +150,7 @@ export async function bulkUserRoutes(api: FastifyInstance, ctx: Ctx) {
     try {
       results = await ctx.db.tenant(tid, async (c) => {
         const out = await importRows(c, tid, principal.id, header, table.slice(1), !b.dry_run, created, touched);
+        if (b.create_only && out.some(r => r.action !== "create" || r.extension_action === "link")) throw badRequest("This account or extension already exists.");
         if (!b.dry_run && out.some((r) => r.action === "error")) throw new RollBack(out);
         if (!b.dry_run) await audit(c, tid, principal.id, "admin.users_imported", "web_user/*", {
           created: out.filter((r) => r.action === "create").length, updated: out.filter((r) => r.action === "update").length,
@@ -255,7 +257,9 @@ async function importRows(
       if (r.extension) add("sip_subscriber_id", subId);
       if (sets.length) await c.query(`UPDATE web_users SET ${sets.join(", ")}, updated_at = now() WHERE id = $1`, vals);
     } else {
-      const password = generatePassword(16);
+      // Long and mixed enough for the company's password rules (migration 113).
+      const pol = (await c.query("SELECT min_length, require_mix FROM auth_sign_in_policy WHERE tenant_id = $1", [tid])).rows[0];
+      const password = generateFor({ ...DEFAULT_RULES, ...(pol ?? {}) } as SignInRules);
       const h = await hashPassword(password);
       const x = await c.query(
         `INSERT INTO web_users (tenant_id, email, display_name, password_hash, roles, sip_subscriber_id, first_name, last_name, mobile, language, time_zone, disabled)

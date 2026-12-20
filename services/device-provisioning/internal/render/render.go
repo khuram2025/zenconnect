@@ -86,9 +86,10 @@ type Input struct {
 	DeviceCertPEM string // device certificate + key (PEM), only for models with DeviceCert
 	DeviceKeyPEM  string
 
-	ParkCode      string // dial code that parks the current call (default *70)
-	PickupPrefix  string // directed pickup prefix (default **)
-	VoicemailCode string // (default *98)
+	Codes         map[string]string // nil only for standalone renders without a tenant
+	ParkCode      string            // dial code that parks the current call (default *70)
+	PickupPrefix  string            // directed pickup prefix (default **)
+	VoicemailCode string            // (default *98)
 	Now           time.Time
 }
 
@@ -152,6 +153,9 @@ func boolOr(p *bool, d bool) bool {
 }
 
 func (in Input) parkCode() string {
+	if in.Codes != nil {
+		return in.Codes["park_auto"]
+	}
 	if in.ParkCode == "" {
 		return "*70"
 	}
@@ -159,6 +163,9 @@ func (in Input) parkCode() string {
 }
 
 func (in Input) pickupPrefix() string {
+	if in.Codes != nil {
+		return in.Codes["pickup_directed"]
+	}
 	if in.PickupPrefix == "" {
 		return "**"
 	}
@@ -315,6 +322,9 @@ func Render(in Input) ([]File, error) {
 	if errs := models.ValidateDevice(in.Model, toModelLines(in.Lines), in.Keys); len(errs) > 0 {
 		return nil, fmt.Errorf("invalid device: %s %s", errs[0].Field, errs[0].Message)
 	}
+	if in.Codes != nil {
+		in.Keys = in.tenantKeys()
+	}
 	if in.Now.IsZero() {
 		in.Now = time.Now()
 	}
@@ -382,3 +392,48 @@ func Mask(body []byte, secrets ...string) []byte {
 }
 
 var privateKeyRe = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`)
+
+func (in Input) voicemailCode() string {
+	if in.Codes != nil {
+		return in.Codes["voicemail_access"]
+	}
+	if in.VoicemailCode == "" {
+		return "*98"
+	}
+	return in.VoicemailCode
+}
+
+// tenantKeys rewrites only typed PBX keys. Never reinterpret a legacy 70xx
+// orbit as a one-digit slot, or a disabled feature as a normal speed dial.
+func (in Input) tenantKeys() []models.Key {
+	keys := append([]models.Key(nil), in.Keys...)
+	for i := range keys {
+		k := &keys[i]
+		switch k.Type {
+		case models.KeyVoicemail:
+			k.Value = in.voicemailCode()
+		case models.KeyPickup:
+			if in.pickupPrefix() == "" {
+				k.Value = ""
+			}
+		case models.KeyPark:
+			if len(k.Value) == 1 && k.Value[0] >= '0' && k.Value[0] <= '9' && in.Codes["park_slot"] != "" {
+				k.Value = in.Codes["park_slot"] + k.Value
+			} else {
+				k.Value = in.parkCode()
+			}
+		case models.KeyParkSlot:
+			if len(k.Value) == 1 && in.Codes["unpark_slot"] != "" {
+				k.Type, k.Value = models.KeySpeedDial, in.Codes["unpark_slot"]+k.Value
+			} else if in.parkCode() == "" || len(k.Value) == 1 {
+				k.Value = ""
+			}
+		default:
+			continue
+		}
+		if k.Value == "" {
+			k.Type, k.Label = models.KeyNone, ""
+		}
+	}
+	return keys
+}

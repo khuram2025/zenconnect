@@ -1,0 +1,19 @@
+name: zcc-edge
+services:
+  https:
+    image: caddy:2-alpine
+    network_mode: host
+    environment:
+      ZC_HOST: ${ZC_HOST:?Public DNS name required}
+      SIP_IP: ${SIP_IP:?Local address of the appliance required}
+      ZC_UPSTREAM_TLS_NAME: ${ZC_UPSTREAM_TLS_NAME:?Name on the internal HTTPS certificate required}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./ca.crt:/etc/caddy/ca.crt:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+    mem_limit: 128m
+volumes:
+  caddy_data:
+  caddy_config:

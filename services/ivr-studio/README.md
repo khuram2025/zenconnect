@@ -88,7 +88,9 @@ the result of its generated test calls, and notes on what was assumed
   (`POST /api/v1/tenants/{tid}/ai/chat`, route `ivr-author`, JSON mode). The
   validator's errors are fed back for up to two repair rounds. If the gateway
   fails, the rule-based generator answers and the response says so. No model
-  key is ever held here.
+  key is ever held here. Each call carries a 60 s token that ivr-studio signs
+  with its own key (`AI_GATEWAY_SIGNING_KEY`, ADR 0025). The compose stack
+  uses this mode.
 
 Whatever a generator returns, the tenant's emergency pack is written over the
 draft's `emergency` block.
@@ -148,7 +150,4 @@ calls in progress finish on the old one.
 - Speech input (Gather by voice), subflows, sandboxed code, survey and
   voicemail nodes; flow import from 3CX/Asterisk/Genesys; staged rollout and
   A/B; approval workflow; synthetic AI callers in the simulator.
-- A service token for ivr-studio to call the AI gateway: ADR 0003 has web-admin
-  mint user tokens per call, but nothing yet for service-to-service. Dev uses
-  `AI_GATEWAY_TOKEN`.
 - `Idempotency-Key` on POST.

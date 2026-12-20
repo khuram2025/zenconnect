@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/actions"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/events"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/gateway"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/redact"
@@ -35,18 +36,25 @@ type MediaCommander interface {
 
 // Engine wires the pipeline together.
 type Engine struct {
-	Store    *store.Store
-	Pub      events.Publisher
-	Gateway  *gateway.Client
+	Store   *store.Store
+	Pub     events.Publisher
+	Gateway *gateway.Client
+	// Actions is the action catalogue the copilot proposes from (P2-11); nil: no proposals.
+	Actions  *actions.Client
 	Speech   speech.Recognizer
 	Media    MediaCommander // nil: no live audio (API and recordings only)
 	Log      *slog.Logger
 	MediaURL string // where the media gateway connects, e.g. ws://127.0.0.1:8102/media/v1/streams
 	TokenKey []byte // HMAC key for media stream tokens
 	// RecordingsDir is where call.recording_ready paths are resolved (read-only mount).
-	RecordingsDir string
+	RecordingsDir   string
+	RecordingTenant string
+	RecordingFrom   time.Time
+	RecordingSpeech speech.Recognizer
 	// ModelInterval is the minimum time between model suggestion calls per call.
 	ModelInterval time.Duration
+	// TopicCheckEvery is how often topic surges are checked (P2-14); 0 turns the check off.
+	TopicCheckEvery time.Duration
 
 	mu    sync.Mutex
 	live  map[string]*liveConv
@@ -75,13 +83,21 @@ type liveConv struct {
 	streamID    string
 	timers      []*time.Timer
 	mixed       bool
+	replyBusy   bool           // a suggested reply is being written (P2-09)
+	replyNext   *store.Segment // the newest customer sentence that came in meanwhile
+	detected    map[string]Chip
+	// Live translation (P2-10): the customer's latest language, the call's state, the slots in flight.
+	customerLang string
+	translation  string
+	translateSem chan struct{}
 }
 
 func key(tid, callID string) string { return tid + "/" + callID }
 
 // New returns an engine.
 func New(st *store.Store, pub events.Publisher, log *slog.Logger) *Engine {
-	return &Engine{Store: st, Pub: pub, Log: log, live: map[string]*liveConv{}, jobs: make(chan struct{}, 1), ModelInterval: 8 * time.Second}
+	return &Engine{Store: st, Pub: pub, Log: log, live: map[string]*liveConv{}, jobs: make(chan struct{}, 1), ModelInterval: 8 * time.Second,
+		TopicCheckEvery: 5 * time.Minute}
 }
 
 // ---------- call events ----------

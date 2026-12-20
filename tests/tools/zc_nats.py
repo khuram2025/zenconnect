@@ -5,6 +5,7 @@ Credentials from env NATS_APP_USER / NATS_APP_PASSWORD; server NATS_URL (default
   zc_nats.py ext-event <created|updated|deleted> <tenant_id> <ext> [display_name]   publish, print event id
   zc_nats.py last-seq <stream>                                                     print last sequence (0 if none)
   zc_nats.py collect <stream> <after_seq>                                          JSON lines {seq, subject, msg_id, event}
+  zc_nats.py kv-keys <bucket> [prefix]                                             JSON lines {key, value} (none if no bucket)
 """
 import asyncio
 import json
@@ -141,7 +142,29 @@ async def stub_acd(tid, mode, seconds, fallback_ext=""):
     await nc.close()
 
 
+async def kv_keys(bucket, prefix=""):
+    nc = await connect()
+    try:
+        kv = await nc.jetstream().key_value(bucket)
+        try:
+            keys = await kv.keys()
+        except Exception:  # noqa: BLE001 - nats-py raises NoKeysError on an empty bucket
+            keys = []
+        for k in sorted(keys):
+            if k.startswith(prefix):
+                e = await kv.get(k)
+                try:
+                    v = json.loads(e.value) if e.value else None
+                except ValueError:
+                    v = None
+                print(json.dumps({"key": k, "value": v}))
+    except Exception:  # noqa: BLE001 - no such bucket
+        pass
+    await nc.close()
+
+
 if __name__ == "__main__":
     cmd, args = sys.argv[1], sys.argv[2:]
     asyncio.run({"ext-event": ext_event, "last-seq": last_seq, "collect": collect,
-                 "request": request, "publish": publish, "stub-acd": stub_acd}[cmd](*args))
+                 "request": request, "publish": publish, "stub-acd": stub_acd,
+                 "kv-keys": kv_keys}[cmd](*args))

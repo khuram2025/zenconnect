@@ -172,23 +172,27 @@ async function main() {
     // Bob sits on his Phone page (the invitation rings there).
     const bob = await bCtx.newPage();
     await bob.goto(`${ORIGIN}/acme/phone`);
-    await bob.getByTestId("phone-tab-people").waitFor();
+    await bob.getByRole("link", {name:"People", exact:true}).first().waitFor();
 
-    // Alice: Phone page -> Meet tab is there; People -> Video on Bob opens the meeting in a new tab.
+    // Alice: Open Meet from the workspace and start a video meeting from People.
     const alice = await aCtx.newPage();
     await alice.goto(`${ORIGIN}/acme/phone`);
-    await alice.getByTestId("phone-tab-meet").click();
+    await alice.getByRole("link", {name:"Meet", exact:true}).first().click();
     await alice.getByTestId("meet-view").waitFor();
-    ok(await alice.getByTestId("meet-now").isVisible(), "Phone page has a Meet tab with Meet now");
+    ok(await alice.getByTestId("meet-now").isVisible(), "The Meet page includes Meet now");
     await shot(alice, "1-phone-meet-tab");
-    await alice.getByTestId("phone-tab-people").click();
+    await alice.getByRole("link", {name:"People", exact:true}).first().click();
     const card = alice.locator('[data-testid="person-card"], [data-testid="person-row"]').filter({ hasText: "Bob Colleague" });
     await card.waitFor();
     ok(await card.getByTestId("person-video").isVisible(), "each colleague has a Video button next to Call and Chat");
     await shot(alice, "2-people-video-button");
-    const [aRoom] = await Promise.all([aCtx.waitForEvent("page"), card.getByTestId("person-video").click()]);
-    await aRoom.waitForURL(/\/m\/[a-z]{10}$/);
-    const code = aRoom.url().split("/m/")[1]!;
+    const [created] = await Promise.all([
+      alice.waitForResponse(r=>r.request().method()==="POST" && r.url().endsWith("/meetings")),
+      card.getByTestId("person-video").click()
+    ]);
+    const {code}=await created.json();
+    const aRoom=alice;
+    ok(aCtx.pages().length===1,"The organizer stays in the workspace tab");
     await aRoom.getByTestId("meet-join-card").waitFor();
     await eventually("Alice sees her camera preview before joining", () => aRoom.evaluate(() => (document.querySelector('[data-testid="meet-preview"] video') as HTMLVideoElement | null)?.videoWidth ?? 0));
     await shot(aRoom, "3-prejoin");
@@ -201,7 +205,9 @@ async function main() {
     await eventually("Bob's Phone page rings with the invitation", () => ring.isVisible());
     ok((await ring.textContent())?.includes("Alice Organizer is video calling you") || (await ring.textContent())?.includes("Alice Organizer"), "the invitation names Alice");
     await shot(bob, "4-ringing");
-    const [bRoom] = await Promise.all([bCtx.waitForEvent("page"), bob.getByTestId("ring-join").click()]);
+    await bob.getByTestId("ring-join").click();
+    const bRoom=bob;
+    ok(bCtx.pages().length===1,"The invitation stays in the workspace tab");
     await bRoom.getByTestId("meet-join").click();
     await bRoom.getByTestId("meeting-room").waitFor();
 

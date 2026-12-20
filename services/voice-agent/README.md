@@ -41,11 +41,15 @@ Run the service: copy `.env.example` to `.env`, then `voice-agent` (or the Docke
 - **Tools.** Every call, including `end_call`, `transfer_to_human` and `collect_dtmf`, is
   authorised by ai-gateway with trusted context: facts from the IVR or tool results,
   caller confirmation by keypad or a spoken yes/no, and supervisor approvals. Fails closed.
-  Executors: `mock`, `http`, and `knowledge` (conv-intel search).
+  Executors: `mock`, `http`, `knowledge` (conv-intel search) and `integration` (an action in
+  services/integrations, sent with the AI gateway's single-use action grant, ADR 0023).
 - **Handoff.** Caller asks for a person, emergency words, policy, low confidence, turn
   limits, model or speech failure: the caller hears one sentence, then the call goes to the
   ACD queue with language skills, intent and priority, plus a brief for the human agent.
-  The fallback target (for example voicemail) is used if the transfer fails.
+  The fallback target (for example voicemail) is used if the transfer fails. Topics that
+  always go to a person (`handoff.topics` on the agent, plus the company's list in
+  ai-gateway) are blocked by the gateway before any model call, and the agent hands over
+  at once with reason `policy` (P2-05).
 - **Supervisors.** Watch live sessions, whisper guidance, approve tools, take over, end.
 - **Never silence.** Model outage goes to a keypad menu or a human; an empty reply asks the
   caller to repeat; a slow tool gets a holding phrase.
@@ -79,3 +83,21 @@ Profiles in [config/agents.dev.json](config/agents.dev.json):
 
 See [.env.example](.env.example). Secrets (media secret, signing key, provider keys) go
 only in the git-ignored `.env` or files it points to.
+
+## Agents a company publishes (ADR 0026)
+
+Besides the file, the service watches the NATS key-value bucket `zc_ai_agents`, which web-admin
+writes when a company publishes, rolls back or archives an agent in the console (migration 071).
+The next call uses the new version, no restart. Company definitions may use only the mock,
+knowledge and integration tool executors; the knowledge and integrations addresses come from
+`VOICE_AGENT_KNOWLEDGE_URL` and `VOICE_AGENT_INTEGRATIONS_URL`. A definition that does not build is
+logged and the previous version stays. `VOICE_AGENT_REGISTRY=0` turns the watch off.
+
+## When the AI is off or down (ADR 0024)
+
+Before a session takes a call, the runtime asks the AI gateway's off switches
+(`GET /api/v1/tenants/{tid}/ai/features`, cached 5 s). If `voice_agent` is off, or the gateway
+does not answer within `VOICE_AGENT_FEATURE_CHECK_TIMEOUT_S` (default 1.5 s, below pbx-control's
+2 s), `session_open` is refused with `ai_off` or `ai_unavailable` and the agent's handover queue as
+`fallback`, and pbx-control sends the caller straight there. A gateway without the endpoint (404)
+counts as on. `VOICE_AGENT_FEATURE_CHECK=0` skips the check.

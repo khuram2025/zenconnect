@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
 from tests.harness import REFUND_TOOL, make_agent, make_call
+from voice_agent import session as session_mod
 from voice_agent.agents import Handoff, ToolSpec
 from voice_agent.brain import BrainEvent, BrainUnavailable, Reply, ScriptedBrain, ToolCall
 from voice_agent.events import RecordingCallControl
@@ -44,6 +46,12 @@ async def test_question_answer_and_end_call():
         assert ended["_subject"].endswith(".voice.ended")
         d = ended["data"]
         assert d["outcome"] == "contained" and d["turns"] == 2 and d["channel"] == "voice"
+        # each caller turn logs its stage timings: end of speech -> final text -> model text -> first reply audio
+        lat = d["latency_ms"]
+        assert [x["turn"] for x in lat] == [1, 2]
+        assert all(isinstance(x["eot_to_first_audio_ms"], int) and x["eot_to_first_audio_ms"] >= 0 for x in lat)
+        assert all(x["endpoint_ms"] >= 300 for x in lat)  # trailing silence that ended each turn
+        assert [e["data"]["turn"] for e in c.events.of("turn_latency")] == [1, 2]
         assert ended["correlationid"] == "call-1"
         roles = [e["data"]["role"] for e in c.events.of("utterance")]
         assert roles == ["agent", "caller", "agent", "caller", "agent"]
@@ -172,6 +180,49 @@ async def test_refund_over_limit_needs_supervisor_approval():
         await c.caller.wait_until(lambda: "Done." in c.spoken())
         _, ctx, decision = c.brain.authorizations[-1]
         assert ctx["approvals"] == [{"role": "supervisor", "by": "user:sup-1"}] and decision["decision"] == "allow"
+        d = c.events.of("approval_decided")[0]["data"]
+        assert d["approved"] is True and d["by"] == "user:sup-1" and d["tool"] == "issue_refund" and d["waited_ms"] >= 0
+        assert req["requested_at"] and req["timeout_s"] == session_mod.APPROVAL_TIMEOUT_S
+        assert c.session.snapshot()["pending_approvals"] == []
+    finally:
+        await c.close()
+
+
+async def test_refund_denied_by_supervisor_is_not_run():
+    c = make_call(agent=make_agent(tools=[REFUND_TOOL]), brain=refund_brain(250),
+                  facts={"identity": {"verified": True}})
+    try:
+        await greeted(c)
+        await c.caller.say("I want a refund please")
+        await c.caller.wait_until(lambda: c.events.of("approval_requested"))
+        assert c.session.approve("t1", False, by="user:sup-1", role="supervisor") == {"ok": True}
+        await c.caller.wait_until(lambda: "I could not do that." in c.spoken())
+        assert c.events.of("approval_decided")[0]["data"]["approved"] is False
+        assert c.session.tools_called == 0
+        assert c.session.approve("t1", True, by="user:sup-1", role="supervisor")["code"] == "unknown_approval"
+    finally:
+        await c.close()
+
+
+async def test_unanswered_approval_hands_the_caller_to_a_person(monkeypatch):
+    monkeypatch.setattr(session_mod, "APPROVAL_TIMEOUT_S", 2.0)
+    c = make_call(agent=make_agent(tools=[REFUND_TOOL]), brain=refund_brain(250),
+                  facts={"identity": {"verified": True}})
+    try:
+        await greeted(c)
+        await c.caller.say("I want a refund please")
+        r = await c.result()
+        assert (r.outcome, r.handoff_reason) == ("handoff", "policy")
+        assert c.events.of("approval_expired")[0]["data"]["tool"] == "issue_refund"
+        assert not c.events.of("approval_decided") and c.session.tools_called == 0
+        assert c.calls.commands[-1]["target"] == {"type": "queue", "value": "support"}
+        assert "No supervisor approved issue_refund in time" in c.events.of("handoff_requested")[0]["data"]["brief"] \
+            or "issue_refund" in json.dumps(c.events.of("handoff_requested")[0]["data"])
+        # P2-06: the brief says what the AI tried and how it ended, who handed over, and when.
+        brief = c.events.of("handoff_requested")[0]["data"]
+        assert brief["actions"] == [{"tool": "issue_refund", "label": brief["actions"][0]["label"], "outcome": "not approved"}]
+        assert brief["identity"] == {"verified": True} and brief["agent"]["id"] == c.session.agent.id
+        assert brief["handed_over_at"] and brief["turns"] >= 1
     finally:
         await c.close()
 
@@ -203,6 +254,9 @@ async def test_trusted_tool_result_sets_facts_and_slow_tool_gets_holding_phrase(
         assert any(s in c.spoken() for s in ("One moment while I check that.", "Just a second, please."))
         assert c.session.facts == {"identity": {"verified": True}}
         assert brain.requests[-1]["context"]["facts"] == {"identity": {"verified": True}}
+        await c.caller.wait_until(lambda: c.events.of("tool_called"))
+        tc = c.events.of("tool_called")[0]["data"]
+        assert tc["tool"] == "verify_identity" and tc["ms"] >= 1200 and "result" not in tc and "arguments" not in tc
     finally:
         await c.close()
 
@@ -350,6 +404,26 @@ async def test_caller_hangup_is_abandoned():
     finally:
         await c.close()
 
+
+async def test_hangup_while_the_greeting_is_paused_still_ends_the_session():
+    # Outbound campaign calls: the customer says "hello" over the greeting (the speaker pauses for a possible
+    # barge-in) and hangs up; no more audio arrives, so the pause never resolves. The session must still end and
+    # report voice.ended (with the disclosure flag), not wait on the opening forever (ZCC phase4b).
+    c = make_call(agent=make_agent(disclosure={"en": "This call is with an automated assistant."},
+                                   greeting={"en": "Hello, this is Zen Support calling about your order. " * 3}))
+    try:
+        c.start()
+        for _ in range(500):
+            if c.session.state == "listening" and c.session.speaker.active and c.session.speaker.interruptible:
+                break
+            await asyncio.sleep(0.01)
+        assert c.session.speaker.pause()
+        c.caller.hangup()
+        r = await c.result(timeout=5)
+        assert (r.outcome, r.flow_outcome) == ("abandoned", "hangup")
+        assert c.events.of("ended")[0]["data"]["disclosed"] is True
+    finally:
+        await c.close()
 
 async def test_emergency_words_leave_the_ai_at_once():
     c = make_call()
@@ -509,5 +583,25 @@ async def test_shutdown_drain_hands_the_caller_to_a_human():
         r = await c.result()
         assert r.outcome == "handoff"
         assert c.calls.commands[-1]["target"]["type"] == "queue"
+    finally:
+        await c.close()
+
+
+async def test_agent_topic_hands_over_without_a_model_answer():
+    # P2-05: the agent's own "always a person" topics go to the gateway with each turn; a blocked topic
+    # comes back empty and the agent hands over at once with reason "policy".
+    from voice_agent.agents import Handoff
+    brain = ScriptedBrain([(r".", Reply("Here is my legal opinion."))])
+    agent = make_agent(handoff=Handoff(queue="support", topics=["lawsuit", "دعوى قضائية"]))
+    c = make_call(agent=agent, brain=brain)
+    try:
+        await greeted(c)
+        await c.caller.say("I want to file a lawsuit against the shop")
+        r = await c.result()
+        assert (r.outcome, r.handoff_reason, r.handoff_queue) == ("handoff", "policy", "support")
+        assert brain.requests[-1]["deny_topics"] == ["lawsuit", "دعوى قضائية"]
+        assert not any("legal opinion" in s for s in c.spoken())
+        brief = c.events.of("handoff_requested")[0]["data"]
+        assert brief["reason"] == "policy"
     finally:
         await c.close()

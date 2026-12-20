@@ -107,6 +107,32 @@ ADR 0003 §5) with the console cookie, or with the native bearer token from
 (ids, seq, sender, mentions, counts; never message text or file names).
 Apps get the full content over their stream instead.
 
+### Teams, channels and threads (2026-12-17, migrations 133-134)
+
+The Team page works like a Teams-style client, with ZenConnect's own look:
+
+- **Teams** (`collab_teams`, `collab_team_members`): anyone can make one; public
+  teams can be found and joined, private teams only by invitation (others get
+  404). Owners add and remove people, rename, and delete; the last person to
+  leave deletes the team, the last owner can't leave while others remain.
+- **Channels** are conversations of kind `channel` with a `team_id`. Every team
+  has a General channel (`is_general`, can't be renamed or deleted). Channel
+  membership follows the team: joining a team adds every channel, and channel
+  member calls return 403. Older apps don't see channels unless they ask with
+  `include_channels=true`, so their chat lists are unchanged.
+- **Posts and threads**: a channel message without `thread_root` is a post; it
+  may carry a `subject` and `priority` (normal, important, urgent). Replies set
+  `thread_root` to the post (one level only, 422 otherwise) and move the post to
+  the bottom of Posts (`bumped_seq`). `GET messages?posts=true` returns posts
+  with a thread summary (count, people, latest two replies); `?thread=<post>`
+  returns the replies. A `thread.updated` stream event refreshes open threads.
+- **Activity and Saved**: `GET activity` lists, from the last 30 days, mentions,
+  replies in threads you posted or replied in, and reactions to your messages,
+  unread after `activity_seen_at`. `PUT/DELETE .../saved` keeps a message for
+  you; `GET saved` lists them.
+- **Meeting cards**: message kind `meeting` with `meta {code, title}`, posted
+  when someone starts a meeting from a chat or channel (Meet now / Video).
+
 ## Consequences
 
 - One presence for every app, with call and queue state included, and a chat

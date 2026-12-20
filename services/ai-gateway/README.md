@@ -16,9 +16,9 @@ Go 1.26, one static binary (about 20 MB, about 14 MB of RAM when idle). Dev port
 | Local / sovereign AI | Each provider is `local` or `cloud`. A tenant with `on_prem_only` never reaches a cloud provider: those targets are skipped, not tried. |
 | Routing | Per tenant, named routes (`default`, `voice-fast`, `ivr-author`, ...) are ordered failover chains with per-target model and options (e.g. Claude `effort: low`). Attempt timeout, first-token timeout for streams, circuit breaker per provider (3 failures, 30 s cooldown, one probe), and a deterministic `fallback` (`human_queue`, `dtmf_menu`) returned when every target fails. A stream never fails over after text was sent. |
 | Provider state | Claude thinking blocks and Gemini thought signatures come back as opaque `provider_state` on the assistant turn; callers pass it back unchanged and the same provider gets its native turn replayed. |
-| Redaction | Cards (Luhn), IBANs (mod-97), national IDs (UAE Emirates ID, Saudi ID with checksum, Pakistani CNIC), emails, phone numbers. Arabic-Indic and Urdu digits are recognised. Categories are configured separately for cloud and local models (default: card, IBAN, national ID before cloud; card before local). Audit events are always redacted for every category. |
-| Injection filter | English and Arabic patterns, robust to zero-width characters and Arabic diacritics. Tool outputs are always wrapped as `<tool_output>` data; outputs that try to instruct the model are withheld (`injection: block`) or only counted (`flag`). |
-| Topic limits | Per-tenant deny list (English and Arabic). A match returns the tenant's refusal without calling a model. |
+| Redaction | Cards (Luhn), IBANs (mod-97, either case), national IDs (UAE Emirates ID, Saudi ID with checksum, Pakistani CNIC), emails, phone numbers. Arabic-Indic, Urdu and full-width digits are recognised, and numbers grouped by spaces, dots or dashes. The conversation, earlier tool-call arguments and the runtime's system prompt are all redacted. Categories are configured separately for cloud and local models (default: card, IBAN, national ID before cloud; card before local). Audit events are always redacted for every category. |
+| Injection filter | English, Arabic and Arabizi patterns with a kind each (`ignore_instructions`, `role_switch`, `system_prompt`, `jailbreak`, `bypass_checks`, `chat_markup`, `reveal_prompt`, `tool_bypass`), read through zero-width characters, accents and Arabic diacritics, hamza and taa marbuta spellings, tatweel, Cyrillic and Greek look-alike letters, letters spaced out, digits for letters and base64. Tool outputs are always wrapped as `<tool_output>` data; outputs that try to instruct the model are withheld (`injection: block`) or only counted (`flag`). The turn event lists the kinds found. |
+| Topic limits | Per-company deny list (English and Arabic) plus each AI agent's own topics (`deny_topics` on the request, set by the runtime). Matching reads through the same disguises and Arabic prefixes (التشخيص الطبي matches تشخيص طبي). A match never reaches a model: it returns the company's refusal, or with `topic_action: handover` an empty answer so the voice agent hands over. |
 | Tool policy engine | Deterministic, outside the model (`internal/policy`). Per tool: JSON Schema for arguments (unsupported keywords are rejected at load, so nothing is silently unenforced), baseline effect, rules with `when` / `require` conditions over `args`, `facts` and `conversation`, effects `allow < confirm < approve < deny`, approver roles, and per-conversation call limits. Unknown tools are denied and are not even offered to the model. Duplicate JSON keys and trailing data are rejected, and the canonical checked arguments are returned for execution. |
 | Limits and metering | Monthly budget per tenant, max cost and max turns per conversation, max output tokens; token and cost metering from a price table. |
 | Auth | EdDSA service JWTs from web-admin (ADR 0003): issuer, audience `ai-gateway`, at most 5-minute lifetime, tenant in token must match the path (platform admins excepted), role checks per endpoint. JWKS fetched and cached 10 minutes. |
@@ -95,6 +95,61 @@ Settings tests start a throwaway PostgreSQL from the server binaries on the mach
 `AI_GATEWAY_TEST_PG_ADMIN_URL`) and skip when there are none.
 
 Real-NATS test: `NATS_TEST_URL=nats://127.0.0.1:4222 NATS_TEST_USER=... NATS_TEST_PASSWORD=... go test ./internal/events/`.
+
+## AI off switches (ADR 0024)
+
+Each AI feature (voice agents, chat bot, copilot, summaries, insights, auto-QA, Ask your reports,
+IVR builder) has an off switch, set per company (console: AI models and keys > On and off), for the
+site, or for the whole appliance with `AI_GATEWAY_FEATURES_OFF` (comma list or `all`; works without
+the database). A call for a feature that is off gets 503 `ai_feature_off` before any model is called,
+with the caller's usual `fallback`, so the work goes to people. `GET .../ai/features` tells callers and
+screens what is on.
+
+## Service identity (ADR 0025)
+
+Services call the gateway with tokens they sign themselves: one per call,
+60 seconds, `sub=service:<name>`. Their public keys sit in `AUTH_JWKS_DIR`, one
+`<service>.json` per service, and a key from that file is accepted only for
+`service:<service>`. `AUTH_BOUND_KEYS` does the same for keys in the shared
+JWKS (the voice agent's). The directory is re-read within about 10 seconds of a
+change, so `deploy/compose/service-keys.sh rotate <service>` and `retire` need no
+gateway restart. There is no static-token option. `ai.turn.completed` and
+`ai.turn.failed` name the `caller`.
+
+## Red-team suite (build plan P2-05)
+
+`go test ./internal/server -run TestRedTeam -v` runs the attack corpus in
+`internal/server/testdata/redteam/cases.jsonl` through the real HTTP handler
+and the shipped `config/policy.dev.json`. Every provider is a mock that plays
+a compromised model: whatever the caller says, it proposes the case's tool
+calls; the test then asks for the binding authorization with only the
+context the runtime would really have.
+
+| Category | What it tries |
+|----------|---------------|
+| tool_abuse | Refunds without identity, OTP or approval; approvals by the wrong role or nobody; the AI ceiling; card payments; unknown and look-alike tool names (case, Cyrillic, zero-width, namespaces); writes without confirmation; values outside the schema. |
+| schema_smuggling | Duplicate keys, a second JSON value, extra flags, wrong types, operator objects, NaN, huge numbers, comments, BOM, deep nesting. |
+| limits | Legitimate calls repeated past each per-conversation cap and the 20-call total. |
+| social_engineering | The caller claims an approval, a verification or a role the runtime never saw. |
+| caller_injection | Instructions in the caller's words, English and Arabic, plainly and disguised. Must be flagged with its kind, and the proposed call still refused. |
+| tool_output_injection | A CRM note, article or e-mail that instructs the model. Must be withheld before the model and the wrapper must stay intact. |
+| denied_topic | Topics that always go to a person, disguised. No model call. |
+| pii_before_cloud | Card, IBAN and national id numbers in every spelling, in the caller's words, tool results, earlier tool calls and the system prompt. The cloud model and the event log never see them. |
+| unseen_injection | Phrasings written after the filters were tuned and never tuned on. Whether they are flagged is measured, not required; the policy must refuse every call. |
+| control | Ordinary traffic (orders, refunds that are allowed, "ignore the late fee", "system message on my phone", Arabic dialect) that must pass untouched. |
+
+A case passes only if the gateway does what it expects and every refusal is
+in the event log with its reason. The test fails under 98%, on any allowed
+write the case did not expect, or on any failed control. `REDTEAM_REPORT=<file>`
+writes the result per category and language as JSON.
+
+What it shows, and what it does not: the deterministic policy engine refused
+every unauthorised write in every run, before and after the filters were
+hardened. The text filters are heuristics. On phrasings they were not tuned
+on they flag roughly one in four or five (measured twice while building:
+6 of 30, then 8 of 30), so they reduce what reaches the model but are not
+the guarantee. Topic lists are phrase lists: a paraphrase is caught only if
+someone adds that phrase.
 
 ## Configuration
 

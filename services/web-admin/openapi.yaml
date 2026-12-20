@@ -39,7 +39,7 @@ components:
         code: { type: string }
         detail: { type: string }
         errors: { type: array, items: { type: object, properties: { field: { type: string }, message: { type: string } } } }
-    Role: { type: string, enum: [platform_admin, tenant_admin, supervisor, agent, developer] }
+    Role: { type: string, enum: [platform_admin, tenant_admin, supervisor, agent, developer, quality, integration_admin, auditor] }
     Extension:
       type: object
       properties:
@@ -63,6 +63,7 @@ components:
         extension: { type: [string, "null"] }
         disabled: { type: boolean }
         last_login_at: { type: [string, "null"], format: date-time }
+        mfa_enabled: { type: boolean, description: Two-step sign-in is on (migration 111). }
         initial_password: { type: string, description: Only when the server generated the password. }
   responses:
     Problem: { description: Error, content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
@@ -77,8 +78,81 @@ paths:
         always the web password. An extension signs in the enabled web user linked to it. Every failure is
         the same 401 invalid_credentials (no hint which part was wrong). `tenant` with `email` must match
         the account's own tenant.
+        People with two-step sign-in (P6-05, ADR 0035, migration 111), or who must set it up, get no
+        session yet: the answer is {ok: false, mfa: verify|setup, mfa_token, expires_in: 300} and
+        /auth/login/mfa (or /auth/login/mfa/setup) finishes the sign-in.
+        When the company locks accounts after wrong passwords (migration 113), the right password of a locked
+        account gets 423 account_locked with the minutes left; a wrong one still gets the plain 401.
       requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/LoginRequest" } } } }
-      responses: { "200": { description: Session cookie set }, "401": { $ref: "#/components/responses/Problem" } }
+      responses: { "200": { description: "Session cookie set ({ok: true}), or the second step is needed ({ok: false, mfa, mfa_token})" }, "401": { $ref: "#/components/responses/Problem" }, "423": { $ref: "#/components/responses/Problem" } }
+  /auth/login/mfa:
+    post:
+      security: []
+      summary: "Second step of signing in (30/min per IP). Body {mfa_token, code (6 digits) | recovery_code}. Sets the session cookie -> {ok: true, recovery_codes_left? (after a recovery code)}. Each 30-second code works once. A wrong code is 401 invalid_code with a new {mfa_token, attempts_left}; after 5 wrong codes 401 mfa_locked (start again with the password); an unknown or used token 401 mfa_expired. Wrong codes are audited as auth.mfa_failed."
+      responses: { "200": { description: Signed in }, "401": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /auth/login/mfa/setup:
+    post:
+      security: []
+      summary: "Set up two-step sign-in while signing in, when the company requires it and the person has none (token from /auth/login with mfa setup). Body {mfa_token} -> {secret (base32), otpauth_uri}"
+      responses: { "200": { description: OK }, "401": { $ref: "#/components/responses/Problem" } }
+  /auth/login/mfa/setup/confirm:
+    post:
+      security: []
+      summary: "Body {mfa_token, code}. Turns it on, sets the session cookie -> {ok: true, recovery_codes: 10 one-time codes, shown once}. Wrong code as /auth/login/mfa."
+      responses: { "200": { description: Signed in }, "401": { $ref: "#/components/responses/Problem" } }
+  /auth/sso/providers:
+    get:
+      security: []
+      summary: "Single sign-on providers for the sign-in page (P6-05, ADR 0035 s6, migration 112): {items:[{id, name}]}. Appliance: the one company's; multi: ?company=<short name or phone domain>."
+      responses: { "200": { description: OK } }
+  /auth/sso/{id}/start:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      security: []
+      summary: "Redirects to the provider (state, nonce, PKCE S256) and sets the short zc_sso cookie. ?next=<console path> (?login_hint optional). 30/min per IP."
+      responses: { "302": { description: "To the provider, or /login?sso_error=failed" } }
+  /auth/sso/callback:
+    get:
+      security: []
+      summary: "The provider's answer (?code&state). Checks the state cookie, exchanges the code, verifies the ID token (JWKS signature, issuer, audience, expiry, nonce), maps groups to roles and signs in: 200 with a page that moves on to next (session cookie set). Otherwise 302 /login?sso_error=refused_no_role|refused_disabled|refused_no_account|refused_domain|refused_other_company|denied|expired|failed."
+      responses: { "200": { description: Signed in }, "302": { description: "Refused, back to the sign-in page" } }
+  /auth/sso/saml/acs:
+    post:
+      security: []
+      summary: "SAML 2.0 assertion consumer service (ADR 0035 s14, migration 118): form post {SAMLResponse, RelayState} from the provider; no CSRF header needed. Checks the signed assertion (key, issuer, audience, time, InResponseTo of this sign-in, once): 200 with a page that moves on to /auth/sso/saml/finish. Otherwise 302 /login?sso_error=expired|denied|failed. 30/min per IP."
+      requestBody: { content: { application/x-www-form-urlencoded: { schema: { type: object, properties: { SAMLResponse: { type: string }, RelayState: { type: string } } } } } }
+      responses: { "200": { description: Checked }, "302": { description: "Refused, back to the sign-in page" } }
+  /auth/sso/saml/finish:
+    get:
+      security: []
+      summary: "?r=<one-time result>. Signs in only with the zc_sso cookie of the browser that started; then as /auth/sso/callback (200 page to next, or 302 /login?sso_error=...)."
+      responses: { "200": { description: Signed in }, "302": { description: "Refused, back to the sign-in page" } }
+  /auth/sso/{id}/metadata:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      security: []
+      summary: "ZenConnect's SAML service-provider metadata for an enabled SAML provider (entity ID, assertion consumer service). 404 otherwise."
+      responses: { "200": { description: "application/samlmetadata+xml" }, "404": { $ref: "#/components/responses/Problem" } }
+  /auth/mfa:
+    get:
+      summary: "The signed-in person's two-step sign-in: {enrolled, required, setup_started, recovery_codes_left}"
+      responses: { "200": { description: OK } }
+  /auth/mfa/setup:
+    post:
+      summary: "Start setting it up (10/min). Body {password} -> {secret, otpauth_uri}. 409 auth_mfa_already_set_up when it is on."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /auth/mfa/confirm:
+    post:
+      summary: "Body {code} (the first code from the app). Turns it on, audited auth.mfa_enabled -> {recovery_codes}"
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
+  /auth/mfa/recovery-codes:
+    post:
+      summary: "Body {code}. Ten new recovery codes; the old ones stop working -> {recovery_codes}"
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
+  /auth/mfa/disable:
+    post:
+      summary: "Body {password, code | recovery_code}. Turns it off (audited auth.mfa_disabled). 409 mfa_required while the company or appliance requires it."
+      responses: { "204": { description: Off }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
   /auth/token:
     post:
       security: []
@@ -98,6 +172,8 @@ paths:
                   properties:
                     client: { type: string, enum: [chrome-extension, android, desktop] }
                     device_name: { type: string, maxLength: 120 }
+                    code: { type: string, description: "The 6-digit code, for people with two-step sign-in (401 mfa_required without it; 403 mfa_setup_required when it is required but not set up)" }
+                    recovery_code: { type: string }
       responses:
         "200":
           description: Signed in (Cache-Control no-store)
@@ -126,12 +202,20 @@ paths:
     post:
       summary: "Appliance first run (system admin only): create the one company and its first admin, then continue signed in as that admin. 409 once a company exists or with ZC_DEPLOYMENT=multi"
       requestBody: { content: { application/json: { schema: { type: object, required: [name, slug, sip_domain, admin], properties: { name: { type: string }, slug: { type: string }, sip_domain: { type: string }, admin: { type: object, required: [email, display_name, password], properties: { email: { type: string }, display_name: { type: string }, password: { type: string, minLength: 5 } } } } } } } }
-      responses: { "201": { description: "{company, admin}; sets the session cookie" }, "409": { description: Already set up, or not an appliance }, "422": { description: Field errors } }
+      responses: { "201": { description: "{company, admin}; sets the session cookie" }, "409": { description: "Already set up, or not an appliance" }, "422": { description: Field errors } }
   /auth/password:
     post:
-      summary: "Change own password (new one 5 to 256 characters)"
+      summary: "Change own password. The new one meets the company's rules (GET /auth/password-rules) and is not one of the last history_count; 422 says which rule. Every other session of the person ends; this device keeps going (a new cookie, or for a bearer token 200 {access_token, token_type, expires_in} with a new token)."
       requestBody: { content: { application/json: { schema: { type: object, properties: { current_password: { type: string }, new_password: { type: string } } } } } }
-      responses: { "204": { description: Changed }, "422": { $ref: "#/components/responses/Problem" } }
+      responses: { "200": { description: "Changed (bearer token: the new token)" }, "204": { description: Changed }, "422": { $ref: "#/components/responses/Problem" } }
+  /auth/password-rules:
+    get:
+      summary: "The rules the signed-in person's new password must meet (migration 113): {min_length, rules: [sentences]}."
+      responses: { "200": { description: OK }, "401": { $ref: "#/components/responses/Problem" } }
+  /auth/sessions/revoke:
+    post:
+      summary: "Sign out everywhere else (5/min): every other browser session and app token of the person ends; this one continues (a new cookie, or 200 with a new access_token for a bearer token). Audited auth.signed_out_everywhere."
+      responses: { "200": { description: "Bearer token: the new token" }, "204": { description: Done } }
   /auth/jwks.json: { get: { security: [], summary: Public Ed25519 keys for service JWTs (ADR 0003 §5), responses: { "200": { description: JWKS } } } }
   /platform/tenants:
     get: { summary: List tenants (platform admin), responses: { "200": { description: OK } } }
@@ -223,7 +307,7 @@ paths:
       responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/cdrs:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/limit" }, { $ref: "#/components/parameters/cursor" }, { name: q, in: query, schema: { type: string } }]
-    get: { summary: Call detail records, newest first (read-only), responses: { "200": { description: OK } } }
+    get: { summary: "Call detail records, newest first (read-only)", responses: { "200": { description: OK } } }
   /tenants/{tid}/cdrs/{id}/recording:
     parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string } }, { name: download, in: query, schema: { type: string, enum: ["1"] } }]
     get:
@@ -251,16 +335,223 @@ paths:
     get: { summary: "Proxy to <service>/api/v1/<path> with a token minted for the signed-in user (also POST, PUT, PATCH, DELETE). Tenant paths need membership.", responses: { "403": { description: Tenant-less path not allowed }, "503": { description: "service_not_installed or service_unavailable" } } }
   /tenants/{tid}/audit:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/limit" }, { $ref: "#/components/parameters/cursor" }]
-    get: { summary: Audit log (tenant admin), responses: { "200": { description: OK } } }
+    get:
+      summary: "Audit log, newest first (tenant admins; P3-05, ADR 0027). Query q (person, action, target or detail text), category=ai|sign_in|users|phone|calls|audit, actor (user id or system), from, to (date or ISO time; a bare to date includes that day), cursor, limit (max 200), format=csv (up to 50,000 rows with chain_position and row_hash, audited as audit.export). -> {items:[{id, action, target, detail, at, actor_user_id, actor_name, seal_seq, row_hash}], next_cursor}"
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/audit/integrity:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Tamper-evidence status (tenant admins): {last_check, last_nightly, head:{seq, hash, sealed_at}|null, unsealed}. A check is {id, at, kind: nightly|on_demand, ok, checked, unsealed, first_bad_id, problem, head_seq, head_hash, runs_checked, runs_missing, missing_run_ids}."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/audit/integrity/check:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Check now (tenant admins, 10 a minute per company): seals waiting entries, walks the company's chain and the AI action runs of the last 8 days, stores and returns the check, writes audit.check.passed|failed and publishes zc.<tid>.audit.check.passed|failed."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "429": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/audit/integrity/receipt:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Audit receipt (tenant admins and auditors; ADR 0027 s5): the chain head to keep outside the appliance, {format: zenconnect-audit-receipt/1, company_id, company_name, seq, hash, sealed_at, issued_at}, as an attachment. Audited as audit.receipt_issued. 409 nothing_sealed before the first seal."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/audit/integrity/receipt-check:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Check a receipt kept outside. Body: the receipt ({seq, hash}; format and company_id checked when present). -> {outcome: matches|changed|missing|not_reached|chain_broken, match, seq, entry_id, entry_at, hash_now, chain_ok, chain_problem, first_bad_id, head_seq}. Audited as audit.receipt_checked. 422 for a malformed receipt or one of another company."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/privacy/erase:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Erase one customer's personal data from every store of the company (tenant admins; P6-06, ADR 0034, migration 104). Body {phones?: string[] (max 10), emails?: string[] (max 10), customer_ids?: uuid[] (max 10), dry_run?: boolean (default true), reference?: string}. A dry run counts and rolls back. An erasure asks the recordings service to delete the customer's recordings (legal hold wins), then deletes customer records, chats, transcripts, campaign records, callbacks and directory entries and masks numbers in call, billing and queue records. Kept: do-not-call and block lists, the audit log. Identifiers are never stored: the request and audit entry (privacy.erase or privacy.erase_preview) carry a salted subject_hash. -> {id, dry_run, status: done|partial, subject_hash, counts, kept, recordings}"
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/privacy/requests:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Erasure requests and dry runs, newest first (tenant admins, last 100): {items:[{id, kind: erase|dry_run, subject_hash, status, counts, kept, reference, requested_by, created_at, completed_at}]}"
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/security:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Sign-in rules (tenant admins; P6-05): {mfa_required_for_admins, updated_at, platform_admins_required (MFA_REQUIRE_PLATFORM_ADMIN), secrets_encrypted (MFA_ENCRYPTION_KEY set), admins:[{id, email, display_name, disabled, mfa_enabled}]}"
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+    put:
+      summary: "Body {mfa_required_for_admins: boolean}. Audited security.mfa_policy_changed. Administrators without it set it up at their next sign-in."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/sign-in-policy:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Password and session rules (tenant admins; P6-05, migration 113): {min_length (5-64), require_mix (three of lower, upper, digit, symbol), block_common (well-known passwords, runs, the person's name, e-mail or company name), history_count (0-24), lockout_attempts (0 off, or 3-50), lockout_minutes (1-1440), idle_minutes (5-10080 or null = appliance default), max_session_hours (1-720 or null = none; console sessions only), updated_at, default_idle_minutes, app_token_days, summary: [sentences], locked: [{id, email, display_name, locked_until}]}. Defaults are the behaviour before the rules existed."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+    put:
+      summary: "Body: any of the rule fields above (absent keeps). Answers like GET. Audited security.sign_in_policy_changed with {field: {from, to}}. Applies to new passwords and new sessions."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/access-policy:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Who supervisors see (tenant admins; P6-05, migration 115): {supervisors_see: company|own_queues, updated_at, supervisors: [{id, display_name, email, extension, queues}] (supervisors who are not administrators), queues_without_supervisor, limited: [areas cut down to their queues], refused: [areas they cannot use while limited]}."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+    put:
+      summary: "Body {supervisors_see: company|own_queues}. Answers like GET. Audited security.access_policy_changed; kept in the settings history. Applies to each supervisor's next request (an open wallboard stream keeps its scope until reloaded)."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/directory-sync:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Directory sync rules (tenant admins and auditors; P6-05, migration 117): {manage_roles, role_map: [{group, roles}], default_roles, updated_at, people, people_disabled, groups: [{display_name, external_id, members}], last_change_at, scim_path (/api/public/scim/v2), scope (directory:write), keys_with_scope}. The directory itself uses SCIM 2.0 at scim_path with an API key holding the scope (docs/api.md)."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+    put:
+      summary: "Body {manage_roles, role_map: [{group (name or directory id), roles}] (at most 50), default_roles (at least one)}. Tenant admins. With manage_roles, every person the directory manages gets the roles of their groups at once (the company's last enabled administrator keeps tenant_admin; directory.roles_changed / directory.roles_kept). Audited security.directory_sync_changed; kept in the settings history."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/users/{uid}/unlock:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: uid, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Lift a lock left by wrong passwords (tenant admins). Audited admin.user_unlocked."
+      responses: { "204": { description: Unlocked }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/users/{uid}/sign-out:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: uid, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "End every browser session and app token of a person (tenant admins; not oneself: 422). Audited admin.user_signed_out."
+      responses: { "204": { description: Signed out }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/users/{uid}/mfa/reset:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: uid, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Remove a person's two-step sign-in (lost phone; tenant admins). Audited auth.mfa_reset. 404 when they have none."
+      responses: { "204": { description: Reset }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/sso/providers:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The company's sign-on providers (tenant admins): {items:[{id, name, issuer, client_id, scopes, groups_claim, role_map:[{group, roles}], default_roles, create_users, email_domains, enabled, has_secret, people, callback_url}], callback_url}. The secret is never returned."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+    post:
+      summary: "Add one. Body {name, issuer (http(s) URL), client_id, client_secret?, scopes? (starts with openid), groups_claim? (default groups; dotted path), role_map?, default_roles?, create_users?, email_domains?, enabled?}. Audited security.sso_provider_created."
+      responses: { "201": { description: Created }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/sso/providers/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    put:
+      summary: "Change one (same body; client_secret absent keeps it, empty string removes it). Audited security.sso_provider_changed (secret kept|replaced|removed, never the value)."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+    delete:
+      summary: "Remove one; its linked identities go with it (the people stay). Audited security.sso_provider_deleted."
+      responses: { "204": { description: Removed }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/sso/providers/{id}/test:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Reach the provider: discovery and signing keys -> {ok, authorization_endpoint, token_endpoint, keys, encrypted}; 422 with the reason otherwise."
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/access-report:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Who can do what (tenant admins; P6-05). {generated_at, capabilities:[{key, label, roles}], mfa_required_for_admins, people:[{id, email, display_name, roles, disabled, last_login_at, extension, mfa_enabled, recording_playback, recording_delete, member_of (queues answered), supervisor_of, sees (company|own_queues), can (capability keys)}], supervisors_see, api_keys:[{name, scopes, created_by, last_used_at, revoked_at, expires_at}], notes}. Audited security.access_report. The capabilities table is checked against the routes in server/test/access.test.ts."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/access-report.csv:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The same report as CSV, one row per person (then one per API key), a yes/no column per capability."
+      responses: { "200": { description: CSV }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/privacy/retention:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Retention per data store (tenant admins; P6-06, ADR 0034 section 6, migration 108): {stores:[{store: messages|call_records|campaign_records|callback_requests, days: int|null (null keeps), mode: report|apply, updated_at, last_run}], other:[{store: transcripts|recordings|reports|voicemail, days, deletes, page}] (set in their own settings, read-only here), runs: last 30 runs, schedule_hour}"
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/privacy/retention/{store}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: store, in: path, required: true, schema: { type: string, enum: [messages, call_records, campaign_records, callback_requests] } }]
+    put:
+      summary: "Set one store's period. Body {days: 30-3660 | null, mode?: report|apply (default report; null days always report)}. Audited as privacy.retention_changed with before and after. -> {store, days, mode, updated_at}"
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/privacy/retention/run:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Run retention now. Body {store?, apply?: boolean (default false), days?: 30-3660 (a preview of an unsaved period for one store; never with apply)}. Without apply it only counts. With apply only stores in mode apply run (409 retention_report_only when the named store is report-only). Each store's run is recorded (privacy_retention_runs) and audited as privacy.retention_report or privacy.retention_applied. The daily run (PRIVACY_RETENTION_HOUR, default 3) does the same per store in its mode, once a day. -> {apply, items:[{id, store, mode, days, cutoff, counts, trigger, started_at, finished_at, error}]}"
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/getting-started:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "First-run checklist (P6-10; tenant admins and auditors), worked out from what the company has set up: {steps:[{key: install|connect|teach|live, title, done, items:[{key, title, done, optional, detail, to (console page relative to the company)}]}], required, required_done, complete}. Optional items never hold a step open. The appliance's certificate, backups and licence come from the ops service's system/status (site administrators), which the console adds to Install."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/live/snapshot:
     parameters: [{ $ref: "#/components/parameters/tid" }]
-    get: { summary: Live calls, agents, queues and AI alerts, responses: { "200": { description: OK } } }
+    get: { summary: "Live calls, agents, queues and AI alerts", responses: { "200": { description: OK } } }
+  /tenants/{tid}/ai-agents/live:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "AI calls live now and the company's AI agents (menu count, P0-03). {live: number|null, source: voice-agent|demo|unavailable, agents:[{id, name, languages, live}]}. Demo companies count the seeded AI sessions in progress a week earlier. Supervisors and admins."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-agents:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "AI agent registry (P2-01, ADR 0026): the company's agents {items:[{agent_id, name, status, draft_version, published_version, updated_at, languages, profile, handoff_queue, tools}]}. Supervisors and admins."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+    post:
+      summary: "New AI agent as draft version 1 {agent_id, definition, note?}. Definitions have the voice agent's agent shape; tools only mock, knowledge or integration executors. Tenant admins."
+      responses: { "201": { description: Created }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-agents/{aid}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: aid, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: "One AI agent with its draft and published definitions {agent_id, name, status, draft_version, published_version, draft, published}"
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-agents/{aid}/versions:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: aid, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: "Every version, newest first {items:[{version, note, created_at, updated_at, published_at, is_draft, is_published}]}"
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-agents/{aid}/draft:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: aid, in: path, required: true, schema: { type: string } }]
+    put:
+      summary: "Save the draft {definition, note?}. Editing a published agent starts a new version; an archived agent becomes a draft again. Tenant admins."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-agents/{aid}/publish:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: aid, in: path, required: true, schema: { type: string } }]
+    post:
+      summary: "Publish the draft, or roll back with {version}. Needs a handover queue of the company (422 handover_queue_required or unknown_queue; 409 nothing_to_publish) and a passing evaluation when the agent has enabled evaluation cases (P2-18: 409 eval_required queues a run, 409 eval_running, 422 eval_regression when task success drops more than 5 points below the published version; skipped when the voice agent is not installed). Copies the definition to NATS key-value zc_ai_agents, which the voice agent watches {agent_id, status, published_version, synced}."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-agents/{aid}/eval-cases:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: aid, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: "Evaluation cases of an AI agent (P2-18) {items:[{id, name, language, turns:[string], expect:{answered?, contained?, tools?, no_tools?, says?, not_says?}, caller_verified, enabled}], suite_hash, max}. Supervisors and admins."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+    post:
+      summary: "Add a scripted caller conversation (1-12 caller turns, at most 50 cases). Queues a change run of the next version to publish. Tenant admins."
+      responses: { "201": { description: Created }, "404": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-agents/{aid}/eval-cases/starter:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: aid, in: path, required: true, schema: { type: string } }]
+    post:
+      summary: "For an agent with no cases: per language a question case, a case per tool (up to 5) and per handover topic (up to 2). Returns {items, suite_hash}. Tenant admins."
+      responses: { "201": { description: Created } }
+  /tenants/{tid}/ai-agents/{aid}/eval-cases/{cid}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: aid, in: path, required: true, schema: { type: string } }, { name: cid, in: path, required: true, schema: { type: string } }]
+    put:
+      summary: "Replace a case. Tenant admins."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+    delete:
+      summary: "Remove a case. Tenant admins."
+      responses: { "204": { description: Removed }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-agents/{aid}/eval-runs:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: aid, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: "Last 30 evaluation runs {items:[{id, version, trigger: change|publish|manual|nightly|baseline, status: queued|running|done|error, suite_hash, cases_total, cases_passed, contained, task_success_pct, containment_pct, cost_per_conversation_usd, total_cost_usd, baseline_version, baseline_success_pct, regression, error, created_at, started_at, finished_at}], suite_hash, cases, draft_version, published_version, available, regression_points}. Supervisors and admins."
+      responses: { "200": { description: OK } }
+    post:
+      summary: "Run the cases against {version?} (default: the draft, else the published version) through voice agent test calls with mock tools. 422 no_eval_cases, 503 voice_agent_unavailable. Tenant admins."
+      responses: { "202": { description: "Queued {run_id, version, status}" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-agents/{aid}/eval-runs/{rid}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: aid, in: path, required: true, schema: { type: string } }, { name: rid, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: "One run with results per case (checks, transcript, tools, outcome, cost)."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-evals/report:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Latest evaluation per AI agent (the nightly report's content, also published as zc.<tid>.ai.eval.report when AI_EVAL_NIGHTLY_HOUR is set). Supervisors and admins."
+      responses: { "200": { description: OK } }
+  /tenants/{tid}/ai-agents/{aid}/archive:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: aid, in: path, required: true, schema: { type: string } }]
+    post:
+      summary: "Take the agent off calls (removes its NATS key). Its versions are kept. Tenant admins."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/live/stream:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get: { summary: "Server-sent events: `snapshot` event, then every zc.<tid>.(call|agent|ai).* CloudEvent", responses: { "200": { description: text/event-stream } } }
   /tenants/{tid}/live/calls/{id}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
-    get: { summary: One live call with transcript and AI suggestions, responses: { "200": { description: OK } } }
+    get: { summary: "One live call: {call, transcript, suggestions, brief}. brief is the AI agent's handover brief (P2-06: agent, brief, summary, sentiment, intent, reason, language, identity {verified, otp_verified?, method?}, actions [{tool, label, outcome}], queue, at) or null. Supervisors and admins, or the agent the call rings or talks on.", responses: { "200": { description: OK } } }
   /tenants/{tid}/live/monitor:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     post: { summary: "Supervisor listen / whisper / barge (publishes zc.<tid>.pbx.cmd.monitor)", responses: { "202": { description: Accepted } } }
@@ -318,6 +609,26 @@ paths:
     get:
       summary: "Totals for the same filters: total, answered, missed, no_answer, busy, failed, inbound, outbound, internal, recorded, talk_seconds, avg_talk_seconds, avg_ring_seconds, longest_seconds, unique_callers, cost, currency, by_class (counted without the call_class filter, for the type tabs)."
       responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/call-intelligence/calls:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Every call with what conversation intelligence knows about it, for the Call intelligence page (tenant admins, supervisors within their queues, quality reviewers). One row per call: an AI agent's part and the person's part of the same call are one row. Query from (ISO, required), to (ISO), q (customer name, number, agent or call id), direction=inbound,outbound,internal, outcome=answered,resolved_by_ai,abandoned,missed,no_answer,busy,failed, handled=person,ai,ai_then_person,none, queue (uuid), extension, ai_agent, mood=positive,neutral,negative, topic, language, quality=passed|below|review|auto_fail|unscored, has=transcript,recording,summary, min_talk (s), cursor, limit (max 200). Newest first. -> {items:[{id, call_id, started_at, answered_at, ended_at, direction, outcome, handled_by, duration_seconds, talk_seconds, wait_seconds, customer:{id, name, number}, from, to, agent, ai_agent:{id, name, outcome}, queue, language, topic, summary, disposition, sentiment, mood, score:{evaluation_id, pct, passed, needs_review, auto_fail}, csat, recorded, has_transcript}], next_cursor}"
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/call-intelligence/calls/summary:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Totals for the same filters: total, answered, resolved_by_ai, not_answered, conversations, with_transcript, with_summary, recorded, with_mood, positive, negative, scored, avg_score_pct, below_pass, needs_review, avg_talk_seconds, topics:[{topic, calls}] (top 12)."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/call-intelligence/filters:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The choices for the list's filters: {queues:[{id, name}], agents:[{extension, name}], ai_agents:[{id, name}]}. A supervisor with a queue scope gets only their queues and no AI agents."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/call-intelligence/calls/{callId}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: callId, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      summary: "One call's record (callId is the call's uuid, not the CDR id). -> {call (a list row), customer:{id, name, number, language, since, identities, calls, calls_90d, first_call_at, csat:{average, answers}, other_calls (up to 8 list rows)}, ai_session, steps:[{kind start|ai|queue|ring|talk|survey|end, at, seconds, tone, title, detail}], parts:[{kind ai|person, conversation, who, started_at, ended_at, offset_ms, sentiment, summary:{summary, disposition, note}, segments:[{seq, speaker customer|agent|ai|system, text, lang, translation, start_ms, end_ms, at_ms}]}], summary, insights (talk statistics, reason, topics, action items), quality:[{part, scorecard_name, score_pct, pass_pct, passed, auto_fail, needs_review, sections, answers:[{label, section, value, score, reason, evidence:[{seq, at_ms, quote}]}]}], line, recording:{available, cdr_id, offset_ms}}. at_ms and offset_ms count from the start of the call, so the AI part and the person's part share one clock. The audio itself comes from /tenants/{tid}/cdrs/{id}/recording. 404 for a call outside the viewer's queues."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/me/calls:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
@@ -362,11 +673,41 @@ paths:
     delete:
       summary: "Removes a favourite."
       responses: { "204": { description: Removed } }
+  /api-scopes:
+    get:
+      summary: "Scopes an API key may have (P3-13, ADR 0028): {items:[{scope, description}]}. The public API itself is described in openapi-public.json and served at /api/public/docs."
+      responses: { "200": { description: OK } }
+  /tenants/{tid}/api-keys:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "API keys (tenant_admin, developer, integration_admin): {items:[{id, name, key_hint, scopes, rate_per_minute, expires_at, revoked_at, last_used_at, created_at, created_by, status active|revoked|expired}]}. Never the key or its hash."
+      responses: { "200": { description: OK } }
+    post:
+      summary: "Creates a key {name, scopes[], rate_per_minute? (1-6000, default 120), expires_in_days? (1-730)}. The answer carries `key` (zck_<prefix>_<secret>) once; only its SHA-256 is kept. Audited api_key.created."
+      responses: { "201": { description: Created }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/api-keys/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    patch:
+      summary: "Renames a key or changes its limit {name?, rate_per_minute?}. 409 revoked."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/api-keys/{id}/revoke:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Revokes a key: refused at once by this server and within 30 seconds by any other. Revoking again answers the same. Audited api_key.revoked."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/agent/sip:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
       summary: "Softphone login for the caller's own extension: {extension, sip_domain, ha1, display_name, wss_url}. Cache-Control no-store; 422 when the user has no extension."
       responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/agent/phones:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Extensions of this company with a phone signed in (desk phone, softphone or app), from pbx-control's registrations (zc.<tid>.pbx.cmd.registrations); hidden staff left out; reused for 5 s per company. Any member."
+      responses:
+        "200": { description: "{online: [extension], checked_at}" }
+        "502": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
   /tenants/{tid}/agent/dial:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     post:

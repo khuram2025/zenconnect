@@ -7,6 +7,7 @@ import { BarList, Columns, Heatmap, Lines, Meter, SegmentedBar, Sparkline, color
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { EmptyState, Table, Td, Th } from "@/components/ui/misc";
+import { useQueueTargets } from "@/lib/queueTargets";
 import { computeFindings, daysBetween, findingsQuery, FindingsList } from "./Findings";
 import { Freshness } from "./OverviewSection";
 import { Badge } from "@/components/ui/badge";
@@ -80,7 +81,8 @@ export function QueuesSection({ tid, sel, queue, setQueue, go }: { tid: string; 
     key: String(row.channel), label: CHANNEL[String(row.channel)] ?? String(row.channel), value: num(row, "offered") ?? 0, color: color(i),
   }));
   const none = !loading && !err("table") && rows.length === 0;
-  const findings = computeFindings(r("findings"));
+  const targets = useQueueTargets(tid).data;
+  const findings = computeFindings(r("findings"), targets);
   const findingCount = new Map<string, number>();
   for (const f of findings) findingCount.set(f.queueId, (findingCount.get(f.queueId) ?? 0) + 1);
   const myFindings = queue ? findings.filter((f) => f.queueId === queue) : findings;
@@ -191,7 +193,7 @@ export function QueuesSection({ tid, sel, queue, setQueue, go }: { tid: string; 
       <Card className="overflow-hidden">
         <div className="px-5 pb-3 pt-4">
           <h3 className="text-[14px] font-semibold tracking-tight">Queue comparison</h3>
-          <p className="mt-0.5 text-[12.5px] text-muted-fg">Click a queue to see it on its own. The marker on each service level bar is 80%.</p>
+          <p className="mt-0.5 text-[12.5px] text-muted-fg">Click a queue to see it on its own. The marker on each service level bar is the queue's goal, or 80% as a reference when it has none.</p>
         </div>
         <Guard loading={loading} error={err("table")}>
           <Table>
@@ -233,7 +235,7 @@ export function QueuesSection({ tid, sel, queue, setQueue, go }: { tid: string; 
                     <Td className="text-right tabular">{formatValue(num(row, "abandoned"), "count")}</Td>
                     <Td className="text-right">
                       <div className="ml-auto flex w-36 items-center gap-2">
-                        <Meter value={num(row, "service_level_pct")} target={80} />
+                        <Meter value={num(row, "service_level_pct")} target={targets?.get(String(row.queue_id))?.goal ?? 80} />
                         <span className="w-10 shrink-0 text-right tabular">{formatValue(num(row, "service_level_pct"), "percent")}</span>
                       </div>
                     </Td>

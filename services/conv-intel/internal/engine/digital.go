@@ -88,6 +88,9 @@ func (e *Engine) onMessage(ctx context.Context, ev events.ConversationEvent) err
 	if speaker == "agent" && uuidRe.MatchString(d.AgentID) {
 		create.AgentID = d.AgentID
 	}
+	if d.Author == "bot" && len(d.AIAgentID) <= 100 {
+		create.AIAgentID = d.AIAgentID // the AI agent's answer (the line stays a system line)
+	}
 	lc, err := e.liveFor(ctx, ev.TenantID, d.ConversationID, create)
 	if err != nil {
 		return err
@@ -144,6 +147,17 @@ func (e *Engine) onConversationEnded(ctx context.Context, ev events.Conversation
 	}
 	if conv.Status != "live" {
 		return nil
+	}
+	if ai := ev.Data.AI; ai != nil && ai.AgentID != "" && len(ai.AgentID) <= 100 {
+		// An AI agent worked on it: keep which one and what its session came to (scored with the AI
+		// agents' scorecards when no person took the conversation, migration 100).
+		if conv, err = e.Store.UpsertConversation(ctx, ev.TenantID, store.NewConversation{CallID: conv.CallID,
+			Channel: conv.Channel, AIAgentID: ai.AgentID}); err != nil {
+			return err
+		}
+		if err := e.Store.MergeAIFacts(ctx, ev.TenantID, conv.ID, digitalAIFacts(ai)); err != nil {
+			return err
+		}
 	}
 	st, err := e.Store.Settings(ctx, ev.TenantID)
 	if err != nil {

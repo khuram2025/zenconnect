@@ -13,7 +13,7 @@ Top level: schema_version ("zenconnect.ivr/v1"), name, description, languages (e
 Node types (all fields snake_case; every id unique, letters/digits/_/-):
 - answer {next}
 - play {prompt, next}
-- collect_dtmf {mode: "menu"|"input", prompt, retry_prompt?, min_digits, max_digits, timeout_ms (1000-30000), terminator? ("#"), max_attempts (1-5), on_failure, menu: options {"1": {next, set?: {language: "ar"}}}, input: save_as, pattern?, next, sensitive? (card numbers, CVV, PIN)}
+- collect_dtmf {mode: "menu"|"input", prompt, retry_prompt?, min_digits, max_digits, timeout_ms (1000-30000), terminator? ("#"), max_attempts (1-5), on_failure, on_timeout? (separate destination for silence on the final attempt), menu: options {"1": {next, set?: {language: "ar"}}}, input: save_as, pattern?, next, sensitive? (card numbers, CVV, PIN)}
 - condition {branches: [{when, next}], else}. when is {var, op: eq|neq|in|exists|not_exists|gt|lt|matches, value} or {schedule: name, is: "open"|"closed"} or {all:[...]}, {any:[...]}, {not: ...}. Dotted vars read HTTP results: "customer.tier".
 - route {target: {kind: "queue", queue} | {kind: "extension", extension}, timeout_s (5-3600), priority?, on_failure}. Success ends the flow.
 - ai_agent {agent (profile id), instructions, language: "caller", max_turns, timeout_s, inputs?, outputs?, outcomes {resolved: id, escalate: id}, on_error}

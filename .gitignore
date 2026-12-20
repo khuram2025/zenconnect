@@ -18,3 +18,27 @@ __pycache__/
 # Test output
 tests/output-*.json
 tests/output/
+
+# Local release packages, signing material and deployment-specific files
+*.apk
+*.aab
+*.keystore
+*.jks
+*.pfx
+*.p12
+*.clixml
+*.dpapi
+*.ovpn
+*.mobileprovision
+**/key.properties
+**/local.properties
+**/google-services.json
+**/GoogleService-Info.plist
+**/.env
+**/.env.local
+**/cred.md
+**/.zcc-aws-private/
+deploy/compose/private/
+deploy/cloud-edge/ca.crt
+**/.ci-venv/
+**/.pytest_cache/

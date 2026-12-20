@@ -12,6 +12,7 @@ export interface CollectNode extends Base {
   type: "collect_dtmf"; mode: "menu" | "input"; prompt: Prompt; retry_prompt?: Prompt;
   min_digits: number; max_digits: number; timeout_ms: number; terminator?: string; max_attempts: number; on_failure: string;
   options?: Record<string, MenuOption>; save_as?: string; pattern?: string; next?: string; sensitive?: boolean;
+  on_no_input?: string; on_timeout?: string; on_invalid?: string; max_no_input?: number; max_invalid?: number;
   direct_dial?: { timeout_s: number; on_failure: string }; inter_digit_timeout_ms?: number;
 }
 export type ConditionOp = "eq" | "neq" | "in" | "exists" | "not_exists" | "gt" | "lt" | "matches";
@@ -112,7 +113,10 @@ export function portsOf(n: FlowNode): Port[] {
       if (n.mode === "menu") for (const [k, o] of Object.entries(n.options ?? {})) out.push({ key: `option:${k}`, label: `Press ${k}`, target: o.next });
       else out.push({ key: "next", label: "Digits entered", target: n.next ?? "" });
       if (n.direct_dial) out.push({ key: "direct_dial", label: "Dialled extension didn't answer", target: n.direct_dial.on_failure });
-      out.push({ key: "on_failure", label: n.mode === "menu" ? "No valid choice" : "No valid input", target: n.on_failure });
+      const silence=n.on_no_input||n.on_timeout;
+      if(silence)out.push({key:n.on_no_input?"on_no_input":"on_timeout",label:"No key pressed",target:silence});
+      if(n.on_invalid)out.push({key:"on_invalid",label:"Invalid input",target:n.on_invalid});
+      out.push({key:"on_failure",label:silence&&n.on_invalid?"Fallback":silence?"Invalid input":n.on_invalid?"No key pressed":n.mode==="menu"?"No valid choice":"No valid input",target:n.on_failure});
       return out;
     }
     case "condition":
@@ -140,6 +144,7 @@ export function withPort(n: FlowNode, key: string, target: string): FlowNode {
   else if (key.startsWith("branch:") && c.type === "condition") c.branches[Number(key.slice(7))]!.next = target;
   else if (key.startsWith("outcome:") && c.type === "ai_agent") c.outcomes[key.slice(8)] = target;
   else if (key === "direct_dial" && c.type === "collect_dtmf") c.direct_dial = { ...(c.direct_dial ?? { timeout_s: 25 }), on_failure: target };
+  else if (key==="on_no_input"&&c.type==="collect_dtmf"){c.on_no_input=target;if(c.on_timeout)c.on_timeout=target;}
   else c[key] = target;
   return c;
 }

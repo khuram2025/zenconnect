@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -58,5 +59,16 @@ func (c *ttlCache[V]) put(k string, v V, exp time.Time) {
 func (c *ttlCache[V]) del(k string) {
 	c.mu.Lock()
 	delete(c.m, k)
+	c.mu.Unlock()
+}
+
+// delPrefix drops every entry whose key starts with prefix.
+func (c *ttlCache[V]) delPrefix(prefix string) {
+	c.mu.Lock()
+	for k := range c.m {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.m, k)
+		}
+	}
 	c.mu.Unlock()
 }

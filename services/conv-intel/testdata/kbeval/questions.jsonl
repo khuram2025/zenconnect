@@ -1,0 +1,200 @@
+{"id": "en-01-1", "lang": "en", "q": "Can I send back a blender I opened if it works fine?", "expect": "en/01-returns"}
+{"id": "en-01-2", "lang": "en", "q": "how many days do i have to return something i bought", "expect": "en/01-returns"}
+{"id": "en-01-3", "lang": "en", "q": "customer wants to return a fridge, do we pick it up from the house?", "expect": "en/01-returns"}
+{"id": "en-01-4", "lang": "en", "q": "Is it possible to return a gift card?", "expect": "en/01-returns"}
+{"id": "ar-01-1", "lang": "ar", "q": "أبغى أرجع خلاط فتحته وهو شغال، ينفع؟", "expect": "ar/01-returns"}
+{"id": "ar-01-2", "lang": "ar", "q": "كم يوم عندي عشان أرجّع المنتج؟", "expect": "ar/01-returns"}
+{"id": "ar-01-3", "lang": "ar", "q": "العميل يبي يرجع ثلاجة، هل نستلمها من البيت؟", "expect": "ar/01-returns"}
+{"id": "ar-01-4", "lang": "ar", "q": "هل أقدر أرجع بطاقة هدية؟", "expect": "ar/01-returns"}
+{"id": "en-02-1", "lang": "en", "q": "When will my money be back on my credit card after the return?", "expect": "en/02-refund-timelines"}
+{"id": "en-02-2", "lang": "en", "q": "I paid cash to the driver, how do I get my refund?", "expect": "en/02-refund-timelines"}
+{"id": "en-02-3", "lang": "en", "q": "how long does an apple pay refund take", "expect": "en/02-refund-timelines"}
+{"id": "en-02-4", "lang": "en", "q": "the refund still isn't on my statement after a week, what reference can you give me?", "expect": "en/02-refund-timelines"}
+{"id": "ar-02-1", "lang": "ar", "q": "متى يرجع المبلغ على بطاقتي بعد الإرجاع؟", "expect": "ar/02-refund-timelines"}
+{"id": "ar-02-2", "lang": "ar", "q": "دفعت كاش للمندوب، كيف أسترجع فلوسي؟", "expect": "ar/02-refund-timelines"}
+{"id": "ar-02-3", "lang": "ar", "q": "كم يأخذ استرجاع المبلغ عن طريق آبل باي؟", "expect": "ar/02-refund-timelines"}
+{"id": "ar-02-4", "lang": "ar", "q": "مرّ أسبوع وما وصلني المبلغ في الكشف، أبغى الرقم المرجعي", "expect": "ar/02-refund-timelines"}
+{"id": "en-03-1", "lang": "en", "q": "My TV screen came cracked in the box", "expect": "en/03-damaged-on-delivery"}
+{"id": "en-03-2", "lang": "en", "q": "the kettle arrived dented, do I need to ship it back before getting a new one?", "expect": "en/03-damaged-on-delivery"}
+{"id": "en-03-3", "lang": "en", "q": "how fast will you send a replacement for a broken item", "expect": "en/03-damaged-on-delivery"}
+{"id": "en-03-4", "lang": "en", "q": "Parcel was smashed and the vase inside is broken", "expect": "en/03-damaged-on-delivery"}
+{"id": "ar-03-1", "lang": "ar", "q": "الشاشة وصلت مكسورة في الكرتون", "expect": "ar/03-damaged-on-delivery"}
+{"id": "ar-03-2", "lang": "ar", "q": "الغلاية وصلت مطعوجة، لازم أرجعها قبل ما ترسلون بديل؟", "expect": "ar/03-damaged-on-delivery"}
+{"id": "ar-03-3", "lang": "ar", "q": "متى توصلني القطعة البديلة للمنتج التالف؟", "expect": "ar/03-damaged-on-delivery"}
+{"id": "ar-03-4", "lang": "ar", "q": "الطرد وصل مضروب والمزهرية اللي فيه انكسرت", "expect": "ar/03-damaged-on-delivery"}
+{"id": "en-04-1", "lang": "en", "q": "I ordered three things but only two came in the parcel", "expect": "en/04-missing-item"}
+{"id": "en-04-2", "lang": "en", "q": "one product is not in my delivery, what should I do", "expect": "en/04-missing-item"}
+{"id": "en-04-3", "lang": "en", "q": "the app says delivered but I never got the package", "expect": "en/04-missing-item"}
+{"id": "en-04-4", "lang": "en", "q": "my order came in pieces, is the rest still coming?", "expect": "en/04-missing-item"}
+{"id": "ar-04-1", "lang": "ar", "q": "طلبت ثلاث أغراض ووصلني اثنين بس", "expect": "ar/04-missing-item"}
+{"id": "ar-04-2", "lang": "ar", "q": "فيه منتج ناقص من الطلب، وش أسوي؟", "expect": "ar/04-missing-item"}
+{"id": "ar-04-3", "lang": "ar", "q": "التطبيق يقول تم التوصيل بس ما استلمت شي", "expect": "ar/04-missing-item"}
+{"id": "ar-04-4", "lang": "ar", "q": "الطلب وصلني على دفعات، الباقي جاي؟", "expect": "ar/04-missing-item"}
+{"id": "en-05-1", "lang": "en", "q": "how long does shipping take to Abu Dhabi", "expect": "en/05-delivery-times"}
+{"id": "en-05-2", "lang": "en", "q": "Can I get my order today?", "expect": "en/05-delivery-times"}
+{"id": "en-05-3", "lang": "en", "q": "is delivery free?", "expect": "en/05-delivery-times"}
+{"id": "en-05-4", "lang": "en", "q": "When do you deliver washing machines, can I pick a time?", "expect": "en/05-delivery-times"}
+{"id": "ar-05-1", "lang": "ar", "q": "كم ياخذ التوصيل لأبوظبي؟", "expect": "ar/05-delivery-times"}
+{"id": "ar-05-2", "lang": "ar", "q": "أقدر أستلم طلبي اليوم؟", "expect": "ar/05-delivery-times"}
+{"id": "ar-05-3", "lang": "ar", "q": "هل التوصيل مجاني؟", "expect": "ar/05-delivery-times"}
+{"id": "ar-05-4", "lang": "ar", "q": "متى توصلون الغسالة وهل أقدر أختار الوقت؟", "expect": "ar/05-delivery-times"}
+{"id": "en-06-1", "lang": "en", "q": "my order is 6 days late, do I get anything for that?", "expect": "en/06-late-delivery"}
+{"id": "en-06-2", "lang": "en", "q": "Do I get my shipping fee back if the parcel is late", "expect": "en/06-late-delivery"}
+{"id": "en-06-3", "lang": "en", "q": "the courier is two days behind schedule, any compensation", "expect": "en/06-late-delivery"}
+{"id": "en-06-4", "lang": "en", "q": "can the agent give a voucher for a delayed order without a supervisor?", "expect": "en/06-late-delivery"}
+{"id": "ar-06-1", "lang": "ar", "q": "طلبي متأخر 6 أيام، أحصل على تعويض؟", "expect": "ar/06-late-delivery"}
+{"id": "ar-06-2", "lang": "ar", "q": "هل ترجعون رسوم الشحن إذا تأخر الطرد؟", "expect": "ar/06-late-delivery"}
+{"id": "ar-06-3", "lang": "ar", "q": "الشحنة متأخرة يومين عن الموعد، فيه تعويض؟", "expect": "ar/06-late-delivery"}
+{"id": "ar-06-4", "lang": "ar", "q": "هل يقدر الموظف يعطي قسيمة للطلب المتأخر بدون مشرف؟", "expect": "ar/06-late-delivery"}
+{"id": "en-07-1", "lang": "en", "q": "I moved, can you send my order to my new flat?", "expect": "en/07-change-address"}
+{"id": "en-07-2", "lang": "en", "q": "wrong address on my order, can it be updated", "expect": "en/07-change-address"}
+{"id": "en-07-3", "lang": "en", "q": "the driver already has my parcel, can I change where it goes?", "expect": "en/07-change-address"}
+{"id": "en-07-4", "lang": "en", "q": "change shipping address to my office in Sharjah", "expect": "en/07-change-address"}
+{"id": "ar-07-1", "lang": "ar", "q": "انتقلت من بيتي، تقدرون ترسلون الطلب لشقتي الجديدة؟", "expect": "ar/07-change-address"}
+{"id": "ar-07-2", "lang": "ar", "q": "العنوان في الطلب غلط، ممكن أعدله؟", "expect": "ar/07-change-address"}
+{"id": "ar-07-3", "lang": "ar", "q": "الطرد صار مع المندوب، أقدر أغير مكان التوصيل؟", "expect": "ar/07-change-address"}
+{"id": "ar-07-4", "lang": "ar", "q": "أبي أغير عنوان الشحن لمكتبي في الشارقة", "expect": "ar/07-change-address"}
+{"id": "en-08-1", "lang": "en", "q": "I want to cancel the order I placed this morning", "expect": "en/08-cancel-order"}
+{"id": "en-08-2", "lang": "en", "q": "can I still cancel after it has shipped?", "expect": "en/08-cancel-order"}
+{"id": "en-08-3", "lang": "en", "q": "how do I call off a pre-order", "expect": "en/08-cancel-order"}
+{"id": "en-08-4", "lang": "en", "q": "I changed my mind about the sofa we ordered custom, can I cancel?", "expect": "en/08-cancel-order"}
+{"id": "ar-08-1", "lang": "ar", "q": "أبغى ألغي الطلب اللي سويته الصبح", "expect": "ar/08-cancel-order"}
+{"id": "ar-08-2", "lang": "ar", "q": "أقدر ألغي الطلب بعد ما انشحن؟", "expect": "ar/08-cancel-order"}
+{"id": "ar-08-3", "lang": "ar", "q": "كيف ألغي الطلب المسبق؟", "expect": "ar/08-cancel-order"}
+{"id": "ar-08-4", "lang": "ar", "q": "غيرت رأيي في الكنب اللي طلبناه تفصيل، أقدر ألغيه؟", "expect": "ar/08-cancel-order"}
+{"id": "en-09-1", "lang": "en", "q": "my laptop stopped charging after 8 months, is it covered?", "expect": "en/09-warranty"}
+{"id": "en-09-2", "lang": "en", "q": "what does the guarantee cover", "expect": "en/09-warranty"}
+{"id": "en-09-3", "lang": "en", "q": "where do I take my headphones for repair under warranty", "expect": "en/09-warranty"}
+{"id": "en-09-4", "lang": "en", "q": "do I need the paper receipt for a warranty claim?", "expect": "en/09-warranty"}
+{"id": "ar-09-1", "lang": "ar", "q": "اللابتوب وقف يشحن بعد 8 شهور، يشمله الضمان؟", "expect": "ar/09-warranty"}
+{"id": "ar-09-2", "lang": "ar", "q": "وش يغطي الضمان؟", "expect": "ar/09-warranty"}
+{"id": "ar-09-3", "lang": "ar", "q": "وين أودي السماعة للتصليح على الضمان؟", "expect": "ar/09-warranty"}
+{"id": "ar-09-4", "lang": "ar", "q": "لازم الإيصال الورقي عشان مطالبة الضمان؟", "expect": "ar/09-warranty"}
+{"id": "en-10-1", "lang": "en", "q": "I dropped my phone and cracked the screen, I have Care", "expect": "en/10-northwind-care"}
+{"id": "en-10-2", "lang": "en", "q": "how much is the excess for an accidental damage claim on a laptop", "expect": "en/10-northwind-care"}
+{"id": "en-10-3", "lang": "en", "q": "can I add extended protection after I already bought the tablet?", "expect": "en/10-northwind-care"}
+{"id": "en-10-4", "lang": "en", "q": "do you give a loaner phone while mine is being fixed", "expect": "en/10-northwind-care"}
+{"id": "ar-10-1", "lang": "ar", "q": "طاح جوالي وانكسرت الشاشة وعندي كير", "expect": "ar/10-northwind-care"}
+{"id": "ar-10-2", "lang": "ar", "q": "كم مبلغ التحمل لمطالبة ضرر عرضي على اللابتوب؟", "expect": "ar/10-northwind-care"}
+{"id": "ar-10-3", "lang": "ar", "q": "أقدر أضيف الحماية الممتدة بعد ما اشتريت التابلت؟", "expect": "ar/10-northwind-care"}
+{"id": "ar-10-4", "lang": "ar", "q": "تعطوني جوال بديل وقت تصليح جوالي؟", "expect": "ar/10-northwind-care"}
+{"id": "en-11-1", "lang": "en", "q": "I need someone to install my new oven", "expect": "en/11-technician-visit"}
+{"id": "en-11-2", "lang": "en", "q": "how much do you charge to mount a TV on the wall", "expect": "en/11-technician-visit"}
+{"id": "en-11-3", "lang": "en", "q": "can I reschedule the technician appointment for tomorrow", "expect": "en/11-technician-visit"}
+{"id": "en-11-4", "lang": "en", "q": "what times can the engineer come", "expect": "en/11-technician-visit"}
+{"id": "ar-11-1", "lang": "ar", "q": "أبي أحد يركب لي الفرن الجديد", "expect": "ar/11-technician-visit"}
+{"id": "ar-11-2", "lang": "ar", "q": "كم تكلفة تعليق التلفزيون على الجدار؟", "expect": "ar/11-technician-visit"}
+{"id": "ar-11-3", "lang": "ar", "q": "أقدر أغير موعد الفني لبكرة؟", "expect": "ar/11-technician-visit"}
+{"id": "ar-11-4", "lang": "ar", "q": "متى يقدر يجي الفني؟", "expect": "ar/11-technician-visit"}
+{"id": "en-12-1", "lang": "en", "q": "can I split the payment for a 4000 dirham TV into monthly payments?", "expect": "en/12-installments"}
+{"id": "en-12-2", "lang": "en", "q": "Is there interest on the 12 month plan", "expect": "en/12-installments"}
+{"id": "en-12-3", "lang": "en", "q": "I want to change my installment plan from 6 to 12 months", "expect": "en/12-installments"}
+{"id": "en-12-4", "lang": "en", "q": "which banks offer easy payment plans", "expect": "en/12-installments"}
+{"id": "ar-12-1", "lang": "ar", "q": "أقدر أقسط تلفزيون بـ 4000 درهم على شهور؟", "expect": "ar/12-installments"}
+{"id": "ar-12-2", "lang": "ar", "q": "فيه فوايد على التقسيط 12 شهر؟", "expect": "ar/12-installments"}
+{"id": "ar-12-3", "lang": "ar", "q": "أبغى أغير خطة الأقساط من 6 إلى 12 شهر", "expect": "ar/12-installments"}
+{"id": "ar-12-4", "lang": "ar", "q": "أي بنوك عندها تقسيط بدون فوائد؟", "expect": "ar/12-installments"}
+{"id": "en-13-1", "lang": "en", "q": "you took the money twice from my card", "expect": "en/13-duplicate-charge"}
+{"id": "en-13-2", "lang": "en", "q": "there are two pending amounts for the same order", "expect": "en/13-duplicate-charge"}
+{"id": "en-13-3", "lang": "en", "q": "I see a double payment on my bank statement", "expect": "en/13-duplicate-charge"}
+{"id": "en-13-4", "lang": "en", "q": "the customer was billed twice for 7000 AED, who approves the refund?", "expect": "en/13-duplicate-charge"}
+{"id": "ar-13-1", "lang": "ar", "q": "انخصم المبلغ مرتين من بطاقتي", "expect": "ar/13-duplicate-charge"}
+{"id": "ar-13-2", "lang": "ar", "q": "فيه مبلغين معلقين لنفس الطلب", "expect": "ar/13-duplicate-charge"}
+{"id": "ar-13-3", "lang": "ar", "q": "شايف دفعة مكررة في كشف الحساب", "expect": "ar/13-duplicate-charge"}
+{"id": "ar-13-4", "lang": "ar", "q": "العميل انخصم منه مرتين 7000 درهم، مين يوافق على الاسترداد؟", "expect": "ar/13-duplicate-charge"}
+{"id": "en-14-1", "lang": "en", "q": "I need a VAT invoice for my purchase", "expect": "en/14-invoices"}
+{"id": "en-14-2", "lang": "en", "q": "please email the bill to my work address instead", "expect": "en/14-invoices"}
+{"id": "en-14-3", "lang": "en", "q": "can you add our company TRN to the invoice?", "expect": "en/14-invoices"}
+{"id": "en-14-4", "lang": "en", "q": "where can I download my receipt as a PDF", "expect": "en/14-invoices"}
+{"id": "ar-14-1", "lang": "ar", "q": "أحتاج فاتورة ضريبية للمشتريات", "expect": "ar/14-invoices"}
+{"id": "ar-14-2", "lang": "ar", "q": "ممكن ترسلون الفاتورة على إيميل الشغل بدل إيميلي؟", "expect": "ar/14-invoices"}
+{"id": "ar-14-3", "lang": "ar", "q": "أبغى أضيف الرقم الضريبي للشركة في الفاتورة", "expect": "ar/14-invoices"}
+{"id": "ar-14-4", "lang": "ar", "q": "وين أنزل الفاتورة بصيغة PDF؟", "expect": "ar/14-invoices"}
+{"id": "en-15-1", "lang": "en", "q": "do you take American Express", "expect": "en/15-payment-methods"}
+{"id": "en-15-2", "lang": "en", "q": "is cash on delivery possible for a 5000 dirham order?", "expect": "en/15-payment-methods"}
+{"id": "en-15-3", "lang": "en", "q": "my card keeps getting declined at checkout", "expect": "en/15-payment-methods"}
+{"id": "en-15-4", "lang": "en", "q": "Can I pay the driver by card?", "expect": "en/15-payment-methods"}
+{"id": "ar-15-1", "lang": "ar", "q": "تقبلون أمريكان إكسبريس؟", "expect": "ar/15-payment-methods"}
+{"id": "ar-15-2", "lang": "ar", "q": "أقدر أدفع كاش عند الاستلام لطلب بـ 5000 درهم؟", "expect": "ar/15-payment-methods"}
+{"id": "ar-15-3", "lang": "ar", "q": "بطاقتي تنرفض كل ما أدفع", "expect": "ar/15-payment-methods"}
+{"id": "ar-15-4", "lang": "ar", "q": "أقدر أدفع للمندوب بالبطاقة؟", "expect": "ar/15-payment-methods"}
+{"id": "en-16-1", "lang": "en", "q": "how do I check how much is left on my voucher card", "expect": "en/16-gift-cards"}
+{"id": "en-16-2", "lang": "en", "q": "do gift cards expire", "expect": "en/16-gift-cards"}
+{"id": "en-16-3", "lang": "en", "q": "I lost the gift card my friend gave me", "expect": "en/16-gift-cards"}
+{"id": "en-16-4", "lang": "en", "q": "can I turn a gift card into cash?", "expect": "en/16-gift-cards"}
+{"id": "ar-16-1", "lang": "ar", "q": "كيف أعرف الرصيد المتبقي في بطاقة الهدية؟", "expect": "ar/16-gift-cards"}
+{"id": "ar-16-2", "lang": "ar", "q": "هل بطاقة الهدية لها تاريخ انتهاء؟", "expect": "ar/16-gift-cards"}
+{"id": "ar-16-3", "lang": "ar", "q": "ضيعت بطاقة الهدية اللي عطاني إياها صديقي", "expect": "ar/16-gift-cards"}
+{"id": "ar-16-4", "lang": "ar", "q": "أقدر أصرف بطاقة الهدية كاش؟", "expect": "ar/16-gift-cards"}
+{"id": "en-17-1", "lang": "en", "q": "I found the same blender cheaper at another shop", "expect": "en/17-price-match"}
+{"id": "en-17-2", "lang": "en", "q": "will you refund the difference if the price drops elsewhere", "expect": "en/17-price-match"}
+{"id": "en-17-3", "lang": "en", "q": "does price matching work with Amazon marketplace sellers?", "expect": "en/17-price-match"}
+{"id": "en-17-4", "lang": "en", "q": "competitor has it for less, can you match", "expect": "en/17-price-match"}
+{"id": "ar-17-1", "lang": "ar", "q": "لقيت نفس الخلاط أرخص في محل ثاني", "expect": "ar/17-price-match"}
+{"id": "ar-17-2", "lang": "ar", "q": "ترجعون الفرق إذا نزل السعر عند غيركم؟", "expect": "ar/17-price-match"}
+{"id": "ar-17-3", "lang": "ar", "q": "هل مطابقة السعر تشمل البائعين في أمازون؟", "expect": "ar/17-price-match"}
+{"id": "ar-17-4", "lang": "ar", "q": "المنافس يبيعه أرخص، تطابقون السعر؟", "expect": "ar/17-price-match"}
+{"id": "en-18-1", "lang": "en", "q": "what do I get with the yearly membership", "expect": "en/18-northwind-plus"}
+{"id": "en-18-2", "lang": "en", "q": "how do I cancel my Plus subscription and get my money back", "expect": "en/18-northwind-plus"}
+{"id": "en-18-3", "lang": "en", "q": "does the annual plan renew automatically", "expect": "en/18-northwind-plus"}
+{"id": "en-18-4", "lang": "en", "q": "is the 149 dirham membership worth it, what are the perks", "expect": "en/18-northwind-plus"}
+{"id": "ar-18-1", "lang": "ar", "q": "وش مميزات العضوية السنوية؟", "expect": "ar/18-northwind-plus"}
+{"id": "ar-18-2", "lang": "ar", "q": "كيف ألغي اشتراك بلس وأسترجع فلوسي؟", "expect": "ar/18-northwind-plus"}
+{"id": "ar-18-3", "lang": "ar", "q": "هل العضوية تتجدد تلقائي؟", "expect": "ar/18-northwind-plus"}
+{"id": "ar-18-4", "lang": "ar", "q": "اشتراك 149 درهم يستاهل؟ وش فوائده؟", "expect": "ar/18-northwind-plus"}
+{"id": "en-19-1", "lang": "en", "q": "can I swap my old iPhone for credit on a new one", "expect": "en/19-trade-in"}
+{"id": "en-19-2", "lang": "en", "q": "how much will you give me for my old laptop", "expect": "en/19-trade-in"}
+{"id": "en-19-3", "lang": "en", "q": "my old phone has a cracked back, can I still trade it", "expect": "en/19-trade-in"}
+{"id": "en-19-4", "lang": "en", "q": "what should I do with my data before handing in my old tablet", "expect": "en/19-trade-in"}
+{"id": "ar-19-1", "lang": "ar", "q": "أقدر أبدل جوالي القديم برصيد لجوال جديد؟", "expect": "ar/19-trade-in"}
+{"id": "ar-19-2", "lang": "ar", "q": "كم تعطوني على اللابتوب القديم؟", "expect": "ar/19-trade-in"}
+{"id": "ar-19-3", "lang": "ar", "q": "جوالي القديم ظهره مكسور، ينفع أبدله؟", "expect": "ar/19-trade-in"}
+{"id": "ar-19-4", "lang": "ar", "q": "وش أسوي ببياناتي قبل ما أسلم التابلت القديم؟", "expect": "ar/19-trade-in"}
+{"id": "en-20-1", "lang": "en", "q": "we want to buy 50 laptops for our office", "expect": "en/20-corporate-orders"}
+{"id": "en-20-2", "lang": "en", "q": "can our company get credit terms", "expect": "en/20-corporate-orders"}
+{"id": "en-20-3", "lang": "en", "q": "I need a quotation for a bulk purchase", "expect": "en/20-corporate-orders"}
+{"id": "en-20-4", "lang": "en", "q": "do you deliver to multiple branches of a business", "expect": "en/20-corporate-orders"}
+{"id": "ar-20-1", "lang": "ar", "q": "نبغى نشتري 50 لابتوب للمكتب", "expect": "ar/20-corporate-orders"}
+{"id": "ar-20-2", "lang": "ar", "q": "هل شركتنا تقدر تحصل على دفع آجل؟", "expect": "ar/20-corporate-orders"}
+{"id": "ar-20-3", "lang": "ar", "q": "أحتاج عرض سعر لكمية كبيرة", "expect": "ar/20-corporate-orders"}
+{"id": "ar-20-4", "lang": "ar", "q": "توصلون لأكثر من فرع للشركة؟", "expect": "ar/20-corporate-orders"}
+{"id": "en-21-1", "lang": "en", "q": "what time does the call centre close", "expect": "en/21-opening-hours"}
+{"id": "en-21-2", "lang": "en", "q": "are you open on public holidays", "expect": "en/21-opening-hours"}
+{"id": "en-21-3", "lang": "en", "q": "store timings during Ramadan", "expect": "en/21-opening-hours"}
+{"id": "en-21-4", "lang": "en", "q": "is anyone answering WhatsApp at midnight?", "expect": "en/21-opening-hours"}
+{"id": "ar-21-1", "lang": "ar", "q": "متى يسكر مركز الاتصال؟", "expect": "ar/21-opening-hours"}
+{"id": "ar-21-2", "lang": "ar", "q": "تفتحون في العطل الرسمية؟", "expect": "ar/21-opening-hours"}
+{"id": "ar-21-3", "lang": "ar", "q": "مواعيد الفروع في رمضان", "expect": "ar/21-opening-hours"}
+{"id": "ar-21-4", "lang": "ar", "q": "فيه أحد يرد على الواتساب نص الليل؟", "expect": "ar/21-opening-hours"}
+{"id": "en-22-1", "lang": "en", "q": "can I order online and pick it up in the mall", "expect": "en/22-click-and-collect"}
+{"id": "en-22-2", "lang": "en", "q": "my brother will collect the order for me, is that ok?", "expect": "en/22-click-and-collect"}
+{"id": "en-22-3", "lang": "en", "q": "how long will you hold my pickup order", "expect": "en/22-click-and-collect"}
+{"id": "en-22-4", "lang": "en", "q": "what ID do I need to collect from the store", "expect": "en/22-click-and-collect"}
+{"id": "ar-22-1", "lang": "ar", "q": "أقدر أطلب أونلاين وأستلم من المول؟", "expect": "ar/22-click-and-collect"}
+{"id": "ar-22-2", "lang": "ar", "q": "أخوي بيستلم الطلب بدالي، يصير؟", "expect": "ar/22-click-and-collect"}
+{"id": "ar-22-3", "lang": "ar", "q": "كم يوم تحتفظون بالطلب للاستلام؟", "expect": "ar/22-click-and-collect"}
+{"id": "ar-22-4", "lang": "ar", "q": "وش الإثبات المطلوب عشان أستلم من الفرع؟", "expect": "ar/22-click-and-collect"}
+{"id": "en-23-1", "lang": "en", "q": "I forgot my password", "expect": "en/23-account-access"}
+{"id": "en-23-2", "lang": "en", "q": "my account is locked after too many tries", "expect": "en/23-account-access"}
+{"id": "en-23-3", "lang": "en", "q": "I don't have access to my old email anymore, how do I log in", "expect": "en/23-account-access"}
+{"id": "en-23-4", "lang": "en", "q": "how do I turn on SMS codes when signing in", "expect": "en/23-account-access"}
+{"id": "ar-23-1", "lang": "ar", "q": "نسيت كلمة السر", "expect": "ar/23-account-access"}
+{"id": "ar-23-2", "lang": "ar", "q": "حسابي انقفل بعد محاولات كثيرة", "expect": "ar/23-account-access"}
+{"id": "ar-23-3", "lang": "ar", "q": "ما عاد عندي الإيميل القديم، كيف أدخل الحساب؟", "expect": "ar/23-account-access"}
+{"id": "ar-23-4", "lang": "ar", "q": "كيف أفعل رمز التحقق برسالة عند الدخول؟", "expect": "ar/23-account-access"}
+{"id": "en-24-1", "lang": "en", "q": "how many points do I earn per dirham", "expect": "en/24-rewards"}
+{"id": "en-24-2", "lang": "en", "q": "my loyalty points from last month's order are not showing", "expect": "en/24-rewards"}
+{"id": "en-24-3", "lang": "en", "q": "when do reward points expire", "expect": "en/24-rewards"}
+{"id": "en-24-4", "lang": "en", "q": "can I pay for the whole order with points?", "expect": "en/24-rewards"}
+{"id": "ar-24-1", "lang": "ar", "q": "كم نقطة أحصل عليها مقابل كل درهم؟", "expect": "ar/24-rewards"}
+{"id": "ar-24-2", "lang": "ar", "q": "نقاط الولاء من طلب الشهر الماضي ما ظهرت", "expect": "ar/24-rewards"}
+{"id": "ar-24-3", "lang": "ar", "q": "متى تنتهي صلاحية النقاط؟", "expect": "ar/24-rewards"}
+{"id": "ar-24-4", "lang": "ar", "q": "أقدر أدفع الطلب كامل بالنقاط؟", "expect": "ar/24-rewards"}
+{"id": "en-25-1", "lang": "en", "q": "please delete my account and all my data", "expect": "en/25-privacy"}
+{"id": "en-25-2", "lang": "en", "q": "I want a copy of the personal information you hold about me", "expect": "en/25-privacy"}
+{"id": "en-25-3", "lang": "en", "q": "stop sending me promotional texts", "expect": "en/25-privacy"}
+{"id": "en-25-4", "lang": "en", "q": "why do you keep my invoices after I close the account", "expect": "en/25-privacy"}
+{"id": "ar-25-1", "lang": "ar", "q": "أبغى تحذفون حسابي وكل بياناتي", "expect": "ar/25-privacy"}
+{"id": "ar-25-2", "lang": "ar", "q": "أبي نسخة من بياناتي الشخصية اللي عندكم", "expect": "ar/25-privacy"}
+{"id": "ar-25-3", "lang": "ar", "q": "وقفوا الرسائل الترويجية", "expect": "ar/25-privacy"}
+{"id": "ar-25-4", "lang": "ar", "q": "ليش تحتفظون بفواتيري بعد إغلاق الحساب؟", "expect": "ar/25-privacy"}

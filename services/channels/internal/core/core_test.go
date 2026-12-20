@@ -11,7 +11,7 @@ import (
 
 func TestDetectLanguage(t *testing.T) {
 	for in, want := range map[string]string{
-		"مرحبا، أحتاج مساعدة": "ar", "Hello, I need help": "en", "My order رقم 123": "ar", "12345": "",
+		"مرحبا، أحتاج مساعدة": "ar", "Hello, I need help": "en", "My order رقم 123": "en", "وين طلبي order 123": "ar", "12345": "", "ok": "", "abi a3ref el raseed": "ar",
 	} {
 		if got := DetectLanguage(in); got != want {
 			t.Errorf("DetectLanguage(%q) = %q, want %q", in, got, want)
@@ -95,5 +95,24 @@ func TestWindowOpen(t *testing.T) {
 	}
 	if WindowOpen(model.Conversation{LastCustomerMessageAt: &old}, now) || WindowOpen(model.Conversation{}, now) {
 		t.Error("window open after 25 h or with no customer message")
+	}
+}
+
+func TestParseSurveyReply(t *testing.T) {
+	scores := map[string]int{"5": 5, " 4 ": 4, "3.": 3, "١": 1, "٥": 5, "۴": 4, "5/5": 5, "4 out of 5": 4, "2 stars": 2, "⭐⭐⭐": 3, "٤ من ٥": 4, "５": 5}
+	for in, want := range scores {
+		if got, out, ok := ParseSurveyReply(in); !ok || out || got != want {
+			t.Errorf("ParseSurveyReply(%q) = %d %v %v, want %d", in, got, out, ok, want)
+		}
+	}
+	for _, in := range []string{"STOP", "stop.", "Unsubscribe", "توقف", "إيقاف", "no more surveys"} {
+		if _, out, ok := ParseSurveyReply(in); !ok || !out {
+			t.Errorf("ParseSurveyReply(%q): not an opt-out", in)
+		}
+	}
+	for _, in := range []string{"0", "6", "10", "I want order 5", "5 but the delivery is late", "hello", "⭐⭐⭐⭐⭐⭐", "", "stop the delivery"} {
+		if _, _, ok := ParseSurveyReply(in); ok {
+			t.Errorf("ParseSurveyReply(%q) taken as an answer", in)
+		}
 	}
 }

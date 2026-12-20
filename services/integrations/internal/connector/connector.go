@@ -39,6 +39,10 @@ const (
 	CapCallEvents Capability = "call_events"
 	// CapMissedCallNotify posts a notification when an inbound call is missed.
 	CapMissedCallNotify Capability = "missed_call_notify"
+	// CapTicketCreate opens a ticket or case (the create_ticket AI action, ADR 0023).
+	CapTicketCreate Capability = "ticket_create"
+	// CapCustomAction runs a company's no-code REST action (build plan P3-10); no connector declares it.
+	CapCustomAction Capability = "custom_action"
 )
 
 // FieldType is the type of a config or secret field.
@@ -197,6 +201,34 @@ type CallEventSink interface {
 	DeliverCallEvent(ctx context.Context, ev LiveCallEvent) error
 }
 
+// TicketCreator opens a ticket or case in the remote system. It must be
+// idempotent on req.IdempotencyKey: a retry with the same key returns the
+// first ticket. It returns ErrNotConfigured when this connection is not set
+// up for tickets, so the engine tries the next one.
+type TicketCreator interface {
+	CreateTicket(ctx context.Context, req TicketRequest) (TicketRef, error)
+}
+
+// ErrNotConfigured: the connection does not do this (optional settings unset).
+var ErrNotConfigured = errors.New("not configured on this connection")
+
+// TicketRequest is a new ticket. Text fields come from an AI action's
+// arguments, which the AI gateway has checked against the action's schema.
+type TicketRequest struct {
+	IdempotencyKey string `json:"-"`
+	Subject        string `json:"subject"`
+	Details        string `json:"details,omitempty"`
+	Priority       string `json:"priority,omitempty"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	CallerNumber   string `json:"caller_number,omitempty"`
+}
+
+// TicketRef is the ticket the remote system created.
+type TicketRef struct {
+	ID  string `json:"ticket_id"`
+	URL string `json:"url,omitempty"`
+}
+
 // MissedCallNotifier posts a missed-call notification.
 type MissedCallNotifier interface {
 	NotifyMissedCall(ctx context.Context, rec CallRecord) error
@@ -216,7 +248,38 @@ type Contact struct {
 	OwnerID     string `json:"owner_external_id,omitempty"`
 	// URL opens the record in the remote system (screen-pop).
 	URL string `json:"url,omitempty"`
+	// Profile holds the business facts for the Customer 360 card (P3-12), when the connection maps them.
+	Profile *Profile `json:"profile,omitempty"`
 }
+
+// Profile is what a business system knows about a customer that helps the agent on the call (build plan
+// P3-12): segment, lifetime value, open cases and recent orders. Every part is optional; a connector fills
+// what its connection maps and leaves the rest empty.
+type Profile struct {
+	Segment       string        `json:"segment,omitempty"`
+	LifetimeValue *Money        `json:"lifetime_value,omitempty"`
+	OpenCases     []ProfileItem `json:"open_cases,omitempty"`
+	RecentOrders  []ProfileItem `json:"recent_orders,omitempty"`
+}
+
+// Money is an amount in a currency (ISO 4217 code, or "" when the system does not say).
+type Money struct {
+	Amount   float64 `json:"amount"`
+	Currency string  `json:"currency,omitempty"`
+}
+
+// ProfileItem is one case or order on the card: newest first, at most ProfileItems of each.
+type ProfileItem struct {
+	ID     string     `json:"id"`
+	Title  string     `json:"title,omitempty"`
+	Status string     `json:"status,omitempty"`
+	Amount *Money     `json:"amount,omitempty"`
+	At     *time.Time `json:"at,omitempty"`
+	URL    string     `json:"url,omitempty"`
+}
+
+// ProfileItems is how many cases and orders a profile carries.
+const ProfileItems = 3
 
 // Direction values follow the call events (ADR 0004).
 const (

@@ -1,12 +1,13 @@
+import "./call-panel.css";
+import { publicPilot } from "@/lib/pilot";
 import { useEffect, useRef, useState } from "react";
 import { LinkExtension } from "./LinkExtension";
-import { Link, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
-import { Grid3x3, History, MicOff, Phone, PhoneIncoming, PhoneMissed, PhoneOff, Video } from "lucide-react";
+import { Minus, Maximize2, Grid3x3, History, MicOff, Phone, PhoneIncoming, PhoneMissed, PhoneOff } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { Avatar } from "@/components/ui/misc";
 import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/cn";
 import { duration, phone } from "@/lib/format";
@@ -31,7 +32,7 @@ export function PhonePanel({ tid, sp, now, compact, onDialled }: { tid: string; 
     if (tab === "missed" && sp.missed) sp.markMissedSeen();
   }, [tab, sp.missed, sp]);
 
-  if (sp.call) return <InCall sp={sp} now={now} compactKeys={compact} />;
+  if (sp.call) return null;
 
   function callBack(n: string) {
     if (sp.enabled && sp.status === "ready") {
@@ -94,7 +95,7 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
   const [open, setOpen] = useState(false);
   const now = useNow();
   const c = sp?.call;
-  const ringing = c?.direction === "incoming" && c.state === "ringing";
+  const ringing = c?.direction === "incoming" && c.state === "ringing" && !c.answering;
 
   // A missed call while the phone is closed gets a toast with a call-back action.
   const lastShown = useRef<string | null>(null);
@@ -108,6 +109,15 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
       action: { label: "Call back", onClick: () => { try { sp.dial(e.peer); } catch (err) { toast.error(errorText(err)); } } },
     });
   }, [sp, sp?.lastEnded, open]);
+
+  const lastOutcome = useRef<string | null>(null);
+  useEffect(() => {
+    const e = sp?.lastEnded;
+    if (!e || (e.direction !== "outgoing" && e.result !== "failed") || e.micIssue || e.result === "answered" || e.reason === "Cancelled" || lastOutcome.current === e.id) return;
+    lastOutcome.current = e.id;
+    const who = e.peerName || phone(e.peer);
+    toast.message(e.result === "busy" ? who + " is busy" : e.result === "declined" ? who + " declined the call" : e.reason || "Call ended", { id: "dial-" + e.id });
+  }, [sp?.lastEnded]);
 
   // A call that failed because the microphone could not open says why, and where to fix it.
   const navigate = useNavigate();
@@ -125,12 +135,23 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
     });
   }, [sp?.lastEnded, tid, navigate]);
 
+  useEffect(() => { if (c?.id) setOpen(false); }, [c?.id]);
   if (!tid || reason === "no_tenant") return null;
 
   function onOpenChange(v: boolean) {
+    if (c) {
+      window.dispatchEvent(new Event("zc:restore-call"));
+      return;
+    }
+    const homeDial=document.querySelector<HTMLInputElement>('[data-testid="home-phone"] [data-testid="dial-input"]');
+    if (v && homeDial && sp?.enabled && sp.status==="ready" && !sp.missed) {
+      homeDial.scrollIntoView({block:"nearest"});
+      homeDial.focus();
+      return;
+    }
     setOpen(v);
     // Ask once, so an incoming call can alert you while this tab is in the background.
-    if (v && "Notification" in window && Notification.permission === "default") void Notification.requestPermission().catch(() => {});
+    if (!publicPilot && v && "Notification" in window && Notification.permission === "default") void Notification.requestPermission().catch(() => {});
   }
 
   const status = sp ? (sp.enabled ? sp.status : "off") : "off";
@@ -138,11 +159,12 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
 
   return (
     <Popover.Root open={open} onOpenChange={onOpenChange}>
-      <Tip label={c ? "Open the call" : "Phone"} side="bottom">
+      <Tip label={c ? "Open the call" : "Dial pad"} side="bottom">
         <Popover.Trigger asChild>
           <button
             type="button"
-            aria-label={sp?.missed ? `Phone, ${sp.missed} missed calls` : "Phone"}
+            // The name starts with what the button shows ("Dial pad · 1001" and the badge's count), so voice control works.
+            aria-label={c ? "Show call controls" : sp?.missed ? `Dial pad${sp.extension ? " · " + sp.extension : ""} ${sp.missed > 9 ? "9+" : sp.missed} missed ${sp.missed === 1 ? "call" : "calls"}` : `Dial pad${sp?.extension ? " · " + sp.extension : ""}`}
             data-testid="phone-dock"
             className={cn(
               "relative flex h-9 items-center gap-2 rounded-lg px-2.5 text-[13px] font-medium transition-colors",
@@ -150,12 +172,14 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
             )}
           >
             {ringing ? <PhoneIncoming className="h-[18px] w-[18px]" /> : <Phone className="h-[18px] w-[18px]" />}
+            {!c && <span className="hidden sm:inline">Dial pad{sp?.extension?" · "+sp.extension:""}</span>}
             {c && (
               <span className="hidden font-mono tabular sm:inline">
-                {c.state === "talking" ? duration((now - (c.answeredAt ?? now)) / 1000) : ringing ? "Incoming" : "Calling…"}
+                {c.state === "talking" ? duration((now - (c.answeredAt ?? now)) / 1000) : ringing ? "Incoming" : c.answering ? "Connecting…" : "Calling…"}
               </span>
             )}
             {!c && <span className={cn("absolute bottom-1.5 left-[25px] h-2 w-2 rounded-full ring-2 ring-card", dot)} />}
+            {!!sp?.missed && !c && " "}
             {!!sp?.missed && !c && (
               <span className="absolute -right-0.5 -top-0.5 min-w-[17px] rounded-full bg-danger px-1 text-center text-[10.5px] font-semibold leading-[17px] text-white tabular" data-testid="missed-badge">
                 {sp.missed > 9 ? "9+" : sp.missed}
@@ -170,7 +194,7 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
           sideOffset={8}
           collisionPadding={12}
           onOpenAutoFocus={(e) => e.preventDefault()}
-          className="z-50 w-[340px] max-w-[calc(100vw-24px)] rounded-xl border border-border bg-card shadow-pop animate-slide-up"
+          className="z-50 max-h-[var(--radix-popover-content-available-height)] overflow-y-auto w-[340px] max-w-[calc(100vw-24px)] rounded-xl border border-border bg-card shadow-pop animate-slide-up"
           data-testid="phone-panel"
         >
           <div className="flex items-center gap-2 border-b border-border px-4 py-3">
@@ -190,7 +214,7 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
             {sp ? (
               <>
                 <ConnectionProblem sp={sp} />
-                {!sp.enabled && !c && <p className="text-[12px] text-muted-fg">The browser phone is off. Calls ring your desk phone, and the keypad places calls from it.</p>}
+                {!publicPilot && !sp.enabled && !c && <p className="text-[12px] text-muted-fg">The browser phone is off. Calls ring your desk phone, and the keypad places calls from it.</p>}
                 <PhonePanel tid={tid} sp={sp} now={now} compact />
               </>
             ) : (
@@ -205,27 +229,42 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
   );
 }
 
-/** Incoming call card, bottom right on every page, while the phone panel is closed. */
+/** One shared surface follows the call from ringing through hangup. */
 export function IncomingCallPopup() {
   const { phone: sp } = usePhone();
-  const c = sp?.call;
-  if (!sp || !c || c.direction !== "incoming" || c.state !== "ringing") return null;
-  return (
-    <div role="alertdialog" aria-label="Incoming call" data-testid="incoming-call"
-      className="fixed bottom-4 right-4 z-[60] w-[320px] max-w-[calc(100vw-32px)] rounded-2xl border border-border bg-card p-4 shadow-pop animate-slide-up">
-      <div className="flex items-center gap-3">
-        <Avatar name={c.peerName ?? c.peer} size={44} className="animate-ring rounded-full" />
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-[11.5px] font-medium uppercase tracking-[0.06em] text-st-ringing">{c.videoOffered ? <Video className="h-3.5 w-3.5" /> : <PhoneIncoming className="h-3.5 w-3.5" />}{c.videoOffered ? "Incoming video call" : "Incoming call"}</div>
-          <div className="truncate text-[15px] font-semibold">{c.peerName ?? phone(c.peer)}</div>
-          {c.peerName && <div className="truncate font-mono text-[12px] text-muted-fg">{phone(c.peer)}</div>}
-        </div>
-      </div>
-      <div className={cn("mt-3 grid gap-2", c.videoOffered ? "grid-cols-3" : "grid-cols-2")}>
-        <Button variant="outlineDanger" onClick={sp.decline}><PhoneOff className="h-4 w-4" />Decline</Button>
-        <Button variant={c.videoOffered ? "secondary" : "success"} onClick={() => sp.answer()} data-testid="popup-answer"><Phone className="h-4 w-4" />{c.videoOffered ? "Audio" : "Answer"}</Button>
-        {c.videoOffered && <Button variant="success" onClick={() => sp.answer({ video: true })} data-testid="popup-answer-video"><Video className="h-4 w-4" />Video</Button>}
-      </div>
+  if (!sp?.call) return null;
+  return <CallPanel key={sp.call.id} sp={sp}/>;
+}
+
+function CallPanel({sp}:{sp:Softphone}) {
+  const c=sp.call!;
+  const now=useNow();
+  const [mini,minimize]=useState(false);
+  const incoming=c.state==="ringing" && !c.answering;
+  useEffect(()=>{
+    const restore=()=>minimize(false);
+    window.addEventListener("zc:restore-call",restore);
+    return ()=>window.removeEventListener("zc:restore-call",restore);
+  },[]);
+  const video=c.state==="talking" && (c.video.local || c.video.remote);
+  return <section role={incoming?"alertdialog":"region"} aria-label={incoming?"Incoming call":"Call controls"}
+    data-testid={incoming?"incoming-call":"call-panel"}
+    data-minimized={mini} className={cn("zc-call-panel pointer-events-auto fixed z-[65] bottom-2 right-2 sm:bottom-5 sm:right-5 overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card text-fg shadow-2xl",
+      "max-w-[calc(100vw-16px)] max-h-[calc(100dvh-24px)]",
+      mini?"w-[312px]":video?"w-[512px]":"w-[360px]")}>
+    {mini && <div className="flex items-center gap-2 p-2">
+      <button type="button" className="flex min-w-0 flex-1 items-center gap-3 rounded-xl p-2 text-left hover:bg-muted" aria-label="Restore call" onClick={()=>minimize(false)}>
+        <Maximize2 size={17} className="shrink-0 text-primary"/>
+        <span className="min-w-0"><b className="block truncate text-sm">{c.peerName||phone(c.peer)}</b>
+          <span className="text-xs tabular text-muted-fg">{c.held||c.remoteHeld?"On hold":c.answeredAt?duration((now-c.answeredAt)/1000):"Calling…"}{c.muted?" · Muted":""}{c.video.screen?" · Sharing":c.video.local?" · Camera on":""}</span>
+        </span>
+      </button>
+      <Button variant="danger" size="icon" aria-label="End call" onClick={sp.hangup}><PhoneOff size={18}/></Button>
+    </div>}
+    <div hidden={mini} className="relative p-4">
+      {c.state==="talking" && <button type="button" aria-label="Minimize call" title="Minimize call" onClick={()=>minimize(true)}
+        className="absolute right-3 top-3 grid h-9 w-9 place-items-center rounded-full bg-muted hover:text-primary"><Minus size={18}/></button>}
+      <InCall sp={sp} now={now} compactKeys/>
     </div>
-  );
+  </section>;
 }

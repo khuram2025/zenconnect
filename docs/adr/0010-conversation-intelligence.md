@@ -96,7 +96,14 @@ All use the ADR 0003 envelope, `correlationid` = `call_id`, `subject` = `call/<c
 | `segment_transcribed` | `segment_id`, `seq`, `speaker` (customer, agent, system, unknown), `text`, `lang`, `start_ms`, `end_ms`, `confidence` |
 | `live.segment_partial` | core NATS only, not stored: `speaker`, `text`, `lang`, `start_ms`, `end_ms` |
 | `sentiment_scored` | `speaker` (always `customer`), `score` (-1..1), `label`, `trend` (rising, steady, falling), `method`, `at`, `segment_end_ms` |
-| `suggestion_made` | `suggestion_id`, `kind` (reply, next_action, knowledge, compliance), `source` (rule, knowledge, model), `title`, `text`, `citations [{article_id, title}]` |
+| `suggestion_made` | `suggestion_id`, `kind` (reply, next_action, knowledge, compliance, action), `source` (rule, knowledge, model), `title`, `text`, `citations [{article_id, title}]`; kind action also `action {tool, arguments}` (P2-11); P2-09 replies also `language`, `english` (the reply in English when the customer's language is not English), `rephrase_of` |
+| `segment_translated` | a live line in the other side's language (P2-10): `segment_id`, `seq`, `speaker`, `lang` (source), `target_lang`, `translation`, `translation_ms` |
+| `suggestion_used` | the agent pressed Use reply (P2-09): `suggestion_id`, `by`, `at` |
+| `detected_updated` | core NATS and stream, the live "detected so far" chips (P2-09): `chips [{kind, label, value}]` (kind language, reference, email, sentiment, wants_person) |
+| `action_run` | a copilot action the agent ran (P2-11, ADR 0023 section 9): `copilot_action_id`, `tool`, `status` (succeeded, failed, refused, needs_approval, needs_confirmation), `summary` (chip text), `reason`, `run_id`, `suggestion_id`, `by`, `approval_id`, `approved_by`, `at` |
+| `approval_requested` | an agent's copilot action waits for a supervisor (ADR 0023 section 9, migration 082): `copilot_approval_id`, `call_id`, `tool`, `status` pending, `requested_by`, `agent_extension`, `approver_roles`, `reasons`, `expires_at` (no arguments) |
+| `approval_decided` | a supervisor approved or refused it: the same fields with `status`, `decided_by`, `decided_role`, and `copilot_action_id`, `run_status`, `summary` of the resulting run |
+| `approval_expired` | nobody decided in time: the same fields, `status` expired; the resulting run is `refused` |
 | `alert_raised` / `alert_resolved` | `alert_id` (stable per call and kind), `kind` (negative_sentiment, escalation_risk, compliance, long_silence), `severity`, `message` |
 | `summary_generated` / `summary_confirmed` | `summary`, `disposition`, `fields`, `status`, `method`, `contact_id` (`confirmed_by` on confirmed) |
 | `evaluation_completed` | `evaluation_id`, `contact_id`, `agent_id` (acd_agents.id), `extension`, `scorecard_id`, `scorecard_name`, `scorecard_version`, `score_pct`, `passed`, `auto_fail`, `evaluator` (ai, human), `status` (auto, reviewed, disputed, resolved), `needs_review`, `evaluated_at`, `sections [{name, score_pct}]`, `customer_sentiment` (positive, neutral, negative, null). Re-published with the same id after reviews; consumers keep the latest. |
@@ -144,12 +151,54 @@ post-call job 3 minutes later when the live transcript is empty or unlabelled
 then replaces the live lines (`conversation.source` = `recording`) and the job
 runs at once. conv-intel also follows `call.answered` (with
 `answered_by_extension`) so calls without ACD are analysed. Transcript search
-uses a GIN index on `to_tsvector('simple', text)` (migration 021); call
-insights live in `insight_call_insights` (migration 021).
+matches a stored `search_tsv` = `to_tsvector('kb_text', kb_normalize(text))`
+(migrations 101-102, replacing 021's 'simple' index: under FORCE RLS a
+full-text index is never used for zen_app because `@@` is not leakproof, so
+the tenant's lines are scanned and the vector is computed once, on write),
+the knowledge base's Arabic / English normalisation and stemmers, so Arabic
+spellings of a word find each other;
+tracker, reason-keyword, copilot and QA phrase matching and Ask's topic
+matching fold text with the same rules (kbtext.Normalize) (build plan P5-10).
+Call insights live in `insight_call_insights` (migration 021).
 
 Speech provider keys chosen in the console (ADR 0016) are read from the AI
 gateway per tenant and task (`stt-live`, `stt-batch`), cached for 60 s and
 never logged; without picks the service's own `SPEECH_PROVIDERS` apply.
+
+### 10. Suggested reply in the customer's language (P2-09, added 2026-12-16)
+
+Each finished customer sentence on a live call starts one suggested reply
+(kind `reply`), at most one in flight per call; a sentence that arrives
+meanwhile replaces the waiting one, so the agent always sees a reply to the
+latest thing said. The customer's language comes from the segment's `lang`,
+else the conversation's, else the script of the text. The knowledge base is
+searched with the last two customer lines in that language, falling back to
+any language. With a model (gateway configured and `model_suggestions` on) the
+reply is asked for as JSON `{reply, english, citations}` within an 1800 ms
+budget, `english` kept only when the language is not English and citations
+only to articles offered. Without a model (mock or no key) the reply is the
+best-matching passage of the article, so there is no English line.
+Rephrase (`POST .../suggestions/{id}/rephrase`, live calls only) asks the model
+for another wording or takes the next passage; `rephrase_of` links it.
+Use reply (`POST .../suggestions/{id}/use`) stamps `used_at` / `used_by` once
+and publishes `suggestion_used`. "Detected so far" chips (language, order or
+reference numbers, e-mail, customer sentiment, asked for a person) are kept in
+memory per live call, published as `detected_updated` when they change and
+served at `GET .../conversations/{call_id}/detected`. Migration 106 adds
+`language`, `english`, `rephrase_of`, `used_at`, `used_by` to
+`insight_suggestions`.
+
+### 11. Live translation (P2-10, added 2026-12-16)
+
+Each finished live segment not in its reader's language is translated through the AI gateway route
+`translate` (its own task in the model catalogue; the copilot off switch covers it): the customer's lines
+into the agents' language (setting `translate_to`, default `en`), the agent's lines into the customer's latest
+language. The source language is the recognizer's, else the letters. At most three translations run at once
+per call, and one not ready within 1400 ms of the segment is dropped, so a late line never appears out of
+place (the plan's target is 1.5 s). The translation is stored on the segment (`translation`,
+`translation_lang`, `translation_ms`, migration 107, same card-number rule and erasure as the text) and
+published as `segment_translated`. With only the offline mock there is no translation and
+`GET .../detected` reports `translation: no_model`; `live_translation: false` turns it off (`off`).
 
 ## Consequences
 

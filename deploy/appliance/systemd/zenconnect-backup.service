@@ -1,0 +1,18 @@
+# Scheduled encrypted backup to the target in /opt/zenconnect/backup-policy.json (build plan P6-03).
+# Install: copy this, zenconnect-backup.timer and the restore-test pair to /etc/systemd/system/, then
+#   systemctl daemon-reload && systemctl enable --now zenconnect-backup.timer zenconnect-restore-test.timer
+# Each run writes /opt/zenconnect/backups/status/runs/<run>.json; the ops service alerts on a failed or
+# missing backup (docs/ops/alerts.md). See docs/runbooks/backup-restore.md.
+[Unit]
+Description=ZenConnect scheduled backup
+Requires=docker.service
+After=docker.service zenconnect.service
+
+[Service]
+Type=oneshot
+Environment=ZC_ROOT=/opt/zenconnect
+ExecStart=/usr/local/sbin/zenctl backup --scheduled
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=6h

@@ -16,6 +16,7 @@ import (
 
 	"github.com/khuram2025/zenconnect/services/dialer/internal/auth"
 	"github.com/khuram2025/zenconnect/services/dialer/internal/compliance"
+	"github.com/khuram2025/zenconnect/services/dialer/internal/crm"
 	"github.com/khuram2025/zenconnect/services/dialer/internal/natsio"
 	"github.com/khuram2025/zenconnect/services/dialer/internal/phone"
 	"github.com/khuram2025/zenconnect/services/dialer/internal/runtime"
@@ -96,8 +97,26 @@ func run(log *slog.Logger) error {
 	}
 	go m.Run(ctx, 500*time.Millisecond)
 
+	// P4-14: each completed attempt's result to the company's CRM through the action framework (ADR 0023),
+	// with the dialer's own signing key (service:dialer), the AI gateway's grant and services/integrations.
+	crmOn := false
+	if kf, gw, in := os.Getenv("DIALER_SIGNING_KEY_FILE"), os.Getenv("AI_GATEWAY_URL"), os.Getenv("INTEGRATIONS_URL"); kf != "" && gw != "" && in != "" {
+		signer, err := crm.LoadSigner(kf, env("DIALER_SIGNING_KEY_ID", "dialer"))
+		if err != nil {
+			// Dialling does not depend on it: run without, and say how to fix it (deploy/compose/service-keys.sh).
+			log.Error("results to CRM off: no usable signing key (run deploy/compose/service-keys.sh)", "file", kf, "err", err)
+		} else {
+			wr := &crm.Writer{Store: st, Signer: signer, GatewayURL: gw, IntegrationURL: in, Log: log, Publish: m.Pub.Publish}
+			go wr.Run(ctx, 2*time.Second)
+			crmOn = true
+			log.Info("results to CRM enabled", "ai_gateway", gw, "integrations", in)
+		}
+	} else {
+		log.Info("results to CRM off: set DIALER_SIGNING_KEY_FILE, AI_GATEWAY_URL and INTEGRATIONS_URL to enable")
+	}
+
 	srv := &server.Server{
-		Store: st, Engines: m, Log: log,
+		Store: st, Engines: m, Log: log, CRMEnabled: crmOn,
 		Verifier: &auth.Verifier{Keys: keys, Issuer: env("AUTH_ISSUER", "zenconnect"), Audience: env("AUTH_AUDIENCE", "dialer")},
 		Ready: func(ctx context.Context) error {
 			if err := st.Ping(ctx); err != nil {

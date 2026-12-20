@@ -72,6 +72,15 @@ type Source struct {
 	TimeCol     string            // event time column (empty for interval sources)
 	Interval    bool              // facts are intervals that must be split across time buckets
 	Dims        map[string]sourceDim
+	// Scope limits rows to a supervisor's queues (migration 115); nil: the source cannot be limited, so a
+	// limited supervisor cannot use its metrics.
+	Scope *sourceScope
+}
+
+// sourceScope is a condition with {q} (queue ids), {e} (agent extensions) and {a} (agent ids), each text[].
+type sourceScope struct {
+	Expr  string
+	Needs []string
 }
 
 // Catalog is the full set of sources, metrics and dimensions.
@@ -95,6 +104,13 @@ const agentFilter = `(%[1]s.agent_id::text = ANY(%[2]s) OR %[1]s.extension = ANY
 const queueFilter = `%[1]s.queue_id IN (SELECT id FROM acd_queues WHERE id::text = ANY(%[2]s) OR name = ANY(%[2]s)
   OR number = ANY(%[2]s) OR lower(display_name) = ANY(%[3]s))`
 
+// Survey rows keep the agent and queue ids as text (an agent filter takes the id or name).
+const surveyAgentFilter = `(%[1]s.agent_id = ANY(%[2]s) OR %[1]s.agent_id IN (SELECT id::text FROM acd_agents
+  WHERE lower(display_name) = ANY(%[3]s)))`
+
+const surveyQueueFilter = `%[1]s.queue_id IN (SELECT id::text FROM acd_queues WHERE id::text = ANY(%[2]s) OR name = ANY(%[2]s)
+  OR number = ANY(%[2]s) OR lower(display_name) = ANY(%[3]s))`
+
 const waitBand = `CASE WHEN %[1]s.wait_seconds IS NULL THEN NULL
   WHEN %[1]s.wait_seconds < 10 THEN '0-10s' WHEN %[1]s.wait_seconds < 20 THEN '10-20s'
   WHEN %[1]s.wait_seconds < 30 THEN '20-30s' WHEN %[1]s.wait_seconds < 60 THEN '30-60s'
@@ -105,23 +121,24 @@ const waitBand = `CASE WHEN %[1]s.wait_seconds IS NULL THEN NULL
 const callDirection = `coalesce(r.direction, CASE WHEN c.call_class = 'internal' THEN 'internal'
   WHEN c.call_class IS NOT NULL AND c.call_class <> '' THEN 'outbound' ELSE 'unknown' END)`
 
-// callQueue sums up a call's queue visits (those in the period, give or take a day): whether an agent answered it, when, and who. Calls
-// that reach a queue or an IVR are answered by the phone system itself (to play prompts and hold
-// music), so cdrs.answer_stamp alone would count a caller who hung up in the queue as answered.
-const callQueue = `LEFT JOIN (SELECT ql.call_id, min(ql.answered_at) AS answered_at,
-    (array_agg(ql.extension ORDER BY ql.answered_at) FILTER (WHERE ql.answered_at IS NOT NULL))[1] AS extension, true AS queued
-  FROM rpt_queue_legs ql WHERE ql.call_id IS NOT NULL
-   AND ql.leg_started_at >= {from} - interval '1 day' AND ql.leg_started_at < {to} + interval '1 day'
- GROUP BY ql.call_id) q ON q.call_id = c.call_uuid::text`
+// Use the same outcome as the phone and call detail report. Restricted reports
+// use the internal extension only and never read caller ID or recording paths.
+// callQueue gives q: who answered the call, when, and the talk time (rpt_call_outcome, 062/098). Finished
+// calls read the outcome reporting stored for them (rpt_call_outcomes, 109; OutcomeStore fills it) while their
+// record still has the values it was worked out from; other calls work it out on the fly (about 30 us a call).
+const callQueue = `LEFT JOIN rpt_call_outcomes oc ON oc.tenant_id = c.tenant_id AND oc.call_uuid = c.call_uuid
+  AND oc.in_raw IS NOT DISTINCT FROM c.destination_number AND oc.in_caller IS NOT DISTINCT FROM c.caller_extension
+  AND oc.in_answer IS NOT DISTINCT FROM c.answer_stamp AND oc.in_end IS NOT DISTINCT FROM c.end_stamp
+  AND oc.in_bill IS NOT DISTINCT FROM c.billsec
+LEFT JOIN LATERAL (SELECT oc.destination, oc.extension, oc.queue_id, oc.answered, oc.answered_at, oc.talk_seconds
+    WHERE oc.call_uuid IS NOT NULL
+  UNION ALL
+  SELECT * FROM rpt_call_outcome(c.tenant_id, c.call_uuid::text, c.destination_number,
+    c.caller_extension, c.answer_stamp, c.end_stamp, c.billsec) WHERE oc.call_uuid IS NULL) q ON true`
 
-// callAnswered: answered by a person (or an AI agent), not just picked up to queue the caller.
-const callAnswered = `(c.answer_stamp IS NOT NULL AND (q.queued IS NULL OR q.answered_at IS NOT NULL))`
-
-// callAnsweredAt is when a person answered: the agent's answer for queue calls.
-const callAnsweredAt = `coalesce(q.answered_at, c.answer_stamp)`
-
-// callTalk is the answered time in seconds: from the agent's answer for queue calls.
-const callTalk = `(CASE WHEN q.answered_at IS NOT NULL THEN greatest(0, extract(epoch FROM (c.end_stamp - q.answered_at)))::int WHEN q.queued THEN 0 ELSE c.billsec END)`
+const callAnswered = `q.answered`
+const callAnsweredAt = `q.answered_at`
+const callTalk = `q.talk_seconds`
 
 const callStatus = `CASE WHEN ` + callAnswered + ` THEN 'answered' WHEN c.answer_stamp IS NOT NULL THEN 'abandoned'
   WHEN c.hangup_cause = 'USER_BUSY' THEN 'busy'
@@ -132,6 +149,14 @@ const callStatus = `CASE WHEN ` + callAnswered + ` THEN 'answered' WHEN c.answer
 const durationBand = `CASE WHEN NOT ` + callAnswered + ` THEN NULL
   WHEN ` + callTalk + ` < 30 THEN '0-30s' WHEN ` + callTalk + ` < 60 THEN '30-60s' WHEN ` + callTalk + ` < 180 THEN '1-3m'
   WHEN ` + callTalk + ` < 300 THEN '3-5m' WHEN ` + callTalk + ` < 600 THEN '5-10m' WHEN ` + callTalk + ` < 1800 THEN '10-30m' ELSE '30m+' END`
+
+// officeHoursJoin reads the company's office-hours schedule once per report (migration 110).
+const officeHoursJoin = "LEFT JOIN rpt_office_hours(app_current_tenant()) oh ON true"
+
+// officeHours is open, closed or holiday at the time %s by the office-hours schedule, or no_schedule.
+func officeHours(at string) string {
+	return "coalesce(rpt_office_hours_state(oh.tz, oh.weekly, oh.holiday_days, oh.holidays, " + at + "), 'no_schedule')"
+}
 
 // DurationBands is the order of the duration_band values.
 var DurationBands = []string{"0-30s", "30-60s", "1-3m", "3-5m", "5-10m", "10-30m", "30m+"}
@@ -182,6 +207,9 @@ func build() *Catalog {
 		{Name: "call_class", Label: "Call type", Kind: DimAttribute,
 			Description: "What was dialled: internal, local, national, mobile, tollfree, international, premium, emergency"},
 		{Name: "trunk", Label: "Trunk", Kind: DimAttribute, Entity: "trunk", Description: "SIP trunk (phone line provider) the call used"},
+		{Name: "office_hours", Label: "Office hours", Kind: DimAttribute,
+			Description: "Whether the contact started inside the company's office hours (its business-hours schedule): open, closed, holiday or no_schedule",
+			Values:      []string{"open", "closed", "holiday", "no_schedule"}},
 		{Name: "ai_agent", Label: "AI agent", Kind: DimAttribute, Description: "Name of the AI voice agent or bot"},
 		{Name: "ai_outcome", Label: "AI outcome", Kind: DimAttribute, Description: "How the AI session ended",
 			Values: []string{"contained", "handoff", "abandoned", "error"}},
@@ -189,6 +217,21 @@ func build() *Catalog {
 			Values: []string{"caller_request", "policy", "low_confidence", "tool_denied", "error", "other"}},
 		{Name: "handoff_queue", Label: "Handoff queue", Kind: DimAttribute, Description: "Queue the AI handed the caller to"},
 		{Name: "ai_profile", Label: "AI profile", Kind: DimAttribute, Description: "AI pipeline used (cascade_cloud, cascade_local, ...)"},
+		{Name: "handled_by", Label: "Handled by", Kind: DimAttribute, Description: "Who handled the conversation",
+			Values: []string{"ai", "agent", "ai_then_agent", "self_service", "none"}},
+		{Name: "resolved_by", Label: "Resolved by", Kind: DimAttribute, Description: "Who resolved the conversation",
+			Values: []string{"ai", "agent", "none"}},
+		{Name: "conversation_outcome", Label: "Conversation outcome", Kind: DimAttribute, Description: "How the conversation ended",
+			Values: []string{"resolved", "handed_over", "abandoned", "callback", "voicemail", "failed"}},
+		{Name: "survey_score", Label: "Survey score", Kind: DimAttribute, Description: "The customer's 1-5 answer",
+			Values: []string{"1", "2", "3", "4", "5"}},
+		{Name: "contact_reason", Label: "Contact reason", Kind: DimAttribute,
+			Description: "Why the customer got in touch: a code from the company's reason list (wrap-up)"},
+		{Name: "wrap_up_outcome", Label: "Wrap-up outcome", Kind: DimAttribute,
+			Description: "The outcome code chosen at wrap-up from the company's list (resolved, follow_up, escalated, ...)"},
+		{Name: "wrap_up_method", Label: "Wrap-up written by", Kind: DimAttribute,
+			Description: "model (AI draft), extractive (drafted from the transcript without a model) or human",
+			Values:      []string{"model", "extractive", "human"}},
 		{Name: "scorecard", Label: "Scorecard", Kind: DimAttribute, Description: "Quality scorecard name"},
 		{Name: "evaluator", Label: "Evaluator", Kind: DimAttribute, Description: "ai or human", Values: []string{"ai", "human"}},
 		{Name: "sentiment", Label: "Customer sentiment", Kind: DimAttribute, Description: "positive, neutral or negative",
@@ -202,6 +245,7 @@ func build() *Catalog {
 	// --- queue: one row per queue visit ---------------------------------------------
 	q := &Source{
 		Name: "queue", Label: "Queue contacts", From: "rpt_queue_legs l", TimeCol: "l.leg_started_at",
+		Scope:       &sourceScope{Expr: `l.queue_id::text = ANY({q}) OR l.extension = ANY({e})`},
 		Description: "One row per visit of a contact to a queue (an overflow to another queue is a new visit).",
 		Joins: map[string]string{
 			"acw": `LEFT JOIN LATERAL (SELECT sum(extract(epoch FROM (coalesce(w.ended_at, now()) - w.started_at))) AS secs
@@ -237,9 +281,9 @@ func build() *Catalog {
 			Expr:        "count(*) FILTER (WHERE " + answered + " AND l.within_sla)",
 			Description: "Contacts answered within the queue's service level threshold"},
 		{Name: "service_level_pct", Label: "Service level %", Unit: UnitPercent,
-			Expr: "round((100.0 * count(*) FILTER (WHERE " + answered + " AND l.within_sla) / NULLIF(count(*) FILTER (WHERE " + answered +
-				") + count(*) FILTER (WHERE " + abandoned + " AND NOT l.short_abandon), 0))::numeric, 1)",
-			Description: "Answered within SLA / (answered + abandoned - short abandons) x 100, the same formula as the live wallboard"},
+			Expr: "CASE WHEN count(l.within_sla) = 0 AND count(l.answered_at) > 0 THEN NULL ELSE round((100.0 * count(*) FILTER (WHERE " + answered + " AND l.within_sla) / NULLIF(count(*) FILTER (WHERE " + answered +
+				") + count(*) FILTER (WHERE " + abandoned + " AND NOT l.short_abandon), 0))::numeric, 1) END",
+			Description: "Answered within SLA / (answered + abandoned - short abandons) x 100, blank when answered calls have no SLA measurement"},
 		{Name: "abandon_rate_pct", Label: "Abandon rate %", Unit: UnitPercent,
 			Expr: "round((100.0 * count(*) FILTER (WHERE " + abandoned + " AND NOT l.short_abandon) / NULLIF(count(*) - count(*) FILTER (WHERE " +
 				short + "), 0))::numeric, 1)",
@@ -275,6 +319,7 @@ func build() *Catalog {
 	// --- agent_states: agent state intervals, split across time buckets ----------------
 	s := &Source{
 		Name: "agent_states", Label: "Agent states", From: "rpt_agent_states s", Interval: true,
+		Scope:       &sourceScope{Expr: `s.extension = ANY({e})`},
 		Description: "Agent state intervals (time in each state); intervals are split across time buckets.",
 		Dims: map[string]sourceDim{
 			"agent":       {Expr: "s.agent_id", Filter: agentFilter},
@@ -314,6 +359,7 @@ func build() *Catalog {
 	// --- offers: each time a contact rang at an agent ---------------------------------
 	o := &Source{
 		Name: "offers", Label: "Offers to agents", From: "rpt_offers o", TimeCol: "o.offered_at",
+		Scope:       &sourceScope{Expr: `o.queue_id::text = ANY({q}) OR o.extension = ANY({e})`},
 		Description: "One row per time a contact was offered (rang) to an agent.",
 		Dims: map[string]sourceDim{
 			"queue":               {Expr: "o.queue_id", Filter: queueFilter},
@@ -339,24 +385,28 @@ func build() *Catalog {
 
 	// --- calls: every call (CDR), enriched with call events --------------------------------
 	k := &Source{
-		Name: "calls", Label: "Calls", From: "cdrs c", TimeCol: "c.start_stamp",
+		Name: "calls", Label: "Calls", From: AggregateCalls, TimeCol: "c.start_stamp",
+		Scope:       &sourceScope{Expr: `r.queue_id::text = ANY({q}) OR r.answered_by_extension = ANY({e})`, Needs: []string{"ev"}},
 		Description: "Every call the phone system handled (one CDR per call), with direction from call events.",
 		Joins: map[string]string{
 			"ev": "LEFT JOIN rpt_calls r ON r.tenant_id = c.tenant_id AND r.call_id = c.call_uuid::text",
 			"q":  callQueue,
+			"oh": officeHoursJoin,
 		},
 		Dims: map[string]sourceDim{
 			"direction":          {Expr: callDirection, Needs: []string{"ev"}},
 			"hangup_cause":       {Expr: "c.hangup_cause"},
-			"answered_extension": {Expr: "coalesce(r.answered_by_extension, q.extension)", Needs: []string{"ev", "q"}},
+			"answered_extension": {Expr: "q.extension", Needs: []string{"ev", "q"}},
 			"call_status":        {Expr: callStatus, Needs: []string{"q"}},
 			"duration_band":      {Expr: "(" + durationBand + ")", Needs: []string{"q"}},
-			"extension":          {Expr: "coalesce(r.answered_by_extension, q.extension, c.caller_extension)", Needs: []string{"ev", "q"}},
+			"extension":          {Expr: "coalesce(q.extension, c.caller_extension)", Needs: []string{"ev", "q"}},
 			"call_class":         {Expr: "c.call_class"},
+			"office_hours":       {Expr: officeHours("c.start_stamp"), Needs: []string{"oh"}},
 			"trunk":              {Expr: "c.trunk_id", Filter: `%[1]s.trunk_id IN (SELECT id FROM sip_trunks WHERE id::text = ANY(%[2]s) OR lower(name) = ANY(%[3]s))`},
 		},
 	}
 	inbound := callDirection + " = 'inbound'"
+	outsideHours := officeHours("c.start_stamp") + " IN ('closed', 'holiday')"
 	addSource(c, k, []*Metric{
 		{Name: "calls", Label: "Calls", Unit: UnitCount, Additive: true, Expr: "count(*)", Description: "Calls (CDRs)"},
 		{Name: "calls_answered", Label: "Answered calls", Unit: UnitCount, Additive: true, Needs: []string{"q"},
@@ -372,6 +422,13 @@ func build() *Catalog {
 		{Name: "calls_missed", Label: "Missed inbound calls", Unit: UnitCount, Additive: true, Needs: []string{"ev", "q"},
 			Expr:        "count(*) FILTER (WHERE " + inbound + " AND NOT " + callAnswered + ")",
 			Description: "Inbound calls nobody answered"},
+		{Name: "calls_outside_hours", Label: "Inbound calls outside office hours", Unit: UnitCount, Additive: true, Needs: []string{"ev", "oh"},
+			Expr:        "count(*) FILTER (WHERE " + inbound + " AND " + outsideHours + ")",
+			Description: "Inbound calls that came in while the office-hours schedule was closed or on a holiday"},
+		{Name: "calls_answered_outside_hours", Label: "Answered outside office hours", Unit: UnitCount, Additive: true,
+			Needs:       []string{"ev", "q", "oh"},
+			Expr:        "count(*) FILTER (WHERE " + inbound + " AND " + outsideHours + " AND " + callAnswered + ")",
+			Description: "Inbound calls that came in outside office hours and were answered (by a person or an AI agent)"},
 		{Name: "call_answer_rate_pct", Label: "Answer rate %", Unit: UnitPercent, Needs: []string{"q"},
 			Expr:        "round((100.0 * count(*) FILTER (WHERE " + callAnswered + ") / NULLIF(count(*), 0))::numeric, 1)",
 			Description: "Answered calls / calls x 100"},
@@ -433,9 +490,123 @@ func build() *Catalog {
 			Expr: "round(avg(a.turns)::numeric, 1)", Description: "Average conversation turns per AI session"},
 	})
 
+	// --- conversations: one row per customer interaction (ADR 0022) --------------------------
+	v := &Source{
+		Name: "conversations", Label: "Conversations", From: "rpt_conversations v", TimeCol: "v.started_at",
+		Description: "One row per customer conversation (an outside call, with its AI, queue and agent segments).",
+		Joins: map[string]string{
+			// The score an AI agent asked for at the end of the call (P1-03, 078); the IVR survey's is v.csat.
+			"survey": `LEFT JOIN chn_surveys sv ON sv.tenant_id = v.tenant_id AND sv.channel = 'voice'
+			           AND sv.conversation_id = v.call_id AND sv.status = 'answered'`,
+			"oh": officeHoursJoin,
+		},
+		Dims: map[string]sourceDim{
+			"channel":              {Expr: "v.channel"},
+			"direction":            {Expr: "v.direction"},
+			"language":             {Expr: "v.language"},
+			"handled_by":           {Expr: "v.handled_by"},
+			"resolved_by":          {Expr: "v.resolved_by"},
+			"conversation_outcome": {Expr: "v.outcome"},
+			"office_hours":         {Expr: officeHours("v.started_at"), Needs: []string{"oh"}},
+		},
+	}
+	addSource(c, v, []*Metric{
+		{Name: "conversations", Label: "Conversations", Unit: UnitCount, Additive: true, Expr: "count(*)",
+			Description: "Customer conversations (internal calls are not counted)"},
+		{Name: "conversations_resolved", Label: "Resolved conversations", Unit: UnitCount, Additive: true,
+			Expr: "count(*) FILTER (WHERE v.resolved_by IN ('ai', 'agent'))", Description: "Conversations resolved by AI or a person"},
+		{Name: "resolved_by_ai", Label: "Resolved by AI", Unit: UnitCount, Additive: true,
+			Expr: "count(*) FILTER (WHERE v.resolved_by = 'ai')", Description: "Conversations an AI agent resolved without a person"},
+		{Name: "resolved_by_agent", Label: "Resolved by agents", Unit: UnitCount, Additive: true,
+			Expr: "count(*) FILTER (WHERE v.resolved_by = 'agent')", Description: "Conversations a person resolved"},
+		{Name: "ai_resolution_rate_pct", Label: "AI resolution rate %", Unit: UnitPercent,
+			Expr:        "round((100.0 * count(*) FILTER (WHERE v.resolved_by = 'ai') / NULLIF(count(*), 0))::numeric, 1)",
+			Description: "Resolved by AI / conversations x 100"},
+		{Name: "conversation_resolution_rate_pct", Label: "Resolution rate %", Unit: UnitPercent,
+			Expr:        "round((100.0 * count(*) FILTER (WHERE v.resolved_by IN ('ai', 'agent')) / NULLIF(count(*), 0))::numeric, 1)",
+			Description: "Resolved conversations / conversations x 100"},
+		{Name: "conversations_rated", Label: "Rated conversations", Unit: UnitCount, Additive: true, Needs: []string{"survey"},
+			Expr: "count(*) FILTER (WHERE coalesce(sv.score, v.csat) IS NOT NULL)", Description: "Conversations with a post-call survey rating"},
+		{Name: "csat_avg", Label: "Average CSAT (1-5)", Unit: UnitCount, Needs: []string{"survey"},
+			Expr:        "round(avg(coalesce(sv.score, v.csat))::numeric, 2)",
+			Description: "Average post-call survey rating (IVR survey, or the AI agent's question), 1 (poor) to 5 (excellent)"},
+		{Name: "fcr_rate_pct", Label: "First-contact resolution %", Unit: UnitPercent,
+			Expr:        "round((100.0 * count(*) FILTER (WHERE v.first_contact_resolution) / NULLIF(count(*) FILTER (WHERE v.first_contact_resolution IS NOT NULL), 0))::numeric, 1)",
+			Description: "Conversations resolved with no repeat contact from the same customer within the company's window (default 7 days)"},
+		{Name: "conversation_avg_handle_seconds", Label: "Average handling time", Unit: UnitSeconds,
+			Expr:        "round(avg(coalesce(v.talk_seconds, 0) + coalesce(v.ai_seconds, 0)) FILTER (WHERE v.handled_by <> 'none')::numeric, 1)",
+			Description: "Average AI plus agent time in handled conversations"},
+	})
+
+	// --- surveys: satisfaction answers on every channel (P1-03, 078 rpt_surveys) ---------------
+	sv := &Source{
+		Name: "surveys", Label: "Satisfaction surveys", From: "rpt_surveys s", TimeCol: "s.sent_at",
+		Scope:       &sourceScope{Expr: `s.queue_id = ANY({q}) OR s.agent_id = ANY({a})`},
+		Description: "One row per survey: asked after a chat, messaging conversation or AI-handled call, or answered in the post-call IVR survey.",
+		Dims: map[string]sourceDim{
+			"channel":      {Expr: "s.channel"},
+			"language":     {Expr: "s.language"},
+			"handled_by":   {Expr: "s.handled_by"},
+			"agent":        {Expr: "s.agent_id", Filter: surveyAgentFilter},
+			"queue":        {Expr: "s.queue_id", Filter: surveyQueueFilter},
+			"ai_agent":     {Expr: "s.ai_agent"},
+			"survey_score": {Expr: "s.score::text"},
+		},
+	}
+	answeredSv := "s.score IS NOT NULL"
+	addSource(c, sv, []*Metric{
+		{Name: "surveys_sent", Label: "Surveys sent", Unit: UnitCount, Additive: true, Expr: "count(*) FILTER (WHERE s.asked)",
+			Description: "Satisfaction questions sent after a chat, messaging conversation or AI-handled call"},
+		{Name: "surveys_answered", Label: "Survey answers", Unit: UnitCount, Additive: true,
+			Expr: "count(*) FILTER (WHERE " + answeredSv + ")", Description: "Scores given, the post-call IVR survey included"},
+		{Name: "survey_response_rate_pct", Label: "Survey response rate %", Unit: UnitPercent,
+			Expr:        "round((100.0 * count(*) FILTER (WHERE s.asked AND " + answeredSv + ") / NULLIF(count(*) FILTER (WHERE s.asked), 0))::numeric, 1)",
+			Description: "Answered / sent x 100 (the IVR survey keeps only answers, so it is not in this rate)"},
+		{Name: "survey_csat_avg", Label: "Average satisfaction (1-5)", Unit: UnitCount,
+			Expr: "round(avg(s.score)::numeric, 2)", Description: "Average score, 1 (poor) to 5 (excellent)"},
+		{Name: "survey_satisfied_pct", Label: "Satisfied %", Unit: UnitPercent,
+			Expr:        "round((100.0 * count(*) FILTER (WHERE s.score >= 4) / NULLIF(count(*) FILTER (WHERE " + answeredSv + "), 0))::numeric, 1)",
+			Description: "Answers of 4 or 5 / answers x 100"},
+		{Name: "surveys_declined", Label: "Surveys declined", Unit: UnitCount, Additive: true,
+			Expr: "count(*) FILTER (WHERE s.status = 'declined')", Description: "Customers who said no or asked never to be surveyed"},
+	})
+
+	// --- wrapups: the wrap-up drafted at hang-up and what the agent did with it (P2-12, 080 rpt_wrapups) ----
+	wu := &Source{
+		Name: "wrapups", Label: "Wrap-ups", From: "rpt_wrapups w", TimeCol: "w.at",
+		Scope:       &sourceScope{Expr: `w.queue_id::text = ANY({q}) OR w.agent_extension = ANY({e})`},
+		Description: "One row per conversation with a wrap-up summary: when the draft was ready, whether the agent confirmed or edited it.",
+		Dims: map[string]sourceDim{
+			"channel":         {Expr: "w.channel"},
+			"language":        {Expr: "w.language"},
+			"extension":       {Expr: "w.agent_extension"},
+			"queue":           {Expr: "w.queue_id", Filter: surveyQueueFilter},
+			"contact_reason":  {Expr: "w.reason"},
+			"wrap_up_outcome": {Expr: "w.disposition"},
+			"wrap_up_method":  {Expr: "w.method"},
+		},
+	}
+	addSource(c, wu, []*Metric{
+		{Name: "wrapups_drafted", Label: "Wrap-ups drafted", Unit: UnitCount, Additive: true,
+			Expr: "count(*) FILTER (WHERE w.generated_at IS NOT NULL)", Description: "Conversations whose wrap-up was drafted when they ended"},
+		{Name: "wrapups_confirmed", Label: "Wrap-ups confirmed", Unit: UnitCount, Additive: true,
+			Expr: "count(*) FILTER (WHERE w.status = 'confirmed')", Description: "Wrap-ups the agent saved"},
+		{Name: "wrapups_edited", Label: "Wrap-ups edited", Unit: UnitCount, Additive: true,
+			Expr: "count(*) FILTER (WHERE w.edited)", Description: "Confirmed wrap-ups where the agent changed the text, outcome or reason"},
+		{Name: "wrapup_edited_pct", Label: "Edited wrap-ups %", Unit: UnitPercent,
+			Expr:        "round((100.0 * count(*) FILTER (WHERE w.edited) / NULLIF(count(*) FILTER (WHERE w.edited IS NOT NULL), 0))::numeric, 1)",
+			Description: "Edited / confirmed drafts x 100 (wrap-ups written without a draft are left out)"},
+		{Name: "wrapup_ready_avg_seconds", Label: "Wrap-up ready after", Unit: UnitSeconds,
+			Expr: "round(avg(w.ready_seconds)::numeric, 1)", Description: "Average seconds from the end of the conversation to the draft"},
+		{Name: "wrapup_ready_5s_pct", Label: "Ready within 5 s %", Unit: UnitPercent,
+			Expr:        "round((100.0 * count(*) FILTER (WHERE w.ready_seconds <= 5) / NULLIF(count(*) FILTER (WHERE w.ready_seconds IS NOT NULL), 0))::numeric, 1)",
+			Description: "Drafts ready within 5 seconds of the end / drafts x 100"},
+	})
+
 	// --- qa: quality evaluations -------------------------------------------------------------
 	e := &Source{
 		Name: "qa", Label: "Quality evaluations", From: "rpt_qa_evaluations e", TimeCol: "e.evaluated_at",
+		Scope:       &sourceScope{Expr: `e.queue_id::text = ANY({q}) OR e.extension = ANY({e})`},
 		Description: "Quality evaluations (AI or human), latest version of each.",
 		Dims: map[string]sourceDim{
 			"queue":     {Expr: "e.queue_id", Filter: queueFilter},

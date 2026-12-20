@@ -48,6 +48,25 @@ On first start a consumer replays everything its stream still holds, so a new
 install backfills the retention window (30 days for queue events). Applying an
 event twice changes nothing.
 
+Conversations (ADR 0022, migration 068): every call, queue and AI event also
+rebuilds its call's row in `rpt_conversations` (with its AI, queue and agent
+segments) through `rpt_conversation_refresh()`. Internal calls are not
+conversations. A builder loop backfills calls that have no conversation yet
+(older calls, demo data) once a minute and closes conversations whose call never
+ended after 24 hours; `REPORTING_CONVERSATIONS=off` stops it and
+`REPORTING_CONVERSATION_BATCH` (default 2000) sets calls per tenant per round.
+The report catalog's `conversations` source gives handled by / resolved by /
+outcome and the AI resolution rate.
+
+Satisfaction surveys (build plan P1-03, migration 078): the `surveys` source reads
+the `rpt_surveys` view, which joins the scores channels keeps (after chats,
+WhatsApp and other messaging, and after calls an AI agent resolved) with the
+post-call IVR survey scores on `rpt_conversations`. Metrics: surveys sent and
+answered, response rate (asked surveys only), average 1-5, satisfied % (4 or 5)
+and declined; by channel, agent, AI agent, queue, language, handled by and score.
+The `conversations` source's CSAT takes the AI agent's answer for a call when
+there is one, else the IVR score.
+
 ## Plain-language questions
 
 `POST /api/v1/tenants/{tid}/reporting/analytics/ask` with `{"question": "..."}`:
@@ -65,7 +84,8 @@ event twice changes nothing.
 
 The gateway's chat endpoint does not take supervisor tokens, so web-admin must
 forward a service token in `X-AI-Gateway-Token` (sub `service:reporting`, aud
-`ai-gateway`, the tenant's `tid`). `AI_GATEWAY_TOKEN` is a dev fallback.
+`ai-gateway`, the tenant's `tid`, 60 s). Without one, reporting signs its own
+60 s token with `AI_GATEWAY_SIGNING_KEY` (ADR 0025).
 
 ## Run it
 

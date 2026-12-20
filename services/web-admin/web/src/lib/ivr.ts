@@ -125,6 +125,18 @@ export const promptAudioUrl = (tid: string, p: Pick<PromptMeta, "name" | "langua
 interface AcdQueue { id: string; name: string; display_name: string; number: string | null }
 export interface Did { id: string; e164: string; trunk_id: string | null; target_type: string; target_value: string; description: string | null; enabled: boolean }
 
+// PBX control interprets 80xx as an ACD number. A numeric name alone cannot
+// make an unassigned number valid, even if it happens to look like a queue.
+export const isQueueNumber = (value: string) => /^80[0-9]{2}$/.test(value);
+export function queueTargets(queues: Array<{ name: string; number: string | null }>) {
+  const keys = new Set<string>();
+  for (const q of queues) {
+    if (!isQueueNumber(q.name)) keys.add(q.name);
+    if (q.number && isQueueNumber(q.number)) keys.add(q.number);
+  }
+  return [...keys];
+}
+
 /** Queues, extensions and phone numbers of the tenant, for the assistant's context and number assignment. */
 export function useRoutingContext(tid: string) {
   const acd = useServiceAvailable("acd");

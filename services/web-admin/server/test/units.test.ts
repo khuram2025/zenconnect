@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 import { subjectMatches } from "../src/events/bus.js";
 import { makeEvent, parseEnvelope } from "../src/events/envelope.js";
 import { uuidv7 } from "../src/lib/uuid.js";
-import { TenantLive } from "../src/live/projection.js";
+import { queueTargets, TenantLive } from "../src/live/projection.js";
+import { LiveHub } from "../src/live/hub.js";
+import { Bus } from "../src/events/bus.js";
+import type { Db } from "../src/lib/db.js";
 import { generatePassword, passwordProblem, sipPasswordProblem } from "../src/auth/password.js";
 import { TokenIssuer } from "../src/auth/jwt.js";
 import { createLocalJWKSet, jwtVerify } from "jose";
@@ -180,6 +183,37 @@ describe("live projection", () => {
     expect(t.calls.get("x1")).toMatchObject({ queue: "Dialer e2e", queue_id: QD, state: "talking" });
   });
 
+  it("judges queues against their own targets (P1-10): ACD queues as the ACD says, demo queues here", () => {
+    const t = new TenantLive();
+    const t0 = Date.now() - 60_000;
+    const Q = "0193a1f2-0000-7000-8000-00000000000b";
+    const base = { queue_id: Q, name: "support", display_name: "Support", waiting: 0, longest_wait_seconds: 0, sla_seconds: 20, at: new Date(t0).toISOString() };
+    t.apply(ev("zc.queue.stats_updated", { ...base, today: { offered: 20, answered: 18, abandoned: 2, short_abandoned: 0, answered_within_sla: 13 },
+      service_level_pct: 65, service_level_goal_pct: 80, abandon_limit_pct: 5, abandon_rate_pct: 10, below_target: ["service_level", "abandon"] }, t0));
+    expect(queueTargets(t.queues.get(Q)!)).toEqual({ serviceLevel: 65, abandonRate: 10, goal: 80, limit: 5, below: ["service_level", "abandon"] });
+    // The ACD's crossing event updates the flag before the next stats snapshot.
+    t.apply(ev("zc.queue.on_target", { queue_id: Q, below_target: [] }, t0 + 1000));
+    expect(queueTargets(t.queues.get(Q)!).below).toEqual([]);
+    // No goal from the ACD: never below target, even at a low service level (80% is only a reference).
+    t.apply(ev("zc.queue.stats_updated", { ...base, today: { offered: 20, answered: 20, abandoned: 0, answered_within_sla: 10 }, service_level_pct: 50, below_target: [] }, t0 + 2000));
+    expect(queueTargets(t.queues.get(Q)!)).toMatchObject({ goal: null, below: [] });
+
+    // A simulated (demo) queue with targets from the company's queue settings.
+    const d = new TenantLive();
+    d.setTargets("Billing", 90, 5);
+    d.apply(ev("zc.call.started", { call_uuid: "s1", direction: "inbound", caller_id_number: "+15550100", queue: "Billing" }, t0));
+    d.apply(ev("zc.call.queued", { call_uuid: "s1", queue: "Billing" }, t0));
+    const q = d.queues.get("Billing")!;
+    expect(q).toMatchObject({ service_level_goal_pct: 90, abandon_limit_pct: 5 });
+    Object.assign(q, { answered: 8, abandoned: 1, answered_in_sla: 7 });
+    expect(queueTargets(q).below).toEqual([]); // 9 contacts: too few to judge
+    Object.assign(q, { answered: 9, abandoned: 1, answered_in_sla: 8 });
+    expect(queueTargets(q)).toMatchObject({ serviceLevel: 80, abandonRate: 10, below: ["service_level", "abandon"] });
+    // The browser rebuilds the projection from a snapshot and keeps the demo targets.
+    const b = TenantLive.fromSnapshot(d.snapshot());
+    expect(b.targets.get("Billing")).toEqual({ goal: 90, limit: 5 });
+  });
+
   it("shows a direct extension call and frees the agent when it ends", () => {
     const t = new TenantLive();
     const t0 = Date.now() - 30_000;
@@ -233,6 +267,127 @@ describe("live projection", () => {
     t.apply(ev("zc.agent.state_changed", { extension: "1002", state: "away" }, Date.now()));
     const copy = TenantLive.fromSnapshot(JSON.parse(JSON.stringify(t.snapshot())));
     expect(copy.agents.get("1002")!.state).toBe("away");
+  });
+
+  // P2-06: an AI agent hands a call to a queue with a brief.
+  const C2 = "0193a1f2-7c1e-7b2a-9f00-5c3a2d1e4b99";
+  const Q2 = "0193a1f2-0000-7000-8000-00000000000b";
+  const handoff = (at: number) => ev("zc.voice.handoff_requested", {
+    session_id: "s1", call_id: C2, queue: "billing", target: { type: "queue", value: "billing" },
+    brief: "English-speaking caller, verified, about a duplicate charge.", summary: "Charged twice in November; wants the refund today.",
+    sentiment: "negative", intent: "billing_duplicate_charge", reason: "policy", language: "en", turns: 4,
+    identity: { verified: true, otp_verified: true, method: "otp", account_number: "4471-0099", dob: "1990-01-01" },
+    tried: ["issue_refund"], actions: [{ tool: "issue_refund", label: "Refund the duplicate charge", outcome: "not approved", arguments: { amount: 89 } }],
+    agent: { id: "front-desk", name: "Front desk" }, handed_over_at: new Date(at).toISOString(),
+  }, at);
+
+  it("carries a reply's language, English line and citations, and the detected chips into call detail (P2-09)", () => {
+    const t = new TenantLive();
+    const t0 = Date.now() - 10_000;
+    t.apply(ev("zc.call.started", { call_uuid: "c9", queue: "Support" }, t0));
+    t.apply(ev("zc.insight.suggestion_made", { call_id: "c9", suggestion_id: "s1", kind: "reply", source: "model", title: "Suggested reply", text: "مرحبا",
+      language: "ar", english: "Hello", citations: [{ article_id: "a1", title: "Orders" }] }, t0 + 1000));
+    t.apply(ev("zc.insight.detected_updated", { call_id: "c9", chips: [{ kind: "language", label: "Arabic", value: "ar" }] }, t0 + 1100));
+    const d = t.callDetail("c9")!;
+    expect(d.suggestions[0]).toMatchObject({ id: "s1", kind: "reply", language: "ar", english: "Hello", citations: [{ article_id: "a1", title: "Orders" }] });
+    expect(d.detected).toEqual([{ kind: "language", label: "Arabic", value: "ar" }]);
+    t.apply(ev("zc.insight.suggestion_made", { call_id: "c9", suggestion_id: "s2", kind: "next_action", title: "Check", text: "x" }, t0 + 1200));
+    expect(t.callDetail("c9")!.suggestions[0]).not.toHaveProperty("language");
+  });
+
+  it("adds a live translation to its transcript line by sequence number (P2-10)", () => {
+    const t = new TenantLive();
+    const t0 = Date.now() - 10_000;
+    t.apply(ev("zc.call.started", { call_uuid: "c8", queue: "Support" }, t0));
+    t.apply(ev("zc.insight.segment_transcribed", { call_id: "c8", seq: 1, speaker: "customer", text: "مرحبا", lang: "ar" }, t0 + 100));
+    t.apply(ev("zc.insight.segment_transcribed", { call_id: "c8", seq: 2, speaker: "agent", text: "Hello", lang: "en" }, t0 + 200));
+    t.apply(ev("zc.insight.segment_translated", { call_id: "c8", seq: 1, target_lang: "en", translation: "Hi" }, t0 + 300));
+    t.apply(ev("zc.insight.segment_translated", { call_id: "c8", seq: 9, target_lang: "en", translation: "nobody" }, t0 + 400));
+    const d = t.callDetail("c8")!;
+    expect(d.transcript[0]).toMatchObject({ seq: 1, translation: "Hi", translation_lang: "en" });
+    expect(d.transcript[1]).not.toHaveProperty("translation");
+  });
+
+  it("keeps an AI agent's handover brief with the call and shows it only through call detail (P2-06)", () => {
+    const t = new TenantLive();
+    const t0 = Date.now() - 60_000;
+    t.apply(ev("zc.call.started", { call_id: C2, direction: "inbound", caller_id_number: "+971501234567", started_at: new Date(t0).toISOString() }, t0));
+    t.apply(handoff(t0 + 40_000));
+    // Waiting time counts from the handover: the ACD enqueues the call then, not when it started.
+    t.apply(ev("zc.queue.contact.enqueued", { contact_id: "k2", queue_id: Q2, queue_name: "Billing", call_id: C2, channel: "voice", language: "en", enqueued_at: new Date(t0 + 40_500).toISOString() }, t0 + 40_500));
+    t.apply(ev("zc.queue.contact.offered", { contact_id: "k2", queue_id: Q2, call_id: C2, extension: "1001", attempt: 1 }, t0 + 42_000));
+    const c = t.calls.get(C2)!;
+    expect(c).toMatchObject({ state: "ringing", agent_extension: "1001", ai_handoff_at: t0 + 40_000, queued_at: t0 + 40_500, topic: "billing_duplicate_charge" });
+    const b = t.callDetail(C2)!.brief!;
+    expect(b).toMatchObject({ brief: expect.stringContaining("duplicate charge"), summary: expect.stringContaining("Charged twice"), sentiment: "negative", reason: "policy", agent: { id: "front-desk", name: "Front desk" } });
+    // Only whether and how the caller was verified; other facts and tool arguments stay out.
+    expect(b.identity).toEqual({ verified: true, otp_verified: true, method: "otp" });
+    expect(b.actions).toEqual([{ tool: "issue_refund", label: "Refund the duplicate charge", outcome: "not approved" }]);
+    // The snapshot every viewer gets says only that there is a brief.
+    const snap = JSON.stringify(t.snapshot());
+    expect(snap).not.toContain("Charged twice");
+    expect(snap).toContain('"ai_handoff_at"');
+    // Pruned with the call.
+    t.apply(ev("zc.call.ended", { call_id: C2, ended_at: new Date(t0 + 50_000).toISOString() }, t0 + 50_000));
+    t.prune(t0 + 50_000 + 91_000);
+    expect(t.briefs.size).toBe(0);
+  });
+
+  it("gives a brief that arrived before the call to the call, and drops one with no call after 30 minutes", () => {
+    const t = new TenantLive();
+    const t0 = Date.now();
+    t.apply(handoff(t0));
+    t.apply(ev("zc.call.started", { call_id: C2, direction: "inbound", caller_id_number: "+971501234567" }, t0 + 10));
+    expect(t.calls.get(C2)!.ai_handoff_at).toBe(t0);
+    const u = new TenantLive();
+    u.apply(handoff(t0));
+    u.prune(t0 + 31 * 60_000);
+    expect(u.briefs.size).toBe(0);
+  });
+
+  it("streams only which call has a brief, never the brief itself (P2-06)", async () => {
+    const bus = await Bus.create(null);
+    const hub = new LiveHub(bus, {} as Db, { simulate: false });
+    const seen: any[] = [];
+    hub.listen(T, (e) => seen.push(e));
+    const e = handoff(Date.now());
+    bus.publishLocal(`zc.${T}.voice.handoff_requested`, e);
+    hub.stop();
+    expect(seen).toHaveLength(1);
+    expect(seen[0].type).toBe("zc.voice.handoff_requested");
+    expect(seen[0].data).toEqual({ call_id: C2, session_id: "s1", handed_over_at: (e.data as any).handed_over_at });
+    expect(hub.callDetail(T, C2)?.brief).toBeUndefined(); // no call yet: detail is null
+    expect((hub as any).tenants.get(T).briefs.get(C2).summary).toContain("Charged twice");
+  });
+});
+
+describe("demo company wallboard after a restart (live/hub.ts)", () => {
+  it("shows each simulated queue once, even when ACD events arrived before the first live view", async () => {
+    const bus = await Bus.create(null);
+    const db = {
+      tenant: async (_tid: string, fn: (c: any) => Promise<any>) =>
+        fn({
+          query: async (sql: string) =>
+            sql.includes("FROM tenants") ? { rows: [{ demo: true }] }
+            : sql.includes("FROM acd_queues") ? { rows: [{ display_name: "Billing", goal: 80, lim: 5 }, { display_name: "Sales", goal: null, lim: null }] }
+            : { rows: [{ ext: "1001", name: "Ann" }, { ext: "1002", name: "Ben" }] },
+        }),
+    } as unknown as Db;
+    const hub = new LiveHub(bus, db, { simulate: "demo" });
+    try {
+      // The ACD reports its queues (keyed by queue id) before anyone opens the demo wallboard.
+      for (const [id, name] of [["0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0a01", "Billing"], ["0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0a02", "Sales"]]) {
+        bus.publishLocal(`zc.${T}.queue.stats_updated`, { specversion: "1.0", id: name, type: "zc.queue.stats_updated", source: "service/acd", time: new Date().toISOString(),
+          tenantid: T, datacontenttype: "application/json", data: { queue_id: id, display_name: name, waiting: 0, today: {} } } as any);
+      }
+      expect((await hub.snapshot(T)).simulated).toBe(true);
+      const names = (await hub.snapshot(T)).queues.map((q: any) => q.name).sort();
+      expect(names).toEqual([...new Set(names)]);
+      expect(names).toEqual(["Billing", "Sales"]);
+      expect((await hub.snapshot(T)).queues.find((q: any) => q.name === "Billing")).toMatchObject({ service_level_goal_pct: 80, abandon_limit_pct: 5 });
+    } finally {
+      hub.stop();
+    }
   });
 });
 

@@ -18,10 +18,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/actions"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/auth"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/engine"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/events"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/gateway"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/kbtext"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/knowledge"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/media"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/server"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/speech"
@@ -30,6 +33,13 @@ import (
 
 func env(k, d string) string {
 	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+
+func envInt(k string, d int) int {
+	if v, err := strconv.Atoi(os.Getenv(k)); err == nil && v >= 0 {
 		return v
 	}
 	return d
@@ -93,6 +103,10 @@ func run(log *slog.Logger) error {
 
 	// Speech providers, in order.
 	eng := engine.New(st, pub, log)
+	// Topic surge check (P2-14): seconds between checks, 0 = off.
+	if v, err := strconv.Atoi(env("INSIGHT_TOPIC_CHECK_SECONDS", "300")); err == nil {
+		eng.TopicCheckEvery = time.Duration(v) * time.Second
+	}
 	router := &speech.Router{OnPremOnly: eng.OnPremOnly}
 	for _, name := range strings.Split(env("SPEECH_PROVIDERS", "mock"), ",") {
 		switch strings.TrimSpace(name) {
@@ -116,7 +130,9 @@ func run(log *slog.Logger) error {
 				log.Warn("whisper listed in SPEECH_PROVIDERS but WHISPER_URL is not set: skipped")
 			}
 		case "mock":
-			router.Providers = append(router.Providers, speech.NewMock(nil))
+			mock := speech.NewMock(nil)
+			mock.ScriptFile = os.Getenv("SPEECH_MOCK_SCRIPT")
+			router.Providers = append(router.Providers, mock)
 		case "":
 		default:
 			return fmt.Errorf("SPEECH_PROVIDERS: unknown provider %q", name)
@@ -143,8 +159,8 @@ func run(log *slog.Logger) error {
 				return fmt.Errorf("AI_GATEWAY_SIGNING_KEY_FILE: %w", err)
 			}
 			gw.Token = ts
-		case os.Getenv("AI_GATEWAY_TOKEN") != "":
-			gw.Token = gateway.StaticToken(os.Getenv("AI_GATEWAY_TOKEN"))
+		default:
+			log.Warn("AI_GATEWAY_URL is set but no AI_GATEWAY_SIGNING_KEY: model calls will be refused (service-keys.sh writes the key)")
 		}
 		eng.Gateway = gw
 		// Speech keys picked in the console (AI settings) come first; tenants without
@@ -154,9 +170,26 @@ func run(log *slog.Logger) error {
 				Fetch: gw.SpeechTargets, OnPremOnly: eng.OnPremOnly,
 				OnError: func(err error) { log.Warn("speech settings", "err", err) },
 			}}, router.Providers...)
+			eng.RecordingSpeech = router.Providers[0]
 		}
 	} else {
 		log.Warn("AI_GATEWAY_URL not set: summaries are extractive, AI scorecard questions need human review, no model suggestions")
+	}
+
+	// Copilot actions (P2-11): the action catalogue and runs in services/integrations, signed with the
+	// same key as the gateway calls (integrations trusts it for service:conv-intel only, AUTH_JWKS_DIR).
+	var acts *actions.Client
+	if u := os.Getenv("INTEGRATIONS_URL"); u != "" {
+		if seed := os.Getenv("AI_GATEWAY_SIGNING_KEY"); seed != "" && eng.Gateway != nil {
+			ts, err := gateway.SigningKeyHexFor(seed, env("AI_GATEWAY_SIGNING_KID", "conv-intel"), "integrations")
+			if err != nil {
+				return fmt.Errorf("AI_GATEWAY_SIGNING_KEY: %w", err)
+			}
+			acts = &actions.Client{BaseURL: u, Token: ts}
+			eng.Actions = acts
+		} else {
+			log.Warn("INTEGRATIONS_URL is set but no AI gateway or AI_GATEWAY_SIGNING_KEY: copilot actions are off")
+		}
 	}
 
 	// Media streams from the phone system.
@@ -170,6 +203,14 @@ func run(log *slog.Logger) error {
 	eng.TokenKey = []byte(key)
 	eng.MediaURL = os.Getenv("MEDIA_STREAM_URL")
 	eng.RecordingsDir = os.Getenv("RECORDINGS_DIR")
+	eng.RecordingTenant = os.Getenv("RECORDING_AI_TENANT")
+	if eng.RecordingTenant != "" {
+		from, parseErr := time.Parse(time.RFC3339, os.Getenv("RECORDING_AI_FROM"))
+		if parseErr != nil || eng.RecordingSpeech == nil || eng.RecordingsDir == "" {
+			panic("recording AI requires a start time, recording mount and signed gateway access")
+		}
+		eng.RecordingFrom = from
+	}
 	if bus != nil && eng.MediaURL != "" {
 		eng.Media = natsMedia{bus: bus}
 	}
@@ -184,14 +225,43 @@ func run(log *slog.Logger) error {
 			defer cancel()
 			return eng.OnConversationEvent(hctx, ev)
 		})
+		bus.ConsumeVoice(ctx, func(ev events.VoiceEvent) bool {
+			hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			return eng.OnVoiceEvent(hctx, ev)
+		})
 	}
 	go eng.Run(ctx)
 
+	// Knowledge base (ADR 0028): the deterministic mock embedder until a multilingual model is chosen
+	// (an open owner decision; it will be reached through the AI gateway behind kbtext.Embedder).
+	var embedder kbtext.Embedder = kbtext.HashEmbedder{}
+	if m := env("KB_EMBEDDINGS", "mock"); m != "mock" {
+		return fmt.Errorf("KB_EMBEDDINGS=%q: only the mock embedder is available in this build", m)
+	}
+	st.Embedder = embedder
+	if v, err := strconv.ParseFloat(os.Getenv("KB_MIN_SIMILARITY"), 64); err == nil && v > 0 && v < 1 {
+		store.MinSimilarity = v
+	}
+	indexer := &knowledge.Indexer{Store: st, Embedder: embedder, Log: log}
+	if os.Getenv("KB_INDEXER") != "off" {
+		go indexer.Run(ctx)
+	}
+	var allowHosts []string
+	for _, h := range strings.Split(os.Getenv("KB_WEB_ALLOW_HOSTS"), ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			allowHosts = append(allowHosts, h)
+		}
+	}
+
 	maxStreams, _ := strconv.Atoi(env("MAX_MEDIA_STREAMS", "200"))
 	srv := &server.Server{
-		Store: st, Engine: eng, Pub: pub, Verifier: ver, Log: log,
+		Store: st, Engine: eng, Actions: acts, Pub: pub, Verifier: ver, Log: log,
 		Media: &media.Handler{Engine: eng, Speech: router, Log: log, MaxStreams: maxStreams},
 		STT:   &media.STT{Speech: router, Log: log},
+		KB:    indexer, FetchPolicy: knowledge.FetchPolicy{AllowHosts: allowHosts},
+		// An agent's copilot action that needs a supervisor waits this long for one (0 turns routing off).
+		ApprovalWait: time.Duration(envInt("COPILOT_APPROVAL_WAIT_S", 120)) * time.Second,
 		Ready: func(ctx context.Context) error {
 			if err := st.Ping(ctx); err != nil {
 				return fmt.Errorf("database: %w", err)
@@ -201,6 +271,9 @@ func run(log *slog.Logger) error {
 			}
 			return nil
 		},
+	}
+	if srv.ApprovalWait > 0 {
+		go srv.ExpireLoop(ctx, 10*time.Second)
 	}
 	addr := env("CONV_INTEL_ADDR", "127.0.0.1:8102")
 	hs := &http.Server{Addr: addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}

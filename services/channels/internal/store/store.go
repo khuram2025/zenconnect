@@ -304,17 +304,26 @@ func (t *Tx) FindOrCreateCustomer(ctx context.Context, newID string, id model.Id
 // AddIdentity attaches an identity to a customer. It fails with ErrConflict
 // if another customer holds it.
 func (t *Tx) AddIdentity(ctx context.Context, customerID string, id model.Identity) error {
-	_, err := t.tx.Exec(ctx, `INSERT INTO chn_customer_identities (tenant_id, customer_id, kind, value)
-	  VALUES ($1, $2, $3, $4)`, t.TenantID, customerID, id.Kind, id.Value)
-	return mapErr(err)
+	// A visitor may provide an unverified address already held by someone
+	// else. Receive ignores that conflict, so keep its transaction usable
+	// without transferring the identity or merging the two customers.
+	tag, err := t.tx.Exec(ctx, `INSERT INTO chn_customer_identities (tenant_id, customer_id, kind, value)
+	  VALUES ($1, $2, $3, $4) ON CONFLICT (tenant_id, kind, value) DO NOTHING`, t.TenantID, customerID, id.Kind, id.Value)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
 }
 
 // Customer loads a customer with identities.
 func (t *Tx) Customer(ctx context.Context, id string) (model.Customer, error) {
 	var c model.Customer
 	var name, lang, merged *string
-	err := t.tx.QueryRow(ctx, `SELECT id::text, display_name, language, merged_into::text, created_at, updated_at
-	  FROM chn_customers WHERE id = $1`, id).Scan(&c.ID, &name, &lang, &merged, &c.CreatedAt, &c.UpdatedAt)
+	err := t.tx.QueryRow(ctx, `SELECT id::text, display_name, language, merged_into::text, messages_opted_out_at, created_at, updated_at
+	  FROM chn_customers WHERE id = $1`, id).Scan(&c.ID, &name, &lang, &merged, &c.MessagesOptedOutAt, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return c, mapErr(err)
 	}
@@ -404,37 +413,6 @@ func (t *Tx) SearchCustomers(ctx context.Context, q string, limit int, cursor st
 	return out, next, nil
 }
 
-// MergeCustomers moves identities and conversations from loser to survivor.
-func (t *Tx) MergeCustomers(ctx context.Context, survivor, loser string) error {
-	if survivor == loser {
-		return ErrConflict
-	}
-	for _, id := range []string{survivor, loser} {
-		var merged *string
-		if err := t.tx.QueryRow(ctx, `SELECT merged_into::text FROM chn_customers WHERE id = $1 FOR UPDATE`, id).Scan(&merged); err != nil {
-			return mapErr(err)
-		}
-		if merged != nil {
-			return ErrConflict
-		}
-	}
-	if _, err := t.tx.Exec(ctx, `UPDATE chn_customer_identities SET customer_id = $1 WHERE customer_id = $2`, survivor, loser); err != nil {
-		return err
-	}
-	if _, err := t.tx.Exec(ctx, `UPDATE chn_conversations SET customer_id = $1 WHERE customer_id = $2`, survivor, loser); err != nil {
-		return err
-	}
-	_, err := t.tx.Exec(ctx, `UPDATE chn_customers s SET
-	    display_name = coalesce(nullif(s.display_name, ''), l.display_name),
-	    language = coalesce(s.language, l.language), updated_at = now()
-	  FROM chn_customers l WHERE s.id = $1 AND l.id = $2`, survivor, loser)
-	if err != nil {
-		return err
-	}
-	_, err = t.tx.Exec(ctx, `UPDATE chn_customers SET merged_into = $1, updated_at = now() WHERE id = $2`, survivor, loser)
-	return err
-}
-
 // TimelineItem is one entry of a customer's history.
 type TimelineItem struct {
 	Kind           string     `json:"kind"` // conversation | call
@@ -451,27 +429,48 @@ type TimelineItem struct {
 	Number         string     `json:"number,omitempty"`
 	DurationSec    *int       `json:"duration_sec,omitempty"`
 	Answered       *bool      `json:"answered,omitempty"`
+	AIAgent        string     `json:"ai_agent,omitempty"` // the AI agent that took part in the call
 }
 
-// Timeline merges the customer's conversations with calls (cdrs) on their phone numbers,
+// Timeline merges the customer's conversations with calls (cdrs) on their phone numbers (with the AI agent
+// that took part, from reporting's AI sessions),
 // newest first. Phone identities are E.164; cdrs may hold numbers with or without
 // "+", so both forms are matched.
 func (t *Tx) Timeline(ctx context.Context, customerID string, before time.Time, limit int) ([]TimelineItem, error) {
+	// The calls are read per number spelling through the cdrs caller / destination indexes (an OR join made the
+	// planner walk the company's whole call history by time), and the AI agent through the call index of
+	// rpt_ai_sessions. The call id is turned into text before that lookup: under row level security a
+	// comparison holding the (not leakproof) uuid::text cast cannot drive an index scan.
 	rows, err := t.tx.Query(ctx, `
+	  WITH nums AS (
+	    SELECT DISTINCT ON (n.v) n.v, i.value AS orig
+	      FROM chn_customer_identities i
+	     CROSS JOIN LATERAL unnest(ARRAY[i.value, ltrim(i.value, '+'), '+' || ltrim(i.value, '+')]) AS n(v)
+	     WHERE i.customer_id = $1 AND i.kind = 'phone'
+	     ORDER BY n.v, i.value),
+	  calls AS (
+	    SELECT d.call_uuid::text AS call_id, d.start_stamp, d.end_stamp, d.billsec, d.answer_stamp, 'in' AS dir, n.orig
+	      FROM nums n CROSS JOIN LATERAL (
+	        SELECT * FROM cdrs d WHERE d.caller_id_number = n.v AND d.start_stamp < $2
+	         ORDER BY d.start_stamp DESC LIMIT $3) d
+	    UNION ALL
+	    SELECT d.call_uuid::text, d.start_stamp, d.end_stamp, d.billsec, d.answer_stamp, 'out', n.orig
+	      FROM nums n CROSS JOIN LATERAL (
+	        SELECT * FROM cdrs d WHERE d.destination_number = n.v AND d.start_stamp < $2
+	           AND NOT coalesce(d.caller_id_number = ANY (SELECT v FROM nums), false)
+	         ORDER BY d.start_stamp DESC LIMIT $3) d)
 	  SELECT 'conversation', c.created_at, c.id::text, c.channel, c.status, coalesce(c.subject, ''),
 	         coalesce((SELECT left(m.text, 140) FROM chn_messages m WHERE m.conversation_id = c.id
 	                    ORDER BY m.created_at DESC, m.id DESC LIMIT 1), ''),
-	         c.closed_at, coalesce(c.disposition, ''), '', '', '', NULL::int, NULL::boolean
+	         c.closed_at, coalesce(c.disposition, ''), '', '', '', NULL::int, NULL::boolean, ''
 	    FROM chn_conversations c
 	   WHERE c.customer_id = $1 AND c.created_at < $2
 	  UNION ALL
-	  SELECT 'call', d.start_stamp, '', 'voice', '', '', '', d.end_stamp, '', d.call_uuid::text,
-	         CASE WHEN ltrim(d.caller_id_number, '+') = ltrim(i.value, '+') THEN 'in' ELSE 'out' END,
-	         i.value, d.billsec, d.answer_stamp IS NOT NULL
-	    FROM chn_customer_identities i
-	    JOIN cdrs d ON (ltrim(d.caller_id_number, '+') = ltrim(i.value, '+')
-	                 OR ltrim(d.destination_number, '+') = ltrim(i.value, '+'))
-	   WHERE i.customer_id = $1 AND i.kind = 'phone' AND d.start_stamp < $2
+	  SELECT 'call', k.start_stamp, '', 'voice', '', '', '', k.end_stamp, '', k.call_id, k.dir, k.orig,
+	         k.billsec, k.answer_stamp IS NOT NULL,
+	         coalesce((SELECT (array_agg(a.agent_name ORDER BY a.started_at))[1] FROM rpt_ai_sessions a
+	                    WHERE a.call_id = k.call_id AND a.call_id IS NOT NULL), '')
+	    FROM calls k
 	  ORDER BY 2 DESC LIMIT $3`, customerID, before, limit)
 	if err != nil {
 		return nil, err
@@ -480,7 +479,7 @@ func (t *Tx) Timeline(ctx context.Context, customerID string, before time.Time, 
 	for rows.Next() {
 		var it TimelineItem
 		if err := rows.Scan(&it.Kind, &it.At, &it.ConversationID, &it.Channel, &it.Status, &it.Subject, &it.Preview,
-			&it.ClosedAt, &it.Disposition, &it.CallID, &it.Direction, &it.Number, &it.DurationSec, &it.Answered); err != nil {
+			&it.ClosedAt, &it.Disposition, &it.CallID, &it.Direction, &it.Number, &it.DurationSec, &it.Answered, &it.AIAgent); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -498,20 +497,34 @@ const convCols = `id::text, account_id::text, channel, customer_id::text, status
   required_skills, queue_name, queue_id::text, contact_id::text, offer_attempt, offer_agent_id::text,
   offer_user_id::text, offer_expires_at, agent_id::text, user_id::text, last_agent_id::text, external_thread,
   last_customer_message_at, last_message_at, first_response_at, assigned_at, closed_at, close_reason,
-  disposition, note, bot_turns, created_at, updated_at`
+  disposition, note, bot_turns, created_at, updated_at, offer_candidates, link_id::text, resolved_by`
 
 func scanConv(r pgx.Row, tid string) (model.Conversation, error) {
+	return scanConvExtra(r, tid, nil)
+}
+
+// scanConvExtra scans convCols and then the extra columns of a wider select into extra.
+func scanConvExtra(r pgx.Row, tid string, extra []any) (model.Conversation, error) {
 	var c model.Conversation
-	var subject, lang, qn, qid, cid, oa, ou, aid, uid, la, ext, cr, disp, note *string
+	var subject, lang, qn, qid, cid, oa, ou, aid, uid, la, ext, cr, disp, note, link, rb *string
 	var prio *int16
-	err := r.Scan(&c.ID, &c.AccountID, &c.Channel, &c.CustomerID, &c.Status, &subject, &lang, &prio,
+	var cands []byte
+	dest := []any{&c.ID, &c.AccountID, &c.Channel, &c.CustomerID, &c.Status, &subject, &lang, &prio,
 		&c.RequiredSkills, &qn, &qid, &cid, &c.OfferAttempt, &oa, &ou, &c.OfferExpiresAt, &aid, &uid, &la, &ext,
 		&c.LastCustomerMessageAt, &c.LastMessageAt, &c.FirstResponseAt, &c.AssignedAt, &c.ClosedAt, &cr,
-		&disp, &note, &c.BotTurns, &c.CreatedAt, &c.UpdatedAt)
+		&disp, &note, &c.BotTurns, &c.CreatedAt, &c.UpdatedAt, &cands, &link, &rb}
+	err := r.Scan(append(dest, extra...)...)
 	if err != nil {
 		return c, mapErr(err)
 	}
 	c.TenantID = tid
+	c.LinkID = strOr(link)
+	c.ResolvedBy = strOr(rb)
+	if len(cands) > 2 {
+		if err := json.Unmarshal(cands, &c.OfferCandidates); err != nil {
+			return c, err
+		}
+	}
 	c.Subject, c.Language, c.QueueName, c.QueueID, c.ContactID = strOr(subject), strOr(lang), strOr(qn), strOr(qid), strOr(cid)
 	c.OfferAgentID, c.OfferUserID, c.AgentID, c.UserID, c.LastAgentID = strOr(oa), strOr(ou), strOr(aid), strOr(uid), strOr(la)
 	c.ExternalThread, c.CloseReason, c.Disposition, c.Note = strOr(ext), strOr(cr), strOr(disp), strOr(note)
@@ -576,10 +589,18 @@ func pint(p *int) any {
 // InsertConversation creates a conversation (c.ID set by the caller).
 func (t *Tx) InsertConversation(ctx context.Context, c model.Conversation) error {
 	_, err := t.tx.Exec(ctx, `INSERT INTO chn_conversations (id, tenant_id, account_id, channel, customer_id, status,
-	  subject, language, priority, required_skills, queue_name, external_thread, last_agent_id, created_at, updated_at)
-	  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now(), now())`,
+	  subject, language, priority, required_skills, queue_name, external_thread, last_agent_id, link_id, created_at, updated_at)
+	  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now(), now())`,
 		c.ID, t.TenantID, c.AccountID, c.Channel, c.CustomerID, c.Status, ns(trunc(c.Subject, 500)), ns(c.Language),
-		pint(c.Priority), nonNil(c.RequiredSkills), ns(c.QueueName), ns(trunc(c.ExternalThread, 998)), ns(c.LastAgentID))
+		pint(c.Priority), nonNil(c.RequiredSkills), ns(c.QueueName), ns(trunc(c.ExternalThread, 998)), ns(c.LastAgentID),
+		ns(c.LinkID))
+	return mapErr(err)
+}
+
+// SetConversationLanguage records the language the customer now writes in (P5-07), so a handover to a
+// person routes with the right language skill.
+func (t *Tx) SetConversationLanguage(ctx context.Context, id, lang string) error {
+	_, err := t.tx.Exec(ctx, `UPDATE chn_conversations SET language = $2, updated_at = now() WHERE id = $1 AND language IS DISTINCT FROM $2`, id, lang)
 	return mapErr(err)
 }
 
@@ -590,13 +611,13 @@ func (t *Tx) SaveConversation(ctx context.Context, c model.Conversation) error {
 	  offer_user_id = $12, offer_expires_at = $13, agent_id = $14, user_id = $15, last_agent_id = $16,
 	  last_customer_message_at = $17, last_message_at = $18, first_response_at = $19, assigned_at = $20,
 	  closed_at = $21, close_reason = $22, disposition = $23, note = $24, bot_turns = $25, customer_id = $26,
-	  external_thread = $27, updated_at = now()
+	  external_thread = $27, offer_candidates = $28, link_id = $29, resolved_by = $30, updated_at = now()
 	  WHERE id = $1`,
 		c.ID, c.Status, ns(trunc(c.Subject, 500)), ns(c.Language), pint(c.Priority), nonNil(c.RequiredSkills), ns(c.QueueName),
 		ns(c.QueueID), ns(c.ContactID), c.OfferAttempt, ns(c.OfferAgentID), ns(c.OfferUserID), c.OfferExpiresAt,
 		ns(c.AgentID), ns(c.UserID), ns(c.LastAgentID), c.LastCustomerMessageAt, c.LastMessageAt, c.FirstResponseAt,
 		c.AssignedAt, c.ClosedAt, ns(c.CloseReason), ns(c.Disposition), ns(c.Note), c.BotTurns, c.CustomerID,
-		ns(trunc(c.ExternalThread, 998)))
+		ns(trunc(c.ExternalThread, 998)), candidatesJSON(c.OfferCandidates), ns(c.LinkID), ns(c.ResolvedBy))
 	if err != nil {
 		return mapErr(err)
 	}
@@ -606,8 +627,33 @@ func (t *Tx) SaveConversation(ctx context.Context, c model.Conversation) error {
 	return nil
 }
 
+func candidatesJSON(c []model.OfferCandidate) []byte {
+	if len(c) == 0 {
+		return []byte("[]")
+	}
+	b, _ := json.Marshal(c)
+	return b
+}
+
 // ConversationFilter selects conversations to list.
+// Scope limits a list to conversations through these queues or handled (or offered) by these web users: a
+// supervisor limited to their own queues (migration 115, ADR 0035 s16). The zero value limits nothing.
+type Scope struct {
+	On     bool
+	Queues []string
+	Users  []string
+}
+
+// scopeSQL is the condition for a scope whose on, queues and users are the parameters p1, p2 and p3.
+func scopeSQL(alias, p1, p2, p3 string) string {
+	return "(NOT " + p1 + "::bool OR " + alias + "queue_id::text = ANY(" + p2 + "::text[]) OR " + alias + "user_id::text = ANY(" + p3 + "::text[]) OR " +
+		alias + "offer_user_id::text = ANY(" + p3 + "::text[]))"
+}
+
+func (s Scope) args() []any { return []any{s.On, nonNil(s.Queues), nonNil(s.Users)} }
+
 type ConversationFilter struct {
+	Scope      Scope
 	Status     []string // empty = all
 	Channel    string
 	UserID     string // assigned to (or offered to) this web user
@@ -628,12 +674,14 @@ func (t *Tx) Conversations(ctx context.Context, f ConversationFilter) ([]model.C
 	rows, err := t.tx.Query(ctx, `SELECT `+convCols+` FROM chn_conversations
 	  WHERE (cardinality($1::text[]) = 0 OR status = ANY($1))
 	    AND ($2 = '' OR channel = $2)
-	    AND ($3 = '' OR user_id::text = $3 OR (status = 'offered' AND offer_user_id::text = $3))
+	    AND ($3 = '' OR user_id::text = $3 OR (status = 'offered' AND (offer_user_id::text = $3
+	         OR offer_candidates @> jsonb_build_array(jsonb_build_object('user_id', $3::text)))))
 	    AND ($4 = '' OR customer_id::text = $4)
 	    AND ($5 = '' OR queue_name = $5)
 	    AND (coalesce(last_message_at, created_at), id::text) < ($6, $7)
+	    AND `+scopeSQL("", "$9", "$10", "$11")+`
 	  ORDER BY coalesce(last_message_at, created_at) DESC, id::text DESC LIMIT $8`,
-		nonNil(f.Status), f.Channel, f.UserID, f.CustomerID, f.QueueName, after, ifEmpty(afterID, "\uffff"), f.Limit+1)
+		append([]any{nonNil(f.Status), f.Channel, f.UserID, f.CustomerID, f.QueueName, after, ifEmpty(afterID, "\uffff"), f.Limit + 1}, f.Scope.args()...)...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -933,3 +981,25 @@ func trunc(s string, n int) string {
 
 // Describe is used in error messages.
 func Describe(err error) string { return fmt.Sprint(err) }
+
+// SupervisorScope reads what a supervisor limited to their own queues may see (migration 115, ADR 0035 s16): the
+// queues they supervise, and the web users with those queues' agents' extensions or their own. No row (the subject
+// is not a person of this company) means not limited.
+func (t *Tx) SupervisorScope(ctx context.Context, user string) (limited bool, queues, users []string, err error) {
+	var exts []string
+	err = t.tx.QueryRow(ctx, `SELECT scoped, coalesce(queue_ids::text[], '{}'), coalesce(extensions, '{}')
+		FROM access_supervisor_scope($1::uuid)`, user).Scan(&limited, &queues, &exts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil, nil, nil
+	}
+	if err != nil || !limited {
+		return limited, queues, nil, err
+	}
+	rows, err := t.tx.Query(ctx, `SELECT u.id::text FROM web_users u JOIN sip_subscribers s ON s.id = u.sip_subscriber_id
+		WHERE s.username = ANY($1::text[])`, exts)
+	if err != nil {
+		return false, nil, nil, err
+	}
+	users, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	return true, queues, append(users, user), err
+}

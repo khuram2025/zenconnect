@@ -1,3 +1,6 @@
+import {Link} from "react-router-dom";
+import {tenantPath} from "@/lib/session";
+import {sipHint} from "@/components/SignalDetails";
 import { useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -31,7 +34,7 @@ interface Health {
   worst_calls: Array<{ call_uuid: string; start_stamp: string; caller_id_number: string | null; destination_number: string | null; direction: string | null; billsec: number; mos: number; jitter_ms: number | null; loss_pct: number | null }>;
 }
 interface TrunkEvent { id: number; at: string; kind: string; severity: "info" | "warning" | "error"; detail: string | null; data: Record<string, unknown> | null }
-interface CheckResult { ok: boolean; dns?: { ok?: boolean; addresses?: string[]; error?: string }; options_rtt_ms?: number | null; register?: { ok?: boolean; code?: number; reason?: string } | null; message?: string }
+interface CheckResult { ok: boolean;options_status?:string; dns?: { ok?: boolean; addresses?: string[]; error?: string }; options_rtt_ms?: number | null; register?: { ok?: boolean; code?: number; reason?: string } | null; message?: string }
 
 const SIP_TEXT: Record<number, string> = {
   401: "Unauthorised", 403: "Forbidden", 404: "Not found", 407: "Proxy auth required", 408: "Timeout", 480: "Unavailable",
@@ -80,7 +83,7 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="truncate text-[18px] font-semibold">{trunk.name}</h2>
-            <Badge tone={s.tone}>{stateOf(trunk) === "accepting" ? "Accepting calls" : s.label}</Badge>
+            <Badge tone={s.tone}>{stateOf(trunk) === "accepting" ? "IP authentication" : s.label}</Badge>
             <Badge>{KIND_LABEL[trunk.kind]}</Badge>
           </div>
           <div className="font-mono text-[12.5px] text-muted-fg">{trunk.host}:{trunk.port} · {trunk.transport.toUpperCase()}{trunk.status?.last_error && trunk.status.state !== "up" ? ` · ${trunk.status.last_error}` : ""}</div>
@@ -94,9 +97,37 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
           ))}
         </div>
         {isAdmin && <Button variant="secondary" onClick={onEdit}><Pencil className="h-4 w-4" />Settings</Button>}
-        {isAdmin && <Button onClick={() => check.mutate()} loading={check.isPending}><RefreshCw className="h-4 w-4" />Check now</Button>}
+        {isAdmin && <Button disabled={!trunk.enabled} title={trunk.enabled?"Run carrier diagnostics":"Disabled trunks do not send probes"} onClick={() => {
+          setResult(null);
+          if(window.confirm(trunk.auth_mode==="register"&&trunk.register?"Send SIP OPTIONS and attempt a fresh registration with this carrier?":"Send one SIP OPTIONS request to this carrier?"))check.mutate();
+        }} loading={check.isPending}><RefreshCw className="h-4 w-4" />Run SIP check</Button>}
       </div>
 
+      <Card className="space-y-3 p-4" data-testid="registration-status">
+        <header className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-semibold">SIP registration &amp; diagnostics</h3>
+          {isAdmin&&<Link className="text-sm font-medium text-primary" to={tenantPath(tid,"lines?tab=trace&traceTrunk="+trunk.id)}>Raw SIP logs →</Link>}
+          <Link className="text-sm font-medium text-primary" to={tenantPath(tid,"calls?trunk="+trunk.id)}>Trunk call logs →</Link>
+        </header>
+        <div className="grid gap-3 text-sm sm:grid-cols-2 xl:grid-cols-4">
+          {[
+            ["Authentication",trunk.auth_mode==="ip"?"Trusted IP addresses":"Username and password"],
+            ["REGISTER",!trunk.enabled?"Trunk disabled":trunk.auth_mode==="ip"?"Not required":!trunk.register?"Registration off":trunk.status?.state==="up"?"Registered":s.label],
+            ["Requested expiry",trunk.register&&trunk.auth_mode==="register"?trunk.register_expiry_s+" seconds":"Not applicable"],
+            ["Last state update",trunk.status?.updated_at?new Date(trunk.status.updated_at).toLocaleString():"Not reported"],
+            ["Transport",trunk.transport.toUpperCase()+" · "+trunk.port],
+            ["Outbound proxy",trunk.outbound_proxy?trunk.outbound_proxy+(trunk.outbound_proxy_port?":"+trunk.outbound_proxy_port:""):"Direct"],
+            ["Calling", [trunk.allow_inbound&&"Inbound",trunk.allow_outbound&&"Outbound"].filter(Boolean).join(" / ")||"Off"],
+            ["Codecs",trunk.codecs.join(", ")||"Default"]
+          ].map(([key,v])=><div key={key} className="min-w-0 break-words rounded-xl bg-subtle p-3"><div className="mb-1 text-xs text-muted-fg">{key}</div>{v}</div>)}
+        </div>
+        {!trunk.enabled&&<p className="text-[13px] text-muted-fg">This trunk is disabled. No test requests or registrations will be sent.</p>}
+        {trunk.auth_mode==="ip"?<p className="text-[13px] text-muted-fg">Check the carrier’s allowed source addresses and inbound routes. IP authentication does not require REGISTER.</p>:
+          !trunk.has_password?<p role="alert" className="text-sm text-warning">No password saved. Verify credentials in Settings before registering.</p>:
+          <p className="text-[13px] text-muted-fg">Verify the authentication ID, SIP domain, transport, proxy and expiry in Settings. An initial authentication challenge can be normal.</p>}
+        {trunk.status?.last_error&&<p className="text-sm">{sipHint(Number(trunk.status.last_error.match(/\b[4-6]\d{2}\b/)?.[0]))}</p>}
+        <a href="#trunk-events" className="inline-block text-sm font-medium text-primary">Registration and check history ↓</a>
+      </Card>
       {result && <CheckCard r={result} onClose={() => setResult(null)} />}
 
       {health.isLoading ? <Skeleton className="h-40" /> : health.error ? <Card><EmptyState title="Health could not be loaded" description={errorText(health.error)} /></Card> : h && t && (
@@ -169,8 +200,8 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
       )}
 
       <Card className="p-5">
-        <h3 className="mb-3 text-[14px] font-semibold">Event log</h3>
-        {events.isLoading ? <Skeleton className="h-24" /> : !events.data?.items.length ? <p className="text-[13px] text-muted-fg">Nothing recorded yet.</p> : (
+        <h3 id="trunk-events" className="mb-3 text-[14px] font-semibold">SIP and trunk events</h3>
+        {events.isLoading ? <Skeleton className="h-24" /> : events.isError?<p role="alert">Event history unavailable. <button className="underline" onClick={()=>void events.refetch()}>Retry</button></p>: !events.data?.items.length ? <p className="text-[13px] text-muted-fg">Nothing recorded yet.</p> : (
           <ol className="relative space-y-3 border-l border-border pl-5">
             {events.data.items.map((e) => (
               <li key={e.id} className="text-[13px]">
@@ -179,6 +210,7 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
                   <span className="font-medium">{EVENT_TEXT[e.kind] ?? e.kind}</span>
                   <span className="text-[12px] text-muted-fg" title={new Date(e.at).toLocaleString()}>{relative(e.at)}</span>
                 </div>
+                {e.data&&<EventFacts data={e.data} at={e.at}/>}
                 {e.detail && <div className="text-muted-fg">{e.detail}</div>}
               </li>
             ))}
@@ -214,8 +246,8 @@ function Tile({ icon, label, value, sub, tone }: { icon: ReactNode; label: strin
 function CheckCard({ r, onClose }: { r: CheckResult; onClose: () => void }) {
   const rows: Array<{ label: string; ok: boolean | null; text: string }> = [
     { label: "Address lookup (DNS)", ok: r.dns ? r.dns.ok !== false : null, text: r.dns?.error ?? (r.dns?.addresses?.join(", ") || "–") },
-    { label: "Carrier answers (SIP OPTIONS)", ok: r.options_rtt_ms != null, text: r.options_rtt_ms != null ? `${r.options_rtt_ms} ms round trip` : "No answer" },
-    ...(r.register ? [{ label: "Sign-in (REGISTER)", ok: r.register.ok !== false, text: r.register.ok !== false ? "Accepted" : `${r.register.code ?? ""} ${r.register.reason ?? "Refused"}`.trim() }] : []),
+    { label: "Carrier answers (SIP OPTIONS)", ok: r.options_rtt_ms != null && !/^[4-6]/.test(r.options_status??""), text: r.options_rtt_ms != null ? [r.options_status,r.options_rtt_ms+" ms round trip"].filter(Boolean).join(" · ") : "No answer" },
+    ...(r.register ? [{ label: "Sign-in (REGISTER)", ok: r.register.ok !== false, text: r.register.ok !== false ? [r.register.code,r.register.reason||"Accepted"].filter(Boolean).join(" ") : `${r.register.code ?? ""} ${r.register.reason ?? "Refused"}`.trim() }] : []),
   ];
   return (
     <Card className={cn("p-4", r.ok ? "border-success/30" : "border-danger/30")}>
@@ -234,4 +266,15 @@ function CheckCard({ r, onClose }: { r: CheckResult; onClose: () => void }) {
       {r.message && <p className="mt-2 text-[12.5px] text-muted-fg">{r.message}</p>}
     </Card>
   );
+}
+
+function EventFacts({data,at}:{data:Record<string,unknown>;at:string}){
+  const reg=data.register as CheckResult["register"];
+  const code=Number(data.sip_code??reg?.code);
+  const value=(x:unknown)=>typeof x==="string"?x.slice(0,140):"";
+  const facts=[value(data.method),value(data.gateway_state),code>=100&&code<700?"SIP "+code:"",value(data.phrase),value(data.cause),
+    data.options_status?"OPTIONS "+value(data.options_status):"",reg?"REGISTER "+value(reg.reason):"",data.options_rtt_ms!=null?Number(data.options_rtt_ms)+" ms":""].filter(Boolean);
+  if(!facts.length)return null;
+  return <div className="my-1.5 space-y-1"><p className="break-words rounded-lg bg-subtle p-2 font-mono text-xs">{new Date(at).toISOString()} · {facts.join(" · ")}</p>
+    {sipHint(code)&&<p className="text-xs text-muted-fg">{sipHint(code)}</p>}</div>;
 }

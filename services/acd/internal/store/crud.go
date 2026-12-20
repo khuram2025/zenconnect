@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"regexp"
 	"strings"
 
@@ -16,7 +17,14 @@ var (
 	nameRe   = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
 	numberRe = regexp.MustCompile(`^80[0-9]{2}$`)
 	extRe    = regexp.MustCompile(`^[0-9]{3,6}$`)
-	uuidRe   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	promptRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	langRe   = regexp.MustCompile(`^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$`)
+	digitRe  = regexp.MustCompile(`^[0-9]$`)
+	supExtRe = regexp.MustCompile(`^[0-9]{2,8}$`)
+	// notifyEmailRe is deliberately plain: one address, no display name, no spaces or angle brackets.
+	notifyEmailRe  = regexp.MustCompile(`^[a-z0-9.!#$%&'*+/=?^_{|}~-]{1,64}@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+	voicemailModes = map[string]bool{"off": true, "notify": true, "attach": true, "attach_delete": true}
+	uuidRe         = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
 // ValidUUID reports whether s is a lower-case UUID.
@@ -158,6 +166,8 @@ type QueueInput struct {
 	Strategy             *string         `json:"strategy"`
 	DefaultPriority      *int            `json:"default_priority"`
 	SLASeconds           *int            `json:"sla_seconds"`
+	ServiceLevelGoalPct  json.RawMessage `json:"service_level_goal_pct"` // percent, or null for none
+	AbandonLimitPct      json.RawMessage `json:"abandon_limit_pct"`      // percent, or null for none
 	ShortAbandonSeconds  *int            `json:"short_abandon_seconds"`
 	RingTimeoutSeconds   *int            `json:"ring_timeout_seconds"`
 	WrapUpSeconds        *int            `json:"wrap_up_seconds"`
@@ -169,16 +179,40 @@ type QueueInput struct {
 	Overflow             json.RawMessage `json:"overflow"` // object, or null to clear
 	Enabled              *bool           `json:"enabled"`
 	Skills               *[]SkillRef     `json:"skills"`  // level = minimum level
-	Members              *[]string       `json:"members"` // agent ids
+	Members              *[]string       `json:"members"` // agent ids, in member order
+	// Prompts are recording names (ivr_prompts.name); "" clears one.
+	IntroPrompt            *string   `json:"intro_prompt"`
+	ComfortPrompt          *string   `json:"comfort_prompt"`
+	ComfortIntervalSeconds *int      `json:"comfort_interval_seconds"`
+	PromptLanguage         *string   `json:"prompt_language"`
+	Recording              *string   `json:"recording"`
+	OptOutDigit            *string   `json:"opt_out_digit"`
+	SupervisorExtensions   *[]string `json:"supervisor_extensions"`
+	NotifyEmails           *[]string `json:"notify_emails"`
+	NotifySupervisors      *bool     `json:"notify_supervisors"`
+	NotifyLostCalls        *bool     `json:"notify_lost_calls"`
+	NotifySLABreach        *bool     `json:"notify_sla_breach"`
+	NotifyCallbacks        *string   `json:"notify_callbacks"`
+	NotifyVoicemail        *string   `json:"notify_voicemail"`
+	CallbackEnabled        *bool     `json:"callback_enabled"`
+	CallbackDigit          *string   `json:"callback_digit"`
+	CallbackPrompt         *string   `json:"callback_prompt"` // "" clears it
+	CallbackMaxAttempts    *int      `json:"callback_max_attempts"`
+	CallbackRetrySeconds   *int      `json:"callback_retry_seconds"`
+	ChatAssignment         *string   `json:"chat_assignment"`
 }
 
 const queueCols = `q.id::text, q.name, q.display_name, q.number, q.channels, q.auto_answer, q.strategy, q.default_priority, q.sla_seconds,
   q.short_abandon_seconds, q.ring_timeout_seconds, q.wrap_up_seconds, q.max_wait_seconds, q.max_waiting,
   q.bullseye_step_seconds, q.no_answer_away, q.overflow_when_no_agents, q.overflow_type, q.overflow_value,
-  q.enabled, q.created_at, q.updated_at,
+  q.enabled, q.created_at, q.updated_at, q.intro_prompt, q.comfort_prompt, q.comfort_interval_seconds,
+  q.prompt_language, q.recording, q.opt_out_digit, q.supervisor_extensions, q.notify_emails, q.notify_supervisors,
+  q.notify_lost_calls, q.notify_sla_breach, q.notify_callbacks, q.notify_voicemail, q.callback_enabled,
+  q.callback_digit, q.callback_prompt, q.callback_max_attempts, q.callback_retry_seconds, q.chat_assignment,
+  q.service_level_goal_pct::float8, q.abandon_limit_pct::float8,
   coalesce((SELECT json_agg(json_build_object('skill_id', s.id, 'name', s.name, 'level', qs.min_level) ORDER BY s.name)
               FROM acd_queue_skills qs JOIN acd_skills s ON s.id = qs.skill_id WHERE qs.queue_id = q.id), '[]'),
-  coalesce((SELECT json_agg(m.agent_id ORDER BY m.agent_id) FROM acd_queue_members m WHERE m.queue_id = q.id), '[]')`
+  coalesce((SELECT json_agg(m.agent_id ORDER BY m.position, m.agent_id) FROM acd_queue_members m WHERE m.queue_id = q.id), '[]')`
 
 func listQueues(ctx context.Context, tx pgx.Tx, id string) ([]Queue, error) {
 	sql := `SELECT ` + queueCols + ` FROM acd_queues q`
@@ -198,7 +232,11 @@ func listQueues(ctx context.Context, tx pgx.Tx, id string) ([]Queue, error) {
 		err := r.Scan(&q.ID, &q.Name, &q.DisplayName, &q.Number, &q.Channels, &q.AutoAnswer, &q.Strategy, &q.DefaultPriority, &q.SLASeconds,
 			&q.ShortAbandonSeconds, &q.RingTimeoutSeconds, &q.WrapUpSeconds, &q.MaxWaitSeconds, &q.MaxWaiting,
 			&q.BullseyeStepSeconds, &q.NoAnswerAway, &q.OverflowWhenNoAgents, &ot, &ov, &q.Enabled, &q.CreatedAt,
-			&q.UpdatedAt, &skills, &members)
+			&q.UpdatedAt, &q.IntroPrompt, &q.ComfortPrompt, &q.ComfortIntervalSeconds, &q.PromptLanguage,
+			&q.Recording, &q.OptOutDigit, &q.SupervisorExtensions, &q.NotifyEmails, &q.NotifySupervisors,
+			&q.NotifyLostCalls, &q.NotifySLABreach, &q.NotifyCallbacks, &q.NotifyVoicemail, &q.CallbackEnabled,
+			&q.CallbackDigit, &q.CallbackPrompt, &q.CallbackMaxAttempts, &q.CallbackRetrySeconds, &q.ChatAssignment,
+			&q.ServiceLevelGoalPct, &q.AbandonLimitPct, &skills, &members)
 		if err != nil {
 			return q, err
 		}
@@ -244,6 +282,10 @@ func defaultQueue() Queue {
 	return Queue{
 		Strategy: string(engine.LongestIdle), SLASeconds: 20, ShortAbandonSeconds: 5, RingTimeoutSeconds: 20,
 		WrapUpSeconds: 10, NoAnswerAway: true, Enabled: true, Channels: []string{engine.ChannelVoice},
+		ComfortIntervalSeconds: 30, PromptLanguage: "en", Recording: engine.RecordingPolicy, OptOutDigit: "3",
+		SupervisorExtensions: []string{}, NotifyEmails: []string{}, NotifySupervisors: true, NotifyCallbacks: "off",
+		NotifyVoicemail: "off", CallbackDigit: "2", CallbackMaxAttempts: 3, CallbackRetrySeconds: 120,
+		ChatAssignment: engine.ChatAssignACD,
 	}
 }
 
@@ -296,6 +338,12 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 	}
 	set(&q.DefaultPriority, in.DefaultPriority)
 	set(&q.SLASeconds, in.SLASeconds)
+	if err := setPct(&q.ServiceLevelGoalPct, in.ServiceLevelGoalPct, "service_level_goal_pct", false); err != nil {
+		return err
+	}
+	if err := setPct(&q.AbandonLimitPct, in.AbandonLimitPct, "abandon_limit_pct", true); err != nil {
+		return err
+	}
 	set(&q.ShortAbandonSeconds, in.ShortAbandonSeconds)
 	set(&q.RingTimeoutSeconds, in.RingTimeoutSeconds)
 	set(&q.WrapUpSeconds, in.WrapUpSeconds)
@@ -322,6 +370,62 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 			q.Overflow = &t
 		}
 	}
+	setPrompt := func(dst **string, src *string) {
+		if src != nil {
+			if *src == "" {
+				*dst = nil
+			} else {
+				v := *src
+				*dst = &v
+			}
+		}
+	}
+	setPrompt(&q.IntroPrompt, in.IntroPrompt)
+	setPrompt(&q.ComfortPrompt, in.ComfortPrompt)
+	set(&q.ComfortIntervalSeconds, in.ComfortIntervalSeconds)
+	if in.PromptLanguage != nil {
+		q.PromptLanguage = *in.PromptLanguage
+	}
+	if in.Recording != nil {
+		q.Recording = *in.Recording
+	}
+	if in.OptOutDigit != nil {
+		q.OptOutDigit = *in.OptOutDigit
+	}
+	if in.SupervisorExtensions != nil {
+		q.SupervisorExtensions = dedupeStrings(*in.SupervisorExtensions)
+	}
+	if in.NotifyEmails != nil {
+		q.NotifyEmails = []string{}
+		for _, m := range *in.NotifyEmails {
+			q.NotifyEmails = append(q.NotifyEmails, strings.ToLower(strings.TrimSpace(m)))
+		}
+		q.NotifyEmails = dedupeStrings(q.NotifyEmails)
+	}
+	setBool := func(dst *bool, src *bool) {
+		if src != nil {
+			*dst = *src
+		}
+	}
+	setBool(&q.NotifySupervisors, in.NotifySupervisors)
+	setBool(&q.NotifyLostCalls, in.NotifyLostCalls)
+	setBool(&q.NotifySLABreach, in.NotifySLABreach)
+	setBool(&q.CallbackEnabled, in.CallbackEnabled)
+	if in.NotifyCallbacks != nil {
+		q.NotifyCallbacks = *in.NotifyCallbacks
+	}
+	if in.NotifyVoicemail != nil {
+		q.NotifyVoicemail = *in.NotifyVoicemail
+	}
+	if in.CallbackDigit != nil {
+		q.CallbackDigit = *in.CallbackDigit
+	}
+	setPrompt(&q.CallbackPrompt, in.CallbackPrompt)
+	set(&q.CallbackMaxAttempts, in.CallbackMaxAttempts)
+	set(&q.CallbackRetrySeconds, in.CallbackRetrySeconds)
+	if in.ChatAssignment != nil {
+		q.ChatAssignment = *in.ChatAssignment
+	}
 	if q.DisplayName == "" && q.Name != "" {
 		q.DisplayName = q.Name
 	}
@@ -341,13 +445,51 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 	case q.Number == nil && hasChannel(q.Channels, engine.ChannelVoice):
 		return &FieldError{"number", "required when the queue takes voice calls, 8000-8099"}
 	case !engine.ValidStrategy(engine.Strategy(q.Strategy)):
-		return &FieldError{"strategy", "one of longest_idle, fewest_answered, most_skilled"}
+		return &FieldError{"strategy", "one of longest_idle, fewest_answered, most_skilled, round_robin, hunt, ring_all"}
+	case q.IntroPrompt != nil && !promptRe.MatchString(*q.IntroPrompt):
+		return &FieldError{"intro_prompt", "a recording name: lower case letters, digits, - and _"}
+	case q.ComfortPrompt != nil && !promptRe.MatchString(*q.ComfortPrompt):
+		return &FieldError{"comfort_prompt", "a recording name: lower case letters, digits, - and _"}
+	case !langRe.MatchString(q.PromptLanguage):
+		return &FieldError{"prompt_language", "a language code such as en or ar"}
+	case !engine.ValidRecording(q.Recording):
+		return &FieldError{"recording", "one of policy, off, opt_out"}
+	case !digitRe.MatchString(q.OptOutDigit):
+		return &FieldError{"opt_out_digit", "one key, 0-9"}
+	case len(q.SupervisorExtensions) > 20:
+		return &FieldError{"supervisor_extensions", "at most 20 extensions"}
+	case len(q.NotifyEmails) > 20:
+		return &FieldError{"notify_emails", "at most 20 addresses"}
+	case q.NotifyCallbacks != "off" && q.NotifyCallbacks != "failed" && q.NotifyCallbacks != "all":
+		return &FieldError{"notify_callbacks", "one of off, failed, all"}
+	case !voicemailModes[q.NotifyVoicemail]:
+		return &FieldError{"notify_voicemail", "one of off, notify, attach, attach_delete"}
+	case !digitRe.MatchString(q.CallbackDigit):
+		return &FieldError{"callback_digit", "one key, 0-9"}
+	case q.CallbackEnabled && q.Recording == engine.RecordingOptOut && q.CallbackDigit == q.OptOutDigit:
+		return &FieldError{"callback_digit", "must differ from the recording opt-out key"}
+	case q.CallbackPrompt != nil && !promptRe.MatchString(*q.CallbackPrompt):
+		return &FieldError{"callback_prompt", "a recording name: lower case letters, digits, - and _"}
+	case q.ChatAssignment != engine.ChatAssignACD && q.ChatAssignment != engine.ChatAssignFirstResponder:
+		return &FieldError{"chat_assignment", "one of acd, first_responder"}
+	}
+	for _, x := range q.SupervisorExtensions {
+		if !supExtRe.MatchString(x) {
+			return &FieldError{"supervisor_extensions", "extension numbers, 2-8 digits"}
+		}
+	}
+	for _, m := range q.NotifyEmails {
+		if !notifyEmailRe.MatchString(m) || len(m) > 254 {
+			return &FieldError{"notify_emails", "e-mail addresses (name@example.com)"}
+		}
 	}
 	for _, c := range []error{
-		rng("default_priority", q.DefaultPriority, 0, 9), rng("sla_seconds", q.SLASeconds, 1, 3600),
+		rng("default_priority", q.DefaultPriority, 0, 9), rng("sla_seconds", q.SLASeconds, 0, 3600),
 		rng("short_abandon_seconds", q.ShortAbandonSeconds, 0, 120), rng("ring_timeout_seconds", q.RingTimeoutSeconds, 5, 120),
 		rng("wrap_up_seconds", q.WrapUpSeconds, 0, 3600), rng("max_wait_seconds", q.MaxWaitSeconds, 0, 86400),
 		rng("max_waiting", q.MaxWaiting, 0, 10000), rng("bullseye_step_seconds", q.BullseyeStepSeconds, 0, 3600),
+		rng("comfort_interval_seconds", q.ComfortIntervalSeconds, 0, 3600),
+		rng("callback_max_attempts", q.CallbackMaxAttempts, 1, 10), rng("callback_retry_seconds", q.CallbackRetrySeconds, 30, 3600),
 	} {
 		if c != nil {
 			return c
@@ -470,10 +612,19 @@ func writeQueue(ctx context.Context, tx pgx.Tx, q Queue, in QueueInput) error {
 	    default_priority = $6, sla_seconds = $7, short_abandon_seconds = $8, ring_timeout_seconds = $9,
 	    wrap_up_seconds = $10, max_wait_seconds = $11, max_waiting = $12, bullseye_step_seconds = $13,
 	    no_answer_away = $14, overflow_when_no_agents = $15, overflow_type = $16, overflow_value = $17,
-	    enabled = $18, channels = $19, auto_answer = $20, updated_at = now()
+	    enabled = $18, channels = $19, auto_answer = $20, intro_prompt = $21, comfort_prompt = $22,
+	    comfort_interval_seconds = $23, prompt_language = $24, recording = $25, opt_out_digit = $26,
+	    supervisor_extensions = $27, notify_emails = $28, notify_supervisors = $29, notify_lost_calls = $30,
+	    notify_sla_breach = $31, notify_callbacks = $32, notify_voicemail = $33, callback_enabled = $34,
+	    callback_digit = $35, callback_prompt = $36, callback_max_attempts = $37, callback_retry_seconds = $38,
+	    chat_assignment = $39, service_level_goal_pct = $40, abandon_limit_pct = $41, updated_at = now()
 	  WHERE id = $1`, q.ID, q.Name, q.DisplayName, q.Number, q.Strategy, q.DefaultPriority, q.SLASeconds,
 		q.ShortAbandonSeconds, q.RingTimeoutSeconds, q.WrapUpSeconds, q.MaxWaitSeconds, q.MaxWaiting,
-		q.BullseyeStepSeconds, q.NoAnswerAway, q.OverflowWhenNoAgents, ot, ov, q.Enabled, q.Channels, q.AutoAnswer)
+		q.BullseyeStepSeconds, q.NoAnswerAway, q.OverflowWhenNoAgents, ot, ov, q.Enabled, q.Channels, q.AutoAnswer,
+		q.IntroPrompt, q.ComfortPrompt, q.ComfortIntervalSeconds, q.PromptLanguage, q.Recording, q.OptOutDigit,
+		nonNilStrings(q.SupervisorExtensions), nonNilStrings(q.NotifyEmails), q.NotifySupervisors, q.NotifyLostCalls,
+		q.NotifySLABreach, q.NotifyCallbacks, q.NotifyVoicemail, q.CallbackEnabled, q.CallbackDigit, q.CallbackPrompt,
+		q.CallbackMaxAttempts, q.CallbackRetrySeconds, q.ChatAssignment, q.ServiceLevelGoalPct, q.AbandonLimitPct)
 	if err != nil {
 		return mapPgErr(err)
 	}
@@ -513,8 +664,10 @@ func writeQueue(ctx context.Context, tx pgx.Tx, q Queue, in QueueInput) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM acd_queue_members WHERE queue_id = $1`, q.ID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO acd_queue_members (tenant_id, queue_id, agent_id)
-		  SELECT app_current_tenant(), $1, unnest($2::uuid[])`, q.ID, *in.Members); err != nil {
+		// The list order is the member order (round_robin, hunt, ring_all).
+		if _, err := tx.Exec(ctx, `INSERT INTO acd_queue_members (tenant_id, queue_id, agent_id, position)
+		  SELECT app_current_tenant(), $1, m.agent_id, m.pos FROM unnest($2::uuid[]) WITH ORDINALITY AS m (agent_id, pos)`,
+			q.ID, *in.Members); err != nil {
 			return mapPgErr(err)
 		}
 	}
@@ -847,4 +1000,46 @@ func deref(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+func dedupeStrings(in []string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, x := range in {
+		if !seen[x] {
+			seen[x] = true
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+// setPct applies a percentage target from a request: absent keeps it, null clears it, otherwise a
+// number above 0 (or 0 when zeroOK) and at most 100, kept to two decimals as the column stores it.
+func setPct(dst **float64, raw json.RawMessage, field string, zeroOK bool) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	if string(raw) == "null" {
+		*dst = nil
+		return nil
+	}
+	var v float64
+	low := "above 0"
+	if zeroOK {
+		low = "from 0"
+	}
+	if err := json.Unmarshal(raw, &v); err != nil || v > 100 || v < 0 || (v == 0 && !zeroOK) {
+		return &FieldError{field, "a percentage " + low + " to 100, or null for no target"}
+	}
+	v = math.Round(v*100) / 100
+	*dst = &v
+	return nil
 }

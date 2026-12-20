@@ -34,11 +34,11 @@ export function TableCard({ loading, empty, children, toolbar }: { loading: bool
 
 export function Tabs<T extends string>({ value, onChange, tabs }: { value: T; onChange: (t: T) => void; tabs: Array<{ id: T; label: ReactNode }> }) {
   return (
-    <div className="mb-4 inline-flex rounded-lg bg-muted p-1" role="tablist">
+    <div className="mb-4 inline-flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1" role="tablist">
       {tabs.map((t) => (
         <button
           key={t.id}
-          role="tab"
+          type="button" role="tab"
           aria-selected={value === t.id}
           onClick={() => onChange(t.id)}
           className={cn("inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-[13px] font-medium transition-colors", value === t.id ? "bg-card text-fg shadow-sm" : "text-muted-fg hover:text-fg")}

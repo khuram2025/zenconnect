@@ -147,18 +147,24 @@ type settings struct {
 	DNCLists           []string                      `json:"dnc_lists"`
 	PreviewSeconds     int                           `json:"preview_seconds"`
 	PreviewAutoDial    bool                          `json:"preview_auto_dial"`
+	AI                 campaign.AISettings           `json:"ai"`
+	BestTime           campaign.BestTimeSettings     `json:"best_time"`
+	ResultsToCRM       bool                          `json:"results_to_crm"`
+	StartAt            *time.Time                    `json:"start_at,omitempty"`
+	Source             string                        `json:"source,omitempty"`
 }
 
 const campaignCols = `id::text, tenant_id::text, name, coalesce(description, ''), mode, status, coalesce(status_reason, ''),
-  queue_id::text, queue_number, coalesce(caller_id_number, ''), coalesce(caller_id_name, ''), default_country, priority,
-  settings, created_at, updated_at`
+  coalesce(queue_id::text, ''), coalesce(queue_number, ''), coalesce(caller_id_number, ''), coalesce(caller_id_name, ''),
+  default_country, priority, settings, created_at, updated_at, coalesce(ai_agent_id, '')`
 
 func scanCampaign(row pgx.Row) (*campaign.Campaign, error) {
 	var c campaign.Campaign
 	var raw []byte
 	var prio int16
 	if err := row.Scan(&c.ID, &c.TenantID, &c.Name, &c.Description, &c.Mode, &c.Status, &c.StatusReason, &c.QueueID,
-		&c.QueueNumber, &c.CallerIDNumber, &c.CallerIDName, &c.DefaultCountry, &prio, &raw, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		&c.QueueNumber, &c.CallerIDNumber, &c.CallerIDName, &c.DefaultCountry, &prio, &raw, &c.CreatedAt, &c.UpdatedAt,
+		&c.AIAgentID); err != nil {
 		return nil, notFound(err)
 	}
 	c.Priority = int(prio)
@@ -169,6 +175,7 @@ func scanCampaign(row pgx.Row) (*campaign.Campaign, error) {
 	c.RingTimeoutSeconds, c.AbandonPrompt, c.AMD, c.AIVoice = st.RingTimeoutSeconds, st.AbandonPrompt, st.AMD, st.AIVoice
 	c.Pacing, c.Restrictions, c.MaxAttempts, c.Retry = st.Pacing, st.Restrictions, st.MaxAttempts, st.Retry
 	c.Dispositions, c.DNCLists, c.PreviewSeconds, c.PreviewAutoDial = st.Dispositions, st.DNCLists, st.PreviewSeconds, st.PreviewAutoDial
+	c.AI, c.BestTime, c.ResultsToCRM, c.StartAt, c.Source = st.AI, st.BestTime, st.ResultsToCRM, st.StartAt, st.Source
 	c.ApplyDefaults()
 	return &c, nil
 }
@@ -176,17 +183,18 @@ func scanCampaign(row pgx.Row) (*campaign.Campaign, error) {
 func settingsOf(c *campaign.Campaign) []byte {
 	return jsonb(settings{RingTimeoutSeconds: c.RingTimeoutSeconds, AbandonPrompt: c.AbandonPrompt, AMD: c.AMD, AIVoice: c.AIVoice,
 		Pacing: c.Pacing, Restrictions: c.Restrictions, MaxAttempts: c.MaxAttempts, Retry: c.Retry,
-		Dispositions: c.Dispositions, DNCLists: c.DNCLists, PreviewSeconds: c.PreviewSeconds, PreviewAutoDial: c.PreviewAutoDial})
+		Dispositions: c.Dispositions, DNCLists: c.DNCLists, PreviewSeconds: c.PreviewSeconds, PreviewAutoDial: c.PreviewAutoDial,
+		AI: c.AI, BestTime: c.BestTime, ResultsToCRM: c.ResultsToCRM, StartAt: c.StartAt, Source: c.Source})
 }
 
 // CreateCampaign inserts a campaign (status draft).
 func (s *Store) CreateCampaign(ctx context.Context, tid string, c *campaign.Campaign) error {
 	return s.Tx(ctx, tid, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `INSERT INTO dialer_campaigns (tenant_id, name, description, mode, status, queue_id, queue_number,
-		    caller_id_number, caller_id_name, default_country, priority, settings)
-		  VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7, $8, $9, $10, $11) RETURNING `+campaignCols,
-			tid, c.Name, nz(c.Description), c.Mode, c.QueueID, c.QueueNumber, nz(c.CallerIDNumber), nz(c.CallerIDName),
-			c.DefaultCountry, c.Priority, settingsOf(c))
+		    caller_id_number, caller_id_name, default_country, priority, settings, ai_agent_id)
+		  VALUES ($1, $2, $3, $4, 'draft', $5::uuid, $6, $7, $8, $9, $10, $11, $12) RETURNING `+campaignCols,
+			tid, c.Name, nz(c.Description), c.Mode, nz(c.QueueID), nz(c.QueueNumber), nz(c.CallerIDNumber), nz(c.CallerIDName),
+			c.DefaultCountry, c.Priority, settingsOf(c), nz(c.AIAgentID))
 		got, err := scanCampaign(row)
 		if isUnique(err) {
 			return fmt.Errorf("%w: a campaign with this name exists", ErrConflict)
@@ -202,11 +210,11 @@ func (s *Store) CreateCampaign(ctx context.Context, tid string, c *campaign.Camp
 // UpdateCampaign writes every field except status.
 func (s *Store) UpdateCampaign(ctx context.Context, tid string, c *campaign.Campaign) error {
 	return s.Tx(ctx, tid, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `UPDATE dialer_campaigns SET name=$2, description=$3, mode=$4, queue_id=$5, queue_number=$6,
-		    caller_id_number=$7, caller_id_name=$8, default_country=$9, priority=$10, settings=$11, updated_at=now()
+		row := tx.QueryRow(ctx, `UPDATE dialer_campaigns SET name=$2, description=$3, mode=$4, queue_id=$5::uuid, queue_number=$6,
+		    caller_id_number=$7, caller_id_name=$8, default_country=$9, priority=$10, settings=$11, ai_agent_id=$12, updated_at=now()
 		  WHERE id=$1 RETURNING `+campaignCols,
-			c.ID, c.Name, nz(c.Description), c.Mode, c.QueueID, c.QueueNumber, nz(c.CallerIDNumber), nz(c.CallerIDName),
-			c.DefaultCountry, c.Priority, settingsOf(c))
+			c.ID, c.Name, nz(c.Description), c.Mode, nz(c.QueueID), nz(c.QueueNumber), nz(c.CallerIDNumber), nz(c.CallerIDName),
+			c.DefaultCountry, c.Priority, settingsOf(c), nz(c.AIAgentID))
 		got, err := scanCampaign(row)
 		if isUnique(err) {
 			return fmt.Errorf("%w: name or running queue already used", ErrConflict)
@@ -576,16 +584,32 @@ const attemptCols = `id::text, campaign_id::text, record_id::text, coalesce(list
   phone_e164, attempt_no, created_at, dialed_at, answered_at, coalesce(amd_result, ''), enqueued_at, connected_at, ended_at,
   coalesce(outcome, ''), abandoned, coalesce(hangup_cause, ''), coalesce(agent_extension, ''), wait_to_connect_ms, talk_seconds,
   coalesce(disposition, ''), coalesce(disposition_note, ''), dispositioned_at, coalesce(dispositioned_by, ''), callback_at,
-  coalesce(pack_id, ''), coalesce(pack_status, ''), coalesce(block_reason, ''), coalesce(preview_agent, ''), preview_until`
+  coalesce(pack_id, ''), coalesce(pack_status, ''), coalesce(block_reason, ''), coalesce(preview_agent, ''), preview_until,
+  coalesce(ai_agent_id, ''), coalesce(ai_session_id, ''), ai_started_at, ai_ended_at, coalesce(ai_outcome, ''),
+  coalesce(ai_flow_outcome, ''), coalesce(ai_handoff_reason, ''), ai_disclosed, coalesce(ai_summary, ''),
+  coalesce(best_time_group, ''), best_hour, coalesce(crm_status, ''), crm_next_at, coalesce(crm_ref, ''), crm_written_at,
+  coalesce(crm_error, '')`
 
-func scanAttempt(row pgx.Row) (*campaign.Attempt, error) {
+func scanAttempt(row pgx.Row) (*campaign.Attempt, error) { return scanAttemptExtra(row) }
+
+// scanAttemptExtra scans attemptCols followed by extra columns.
+func scanAttemptExtra(row pgx.Row, extra ...any) (*campaign.Attempt, error) {
 	var a campaign.Attempt
 	var talk *int32
-	if err := row.Scan(&a.ID, &a.CampaignID, &a.RecordID, &a.ListID, &a.Mode, &a.CallID, &a.Phone, &a.AttemptNo, &a.CreatedAt,
+	var best *int16
+	dest := []any{&a.ID, &a.CampaignID, &a.RecordID, &a.ListID, &a.Mode, &a.CallID, &a.Phone, &a.AttemptNo, &a.CreatedAt,
 		&a.DialedAt, &a.AnsweredAt, &a.AMDResult, &a.EnqueuedAt, &a.ConnectedAt, &a.EndedAt, &a.Outcome, &a.Abandoned,
 		&a.HangupCause, &a.AgentExtension, &a.WaitToConnectMS, &talk, &a.Disposition, &a.DispositionNote, &a.DispositionedAt,
-		&a.DispositionedBy, &a.CallbackAt, &a.PackID, &a.PackStatus, &a.BlockReason, &a.PreviewAgent, &a.PreviewUntil); err != nil {
+		&a.DispositionedBy, &a.CallbackAt, &a.PackID, &a.PackStatus, &a.BlockReason, &a.PreviewAgent, &a.PreviewUntil,
+		&a.AIAgentID, &a.AISessionID, &a.AIStartedAt, &a.AIEndedAt, &a.AIOutcome, &a.AIFlowOutcome, &a.AIHandoffReason,
+		&a.AIDisclosed, &a.AISummary, &a.BestTimeGroup, &best, &a.CRMStatus, &a.CRMNextAt, &a.CRMRef, &a.CRMWrittenAt,
+		&a.CRMError}
+	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return nil, notFound(err)
+	}
+	if best != nil {
+		b := int(*best)
+		a.BestHour = &b
 	}
 	if talk != nil {
 		t := int(*talk)
@@ -605,9 +629,10 @@ func (s *Store) SaveAttempt(ctx context.Context, tid string, a *campaign.Attempt
 		_, err := tx.Exec(ctx, `INSERT INTO dialer_attempts (id, tenant_id, campaign_id, record_id, list_id, mode, call_id, phone_e164,
 		    attempt_no, created_at, dialed_at, answered_at, amd_result, enqueued_at, connected_at, ended_at, outcome, abandoned,
 		    hangup_cause, agent_extension, wait_to_connect_ms, talk_seconds, disposition, disposition_note, dispositioned_at,
-		    dispositioned_by, callback_at, pack_id, pack_status, block_reason, preview_agent, preview_until)
+		    dispositioned_by, callback_at, pack_id, pack_status, block_reason, preview_agent, preview_until,
+		    ai_agent_id, ai_session_id, ai_started_at, ai_ended_at, best_time_group, best_hour, crm_status, crm_next_at)
 		  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
-		    $25, $26, $27, $28, $29, $30, $31, $32)
+		    $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40)
 		  ON CONFLICT (id) DO UPDATE SET call_id=EXCLUDED.call_id, dialed_at=EXCLUDED.dialed_at, answered_at=EXCLUDED.answered_at,
 		    amd_result=EXCLUDED.amd_result, enqueued_at=EXCLUDED.enqueued_at, connected_at=EXCLUDED.connected_at,
 		    ended_at=EXCLUDED.ended_at, outcome=EXCLUDED.outcome, abandoned=EXCLUDED.abandoned, hangup_cause=EXCLUDED.hangup_cause,
@@ -618,11 +643,20 @@ func (s *Store) SaveAttempt(ctx context.Context, tid string, a *campaign.Attempt
 		    dispositioned_at=coalesce(dialer_attempts.dispositioned_at, EXCLUDED.dispositioned_at),
 		    dispositioned_by=coalesce(dialer_attempts.dispositioned_by, EXCLUDED.dispositioned_by),
 		    callback_at=coalesce(dialer_attempts.callback_at, EXCLUDED.callback_at),
-		    block_reason=EXCLUDED.block_reason, preview_until=EXCLUDED.preview_until`,
+		    block_reason=EXCLUDED.block_reason, preview_until=EXCLUDED.preview_until,
+		    ai_agent_id=coalesce(EXCLUDED.ai_agent_id, dialer_attempts.ai_agent_id),
+		    ai_session_id=coalesce(EXCLUDED.ai_session_id, dialer_attempts.ai_session_id),
+		    ai_started_at=coalesce(EXCLUDED.ai_started_at, dialer_attempts.ai_started_at),
+		    ai_ended_at=coalesce(dialer_attempts.ai_ended_at, EXCLUDED.ai_ended_at),
+		    best_time_group=coalesce(dialer_attempts.best_time_group, EXCLUDED.best_time_group),
+		    best_hour=coalesce(dialer_attempts.best_hour, EXCLUDED.best_hour),
+		    crm_status=coalesce(dialer_attempts.crm_status, EXCLUDED.crm_status),
+		    crm_next_at=CASE WHEN dialer_attempts.crm_status IS NULL THEN EXCLUDED.crm_next_at ELSE dialer_attempts.crm_next_at END`,
 			a.ID, tid, a.CampaignID, a.RecordID, nz(a.ListID), a.Mode, nz(a.CallID), a.Phone, a.AttemptNo, a.CreatedAt, a.DialedAt,
 			a.AnsweredAt, amd, a.EnqueuedAt, a.ConnectedAt, a.EndedAt, nz(a.Outcome), a.Abandoned, nz(a.HangupCause),
 			nz(a.AgentExtension), a.WaitToConnectMS, a.TalkSeconds, nz(a.Disposition), nz(a.DispositionNote), a.DispositionedAt,
-			nz(a.DispositionedBy), a.CallbackAt, nz(a.PackID), nz(a.PackStatus), nz(a.BlockReason), nz(a.PreviewAgent), a.PreviewUntil)
+			nz(a.DispositionedBy), a.CallbackAt, nz(a.PackID), nz(a.PackStatus), nz(a.BlockReason), nz(a.PreviewAgent), a.PreviewUntil,
+			nz(a.AIAgentID), nz(a.AISessionID), a.AIStartedAt, a.AIEndedAt, nz(a.BestTimeGroup), a.BestHour, nz(a.CRMStatus), a.CRMNextAt)
 		return err
 	})
 }
@@ -740,6 +774,32 @@ func (s *Store) IsDNC(ctx context.Context, tid, phone string, lists []string, no
 		  AND (expires_at IS NULL OR expires_at > $4))`, tid, phone, lists, now).Scan(&hit)
 	})
 	return hit, err
+}
+
+// DNCMatches returns which of phones (E.164) are on any of lists and not expired (build plan P4-10: do-not-call
+// numbers are removed when a list is added, and counted for the launch preview).
+func (s *Store) DNCMatches(ctx context.Context, tid string, phones, lists []string, now time.Time) (map[string]bool, error) {
+	out := map[string]bool{}
+	if len(phones) == 0 {
+		return out, nil
+	}
+	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT DISTINCT phone_e164 FROM dialer_dnc WHERE tenant_id=$1 AND phone_e164 = ANY($2)
+		  AND list = ANY($3) AND (expires_at IS NULL OR expires_at > $4)`, tid, phones, lists, now)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var p string
+			if err := rows.Scan(&p); err != nil {
+				return err
+			}
+			out[p] = true
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 // AddDNC implements campaign.Store (upsert).

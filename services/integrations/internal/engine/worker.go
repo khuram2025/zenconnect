@@ -28,11 +28,18 @@ func (e *Engine) RunWorker(ctx context.Context) {
 	defer tick.Stop()
 	purge := time.NewTicker(time.Hour)
 	defer purge.Stop()
+	flush := time.NewTicker(10 * time.Second)
+	defer flush.Stop()
 	for {
 		e.ProcessDue(ctx)
 		select {
 		case <-ctx.Done():
+			fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			e.FlushActivity(fctx)
+			cancel()
 			return
+		case <-flush.C:
+			e.FlushActivity(ctx)
 		case <-tick.C:
 		case <-e.kick:
 		case <-purge.C:
@@ -40,6 +47,16 @@ func (e *Engine) RunWorker(ctx context.Context) {
 				e.log.Warn("purge call logs", "err", err)
 			} else if n > 0 {
 				e.log.Info("purged finished call logs", "rows", n)
+			}
+			if n, err := e.opt.Store.PurgeActivity(ctx, 35*24*time.Hour); err != nil {
+				e.log.Warn("purge integration activity", "err", err)
+			} else if n > 0 {
+				e.log.Info("purged integration activity", "rows", n)
+			}
+			if n, err := e.opt.Store.PurgeActionRuns(ctx, 30*24*time.Hour); err != nil {
+				e.log.Warn("purge action runs", "err", err)
+			} else if n > 0 {
+				e.log.Info("purged finished action runs", "rows", n)
 			}
 		}
 	}
@@ -88,6 +105,12 @@ func (e *Engine) processJob(ctx context.Context, tid string, id int64) {
 		defer cancel()
 		if err := e.opt.Store.FinishCallLog(fctx, tid, id, status, ext, msg, next); err != nil {
 			e.log.Warn("finish call log", "id", id, "err", err)
+		}
+		switch status {
+		case store.LogDone:
+			e.Count(tid, job.ConnectionID, store.ActWrite, store.ActorSystem)
+		case store.LogFailed:
+			e.Count(tid, job.ConnectionID, store.ActFailed, store.ActorSystem)
 		}
 	}
 	c, err := e.opt.Store.GetConnection(ctx, tid, job.ConnectionID)

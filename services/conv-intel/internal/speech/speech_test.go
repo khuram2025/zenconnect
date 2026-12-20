@@ -7,6 +7,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -270,5 +272,43 @@ func TestWAVRoundTrip(t *testing.T) {
 	}
 	if len(Upsample8to16(l)) != 6 {
 		t.Fatal("upsample")
+	}
+}
+
+func TestMockScriptFileStartsEachCallAtTheFirstLine(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "script.json")
+	if err := os.WriteFile(f, []byte(`{"caller": ["lookup_order A-100", "I want a person"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewMock(nil)
+	m.ScriptFile = f
+	final := func(callID string) string {
+		s, err := m.Open(context.Background(), Config{CallID: callID, Label: "caller", SampleRate: 8000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		feed(t, s, synth(8000, 700), 8000)
+		_ = s.Finalize()
+		for r := range s.Results() {
+			if r.Final {
+				return r.Text
+			}
+		}
+		return ""
+	}
+	if a, b := final("call-1"), final("call-2"); a != "lookup_order A-100" || b != "lookup_order A-100" {
+		t.Fatalf("each call starts at line 1: %q %q", a, b)
+	}
+	bad := filepath.Join(t.TempDir(), "bad.json")
+	_ = os.WriteFile(bad, []byte(`{"caller": "not a list"}`), 0o600)
+	m.ScriptFile = bad
+	if _, err := m.Open(context.Background(), Config{CallID: "c3", Label: "caller", SampleRate: 8000}); err == nil {
+		t.Fatal("an unreadable script must fail the stream")
+	}
+	m2 := NewMock(nil)
+	m2.ScriptFile = filepath.Join(t.TempDir(), "missing.json")
+	if _, err := m2.Open(context.Background(), Config{CallID: "c4", Label: "caller", SampleRate: 8000}); err != nil {
+		t.Fatalf("a missing script file means placeholders: %v", err)
 	}
 }

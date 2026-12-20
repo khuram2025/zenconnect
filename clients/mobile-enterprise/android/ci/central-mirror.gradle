@@ -1,0 +1,23 @@
+// Maven Central often answers 429 to shared CI runners. Put Google's official
+// Maven Central mirror first in every repository list of every build in the
+// tree, Flutter's own Gradle plugin build included.
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+def preferMirror = { RepositoryHandler repos ->
+    def m = repos.maven { url = mirror; name = 'MavenCentralMirror' }
+    repos.remove(m)
+    repos.addFirst(m)
+}
+beforeSettings { settings ->
+    settings.pluginManagement.repositories.gradlePluginPortal()
+    preferMirror(settings.pluginManagement.repositories)
+}
+settingsEvaluated { settings ->
+    def drm = settings.dependencyResolutionManagement
+    if (!drm.repositories.isEmpty()) preferMirror(drm.repositories)
+    if (drm.repositoriesMode.get() == RepositoriesMode.PREFER_PROJECT) {
+        settings.gradle.allprojects { p ->
+            preferMirror(p.buildscript.repositories)
+            p.repositories.whenObjectAdded { if (it.name != 'MavenCentralMirror' && !p.repositories.findByName('MavenCentralMirror')) preferMirror(p.repositories) }
+        }
+    }
+}

@@ -291,9 +291,9 @@ paths:
                   reply: { type: string }
                   spec: { type: object }
                   flow: { $ref: "#/components/schemas/Flow" }
-                  flow_id: { type: string, nullable: true }
+                  flow_id: { type: [string, "null"] }
                   validation: { $ref: "#/components/schemas/ValidationResult" }
-                  test_run: { type: object, nullable: true }
+                  test_run: { type: [object, "null"] }
                   summary: { type: array, items: { type: string } }
                   suggestions: { type: array, items: { type: string } }
                   actions: { type: array, items: { type: object, properties: { type: { enum: [publish, assign_number, add_holidays, set_override, clear_override] } } } }
@@ -458,7 +458,7 @@ components:
         override_reason: { type: string }
         local_date: { type: string }
         local_time: { type: string }
-        next_change: { type: object, nullable: true, properties: { at: { type: string, format: date-time }, state: { type: string } } }
+        next_change: { type: [object, "null"], properties: { at: { type: string, format: date-time }, state: { type: string } } }
     SharedSchedule:
       allOf:
         - $ref: "#/components/schemas/ScheduleInput"

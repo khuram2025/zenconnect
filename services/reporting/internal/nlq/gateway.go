@@ -93,17 +93,22 @@ func (e *GatewayError) Error() string {
 type HTTPGateway struct {
 	BaseURL string
 	Client  *http.Client
-	// Token is used when the request carries none (dev only, until service tokens exist).
-	Token string
+	// Sign mints reporting's own short-lived token (ADR 0025) when the request
+	// carries none; web-admin normally forwards one minted for the asking user.
+	Sign func(ctx context.Context, tenantID string) (string, error)
 }
 
 // Chat posts one turn.
 func (g *HTTPGateway) Chat(ctx context.Context, tenantID, token string, req ChatRequest) (*ChatResponse, error) {
-	if token == "" {
-		token = g.Token
+	if token == "" && g.Sign != nil {
+		t, err := g.Sign(ctx, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		token = t
 	}
 	if token == "" {
-		return nil, errors.New("no AI gateway token: web-admin must send X-AI-Gateway-Token (or set AI_GATEWAY_TOKEN in dev)")
+		return nil, errors.New("no AI gateway token: web-admin must send X-AI-Gateway-Token, or set AI_GATEWAY_SIGNING_KEY")
 	}
 	body, err := json.Marshal(req)
 	if err != nil {

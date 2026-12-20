@@ -12,6 +12,8 @@ import { svc, ServiceGate } from "@/lib/svc";
 import { relative } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { ConfirmDelete, Tabs, fe } from "@/components/admin";
+import { AiSwitches } from "@/components/ai/AiSwitches";
+import { AiUsageTab } from "@/components/ai/AiUsageTab";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -104,7 +106,7 @@ export function AiPage() {
   // An appliance has one company, so its AI settings are the only ones: no site level to fall back to.
   const appliance = isAppliance(me);
   const isAdmin = rolesIn(me).has("tenant_admin");
-  const [tab, setTab] = useState<"tasks" | "keys">("tasks");
+  const [tab, setTab] = useState<"tasks" | "keys" | "switches" | "usage">(() => (new URLSearchParams(window.location.search).get("tab") === "usage" ? "usage" : "tasks"));
   return (
     <div className="mx-auto max-w-7xl px-6 py-8">
       <PageHeader
@@ -116,8 +118,11 @@ export function AiPage() {
           <Card><EmptyState icon={<Lock />} title="Company admins only" description="Ask a company admin to change AI settings." /></Card>
         ) : (
           <>
-            <Tabs value={tab} onChange={setTab} tabs={[{ id: "tasks", label: "Models per task" }, { id: "keys", label: "Provider keys" }]} />
-            {tab === "tasks" ? <TenantTasks tid={tid} site={site} appliance={appliance} onKeys={() => setTab("keys")} /> : <KeysTab scope={{ tid }} />}
+            <Tabs value={tab} onChange={setTab} tabs={[{ id: "tasks", label: "Models per task" }, { id: "keys", label: "Provider keys" }, { id: "switches", label: "On and off" }, { id: "usage", label: "Usage and budgets" }]} />
+            {tab === "tasks" && <TenantTasks tid={tid} site={site} appliance={appliance} onKeys={() => setTab("keys")} />}
+            {tab === "keys" && <KeysTab scope={{ tid }} />}
+            {tab === "switches" && <AiSwitches tid={tid} />}
+            {tab === "usage" && <AiUsageTab tid={tid} />}
           </>
         )}
       </ServiceGate>
@@ -127,7 +132,7 @@ export function AiPage() {
 
 /** Site (platform) AI settings: /platform/ai */
 export function PlatformAiPage() {
-  const [tab, setTab] = useState<"tasks" | "keys" | "companies">("tasks");
+  const [tab, setTab] = useState<"tasks" | "keys" | "companies" | "switches">("tasks");
   return (
     <div className="mx-auto max-w-7xl px-6 py-8">
       <PageHeader
@@ -136,10 +141,11 @@ export function PlatformAiPage() {
         description="Site keys and the default model for each task. Every company uses these unless it picks its own; you can also share keys with companies or manage a company's AI for it."
       />
       <ServiceGate service={GW}>
-        <Tabs value={tab} onChange={setTab} tabs={[{ id: "tasks", label: "Default models" }, { id: "keys", label: "Site keys" }, { id: "companies", label: "Companies" }]} />
+        <Tabs value={tab} onChange={setTab} tabs={[{ id: "tasks", label: "Default models" }, { id: "keys", label: "Site keys" }, { id: "companies", label: "Companies" }, { id: "switches", label: "On and off" }]} />
         {tab === "tasks" && <PlatformTasks onKeys={() => setTab("keys")} />}
         {tab === "keys" && <KeysTab scope={{}} />}
         {tab === "companies" && <CompaniesTab />}
+        {tab === "switches" && <AiSwitches />}
       </ServiceGate>
     </div>
   );

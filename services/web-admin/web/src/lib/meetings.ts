@@ -74,20 +74,9 @@ export function useMeetingsInstalled() {
 
 export const joinPath = (code: string) => `/m/${code}`;
 
-/**
- * Opens a meeting in its own browser tab, so the phone in this tab keeps running (as Teams and Zoom
- * open their own meeting window). The tab is opened before any await, or browsers block it.
- */
-export function openMeetingTab(): (code: string | null) => void {
-  const w = window.open("about:blank", "_blank");
-  return (code) => {
-    if (!code) {
-      w?.close();
-      return;
-    }
-    if (w && !w.closed) w.location.href = joinPath(code);
-    else window.location.href = joinPath(code);
-  };
+/** Keep the signed-in shell, current page and registered line alive during a meeting. */
+export function openMeeting(code:string) {
+  window.dispatchEvent(new CustomEvent("zc:meeting",{detail:code}));
 }
 
 /** "Meet now" (optionally with people, who get a ringing invitation) and "Video call" from a person. */
@@ -95,7 +84,6 @@ export function useMeetNow(tid: string) {
   const qc = useQueryClient();
   return useCallback(
     async (opts: { userIds?: string[]; title?: string } = {}) => {
-      const go = openMeetingTab();
       try {
         const m = await post<Meeting>(`/tenants/${tid}/meetings`, {
           kind: "instant",
@@ -104,10 +92,9 @@ export function useMeetNow(tid: string) {
           ring: !!opts.userIds?.length,
         });
         void qc.invalidateQueries({ queryKey: meetingsKey(tid) });
-        go(m.code);
+        openMeeting(m.code);
         return m;
       } catch (e) {
-        go(null);
         toast.error(errorText(e));
         return null;
       }

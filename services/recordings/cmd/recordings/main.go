@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -69,6 +70,17 @@ func run(log *slog.Logger) error {
 	}
 
 	eng := &engine.Engine{Store: st, Log: log, RecordingsDir: os.Getenv("RECORDINGS_DIR")}
+	quota, qerr := strconv.ParseInt(env("RECORDING_QUOTA_BYTES", "0"), 10, 64)
+	reserve, rerr := strconv.ParseInt(env("RECORDING_RESERVE_BYTES", "0"), 10, 64)
+	if qerr != nil || rerr != nil || quota < 0 || reserve < 0 {
+		return errors.New("recording quota and reserve must be nonnegative byte counts")
+	}
+	if quota > 0 || reserve > 0 {
+		if eng.RecordingsDir == "" {
+			return errors.New("recording capacity checks require RECORDINGS_DIR")
+		}
+		eng.Capacity = &engine.Capacity{QuotaBytes: quota, ReserveBytes: reserve}
+	}
 	var bus *events.Bus
 	if u := os.Getenv("NATS_URL"); u != "" {
 		bus, err = events.Connect(ctx, u, os.Getenv("NATS_APP_USER"), os.Getenv("NATS_APP_PASSWORD"), log)

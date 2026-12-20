@@ -36,7 +36,7 @@ export class GatewayAssistantModel implements AssistantModel {
 
   async turn(input: { messages: ChatMessage[]; spec: ReceptionistSpec; context: AssistantContext; tenant_id: string; correlation_id: string }) {
     const url = new URL((this.cfg.path ?? "/api/v1/tenants/{tenant_id}/ai/chat").replace("{tenant_id}", encodeURIComponent(input.tenant_id)), this.cfg.baseUrl);
-    const token = await this.cfg.token?.();
+    const token = await this.cfg.token?.(input.tenant_id);
     const headers: Record<string, string> = { "content-type": "application/json", accept: "application/json", "x-correlation-id": input.correlation_id };
     if (token) headers.authorization = `Bearer ${token}`;
     const state = JSON.stringify({ spec: input.spec, business: input.context, today: new Date().toISOString().slice(0, 10) });

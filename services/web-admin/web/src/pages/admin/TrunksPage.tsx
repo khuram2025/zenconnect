@@ -1,3 +1,4 @@
+import {SipTrace} from "@/components/lines/SipTrace";
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -8,7 +9,7 @@ import {
 import { COUNTRIES, defaultEmergencyNumbers, toE164, type Dialing } from "@server/lib/dialing";
 import { api, ApiError, del, errorText, patch, post } from "@/lib/api";
 import { rolesIn, tenantPath, useMe, useTenantId } from "@/lib/session";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import type { Extension, Page } from "@/lib/types";
 import { svc, useServiceAvailable } from "@/lib/svc";
 import { STATE, stateOf, type Trunk } from "@/lib/lines";
@@ -30,7 +31,7 @@ import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/compo
 import { EmptyState, PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 
 // ---- shapes (server/src/routes/trunks.ts, ADR 0014); trunks in lib/lines.ts ----
-type TargetType = "extension" | "queue" | "ivr" | "voicemail";
+type TargetType = "ring_group" | "extension" | "queue" | "ivr" | "voicemail";
 interface Did {
   id: string; e164: string; trunk_id: string | null; trunk_name: string | null; target_type: TargetType; target_value: string;
   description: string | null; enabled: boolean; use_as_caller_id: boolean; created_at: string; updated_at: string;
@@ -39,7 +40,7 @@ interface DialingSettings extends Dialing {
   emergency_numbers: string[] | null; emergency_trunk_id: string | null; emergency_caller_id: string | null;
   updated_at: string | null; configured: boolean; default_emergency_numbers: string[];
 }
-interface AcdQueue { id: string; name: string; display_name: string; number: string | null }
+interface AcdQueue { enabled?: boolean; id: string; name: string; display_name: string; number: string | null }
 interface IvrFlow { id: string; name: string; published_version?: number | null }
 
 const CODECS = [
@@ -56,6 +57,7 @@ const CALLER_ID = [
 ];
 const TARGET: Record<TargetType, { label: string; icon: typeof Phone }> = {
   extension: { label: "Extension", icon: Phone },
+  ring_group: { label: "Ring group", icon: Phone },
   queue: { label: "Queue", icon: ListOrdered },
   ivr: { label: "IVR flow", icon: Workflow },
   voicemail: { label: "Voicemail", icon: Voicemail },
@@ -64,7 +66,7 @@ const TARGET: Record<TargetType, { label: string; icon: typeof Phone }> = {
 /** Numbers are shown in E.164 as stored; grouping digits is country-specific and easy to get wrong. */
 const showNumber = (e164: string) => e164;
 
-function useDialing(tid: string) {
+export function useDialing(tid: string) {
   return useQuery({ queryKey: ["dialing", tid], queryFn: () => api<DialingSettings>(`/tenants/${tid}/dialing`), staleTime: 60_000 });
 }
 
@@ -87,7 +89,20 @@ export function TrunksPage() {
   const tid = useTenantId();
   const { data: me } = useMe();
   const isAdmin = rolesIn(me).has("tenant_admin");
-  const [tab, setTab] = useState<"overview" | "trunks" | "numbers" | "dialing">("overview");
+  const [params,setParams]=useSearchParams();
+  type Tab="trace"|"overview"|"trunks"|"numbers"|"dialing";
+  const asked=params.get("tab");
+  const tab:Tab=asked==="trace"&&isAdmin?"trace":asked==="trunks"||asked==="numbers"||asked==="dialing"?asked:"overview";
+  function setTab(t:Tab){
+    setParams(prev=>{
+      const next=new URLSearchParams(prev);
+      next.delete("health");
+      next.delete("traceTrunk");next.delete("traceCall");
+      if(t==="overview")next.delete("tab");
+      else next.set("tab",t);
+      return next;
+    });
+  }
   // Poll faster while a trunk is still connecting, so "Registering" turns into a result quickly.
   const trunks = useQuery({
     queryKey: ["trunks", tid], queryFn: () => api<Page<Trunk>>(`/tenants/${tid}/trunks`),
@@ -97,12 +112,18 @@ export function TrunksPage() {
   const dids = useQuery({ queryKey: ["dids", tid], queryFn: () => api<Page<Did>>(`/tenants/${tid}/dids`) });
   const [editTrunk, setEditTrunk] = useState<{ trunk?: Trunk; template?: TrunkTemplate } | null>(null);
   const [adding, setAdding] = useState(false);
-  const [healthId, setHealthId] = useState<string | null>(null);
+  const healthId=params.get("health");
+  const setHealthId=(id:string|null)=>setParams(prev=>{
+    const next=new URLSearchParams(prev);
+    if(id)next.set("health",id);
+    else next.delete("health");
+    return next;
+  });
   const [editDid, setEditDid] = useState<{ did?: Did } | null>(null);
 
   const list = trunks.data?.items ?? [];
   const healthOf = healthId ? list.find((t) => t.id === healthId) : undefined;
-  const up = list.filter((t) => ["up", "accepting"].includes(stateOf(t))).length;
+  const up = list.filter((t) => stateOf(t)==="up").length;
   const def = list.find((t) => t.is_default_outbound && t.enabled);
 
   return (
@@ -110,18 +131,18 @@ export function TrunksPage() {
       <PageHeader
         title="Voice & chat"
         description="Carriers, links to other phone systems, gateways and messaging channels, with their live health. Then choose where each number rings."
-        actions={isAdmin && (tab === "trunks" || tab === "overview"
+        actions={isAdmin && !healthOf && (tab === "trunks" || tab === "overview"
           ? <Button onClick={() => setAdding(true)}><Plus className="h-4 w-4" />Add connection</Button>
           : tab === "numbers" ? <Button onClick={() => setEditDid({})} disabled={!list.length && !dids.data?.items.length}><Plus className="h-4 w-4" />Add number</Button> : null)}
       />
 
-      {tab !== "overview" && <div className="mb-6 grid gap-3 sm:grid-cols-3">
-        <Summary icon={<Cable className="h-4 w-4" />} label="Trunks connected" value={trunks.isLoading ? "–" : `${up} of ${list.filter((t) => t.enabled).length}`} />
+      {!healthOf && tab !== "overview" && tab !== "trace" && <div className="mb-6 grid gap-3 sm:grid-cols-3">
+        <Summary icon={<Cable className="h-4 w-4" />} label="Confirmed up" value={trunks.isLoading ? "–" : `${up} of ${list.filter((t) => t.enabled).length}`} />
         <Summary icon={<Hash className="h-4 w-4" />} label="Phone numbers" value={dids.isLoading ? "–" : String(dids.data?.items.length ?? 0)} />
         <Summary icon={<PhoneOutgoing className="h-4 w-4" />} label="Outgoing calls use" value={trunks.isLoading ? "–" : def?.name ?? "No default trunk"} muted={!def} />
       </div>}
 
-      {dialing.data && !dialing.data.configured && tab !== "dialing" && (
+      {!healthOf && dialing.data && !dialing.data.configured && tab !== "dialing" && (
         <div className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-warning/30 bg-warning/5 px-4 py-3 text-[13px]">
           <Globe2 className="h-4 w-4 shrink-0 text-warning" />
           <span className="min-w-0 flex-1">Set your country so people can type local numbers (like 04 234 5678) and emergency calls go out the right way.</span>
@@ -129,9 +150,10 @@ export function TrunksPage() {
         </div>
       )}
 
-      <Tabs value={tab} onChange={setTab} tabs={[
+      <Tabs<Tab> value={tab} onChange={setTab} tabs={[
         { id: "overview", label: <><LayoutDashboard className="h-3.5 w-3.5" />Overview</> },
         { id: "trunks", label: <><Cable className="h-3.5 w-3.5" />Trunks and links</> },
+        ...(isAdmin?[{id:"trace" as const,label:<><Activity className="h-3.5 w-3.5"/>SIP logs</>}]:[]),
         { id: "numbers", label: <><PhoneIncoming className="h-3.5 w-3.5" />Numbers</> },
         { id: "dialing", label: <><Globe2 className="h-3.5 w-3.5" />Dialling and emergency</> },
       ]} />
@@ -147,8 +169,11 @@ export function TrunksPage() {
         </div>
       )}
 
+      {healthId && !healthOf && !trunks.isPending && <p role="alert" className="mb-4 text-sm text-danger">Trunk details are unavailable. <button className="underline" onClick={()=>setHealthId(null)}>Back to list</button></p>}
       {healthOf ? (
-        <TrunkHealthView tid={tid} trunk={healthOf} isAdmin={isAdmin} onBack={() => setHealthId(null)} onEdit={() => setEditTrunk({ trunk: healthOf })} />
+        <TrunkHealthView key={healthOf.id} tid={tid} trunk={healthOf} isAdmin={isAdmin} onBack={() => setHealthId(null)} onEdit={() => setEditTrunk({ trunk: healthOf })} />
+      ) : tab === "trace" && isAdmin ? (
+        <SipTrace key={tid+"-"+params.get("traceCall")+"-"+params.get("traceTrunk")} tid={tid} trunks={list}/>
       ) : tab === "overview" ? (
         <LinesOverview tid={tid} trunks={trunks.data?.items} numbers={dids.data?.items.length} isAdmin={isAdmin}
           onAdd={() => setAdding(true)} onOpenTrunk={(t) => setHealthId(t.id)} />
@@ -245,7 +270,7 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd, onHealth }: {
 
               <div className="mt-4 flex items-center gap-2 text-[13px]">
                 <span className={cn("h-2 w-2 rounded-full", s.dot)} aria-hidden />
-                <span className="min-w-0 truncate font-medium">{stateOf(t) === "accepting" ? `Accepting calls from ${t.inbound_cidrs.join(", ")}` : s.label}</span>
+                <span className="min-w-0 truncate font-medium">{stateOf(t) === "accepting" ? `IP authentication · ${t.inbound_cidrs.join(", ")}` : s.label}</span>
                 {t.status && t.enabled && stateOf(t) !== "accepting" && <span className="shrink-0 text-muted-fg">· {relative(t.status.updated_at)}</span>}
               </div>
               {t.enabled && t.status?.last_error && t.status.state !== "up" && (
@@ -274,7 +299,7 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd, onHealth }: {
 
               <div className="mt-auto flex items-center gap-2 pt-4 text-[12px] text-muted-fg">
                 <span className="flex-1">{t.did_count === 1 ? "1 number" : `${t.did_count} numbers`} on this trunk</span>
-                <Button size="sm" variant="ghost" onClick={() => onHealth(t)}><Activity className="h-3.5 w-3.5" />Health and log</Button>
+                <Button size="sm" variant="ghost" onClick={() => onHealth(t)}><Activity className="h-3.5 w-3.5" />Troubleshoot</Button>
                 {isAdmin && (
                   <Menu>
                     <MenuTrigger asChild><Button size="iconSm" variant="ghost" aria-label={`More for ${t.name}`}><MoreHorizontal className="h-4 w-4" /></Button></MenuTrigger>
@@ -374,7 +399,7 @@ const ADVANCED_FIELDS = new Set(["auth_username", "sip_domain", "outbound_proxy"
 const n2s = (v: number | null | undefined) => (v == null ? "" : String(v));
 const s2n = (v: string) => (v.trim() ? Number(v) : null);
 
-function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { tid: string; trunk?: Trunk; template?: TrunkTemplate; dialing?: Dialing; onClose: () => void }) {
+export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { tid: string; trunk?: Trunk; template?: TrunkTemplate; dialing?: Dialing; onClose: () => void }) {
   const qc = useQueryClient();
   const tpl = tpl0 ?? templateById(trunk?.template_id);
   const d = tpl0?.defaults ?? {};
@@ -418,14 +443,15 @@ function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { tid: st
     is_default_outbound: trunk?.is_default_outbound ?? false,
     outbound_prefix: trunk?.outbound_prefix ?? "",
     max_channels: trunk?.max_channels ? String(trunk.max_channels) : "",
-    enabled: trunk?.enabled ?? true,
+    enabled: trunk?.enabled ?? false,
   }));
   const [password, setPassword] = useState("");
   const [clearPassword, setClearPassword] = useState(false);
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }));
 
-  const save = useMutation({
-    mutationFn: () => {
+  const [review,setReview]=useState(0);
+  const [confirmation,confirmName]=useState("");
+  const makeBody=()=>{
       const body: Record<string, unknown> = {
         name: f.name.trim(), host: f.host.trim(), port: Number(f.port) || 5060, transport: f.transport, auth_mode: f.auth_mode,
         username: f.auth_mode === "register" ? f.username.trim() || null : null,
@@ -441,16 +467,36 @@ function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { tid: st
         allow_refer: f.allow_refer, allow_replaces: f.allow_replaces, send_diversion: f.send_diversion, identity_header: f.identity_header,
         privacy: f.privacy, public_address: f.public_address.trim() || null, allow_inbound: f.allow_inbound, allow_outbound: f.allow_outbound,
         max_inbound: s2n(f.max_inbound), max_outbound: s2n(f.max_outbound), max_cps: s2n(f.max_cps),
-        max_call_s: f.max_call_s.trim() ? Number(f.max_call_s) * 60 : null, inbound_e164: f.inbound_e164,
+        max_call_s: trunk?.max_call_s && f.max_call_s===String(Math.round(trunk.max_call_s/60)) ? trunk.max_call_s : f.max_call_s.trim() ? Number(f.max_call_s) * 60 : null, inbound_e164: f.inbound_e164,
       };
       if (!trunk && tpl0) body.template_id = tpl0.id;
       if (f.auth_mode === "ip") body.password = null;
       else if (clearPassword) body.password = null;
       else if (password) body.password = password;
-      return trunk ? patch<Trunk>(`/tenants/${tid}/trunks/${trunk.id}`, body) : post<Trunk>(`/tenants/${tid}/trunks`, body);
+      return body;
+  };
+  const preview=makeBody();
+  const old=trunk as unknown as Record<string, unknown>|undefined;
+  const changed=Object.keys(preview).filter(k=>k==="password"?!!preview.password||!!trunk?.has_password:JSON.stringify(old?.[k])!==JSON.stringify(preview[k]));
+  const display=(v:unknown)=>v==null?"—":Array.isArray(v)?v.join(", ")||"None":typeof v==="boolean"?v?"On":"Off":String(v);
+  const save = useMutation({
+    mutationFn: async () => {
+      if (!review||Date.now()-review>300000||confirmation!==f.name.trim()) throw new Error("Review expired. Check the settings and try again.");
+      const body=makeBody();
+      if(trunk){
+        const current=await api<Trunk>("/tenants/"+tid+"/trunks/"+trunk.id);
+        if(current.updated_at!==trunk.updated_at)throw new Error("This trunk has changed. Close and reopen it before saving.");
+        if(trunk.has_password && !Object.hasOwn(body,"password") && changed.some(k=>["host","port","transport","sip_domain","outbound_proxy","outbound_proxy_port","auth_username","username","tls_verify"].includes(k))) throw new Error("Enter the carrier password again when changing the registration endpoint or credentials.");
+      }
+      if(f.enabled && f.auth_mode==="register" && (clearPassword||(!password&&!trunk?.has_password)))throw new Error("Enter the carrier password before enabling registration.");
+      const saved=await (trunk ? patch<Trunk>(`/tenants/${tid}/trunks/${trunk.id}`, body) : post<Trunk>(`/tenants/${tid}/trunks`, body));
+      const current=await api<Trunk>("/tenants/"+tid+"/trunks/"+saved.id).catch(()=>null);
+      return {saved,verified:current?.updated_at===saved.updated_at&&current?.enabled===saved.enabled&&current?.name===saved.name&&(!Object.hasOwn(body,"password")||current?.has_password===!!body.password)};
     },
-    onSuccess: (r) => {
-      toast.success(trunk ? `${r.name} saved` : `${r.name} added. The phone system connects it within a few seconds.`);
+    onError:()=>{setReview(0);confirmName("")},
+    onSuccess: ({saved:r,verified}) => {
+      if(verified)toast.success(r.name+(r.enabled?" saved. Check carrier status in Lines.":" saved and disabled."));
+      else toast.warning("Save accepted. Check the current trunk settings before retrying.");
       qc.invalidateQueries({ queryKey: ["trunks", tid] });
       onClose();
     },
@@ -466,9 +512,18 @@ function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { tid: st
 
   function submit(e: FormEvent) {
     e.preventDefault();
-    save.mutate();
+    if(!review){confirmName("");setReview(Date.now());return;}
+    if(confirmation===f.name.trim() && !save.isPending)save.mutate();
   }
 
+  if(review)return <Dialog open wide title="Review SIP connection" description={f.enabled?"Saving may affect live traffic or start carrier registration.":"The trunk will be disabled after saving."} onOpenChange={v=>{if(!v&&!save.isPending)setReview(0)}}
+      footer={<><Button variant="secondary" disabled={save.isPending} onClick={()=>setReview(0)}>Back to settings</Button><Button disabled={confirmation!==f.name.trim()||save.isPending} loading={save.isPending} onClick={()=>save.mutate()}>Confirm and save</Button></>}>
+      <p className="mb-3 text-sm"><strong>{trunk?.name??"New connection"}</strong> · {f.transport.toUpperCase()} · {f.host}:{f.port}</p>
+      {trunk?.enabled&&!f.enabled&&<p className="text-danger">This will disable an active trunk.</p>}
+      {f.is_default_outbound&&!trunk?.is_default_outbound&&<p className="text-danger">This will change the default outbound trunk.</p>}
+      <dl className="divide-y text-sm">{changed.map(k=><div className="grid grid-cols-3 gap-2 break-words py-2" key={k}><dt className="capitalize text-muted-fg">{k.replaceAll("_"," ")}</dt><dd>{k==="password"?trunk?.has_password?"Stored":"None":display(old?.[k])}</dd><dd className="font-medium">{k==="password"?preview.password?"Replace securely":"Remove":display(preview[k])}</dd></div>)}</dl>
+      <label className="mt-4 block text-sm">Type <b>{f.name.trim()}</b> to confirm<Input autoComplete="off" value={confirmation} onChange={e=>confirmName(e.target.value)} /></label>
+    </Dialog>;
   return (
     <Dialog
       open
@@ -476,7 +531,7 @@ function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { tid: st
       onOpenChange={(v) => !v && onClose()}
       title={trunk ? `Edit ${trunk.name}` : tpl0 ? `Add ${tpl0.name}` : "Add a SIP trunk"}
       description={tpl0?.description ?? "Use the details from your carrier's welcome email or portal."}
-      footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button type="submit" form="trunk-form" loading={save.isPending} disabled={!f.name.trim() || !f.host.trim() || !f.codecs.length}>{trunk ? "Save changes" : "Add trunk"}</Button></>}
+      footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button type="submit" form="trunk-form" loading={save.isPending} disabled={!changed.length || !f.name.trim() || !f.host.trim() || !f.codecs.length}>Review changes</Button></>}
     >
       <form id="trunk-form" onSubmit={submit} className="space-y-6">
         {generic && <p className="rounded-lg bg-danger/5 px-3 py-2 text-[13px] text-danger">{generic}</p>}
@@ -526,7 +581,7 @@ function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { tid: st
 
         <Section title="How the carrier knows it's you">
           <div className="grid gap-3 sm:grid-cols-2">
-            <Choice active={f.auth_mode === "register"} onClick={() => set("auth_mode", "register")} icon={<KeyRound className="h-4 w-4" />} title="Username and password" text="Most carriers. We sign in, and usually register so they can send calls to us." />
+            <Choice active={f.auth_mode === "register"} onClick={() => {if(f.auth_mode!=="register") setF(prev=>({...prev,auth_mode:"register",register:true}))}} icon={<KeyRound className="h-4 w-4" />} title="Username and password" text="Most carriers. We sign in, and usually register so they can send calls to us." />
             <Choice active={f.auth_mode === "ip"} onClick={() => set("auth_mode", "ip")} icon={<ShieldCheck className="h-4 w-4" />} title="By IP address" text="The carrier trusts this appliance's public address. Nothing to sign in with." />
           </div>
           {f.auth_mode === "register" ? (
@@ -702,10 +757,14 @@ function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { tid: st
 function useTargets(tid: string) {
   const acd = useServiceAvailable("acd");
   const ivr = useServiceAvailable("ivr-studio");
+  const groups = useQuery({ queryKey: ["did-groups", tid], queryFn: () => api<Page<{ id:string; enabled:boolean; name: string; number: string }>>(`/tenants/${tid}/ring-groups`) });
   const exts = useQuery({ queryKey: ["extensions", tid], queryFn: () => api<Page<Extension>>(`/tenants/${tid}/extensions`) });
   const queues = useQuery({ queryKey: ["acd", tid, "queues"], enabled: acd, queryFn: () => svc<Page<AcdQueue>>("acd", `tenants/${tid}/queues?limit=200`) });
   const flows = useQuery({ queryKey: ["ivr", tid, "flows"], enabled: ivr, queryFn: () => svc<Page<IvrFlow>>("ivr-studio", `tenants/${tid}/ivr/flows?limit=200`) });
   return {
+    disabledGroups: new Set((groups.data?.items ?? []).filter(g=>g.enabled===false).flatMap(g=>[g.number,g.id])),
+    disabledQueues: new Set((queues.data?.items ?? []).filter(q=>q.enabled===false && q.number).map(q=>q.number!)),
+    groups: (groups.data?.items ?? []).map(g => ({ value: g.number, label: g.number + " · " + g.name })),
     extensions: (exts.data?.items ?? []).map((e) => ({ value: e.extension, label: `${e.extension} · ${e.display_name ?? "No name"}` })),
     queues: queues.data ? queues.data.items.filter((q) => q.number).map((q) => ({ value: q.number!, label: `${q.number} · ${q.display_name || q.name}` })) : null,
     flows: flows.data ? flows.data.items.map((f) => ({ value: f.id, label: f.published_version ? f.name : `${f.name} (draft, not published)` })) : null,
@@ -714,7 +773,7 @@ function useTargets(tid: string) {
 }
 
 function targetText(d: Pick<Did, "target_type" | "target_value">, t: ReturnType<typeof useTargets>) {
-  const list = d.target_type === "queue" ? t.queues : d.target_type === "ivr" ? t.flows : t.extensions;
+  const list = d.target_type === "ring_group" ? t.groups : d.target_type === "queue" ? t.queues : d.target_type === "ivr" ? t.flows : t.extensions;
   const hit = list?.find((o) => o.value === d.target_value)?.label;
   if (d.target_type === "ivr") return hit ?? `Flow ${d.target_value.slice(0, 8)}`;
   return hit ?? d.target_value;
@@ -725,6 +784,12 @@ function NumberList({ tid, isAdmin, q, trunks, onEdit, onAdd }: {
 }) {
   const qc = useQueryClient();
   const targets = useTargets(tid);
+  const disabledTrunks = new Set(trunks.filter(t=>t.enabled===false).map(t=>t.id));
+  const trunkBlocked = (d:Did) => !!d.trunk_id && disabledTrunks.has(d.trunk_id);
+  const destinationIssue = (d:Did) =>
+    d.target_type==="ring_group" && targets.disabledGroups.has(d.target_value) ? "Ring group disabled" :
+    d.target_type==="queue" && targets.disabledQueues.has(d.target_value) ? "Queue disabled" :
+    d.target_type==="ivr" && targets.unpublished.has(d.target_value) ? "IVR unpublished" : null;
   const [search, setSearch] = useState("");
   const [deleting, setDeleting] = useState<Did | null>(null);
   const refresh = () => { qc.invalidateQueries({ queryKey: ["dids", tid] }); qc.invalidateQueries({ queryKey: ["trunks", tid] }); };
@@ -743,6 +808,7 @@ function NumberList({ tid, isAdmin, q, trunks, onEdit, onAdd }: {
     return (q.data?.items ?? []).filter((d) => !s || d.e164.includes(s) || (d.description ?? "").toLowerCase().includes(s) || d.target_value.includes(s));
   }, [q.data, search]);
 
+  const blocked = items.filter(d=>d.enabled && (trunkBlocked(d) || destinationIssue(d))).length;
   if (q.isLoading) return <Skeleton className="h-64" />;
   if (q.error) return <Card><EmptyState title="Numbers could not be loaded" description={errorText(q.error)} /></Card>;
   if (!q.data?.items.length) {
@@ -767,6 +833,9 @@ function NumberList({ tid, isAdmin, q, trunks, onEdit, onAdd }: {
         </div>
         <span className="ml-auto text-[12.5px] text-muted-fg">{items.length} of {q.data.items.length}</span>
       </div>
+      {blocked>0 && <div role="status" className="border-b border-border bg-warning/5 px-5 py-3 text-sm" data-testid="number-warning">
+        <strong>{blocked} enabled {blocked===1?"number needs":"numbers need"} review.</strong> Check the assigned trunk and destination before testing inbound calls.
+      </div>}
       <Table>
         <thead><tr><Th>Number</Th><Th>Rings</Th><Th>Arrives on</Th><Th>On</Th>{isAdmin && <Th className="w-12" />}</tr></thead>
         <tbody>
@@ -784,8 +853,11 @@ function NumberList({ tid, isAdmin, q, trunks, onEdit, onAdd }: {
                     <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary/10 text-primary"><T.icon className="h-3.5 w-3.5" /></span>
                     <span><span className="block text-[12px] text-muted-fg">{T.label}</span><span className="block">{targetText(d, targets)}</span></span>
                   </span>
+                  {destinationIssue(d) && <div className="mt-1 text-xs font-medium text-warning">{destinationIssue(d)}</div>}
                 </Td>
-                <Td>{d.trunk_name ?? <span className="text-muted-fg">Any trunk</span>}</Td>
+                <Td>{d.trunk_name ?? <span className="text-muted-fg">Any trunk</span>}
+                  {trunkBlocked(d) && <div className="mt-1 text-xs font-medium text-warning">Trunk disabled</div>}
+                </Td>
                 <Td>{isAdmin ? <Switch checked={d.enabled} onCheckedChange={() => toggle.mutate(d)} /> : d.enabled ? "Yes" : "No"}</Td>
                 {isAdmin && (
                   <Td>
@@ -820,6 +892,7 @@ function NumberList({ tid, isAdmin, q, trunks, onEdit, onAdd }: {
 function DidDialog({ tid, did, trunks, dialing, onClose }: { tid: string; did?: Did; trunks: Trunk[]; dialing?: Dialing; onClose: () => void }) {
   const qc = useQueryClient();
   const targets = useTargets(tid);
+  const [exact, setExact] = useState(!!did && !did.e164.startsWith("+"));
   const [e164, setE164] = useState(did?.e164 ?? "");
   const [callerId, setCallerId] = useState(did?.use_as_caller_id ?? false);
   const [description, setDescription] = useState(did?.description ?? "");
@@ -827,7 +900,7 @@ function DidDialog({ tid, did, trunks, dialing, onClose }: { tid: string; did?: 
   const [type, setType] = useState<TargetType>(did?.target_type ?? "extension");
   const [value, setValue] = useState(did?.target_value ?? "");
   const [enabled, setEnabled] = useState(did?.enabled ?? true);
-  const options = type === "queue" ? targets.queues : type === "ivr" ? targets.flows : targets.extensions;
+  const options = type === "ring_group" ? targets.groups : type === "queue" ? targets.queues : type === "ivr" ? targets.flows : targets.extensions;
 
   useEffect(() => {
     if (did && type === did.target_type) setValue(did.target_value);
@@ -837,7 +910,7 @@ function DidDialog({ tid, did, trunks, dialing, onClose }: { tid: string; did?: 
   const save = useMutation({
     mutationFn: () => {
       const body = {
-        e164: e164.trim(), description: description.trim() || null, trunk_id: trunk === "any" ? null : trunk,
+        e164: e164.trim(), exact, description: description.trim() || null, trunk_id: trunk === "any" ? null : trunk,
         target_type: type, target_value: value.trim(), enabled, use_as_caller_id: type === "extension" && callerId,
       };
       return did ? patch<Did>(`/tenants/${tid}/dids/${did.id}`, body) : post<Did>(`/tenants/${tid}/dids`, body);
@@ -859,14 +932,15 @@ function DidDialog({ tid, did, trunks, dialing, onClose }: { tid: string; did?: 
       onOpenChange={(v) => !v && onClose()}
       title={did ? `Edit ${showNumber(did.e164)}` : "Add a phone number"}
       description="Calls to this number are answered where you choose. Numbers not listed here hear that they are not in service."
-      footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button type="submit" form="did-form" loading={save.isPending} disabled={!toE164(e164, dialing).ok || !value.trim()}>{did ? "Save changes" : "Add number"}</Button></>}
+      footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button type="submit" form="did-form" loading={save.isPending} disabled={(exact ? trunk === "any" || !/^[0-9]{3,15}$/.test(e164.trim()) : !toE164(e164, dialing).ok) || !value.trim()}>{did ? "Save changes" : "Add number"}</Button></>}
     >
       <form id="did-form" onSubmit={(e) => { e.preventDefault(); save.mutate(); }} className="space-y-5">
         {generic && <p className="rounded-lg bg-danger/5 px-3 py-2 text-[13px] text-danger">{generic}</p>}
         <div className="grid gap-4 sm:grid-cols-2">
+          <div className="sm:col-span-2"><Toggle id="d-exact" label="Match exact digits from this trunk" hint="Keep leading zeroes and private numbers. Choose a specific trunk below." checked={exact} onChange={v => { setExact(v); if (v) setCallerId(false); }} /></div>
           <Field label="Number" htmlFor="d-num" error={fe(err, "e164")}
-            hint={!e164.trim() ? (dialing?.country_code ? `As you'd dial it locally${dialing.national_prefix ? ` (starting with ${dialing.national_prefix})` : ""}, or with +${dialing.country_code}` : "Start with + or 00 and the country code") : undefined}>
-            <NumberInput id="d-num" value={e164} onChange={setE164} dialing={dialing} placeholder={dialing?.country_code ? `+${dialing.country_code} …` : "+971 4 234 5678"} autoFocus={!did} invalid={!!fe(err, "e164")} />
+            hint={exact ? "Enter 3 to 15 digits as received" : !e164.trim() ? (dialing?.country_code ? `As you'd dial it locally${dialing.national_prefix ? ` (starting with ${dialing.national_prefix})` : ""}, or with +${dialing.country_code}` : "Start with + or 00 and the country code") : undefined}>
+            {exact ? <Input id="d-num" inputMode="numeric" value={e164} onChange={e => setE164(e.target.value)} /> : <NumberInput id="d-num" value={e164} onChange={setE164} dialing={dialing} placeholder={dialing?.country_code ? `+${dialing.country_code} …` : "+971 4 234 5678"} autoFocus={!did} invalid={!!fe(err, "e164")} />}
           </Field>
           <Field label="Label" htmlFor="d-desc" error={fe(err, "description")} hint="Optional, e.g. Sales hotline">
             <Input id="d-desc" value={description} onChange={(e) => setDescription(e.target.value)} />
@@ -874,7 +948,7 @@ function DidDialog({ tid, did, trunks, dialing, onClose }: { tid: string; did?: 
         </div>
 
         <Field label="Rings">
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
             {(Object.keys(TARGET) as TargetType[]).map((k) => {
               const T = TARGET[k];
               return (
@@ -894,17 +968,17 @@ function DidDialog({ tid, did, trunks, dialing, onClose }: { tid: string; did?: 
           hint={type === "queue" && !targets.queues ? "Queue number, like 8001" : type === "ivr" && !targets.flows ? "The IVR flow's id" : type === "voicemail" ? "The extension whose voicemail box takes the call" : undefined}
         >
           {options && options.length ? (
-            <Select id="d-target" value={value} onValueChange={setValue} options={options} placeholder={`Choose ${type === "ivr" ? "a flow" : type === "queue" ? "a queue" : "an extension"}`} />
+            <Select id="d-target" value={value} onValueChange={setValue} options={options} placeholder={`Choose ${type === "ivr" ? "a flow" : type === "queue" ? "a queue" : type === "ring_group" ? "a group" : "an extension"}`} />
           ) : options && !options.length ? (
             <p className="rounded-lg border border-dashed border-border px-3 py-2 text-[13px] text-muted-fg">
-              {type === "queue" ? "No queues with a number yet. Give a queue a number on the Queues page." : type === "ivr" ? "No IVR flows yet. Build one on the IVRs page." : "No extensions yet. Create one on the Extensions page."}
+              {type === "ring_group" ? "Create a ring group in Departments first." : type === "queue" ? "No queues with a number yet. Give a queue a number on the Queues page." : type === "ivr" ? "No IVR flows yet. Build one on the IVRs page." : "No extensions yet. Create one on the Extensions page."}
             </p>
           ) : (
             <Input id="d-target" value={value} onChange={(e) => setValue(e.target.value)} className="font-mono" />
           )}
         </Field>
 
-        {type === "extension" && (
+        {type === "extension" && !exact && (
           <label htmlFor="d-cid" className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-border p-3">
             <span>
               <span className="block text-[13.5px] font-medium">Use as this person's caller ID</span>

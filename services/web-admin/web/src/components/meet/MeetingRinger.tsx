@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Video, X } from "lucide-react";
 import { Avatar } from "@/components/ui/misc";
 import { post } from "@/lib/api";
-import { joinPath } from "@/lib/meetings";
+import { openMeeting } from "@/lib/meetings";
 
 interface Ring { meeting_id: string; code: string; title: string; kind: string; from_name: string | null; at: number }
 
@@ -123,7 +123,7 @@ export function MeetingRinger({ tid }: { tid: string }) {
           </div>
           <div className="grid grid-cols-2 gap-2 px-4 pb-4">
             <button type="button" onClick={() => dismiss(r, true)} className="h-10 rounded-full bg-rose-600 text-[13.5px] font-medium hover:bg-rose-500" data-testid="ring-decline">Decline</button>
-            <button type="button" data-testid="ring-join" onClick={() => { dismiss(r, false); void post(`/tenants/${tid}/meetings/${r.meeting_id}/respond`, { response: "accepted" }).catch(() => {}); window.open(joinPath(r.code), "_blank"); }}
+            <button type="button" data-testid="ring-join" onClick={() => { dismiss(r, false); void post(`/tenants/${tid}/meetings/${r.meeting_id}/respond`, { response: "accepted" }).catch(() => {}); openMeeting(r.code); }}
               className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-emerald-600 text-[13.5px] font-medium hover:bg-emerald-500"><Video className="h-4 w-4" />Join</button>
           </div>
         </div>

@@ -256,7 +256,16 @@ type eventData struct {
 	HangupCause string `json:"hangup_cause"`
 	Billsec     int    `json:"billsec"`
 	Reason      string `json:"reason"`
-	Origin      *struct {
+	// call.ai_started / ai_ended (pbx-control) and voice.ended (voice agent)
+	AgentID       string `json:"agent_id"`
+	SessionID     string `json:"session_id"`
+	Outcome       string `json:"outcome"`
+	FlowOutcome   string `json:"flow_outcome"`
+	HandoffReason string `json:"handoff_reason"`
+	Summary       string `json:"summary"`
+	Disclosed     *bool  `json:"disclosed"`
+	EndedAt       string `json:"ended_at"`
+	Origin        *struct {
 		Connector string `json:"connector"`
 		RecordID  string `json:"record_id"`
 	} `json:"origin"`
@@ -267,6 +276,9 @@ var kinds = map[string]string{
 	"call.answered":            "answered",
 	"call.amd":                 "amd",
 	"call.ended":               "ended",
+	"call.ai_started":          "ai_started",
+	"call.ai_unavailable":      "ai_unavailable",
+	"call.ai_ended":            "ai_ended",
 	"queue.contact.enqueued":   "enqueued",
 	"queue.contact.answered":   "connected",
 	"queue.contact.abandoned":  "queue_gave_up",
@@ -282,6 +294,9 @@ func HandleEvent(ctx context.Context, m Engines, subject string, body []byte) bo
 	tid, rest := tok[1], tok[2]
 	if rest == "queue.stats_updated" {
 		return handleStats(m, tid, body)
+	}
+	if rest == "voice.ended" {
+		return handleVoiceEnded(ctx, m, tid, body)
 	}
 	kind, ok := kinds[rest]
 	if !ok {
@@ -300,7 +315,8 @@ func HandleEvent(ctx context.Context, m Engines, subject string, body []byte) bo
 		return true // tenant has no campaigns loaded
 	}
 	ev := campaign.CallEvent{Kind: kind, CallID: d.CallID, At: env.Time, AMD: d.Result, Extension: d.Extension,
-		ContactID: d.ContactID, HangupCause: d.HangupCause, Billsec: d.Billsec, Reason: d.Reason}
+		ContactID: d.ContactID, HangupCause: d.HangupCause, Billsec: d.Billsec, Reason: d.Reason,
+		AgentID: d.AgentID, SessionID: d.SessionID, Outcome: d.Outcome}
 	if d.Origin != nil && d.Origin.Connector == "dialer" {
 		ev.AttemptID = d.Origin.RecordID
 	}
@@ -308,6 +324,29 @@ func HandleEvent(ctx context.Context, m Engines, subject string, body []byte) bo
 		ev.Reason = "caller_hangup"
 	}
 	e.OnCall(ctx, ev)
+	return true
+}
+
+// handleVoiceEnded applies the voice agent's end-of-session report to a campaign call (P4-08).
+func handleVoiceEnded(ctx context.Context, m Engines, tid string, body []byte) bool {
+	var env Envelope
+	if err := json.Unmarshal(body, &env); err != nil || env.TenantID != tid || env.Type != "zc.voice.ended" {
+		return false
+	}
+	var d eventData
+	if err := json.Unmarshal(env.Data, &d); err != nil || d.CallID == "" {
+		return false
+	}
+	e := m.Existing(tid)
+	if e == nil {
+		return true
+	}
+	ended, _ := time.Parse(time.RFC3339Nano, d.EndedAt)
+	if ended.IsZero() {
+		ended = env.Time
+	}
+	e.OnAIResult(ctx, campaign.AIResult{CallID: d.CallID, SessionID: d.SessionID, AgentID: d.AgentID, Outcome: d.Outcome,
+		FlowOutcome: d.FlowOutcome, HandoffReason: d.HandoffReason, Summary: d.Summary, Disclosed: d.Disclosed, EndedAt: ended})
 	return true
 }
 
@@ -327,7 +366,9 @@ func handleStats(m Engines, tid string, body []byte) bool {
 }
 
 var (
-	callSubjects  = []string{"zc.*.call.answered", "zc.*.call.amd", "zc.*.call.ended"}
+	callSubjects = []string{"zc.*.call.answered", "zc.*.call.amd", "zc.*.call.ended", "zc.*.call.ai_started",
+		"zc.*.call.ai_unavailable", "zc.*.call.ai_ended"}
+	voiceSubjects = []string{"zc.*.voice.ended"}
 	queueSubjects = []string{"zc.*.queue.contact.enqueued", "zc.*.queue.contact.answered", "zc.*.queue.contact.abandoned", "zc.*.queue.contact.overflowed"}
 )
 
@@ -340,6 +381,8 @@ func (b *Bus) Consume(ctx context.Context, m Engines) error {
 	}
 	b.consume(ctx, m, "ZC_CALL", "dialer-call-events", "zc.*.call.*", callSubjects)
 	b.consume(ctx, m, "ZC_QUEUE", "dialer-queue-events", "zc.*.queue.contact.*", queueSubjects)
+	// AI agent campaigns (P4-08): what the AI did on each call.
+	b.consume(ctx, m, "ZC_VOICE", "dialer-voice-events", "zc.*.voice.ended", voiceSubjects)
 	return nil
 }
 

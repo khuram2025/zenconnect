@@ -5,7 +5,8 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    # main, integration branches and the build-plan branches (P0-09)
+    branches: [main, 'integration/**', 'claude/**']
   workflow_dispatch:
 
 permissions:
@@ -24,7 +25,7 @@ env:
   ACTIONLINT_SHA256: be92c2652ab7b6d08425428797ceabeb16e31a781c07bc388456b4e592f3e36a
 
 jobs:
-  # One job for discovery, the secrets scan and lint: each runner job is billed by the rounded-up
+  # One job for discovery, the secrets scan, lint and the contract checks: each runner job is billed by the rounded-up
   # minute, so small jobs cost more apart than together.
   checks:
     name: discover, secrets scan, lint
@@ -84,6 +85,10 @@ jobs:
       - name: actionlint
         if: ${{ !cancelled() }}
         run: actionlint -shellcheck=
+      # OpenAPI specs valid, migration numbers unique, ADR 0025 service identity (P0-09).
+      - name: contracts between services
+        if: ${{ !cancelled() }}
+        run: ci/check-contracts.sh
       - name: compose file is valid
         if: ${{ !cancelled() }}
         run: |
@@ -136,6 +141,17 @@ jobs:
           python-version: '3.12'
       - name: tests
         run: ci/check-service.sh "${{ matrix.service }}"
+      # Screen checks (web-admin design-system e2e) write the screenshots that differ from the
+      # baselines here; download them to review a change or to refresh the baselines.
+      - name: upload screen differences
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screens-${{ steps.tc.outputs.slug }}-${{ github.run_id }}
+          path: ${{ steps.tc.outputs.dir }}/e2e/visual/.actual
+          retention-days: 7
+          if-no-files-found: ignore
+          include-hidden-files: true
       - if: steps.tc.outputs.docker == 'true'
         uses: docker/setup-buildx-action@v3
       - if: steps.tc.outputs.docker == 'true'

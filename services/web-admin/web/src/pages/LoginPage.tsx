@@ -1,19 +1,17 @@
 import { useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { AlertCircle, Bot, Eye, EyeOff, Headphones, ShieldCheck, Workflow } from "lucide-react";
+import { AlertCircle, ArrowRight, Eye, EyeOff, Mail, Phone, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/input";
+import { VoiceArtwork } from "@/components/VoiceArtwork";
 import { Logo } from "@/components/Logo";
+import { MfaSignIn } from "@/components/TwoStep";
+import { SSO_ERROR_TEXT, SsoButtons } from "@/components/SsoSettings";
 import { api, ApiError } from "@/lib/api";
 import { homePath } from "@/lib/session";
 import type { Me } from "@/lib/types";
 
-const FEATURES = [
-  { icon: Bot, title: "AI agents first, people when it matters", text: "Every call can start with a governed AI agent and hand over with full context." },
-  { icon: Headphones, title: "One desktop for every channel", text: "Live transcript, suggestions and customer context next to the call controls." },
-  { icon: Workflow, title: "Describe an IVR, get a flow", text: "Build and test call flows in plain language, then publish with a staged rollout." },
-];
 
 type Method = "email" | "extension";
 const REMEMBER = "zc.login";
@@ -32,34 +30,53 @@ export interface SiteInfo { deployment: "appliance" | "multi"; company: { name: 
 export function LoginPage() {
   const site = useQuery({ queryKey: ["site"], queryFn: () => api<SiteInfo>("/site"), staleTime: 60_000, retry: 1 });
   const company = site.data?.deployment === "appliance" ? site.data.company : null;
-  const [method, setMethod] = useState<Method>(() => remembered().method);
-  const [tenant, setTenant] = useState(() => remembered().tenant);
+  const [params] = useSearchParams();
+  const slug = params.get("tenant")?.trim().toLowerCase() ?? "";
+  const requested = /^[a-z0-9][a-z0-9.-]{0,252}$/.test(slug) ? slug : "";
+  const [method, setMethod] = useState<Method>(() => requested ? "extension" : remembered().method);
+  const [tenant, setTenant] = useState(() => requested || remembered().tenant);
+  // On an appliance the extension is looked up in its company; a lab or migrated box can hold other companies too,
+  // so the company code can still be typed ("Extension in another company?").
+  const [otherCompany, setOtherCompany] = useState(() => !!(requested || remembered().tenant));
+  const askCompany = !company || otherCompany;
   const [extension, setExtension] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [show, setShow] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+
+  // Single sign-on came back without signing in (routes/sso.ts sends ?sso_error=<reason>).
+  const [error, setError] = useState<string | null>(() => { const e = params.get("sso_error"); return e ? (SSO_ERROR_TEXT[e] ?? SSO_ERROR_TEXT.failed!) : null; });
   const [busy, setBusy] = useState(false);
+  // Second sign-in step (ADR 0035): the password was right and a code is needed (or must be set up).
+  const [mfa, setMfa] = useState<{ kind: "verify" | "setup"; token: string } | null>(null);
   const qc = useQueryClient();
   const nav = useNavigate();
-  const [params] = useSearchParams();
+
+  async function enter() {
+    const me = await api<Me>("/auth/me");
+    qc.setQueryData(["me"], me);
+    const next = params.get("next");
+    nav(next && next.startsWith("/") && !next.startsWith("//") ? next : homePath(me), { replace: true });
+  }
 
   async function submit(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
-      const body = method === "extension" ? { ...(company ? {} : { tenant: tenant.trim() }), extension: extension.trim(), password } : { email, password };
-      await api("/auth/login", { method: "POST", body });
+      const body = method === "extension" ? { ...(askCompany ? { tenant: tenant.trim() } : {}), extension: extension.trim(), password } : { email, password };
+      const r = await api<{ ok: boolean; mfa?: "verify" | "setup"; mfa_token?: string }>("/auth/login", { method: "POST", body });
       try {
-        localStorage.setItem(REMEMBER, JSON.stringify({ method, tenant: method === "extension" ? tenant.trim() : remembered().tenant }));
+        localStorage.setItem(REMEMBER, JSON.stringify({ method, tenant: method === "extension" ? (askCompany ? tenant.trim() : "") : remembered().tenant }));
       } catch {
         /* private mode */
       }
-      const me = await api<Me>("/auth/me");
-      qc.setQueryData(["me"], me);
-      const next = params.get("next");
-      nav(next && next.startsWith("/") && !next.startsWith("//") ? next : homePath(me), { replace: true });
+      if (r?.mfa && r.mfa_token) {
+        setPassword("");
+        setMfa({ kind: r.mfa, token: r.mfa_token });
+        return;
+      }
+      await enter();
     } catch (err) {
       setError(
         err instanceof ApiError
@@ -74,40 +91,25 @@ export function LoginPage() {
   }
 
   return (
-    <div className="grid min-h-screen lg:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)]">
-      <aside className="relative hidden overflow-hidden bg-[hsl(226_45%_9%)] p-12 text-white lg:flex lg:flex-col">
-        <div className="pointer-events-none absolute -left-32 -top-40 h-[520px] w-[520px] rounded-full bg-indigo-600/30 blur-[120px]" />
-        <div className="pointer-events-none absolute -bottom-48 right-[-120px] h-[480px] w-[480px] rounded-full bg-sky-500/20 blur-[120px]" />
-        <div className="pointer-events-none absolute inset-0 opacity-[0.06] [background-image:linear-gradient(white_1px,transparent_1px),linear-gradient(90deg,white_1px,transparent_1px)] [background-size:44px_44px]" />
-        <Logo light className="relative" />
-        <div className="relative mt-auto max-w-lg">
-          <p className="text-[13px] font-medium uppercase tracking-[0.14em] text-indigo-300">AI-first contact center and IP-PBX</p>
-          <h1 className="mt-3 text-[34px] font-semibold leading-[1.15] tracking-tight">Every conversation, handled with intelligence.</h1>
-          <ul className="mt-10 space-y-6">
-            {FEATURES.map((f) => (
-              <li key={f.title} className="flex gap-4">
-                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/10 ring-1 ring-white/15">
-                  <f.icon className="h-5 w-5 text-indigo-200" />
-                </span>
-                <div>
-                  <p className="text-[14.5px] font-medium">{f.title}</p>
-                  <p className="mt-0.5 text-[13.5px] text-slate-300">{f.text}</p>
-                </div>
-              </li>
-            ))}
-          </ul>
+    <div className="zc-login grid min-h-screen lg:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)]">
+      <aside className="zc-cover hidden lg:flex">
+        <Logo light/>
+        <VoiceArtwork/>
+        <div className="zc-intro">
+          <h1>Stay connected.<br/>Work together.</h1>
+          <p>Find a teammate, answer a call or join a meeting in one shared workspace.</p>
         </div>
-        <p className="relative mt-auto pt-12 text-[12px] text-slate-400">Runs on your own appliance. Your calls and data stay on site.</p>
       </aside>
 
       <main className="flex items-center justify-center px-6 py-12">
-        <div className="w-full max-w-[380px]">
+        <div className="w-full min-w-0 max-w-[404px]">
           <Logo className="mb-10 lg:hidden" />
-          <h2 className="text-[24px] font-semibold tracking-tight">{company ? `Sign in to ${company.name}` : "Sign in"}</h2>
+          {mfa ? (
+            <MfaSignIn kind={mfa.kind} token={mfa.token} onDone={enter} onRestart={(why) => { setMfa(null); setError(why ?? null); }} />
+          ) : (<>
+          <h2 className="text-[30px] font-semibold tracking-tight">{company && !otherCompany ? `Sign in to ${company.name}` : "Sign in"}</h2>
           <p className="mt-1.5 text-[13.5px] text-muted-fg">
-            {company
-              ? "Use your work e-mail or your phone extension, with the password your administrator gave you."
-              : "Use your work e-mail, or your company and phone extension, with the password your administrator gave you."}
+            {company && !otherCompany ? "Use your work email or extension to continue." : "Use your work email or company and extension."}
           </p>
 
           <div role="radiogroup" aria-label="Sign in with" className="mt-6 grid grid-cols-2 gap-1 rounded-lg bg-muted p-1">
@@ -131,7 +133,7 @@ export function LoginPage() {
                 }}
                 className={`rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${method === m ? "bg-card text-fg shadow-sm" : "text-muted-fg hover:text-fg"}`}
               >
-                {m === "email" ? "E-mail" : "Extension"}
+                {m === "email" ? <><Mail size={16}/>Email</> : <><Phone size={16}/>Extension</>}
               </button>
             ))}
           </div>
@@ -144,14 +146,17 @@ export function LoginPage() {
               </div>
             )}
             {method === "email" ? (
-              <Field label="Work e-mail" htmlFor="email">
+              <Field label="Work email" htmlFor="email">
                 <Input id="email" type="email" autoComplete="username" autoFocus required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" className="h-10" />
               </Field>
             ) : (
-              company ? (
-                <Field label="Extension" htmlFor="extension" hint="Your phone extension, e.g. 1001">
-                  <Input id="extension" inputMode="numeric" autoComplete="username" autoFocus required pattern="[0-9]{3,6}" maxLength={6} value={extension} onChange={(e) => setExtension(e.target.value.replace(/\D/g, ""))} placeholder="1001" className="h-10 font-mono" />
-                </Field>
+              !askCompany ? (
+                <div>
+                  <Field label="Extension" htmlFor="extension" hint={`Your phone extension at ${company!.name}, e.g. 1001`}>
+                    <Input id="extension" inputMode="numeric" autoComplete="username" autoFocus required pattern="[0-9]{3,6}" maxLength={6} value={extension} onChange={(e) => setExtension(e.target.value.replace(/\D/g, ""))} placeholder="1001" className="h-10 font-mono" />
+                  </Field>
+                  <button type="button" className="mt-1.5 text-[12.5px] font-medium text-primary hover:underline" onClick={() => setOtherCompany(true)}>Extension in another company?</button>
+                </div>
               ) : (
                 <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] gap-3">
                   <Field label="Company" htmlFor="tenant" hint="Code or phone domain, e.g. acme">
@@ -160,6 +165,9 @@ export function LoginPage() {
                   <Field label="Extension" htmlFor="extension">
                     <Input id="extension" inputMode="numeric" autoComplete="username" autoFocus={!!tenant} required pattern="[0-9]{3,6}" maxLength={6} value={extension} onChange={(e) => setExtension(e.target.value.replace(/\D/g, ""))} placeholder="1001" className="h-10 font-mono" />
                   </Field>
+                  {company && (
+                    <button type="button" className="col-span-2 -mt-1.5 justify-self-start text-[12.5px] font-medium text-primary hover:underline" onClick={() => { setOtherCompany(false); setTenant(""); }}>Extension at {company.name}</button>
+                  )}
                 </div>
               )
             )}
@@ -171,15 +179,19 @@ export function LoginPage() {
                 </button>
               </div>
             </Field>
-            <Button type="submit" size="lg" className="w-full" loading={busy} disabled={!password || (method === "email" ? !email : (!company && !tenant.trim()) || extension.length < 3)}>
-              Sign in
+            <div className="flex justify-end"><a href="/forgot-password" className="text-sm font-medium text-primary">Forgot password?</a></div>
+            <Button type="submit" size="lg" className="w-full" loading={busy} disabled={!password || (method === "email" ? !email : (askCompany && !tenant.trim()) || extension.length < 3)}>
+              Sign in <ArrowRight size={17}/>
             </Button>
           </form>
 
+          <SsoButtons company={company ? null : tenant.trim() || null} next={params.get("next")} />
+
           <div className="mt-8 flex items-center gap-2 text-[12.5px] text-muted-fg">
             <ShieldCheck className="h-4 w-4 text-success" />
-            Single sign-on (SAML, OIDC) arrives in a later release.
+            Need access? Contact your system administrator.
           </div>
+          </>)}
         </div>
       </main>
     </div>

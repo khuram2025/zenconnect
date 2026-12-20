@@ -144,6 +144,10 @@ func (s *Server) buildInput(ctx context.Context, tx *store.Tx, d store.Device, b
 		Model: m, MAC: d.MAC, DeviceID: d.ID, Label: d.Label, SIPDomain: domain,
 		SIPHost: s.Cfg.SIPHost, Keys: d.Keys, Settings: set, CABundlePEM: s.caBundle(), Now: s.now(),
 	}
+	in.Codes, err = tx.PhoneCodes(ctx)
+	if err != nil {
+		return in, nil, err
+	}
 	in.SIPPort = s.Cfg.SIPPort
 	if set.Transport == "" || set.Transport == "tls" {
 		in.SIPPort = s.Cfg.SIPPortTLS

@@ -1,10 +1,11 @@
+import { recordingLabel, useRecordingPolicy } from "@/lib/recording-policy";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
-import { CircleDot, KeyRound, MoreHorizontal, Pencil, Phone, Plus, Search, Trash2 } from "lucide-react";
+import { KeyRound, MoreHorizontal, Pencil, Phone, Plus, Search, Trash2 } from "lucide-react";
 import { api, ApiError, del, errorText, patch, post } from "@/lib/api";
-import { rolesIn, useMe, useTenantId } from "@/lib/session";
+import { tenantPath, rolesIn, useMe, useTenantId } from "@/lib/session";
 import { MIN_PASSWORD, type Extension, type Page } from "@/lib/types";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -22,6 +23,7 @@ type Creds = { title: string; extension: string; domain: string; sip_password?: 
 export function ExtensionsPage() {
   const tid = useTenantId();
   const { data: me } = useMe();
+  const policy = useRecordingPolicy(tid);
   const canEdit = rolesIn(me).has("tenant_admin");
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
@@ -56,8 +58,10 @@ export function ExtensionsPage() {
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-fg" />
             <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search by number or name" className="pl-9" aria-label="Search extensions" />
           </div>
+          <Link className="text-sm text-primary hover:underline" to={tenantPath(tid, "recording")}>Recording policy</Link>
           <span className="ml-auto text-[12.5px] text-muted-fg">{data ? `${items.length} of ${data.items.length}` : ""}</span>
         </div>
+        <p className="border-b border-border px-5 py-3 text-xs text-muted-fg">Recording shows what each extension selects. A queue or another participant can also select a call. Caller opt-out and storage limits still apply.</p>
         {isLoading ? (
           <div className="space-y-2 p-5">{Array.from({ length: 5 }).map((_, i) => <Skeleton key={i} className="h-10" />)}</div>
         ) : items.length === 0 ? (
@@ -89,7 +93,10 @@ export function ExtensionsPage() {
                       <span className="text-muted-fg">Unassigned</span>
                     )}
                   </Td>
-                  <Td>{e.record_calls ? <Badge tone="danger"><CircleDot className="h-3 w-3" />Recorded</Badge> : <span className="text-muted-fg">Off</span>}</Td>
+                  <Td><div className="flex flex-wrap gap-1">
+                    <Badge data-testid="policy-recording">{policy.isLoading ? "Checking…" : recordingLabel(policy.isError ? undefined : policy.data, e.extension)}</Badge>
+                    {e.record_calls && <Badge tone="warning">Legacy recording on</Badge>}
+                  </div></Td>
                   <Td className="text-muted-fg">{relative(e.created_at)}</Td>
                   {canEdit && (
                     <Td>
@@ -231,7 +238,7 @@ function ExtensionDialog({ open, ext, tid, existing, onClose, onSaved }: {
     setErr(null);
     try {
       const r = ext
-        ? await patch<Extension>(`/tenants/${tid}/extensions/${ext.id}`, { display_name: name, record_calls: record })
+        ? await patch<Extension>(`/tenants/${tid}/extensions/${ext.id}`, { display_name: name, ...(record !== ext.record_calls ? { record_calls: record } : {}) })
         : await post<Extension>(`/tenants/${tid}/extensions`, { extension: number, display_name: name, record_calls: record, ...(sipPw ? { sip_password: sipPw } : {}) });
       onSaved(r);
       onClose();
@@ -272,8 +279,8 @@ function ExtensionDialog({ open, ext, tid, existing, onClose, onSaved }: {
         )}
         <label htmlFor="ext-rec" className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-border p-3.5">
           <span>
-            <span className="block text-[13.5px] font-medium">Record calls</span>
-            <span className="block text-[12.5px] text-muted-fg">Record every call to this extension. Tell callers where the law requires it.</span>
+            <span className="block text-[13.5px] font-medium">Legacy dialplan recording</span>
+            <span className="block text-[12.5px] text-muted-fg">This separate option bypasses central recording rules and storage checks. Leave off when using the company recording policy.</span>
           </span>
           <Switch id="ext-rec" checked={record} onCheckedChange={setRecord} />
         </label>

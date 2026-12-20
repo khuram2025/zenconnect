@@ -1,0 +1,520 @@
+openapi: 3.1.0
+info:
+  title: ZenConnect ops
+  version: 0.1.0
+  description: |
+    Appliance operations (build plan P6-03, P6-04, P6-09, P6-13): system status and metrics for every
+    service, documented alerts with mocked notifications, central logs, a redacted support bundle,
+    backup and restore-drill status, the offline licence, and the configuration history with revert,
+    export and import. Follows ADR 0003 (REST, problem+json, EdDSA JWTs with aud "ops").
+
+    Roles: supervisors see status and alerts; tenant_admin manages channels, licence, history and
+    export/import. Appliance-wide parts (services, logs, support bundle, backups, licence, site
+    alerts) are for the site company's admins on a one-company appliance (ZC_DEPLOYMENT=appliance)
+    and for platform_admin. Everything a company sees is under row-level security on
+    app_current_tenant(). Notifications are never sent in this release: they are rendered and kept
+    with status "mocked".
+servers:
+  - url: http://127.0.0.1:8110
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      summary: Process alive
+      security: []
+      responses: { "200": { $ref: "#/components/responses/Status" } }
+  /readyz:
+    get:
+      summary: Database reachable and the first check of the appliance done
+      security: []
+      responses:
+        "200": { $ref: "#/components/responses/Status" }
+        "503": { $ref: "#/components/responses/Status" }
+  /metrics:
+    get:
+      summary: Prometheus metrics for every service (health, latency), data stores, disks, certificates, trunks, queues, backups, licence and alerts
+      description: Open on 127.0.0.1; with OPS_METRICS_TOKEN set it needs that bearer token.
+      security: []
+      responses:
+        "200": { description: Prometheus text format, content: { text/plain: { schema: { type: string } } } }
+        "401": { $ref: "#/components/responses/Problem" }
+
+  /api/v1/tenants/{tenant_id}/system/status:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: System status (supervisors; appliance-wide parts only for the site's admins)
+      responses:
+        "200": { description: Status, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/system/alerts:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Alerts, newest first (supervisors)
+      parameters:
+        - { name: state, in: query, schema: { type: string, enum: [firing, resolved] } }
+        - { name: before, in: query, description: alert id to page from, schema: { type: integer } }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: Alerts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Alert" } }
+                  next_before: { type: string }
+        "403": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/system/alerts/{id}/ack:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: id, in: path, required: true, schema: { type: integer } }]
+    post:
+      summary: Acknowledge a firing alert (supervisors)
+      responses:
+        "200": { description: Acknowledged, content: { application/json: { schema: { type: object, properties: { id: { type: integer }, acked_at: { type: string, format: date-time } } } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/system/alert-rules:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: The documented alert rules (docs/ops/alerts.md) and thresholds
+      responses:
+        "200":
+          description: Rules
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Rule" } }
+                  thresholds: { type: object }
+  /api/v1/tenants/{tenant_id}/system/channels:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Alert notification channels (tenant_admin). A Teams webhook is never returned, only target_hint.
+      responses:
+        "200":
+          description: Channels
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Channel" } }
+                  delivery: { type: string, const: mocked }
+    post:
+      summary: Add a channel (tenant_admin); ?scope=site adds an appliance channel (site admins)
+      parameters: [{ name: scope, in: query, schema: { type: string, enum: [site] } }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ChannelIn" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Channel" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+  /api/v1/tenants/{tenant_id}/system/channels/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    patch:
+      summary: Change a channel (tenant_admin)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ChannelIn" } } }
+      responses:
+        "200": { description: Changed, content: { application/json: { schema: { $ref: "#/components/schemas/Channel" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Invalid" }
+    delete:
+      summary: Remove a channel (tenant_admin)
+      responses:
+        "204": { description: Removed }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/system/notifications:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Recent notifications as they would have been sent (status mocked)
+      parameters: [{ $ref: "#/components/parameters/Limit" }]
+      responses:
+        "200": { description: Notifications, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { type: object } }, delivery: { type: string } } } } } }
+  /api/v1/tenants/{tenant_id}/system/logs:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Search the central log store (site admins). Secrets are removed when a line is stored.
+      parameters:
+        - { name: service, in: query, schema: { type: string } }
+        - { name: level, in: query, description: minimum level, schema: { type: string, enum: [error, warn, info, debug] } }
+        - { name: q, in: query, schema: { type: string, maxLength: 200 } }
+        - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: Lines, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/LogLine" } }
+                  services: { type: array, items: { type: string } }
+                  stats: { type: object }
+        "400": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/system/support-bundle:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Download the support bundle (site admins). No secrets, no customer content, configuration as counts only.
+      responses:
+        "200": { description: tar.gz, content: { application/gzip: { schema: { type: string, contentMediaType: application/gzip } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/system/backups:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Scheduled backups and restore drills reported by zenctl (site admins and supervisors)
+      responses:
+        "200":
+          description: Backups
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  configured: { type: boolean }
+                  summary: { type: object }
+                  runs: { type: array, items: { $ref: "#/components/schemas/BackupRun" } }
+  /api/v1/tenants/{tenant_id}/system/licence:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Licence status, history and this appliance's id (site)
+      responses:
+        "200": { description: Licence, content: { application/json: { schema: { $ref: "#/components/schemas/LicenceView" } } } }
+        "403": { $ref: "#/components/responses/Problem" }
+    post:
+      summary: Install a licence file (site admins). The body is the file as issued.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/LicenceFile" } } }
+      responses:
+        "201": { description: Installed, content: { application/json: { schema: { type: object, properties: { installed: { type: object }, status: { $ref: "#/components/schemas/LicenceStatus" } } } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/system/licence/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
+    delete:
+      summary: Remove an installed licence (site admins)
+      responses:
+        "204": { description: Removed }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/system/licence/check:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: May one more of a resource be added? (any role; advisory, fails open)
+      description: calls, chats and ai_sessions are always allowed; a licence never ends or refuses a call in progress.
+      parameters: [{ name: resource, in: query, required: true, schema: { type: string, enum: [agents, ai_agents, channels, calls, chats, ai_sessions] } }]
+      responses:
+        "200":
+          description: Answer
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  resource: { type: string }
+                  allowed: { type: boolean }
+                  state: { type: string }
+                  warnings: { type: array, items: { type: string } }
+                  calls_affected: { type: boolean, const: false }
+
+  /api/v1/tenants/{tenant_id}/config/tables:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Settings tables with history (tenant_admin)
+      responses:
+        "200": { description: Tables, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Table" } } } } } } }
+  /api/v1/tenants/{tenant_id}/config/changes:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Settings changes, newest first (tenant_admin)
+      parameters:
+        - { name: table, in: query, schema: { type: string } }
+        - { name: area, in: query, schema: { type: string } }
+        - { name: actor, in: query, schema: { type: string, format: uuid } }
+        - { name: q, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { name: before, in: query, description: change id to page from, schema: { type: integer } }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: Changes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Change" } }
+                  next_before: { type: string }
+        "400": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/config/changes/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: id, in: path, required: true, schema: { type: integer } }]
+    get:
+      summary: One change with the row before and after (secrets shown as "[redacted]")
+      responses:
+        "200": { description: Change, content: { application/json: { schema: { $ref: "#/components/schemas/Change" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/config/changes/{id}/revert:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: id, in: path, required: true, schema: { type: integer } }]
+    post:
+      summary: Revert a change if the item still looks as it left it (tenant_admin)
+      responses:
+        "200": { description: Reverted, content: { application/json: { schema: { type: object, properties: { reverted: { type: integer }, change_id: { type: integer } } } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/config/export:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Download the company's configuration (no secrets, no people or extensions) (tenant_admin)
+      responses:
+        "200": { description: Export, content: { application/json: { schema: { $ref: "#/components/schemas/Export" } } } }
+  /api/v1/tenants/{tenant_id}/config/import:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: Import an export (tenant_admin). Dry run by default; adds and updates by key, never deletes.
+      parameters:
+        - { name: dry_run, in: query, schema: { type: string, enum: ["0", "1"], default: "1" } }
+        - { name: strict, in: query, description: any failed row rolls everything back, schema: { type: string, enum: ["0", "1"] } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/Export" } } }
+      responses:
+        "200": { description: Result, content: { application/json: { schema: { $ref: "#/components/schemas/ImportResult" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/config/imports:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Past imports and dry runs (tenant_admin)
+      responses:
+        "200": { description: Imports, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { type: object } } } } } } }
+
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    TenantId: { name: tenant_id, in: path, required: true, schema: { type: string, format: uuid } }
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200 } }
+  responses:
+    Status:
+      description: Status
+      content: { application/json: { schema: { type: object, properties: { status: { type: string } } } } }
+    Problem:
+      description: Error (RFC 9457)
+      content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+    Invalid:
+      description: Validation errors
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - { $ref: "#/components/schemas/Problem" }
+              - type: object
+                properties:
+                  errors: { type: array, items: { type: object, properties: { field: { type: string }, message: { type: string } } } }
+  schemas:
+    Problem:
+      type: object
+      properties:
+        type: { type: string }
+        status: { type: integer }
+        code: { type: string }
+        title: { type: string }
+        detail: { type: string }
+    Status:
+      type: object
+      properties:
+        at: { type: string, format: date-time }
+        site: { type: boolean, description: the caller sees the appliance-wide parts }
+        services:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              group: { type: string, enum: [data, telephony, contact_center, ai, apps] }
+              label: { type: string }
+              check: { type: string, enum: [http, bus, sip, resp] }
+              state: { type: string, enum: [up, degraded, down, unknown] }
+              detail: { type: string }
+              latency_ms: { type: number }
+        postgres: { type: object }
+        nats: { type: object }
+        disks: { type: array, items: { type: object } }
+        certificates: { type: array, items: { type: object } }
+        trunks: { type: array, items: { type: object } }
+        queues: { type: array, items: { type: object } }
+        connectors: { type: array, items: { type: object } }
+        ai_providers: { type: array, items: { type: object } }
+        backups: { type: object }
+        licence: { type: object }
+        alerts: { type: array, items: { $ref: "#/components/schemas/Alert" } }
+    Alert:
+      type: object
+      properties:
+        id: { type: integer }
+        tenant_id: { type: string, format: uuid, description: "absent for appliance-wide alerts" }
+        rule: { type: string }
+        subject: { type: string }
+        severity: { type: string, enum: [info, warning, critical] }
+        state: { type: string, enum: [firing, resolved] }
+        summary: { type: string }
+        value: { type: string }
+        started_at: { type: string, format: date-time }
+        last_seen_at: { type: string, format: date-time }
+        resolved_at: { type: [string, "null"], format: date-time }
+        acked_by: { type: string }
+        acked_at: { type: [string, "null"], format: date-time }
+    Rule:
+      type: object
+      properties:
+        id: { type: string }
+        severity: { type: string }
+        area: { type: string }
+        title: { type: string }
+        when: { type: string }
+        for: { type: string }
+        action: { type: string }
+    ChannelIn:
+      type: object
+      additionalProperties: false
+      properties:
+        kind: { type: string, enum: [email, teams, snmp, syslog] }
+        name: { type: string, maxLength: 80 }
+        target: { type: string, description: "e-mail address, Teams webhook (https), or host[:port] for SNMP and syslog" }
+        min_severity: { type: string, enum: [info, warning, critical] }
+        enabled: { type: boolean }
+    Channel:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenant_id: { type: string }
+        kind: { type: string }
+        name: { type: string }
+        target: { type: string, description: never set for Teams }
+        target_hint: { type: string }
+        min_severity: { type: string }
+        enabled: { type: boolean }
+        configured: { type: boolean }
+        delivery: { type: string, const: mocked }
+    LogLine:
+      type: object
+      properties:
+        at: { type: string, format: date-time }
+        service: { type: string }
+        level: { type: string, enum: [error, warn, info, debug] }
+        message: { type: string }
+    BackupRun:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [backup, restore_test] }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+        ok: { type: boolean }
+        error: { type: string }
+        file_name: { type: string }
+        size_bytes: { type: integer }
+        sha256: { type: string }
+        encrypted: { type: [boolean, "null"] }
+        duration_ms: { type: integer }
+        report: { type: object }
+    LicenceFile:
+      type: object
+      required: [format, licence, key_id, signature]
+      properties:
+        format: { type: string, const: zenconnect-licence/v1 }
+        licence:
+          type: object
+          properties:
+            id: { type: string }
+            customer: { type: string }
+            issued_at: { type: string, format: date-time }
+            not_before: { type: string, format: date-time }
+            expires_at: { type: string, format: date-time }
+            appliance_id: { type: string }
+            limits: { type: object, additionalProperties: { type: integer }, description: "agents, ai_agents, channels" }
+            features: { type: array, items: { type: string } }
+        key_id: { type: string }
+        signature: { type: string, description: "Ed25519 over the canonical licence JSON, base64" }
+    LicenceStatus:
+      type: object
+      properties:
+        state: { type: string, enum: [unlicensed, valid, warning, grace, restricted] }
+        days_left: { type: integer }
+        usage: { type: object, additionalProperties: { type: integer } }
+        limits: { type: object, additionalProperties: { type: integer } }
+        warnings: { type: array, items: { type: object } }
+        can_add: { type: object, additionalProperties: { type: boolean } }
+        grace_ends_at: { type: string, format: date-time }
+        calls_affected: { type: boolean, const: false }
+    LicenceView:
+      type: object
+      properties:
+        status: { $ref: "#/components/schemas/LicenceStatus" }
+        history: { type: array, items: { type: object } }
+        appliance_id: { type: string }
+        trusted_keys: { type: array, items: { type: string } }
+    Table:
+      type: object
+      properties:
+        table: { type: string }
+        area: { type: string }
+        label: { type: string }
+        key_columns: { type: array, items: { type: string } }
+        redacted_columns: { type: array, items: { type: string } }
+        runtime_columns: { type: array, items: { type: string } }
+        exportable: { type: boolean }
+    Change:
+      type: object
+      properties:
+        id: { type: integer }
+        at: { type: string, format: date-time }
+        table: { type: string }
+        area: { type: string }
+        label: { type: string }
+        op: { type: string, enum: [insert, update, delete] }
+        key: { type: object }
+        old: { type: object }
+        new: { type: object }
+        changed: { type: array, items: { type: string } }
+        actor_id: { type: string }
+        actor_name: { type: string }
+        actor_app: { type: string }
+        revert_of: { type: integer }
+        reverted_by: { type: integer }
+        import_id: { type: string }
+        name: { type: string }
+    Export:
+      type: object
+      required: [format, tables]
+      properties:
+        format: { type: string, const: zenconnect-config/v1 }
+        exported_at: { type: string, format: date-time }
+        source: { type: object }
+        tables:
+          type: array
+          items:
+            type: object
+            properties:
+              table: { type: string }
+              label: { type: string }
+              area: { type: string }
+              redacted: { type: array, items: { type: string } }
+              rows: { type: array, items: { type: object } }
+        sha256: { type: string }
+    ImportResult:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        dry_run: { type: boolean }
+        applied: { type: boolean }
+        tables: { type: array, items: { type: object } }
+        totals: { type: object }
+        warnings: { type: array, items: { type: string } }

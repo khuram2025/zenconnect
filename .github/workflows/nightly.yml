@@ -1,0 +1,133 @@
+# Nightly full-stack run: builds the whole compose stack (AI gateway with its mock models, voice
+# agent, integrations, ACD, phone system), runs the phase checks that pass on a runner and posts a
+# results table to the run's summary page. A red row means a contract between services or a call
+# path broke since the last good night. Not part of "ci-ok"; runs on its own schedule and by hand.
+name: nightly
+
+on:
+  # A change to this file runs it once, so a new version is proven before it is relied on
+  # (GitHub runs schedules and "Run workflow" only for files on the default branch).
+  push:
+    paths:
+      - .github/workflows/nightly.yml
+  schedule:
+    - cron: '41 1 * * *'
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: suites to run (space separated); empty = all
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  COMPOSE: docker compose -f deploy/compose/docker-compose.yml
+  # Phase 1 checks that pass on a runner (same set as telephony.yml).
+  P1_CHECKS: edge tls tenant xtenant register echo rtpengine topo srtp ext cdr voicemail conf
+  SUITES_ALL: phase0 phase1 phase1g phase1l phase1m phase1n phase1o
+
+jobs:
+  stack:
+    name: nightly full stack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/telephony-stack
+        with:
+          cache-write: 'false'
+      - name: mock AI models (no provider keys on runners)
+        run: echo 'AI_GATEWAY_ENABLE_MOCK_PROVIDER=1' >> deploy/compose/.env
+      - name: start stack (same order as make up)
+        run: |
+          $COMPOSE up -d --wait --wait-timeout 240 postgres valkey nats
+          bash deploy/compose/migrate.sh
+          python3 deploy/compose/provision.py
+          bash deploy/compose/certs.sh
+          bash deploy/compose/acd-dev-keys.sh
+          bash deploy/compose/web-admin-keys.sh
+          bash deploy/compose/service-keys.sh
+          $COMPOSE up -d --wait --wait-timeout 300
+          $COMPOSE ps
+      - name: run suites
+        env:
+          INPUT_SUITES: ${{ inputs.suites }}
+          SIPP_DEBUG: '1'
+        run: |
+          mkdir -p nightly
+          suites=${INPUT_SUITES:-$SUITES_ALL}
+          : > nightly/results.tsv
+          for s in $suites; do
+            case $s in
+              phase0) cmd=(bash tests/phase0_test.sh a b c d e) ;;
+              # shellcheck disable=SC2206
+              phase1) cmd=(bash tests/phase1_test.sh $P1_CHECKS) ;;
+              *) cmd=(bash "tests/${s}_test.sh") ;;
+            esac
+            echo "::group::$s"
+            start=$(date +%s)
+            set +e
+            timeout 1200 "${cmd[@]}" > "nightly/$s.log" 2>&1
+            rc=$?
+            set -e
+            secs=$(( $(date +%s) - start ))
+            cat "nightly/$s.log"
+            echo "::endgroup::"
+            passed=$(grep -c '^PASS' "nightly/$s.log" || true)
+            failed=$(grep -c '^FAIL' "nightly/$s.log" || true)
+            printf '%s\t%s\t%s\t%s\t%s\n' "$s" "$rc" "$passed" "$failed" "$secs" >> nightly/results.tsv
+          done
+      - name: report
+        if: always()
+        run: |
+          [ -f nightly/results.tsv ] || { echo "No suite ran." >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          bad=0
+          {
+            echo "## Nightly full-stack run"
+            echo
+            echo "Commit \`${GITHUB_SHA::7}\` on \`${GITHUB_REF_NAME}\`, $(date -u '+%Y-%m-%d %H:%M UTC')."
+            echo
+            echo "| Suite | Result | Passed | Failed | Seconds |"
+            echo "|---|---|---|---|---|"
+            while IFS=$'\t' read -r s rc p f secs; do
+              if [ "$rc" = 0 ]; then r="pass"; else r="**FAIL** (exit $rc)"; bad=1; fi
+              echo "| $s | $r | $p | $f | $secs |"
+            done < nightly/results.tsv
+            echo
+            for log in nightly/*.log; do
+              s=$(basename "$log" .log)
+              grep -q '^FAIL' "$log" || continue
+              echo "<details><summary>$s failures</summary>"
+              echo
+              echo '```'
+              grep '^FAIL' "$log" | head -40
+              echo '```'
+              echo "</details>"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+          exit $bad
+      - name: container logs
+        if: failure()
+        run: |
+          mkdir -p nightly/containers
+          for svc in $($COMPOSE ps -a --services); do
+            $COMPOSE logs --no-color --tail=400 "$svc" > "nightly/containers/$svc.log" 2>&1 || true
+          done
+          $COMPOSE ps -a
+      - name: upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ github.run_id }}
+          path: |
+            nightly
+            tests/output
+          retention-days: 14
+          if-no-files-found: ignore

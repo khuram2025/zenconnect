@@ -215,4 +215,25 @@ suite("analytics: all calls", () => {
     expect((await sup.get(`/tenants/${acme}/analytics/calls/summary?to=${encodeURIComponent(to)}`)).body)
       .toMatchObject({ total: 2, answered: 1, missed: 1, talk_seconds: 40 });
   });
+
+  it("hides missing or deleted audio and keeps unindexed legacy audio", async () => {
+    const path = `/tenants/${acme}/analytics/calls`;
+    const id = cdr.internal;
+    const { rows } = await dbi.admin.query(
+      `INSERT INTO rec_recordings (tenant_id, call_id, path, status)
+       SELECT tenant_id, call_uuid::text, 'acme.test/' || call_uuid::text || '.wav', 'missing'
+         FROM cdrs WHERE id = $1 RETURNING id`, [id],
+    );
+    try {
+      const listed = async () => (await sup.get(path + "?recorded=1")).body.items.map((item: { id: string }) => item.id);
+      expect(await listed()).toContain(cdr.queue);
+      expect(await listed()).not.toContain(id);
+      await dbi.admin.query("UPDATE rec_recordings SET status='deleted' WHERE id=$1", [rows[0].id]);
+      expect(await listed()).not.toContain(id);
+      await dbi.admin.query("UPDATE rec_recordings SET status='ready' WHERE id=$1", [rows[0].id]);
+      expect(await listed()).toContain(id);
+    } finally {
+      await dbi.admin.query("DELETE FROM rec_recordings WHERE id=$1", [rows[0].id]);
+    }
+  });
 });

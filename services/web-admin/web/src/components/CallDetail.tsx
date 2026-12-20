@@ -1,13 +1,17 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { RecordingReview } from "./RecordingReview";
+import { publicPilot } from "@/lib/pilot";
+import { useMe } from "@/lib/session";
+import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { CheckCircle2, FileAudio, Gavel, ListChecks, Lock, MessageSquareText, ShieldCheck, Sparkles, Unlock } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronUp, Copy, FileAudio, Gavel, ListChecks, Lock, MessageSquareText, Search, ShieldCheck, Sparkles, Unlock } from "lucide-react";
 import { ApiError, errorText } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { duration } from "@/lib/format";
 import { svc, useServiceAvailable } from "@/lib/svc";
 import { tenantPath } from "@/lib/session";
+import { findLines, timelineMarkers, transcriptText } from "@/lib/transcriptTools";
 import {
   lineAt, list, ratioPct, scorePct, scoreTone, SPEAKER_LABEL,
   type CallInsights, type ConversationView, type RecordingRow, type TranscriptLine,
@@ -24,7 +28,7 @@ import { Skeleton } from "@/components/ui/misc";
  * summary, insights and QA scores, and the recording's retention and legal hold.
  * Parts whose service is not installed are left out.
  */
-export function CallDetail({ tid, callId, audioSrc, fallbackSeconds, privileged, admin, autoPlay }: {
+export function CallDetail({ tid, callId, audioSrc, fallbackSeconds, privileged, admin, autoPlay, find }: {
   tid: string;
   callId: string;
   /** Where the console streams the recording from; none when the call was not recorded. */
@@ -33,8 +37,12 @@ export function CallDetail({ tid, callId, audioSrc, fallbackSeconds, privileged,
   privileged: boolean;
   admin: boolean;
   autoPlay?: boolean;
+  /** Words to look for in the transcript when it opens (e.g. the Recordings search). */
+  find?: string;
 }) {
-  const insightsUp = useServiceAvailable("conv-intel");
+  const canPlay = useMe().data?.user.recording_playback_allowed === true;
+  const localId = publicPilot && privileged && canPlay ? audioSrc?.match(/\/cdrs\/(\d+)\/recording$/)?.[1] : undefined;
+  const insightsUp = useServiceAvailable("conv-intel") && !publicPilot;
   const recordingsUp = useServiceAvailable("recordings");
   const player = useRef<PlayerHandle | null>(null);
   const [nowMs, setNowMs] = useState(-1);
@@ -49,41 +57,45 @@ export function CallDetail({ tid, callId, audioSrc, fallbackSeconds, privileged,
   });
   const rec = useQuery({
     queryKey: ["rec", tid, callId],
-    enabled: recordingsUp && privileged,
+    enabled: canPlay && recordingsUp && privileged,
     queryFn: () => svc<{ items: RecordingRow[] | null }>("recordings", `tenants/${tid}/recordings?call_id=${encodeURIComponent(callId)}&limit=5`),
   });
-  const recording = list(rec.data?.items).find((r) => r.status !== "deleted") ?? list(rec.data?.items)[0];
+  const recording = !canPlay ? undefined : list(rec.data?.items).find((r) => r.status !== "deleted") ?? list(rec.data?.items)[0];
   const lines = list(conv.data?.segments);
   const current = nowMs >= 0 ? lineAt(lines, nowMs) : -1;
+  // The player's timeline: who spoke when, and pins for tracker hits and the quality evidence.
+  const lanes = useMemo(() => lines.filter((l) => l.speaker !== "system").map((l) => ({ speaker: l.speaker, start_ms: l.start_ms, end_ms: l.end_ms })), [lines]);
+  const markers = useMemo(() => timelineMarkers(conv.data?.insights ?? null), [conv.data?.insights]);
 
   return (
     <div className="space-y-3 py-1">
       {audioSrc && recording?.status !== "deleted" && (
-        <RecordingPlayer src={audioSrc} fallbackSeconds={fallbackSeconds} autoPlay={autoPlay} handle={player} onTime={(s) => setNowMs(s * 1000)} />
+        <RecordingPlayer src={audioSrc} fallbackSeconds={fallbackSeconds} autoPlay={autoPlay} handle={player} onTime={(s) => setNowMs(s * 1000)} lanes={lanes} markers={markers} />
       )}
       {recording?.status === "deleted" && (
         <Note icon={<FileAudio />}>The recording was deleted {recording.deleted_reason ? `(${recording.deleted_reason.replace(/_/g, " ")})` : ""}. The transcript and scores stay until their own retention ends.</Note>
       )}
+      {localId && recording?.status !== "deleted" && <RecordingReview key={localId} tid={tid} id={localId} now={nowMs/1000} seek={s=>player.current?.seek(s)}/>}
       {insightsUp && (
         <div className="grid gap-3 lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
-          <Transcript loading={conv.isLoading} error={conv.error} lines={lines} source={conv.data?.conversation.source} pending={conv.data?.conversation.post_call_status === "pending"} current={current} onSeek={audioSrc ? (ms) => player.current?.seek(ms / 1000) : undefined} />
+          <Transcript initialFind={find} loading={conv.isLoading} error={conv.error} lines={lines} source={conv.data?.conversation.source} pending={conv.data?.conversation.post_call_status === "pending"} current={current} onSeek={canPlay && audioSrc ? (ms) => player.current?.seek(ms / 1000) : undefined} />
           <div className="space-y-3">
             {conv.data?.summary && (
-              <Panel icon={<MessageSquareText />} title="Summary" aside={conv.data.summary.status === "confirmed" ? <Badge tone="success">Confirmed by agent</Badge> : <Badge>Draft</Badge>}>
+              <Panel icon={<MessageSquareText />} title="Summary" aside={conv.data.summary.status === "confirmed" ? <Tag tone="success">Confirmed by agent</Tag> : <Tag>Draft</Tag>}>
                 <p className="text-[13px] leading-relaxed">{conv.data.summary.summary}</p>
                 {conv.data.summary.disposition && <div className="mt-2 text-[12px] text-muted-fg">Outcome: <span className="font-medium text-fg">{conv.data.summary.disposition.replace(/_/g, " ")}</span></div>}
               </Panel>
             )}
-            {conv.data?.insights && <InsightsPanel ins={conv.data.insights} onSeek={audioSrc ? (ms) => player.current?.seek(ms / 1000) : undefined} />}
+            {conv.data?.insights && <InsightsPanel ins={conv.data.insights} onSeek={canPlay && audioSrc ? (ms) => player.current?.seek(ms / 1000) : undefined} />}
             {list(conv.data?.evaluations).length > 0 && (
               <Panel icon={<ListChecks />} title="Quality score">
                 <ul className="space-y-1.5">
                   {list(conv.data?.evaluations).map((e) => (
                     <li key={e.id} className="flex items-center gap-2 text-[13px]">
-                      <Badge tone={scoreTone(e.score_pct)}>{scorePct(e.score_pct)}</Badge>
+                      <Tag tone={scoreTone(e.score_pct)}>{scorePct(e.score_pct)}</Tag>
                       <span className="min-w-0 flex-1 truncate">{e.scorecard_name}</span>
-                      {e.needs_review && <Badge tone="warning">Needs review</Badge>}
-                      {e.status === "disputed" && <Badge tone="danger">Disputed</Badge>}
+                      {e.needs_review && <Tag tone="warning">Needs review</Tag>}
+                      {e.status === "disputed" && <Tag tone="danger">Disputed</Tag>}
                       <Link to={tenantPath(tid, `quality?evaluation=${e.id}`)} className="text-[12px] font-medium text-primary hover:underline">Open</Link>
                     </li>
                   ))}
@@ -99,14 +111,24 @@ export function CallDetail({ tid, callId, audioSrc, fallbackSeconds, privileged,
   );
 }
 
-function Transcript({ loading, error, lines, source, pending, current, onSeek }: {
-  loading: boolean; error: unknown; lines: TranscriptLine[]; source?: string; pending: boolean; current: number; onSeek?: (ms: number) => void;
+function Transcript({ initialFind, loading, error, lines, source, pending, current, onSeek }: {
+  initialFind?: string; loading: boolean; error: unknown; lines: TranscriptLine[]; source?: string; pending: boolean; current: number; onSeek?: (ms: number) => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
+  const [find, setFind] = useState(initialFind ?? "");
+  const [hit, setHit] = useState(0);
+  const hits = useMemo(() => findLines(lines, find), [lines, find]);
   useEffect(() => {
-    if (current < 0) return;
+    if (current < 0 || find) return;
     box.current?.querySelector(`[data-i="${current}"]`)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  }, [current]);
+  }, [current, find]);
+  useEffect(() => {
+    if (!hits.length) return;
+    box.current?.querySelector(`[data-i="${hits[hit % hits.length]}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [hits, hit]);
+  const copy = () => {
+    void navigator.clipboard?.writeText(transcriptText(lines)).then(() => toast.success("Transcript copied."), () => toast.error("Your browser did not allow copying."));
+  };
 
   let body;
   if (loading) body = <div className="space-y-2 p-4">{Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-8" />)}</div>;
@@ -129,11 +151,12 @@ function Transcript({ loading, error, lines, source, pending, current, onSeek }:
                 className={cn(
                   "flex w-full gap-3 rounded-md px-2 py-1.5 text-left transition-colors enabled:hover:bg-muted",
                   i === current && "bg-primary/10",
+                  hits.length > 0 && hits[hit % hits.length] === i && "ring-1 ring-warning",
                 )}
               >
                 <span className="w-11 shrink-0 pt-px font-mono text-[11.5px] tabular text-muted-fg">{duration(l.start_ms / 1000)}</span>
-                <span className={cn("w-16 shrink-0 text-[12px] font-semibold", l.speaker === "customer" ? "text-info" : l.speaker === "agent" ? "text-primary" : "text-muted-fg")}>{SPEAKER_LABEL[l.speaker]}</span>
-                <span className="min-w-0 flex-1 text-[13px] leading-relaxed" dir="auto">{l.text}</span>
+                <span className={cn("w-16 shrink-0 text-[12px] font-semibold", l.speaker === "customer" ? "text-teal-700 dark:text-teal-300" : l.speaker === "agent" ? "text-primary dark:text-blue-300" : "text-muted-fg")}>{SPEAKER_LABEL[l.speaker]}</span>
+                <span className="min-w-0 flex-1 text-[13px] leading-relaxed" dir="auto"><Highlight text={l.text} find={find} /></span>
               </button>
             </li>
           ),
@@ -145,10 +168,27 @@ function Transcript({ loading, error, lines, source, pending, current, onSeek }:
     <div className="flex max-h-[460px] min-h-[160px] flex-col overflow-hidden rounded-lg border border-border bg-card">
       <div className="flex items-center gap-2 border-b border-border px-3 py-2 text-[12.5px] font-semibold">
         Transcript
-        {source === "recording" && <Badge tone="info">From the recording</Badge>}
-        {source === "live" && lines.some((l) => l.speaker === "unknown") && <Badge>Live, speakers not separated</Badge>}
-        {onSeek && lines.length > 0 && <span className="ml-auto text-[11.5px] font-normal text-muted-fg">Click a line to hear it</span>}
+        {source === "recording" && <Tag tone="info">From the recording</Tag>}
+        {source === "live" && lines.some((l) => l.speaker === "unknown") && <Tag>Live, speakers not separated</Tag>}
+        {onSeek && lines.length > 0 && <span className="ml-auto hidden text-[11.5px] font-normal text-muted-fg sm:inline">Click a line to hear it</span>}
       </div>
+      {lines.length > 0 && (
+        <div className="flex items-center gap-2 border-b border-border px-3 py-1.5">
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-fg" aria-hidden />
+            <input value={find} onChange={(e) => { setFind(e.target.value); setHit(0); }}
+              onKeyDown={(e) => { if (e.key === "Enter" && hits.length) { e.preventDefault(); setHit((h) => (h + (e.shiftKey ? hits.length - 1 : 1)) % hits.length); } }}
+              placeholder="Find in transcript" aria-label="Find in transcript"
+              className="h-7 w-full rounded-md border border-input bg-card pl-7 pr-2 text-[12.5px] outline-none focus:border-primary" />
+          </div>
+          {find && <span className="shrink-0 text-[11.5px] tabular text-muted-fg" aria-live="polite">{hits.length ? `${(hit % hits.length) + 1} of ${hits.length}` : "No match"}</span>}
+          {find && hits.length > 1 && <>
+            <button type="button" aria-label="Previous match" onClick={() => setHit((h) => (h + hits.length - 1) % hits.length)} className="rounded p-1 text-muted-fg hover:bg-muted hover:text-fg"><ChevronUp className="h-3.5 w-3.5" /></button>
+            <button type="button" aria-label="Next match" onClick={() => setHit((h) => (h + 1) % hits.length)} className="rounded p-1 text-muted-fg hover:bg-muted hover:text-fg"><ChevronDown className="h-3.5 w-3.5" /></button>
+          </>}
+          <button type="button" onClick={copy} className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] font-medium text-muted-fg hover:bg-muted hover:text-fg"><Copy className="h-3.5 w-3.5" aria-hidden />Copy</button>
+        </div>
+      )}
       <div ref={box} className="min-h-0 flex-1 overflow-y-auto scroll-thin">{body}</div>
     </div>
   );
@@ -161,7 +201,7 @@ function InsightsPanel({ ins, onSeek }: { ins: CallInsights; onSeek?: (ms: numbe
     <Panel icon={<Sparkles />} title="Insights" aside={<span className="text-[11px] text-muted-fg">{ins.method === "model" ? "AI" : "Rules"}</span>}>
       {ins.reason && <p className="text-[13px]"><span className="text-muted-fg">Reason: </span>{ins.reason}</p>}
       {list(ins.topics).length > 0 && (
-        <div className="mt-2 flex flex-wrap gap-1.5">{ins.topics.map((t) => <Badge key={t} tone="primary">{t}</Badge>)}</div>
+        <div className="mt-2 flex flex-wrap gap-1.5">{ins.topics.map((t) => <Tag key={t} tone="primary">{t}</Tag>)}</div>
       )}
       {talk > 0 && (
         <div className="mt-3">
@@ -178,7 +218,7 @@ function InsightsPanel({ ins, onSeek }: { ins: CallInsights; onSeek?: (ms: numbe
         <div className="mt-3 flex flex-wrap gap-1.5">
           {ins.tracker_hits.map((h) => (
             <button key={h.tracker_id} type="button" disabled={!onSeek} onClick={() => onSeek?.(h.first_ms)} title="Hear the first mention">
-              <Badge tone={h.kind === "risk" ? "danger" : h.kind === "compliance" ? "success" : "neutral"}>{h.name} ×{h.count}</Badge>
+              <Tag tone={h.kind === "risk" ? "danger" : h.kind === "compliance" ? "success" : "neutral"}>{h.name} ×{h.count}</Tag>
             </button>
           ))}
         </div>
@@ -218,7 +258,7 @@ function RecordingPanel({ tid, r, admin }: { tid: string; r: RecordingRow; admin
     return "Kept until deleted";
   }, [r]);
   return (
-    <Panel icon={<FileAudio />} title="Recording" aside={r.legal_hold ? <Badge tone="warning"><Gavel className="h-3 w-3" />Legal hold</Badge> : null}>
+    <Panel icon={<FileAudio />} title="Recording" aside={r.legal_hold ? <Tag tone="warning"><Gavel className="h-3 w-3" />Legal hold</Tag> : null}>
       <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12.5px]">
         <dt className="text-muted-fg">Status</dt><dd>{r.status === "ready" ? "Stored" : r.status}{r.channels === 2 ? " · stereo" : ""}{r.duration_sec ? ` · ${duration(r.duration_sec)}` : ""}</dd>
         <dt className="text-muted-fg">Why</dt><dd>{r.reason === "policy" ? "Recording policy" : r.reason === "on_demand" ? "Started on request" : "Extension setting"}</dd>
@@ -270,3 +310,17 @@ function Note({ icon, children }: { icon: ReactNode; children: ReactNode }) {
   );
 }
 
+
+/** The text with every case-insensitive occurrence of `find` marked. */
+function Highlight({ text, find }: { text: string; find: string }) {
+  const f = find.trim();
+  if (!f) return <>{text}</>;
+  const parts = text.split(new RegExp(`(${f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "i"));
+  return <>{parts.map((p, i) => (i % 2 ? <mark key={i} className="rounded-sm bg-warning/30 px-0.5 text-fg">{p}</mark> : p))}</>;
+}
+
+/** Badge with text shades that keep AA contrast on the tinted fill in dark mode too. */
+const DARK_TEXT = { neutral: "", primary: "dark:text-blue-300", success: "dark:text-emerald-300", warning: "dark:text-amber-300", danger: "dark:text-red-300", info: "dark:text-sky-300" } as const;
+function Tag({ tone = "neutral", className, ...p }: ComponentProps<typeof Badge>) {
+  return <Badge tone={tone} className={cn(DARK_TEXT[tone], className)} {...p} />;
+}

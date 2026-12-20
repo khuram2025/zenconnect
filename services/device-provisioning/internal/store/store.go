@@ -651,3 +651,31 @@ func (s *Store) InsertCA(ctx context.Context, r CARow) error {
 		VALUES (1, $1, $2, $3, $4) ON CONFLICT (id) DO NOTHING`, r.CertPEM, r.Key.Ciphertext, r.Key.Nonce, r.Key.KeyID)
 	return err
 }
+
+// PhoneCodes resolves the same catalogue as the dial plan. A missing code means
+// disabled. A failed query must never give a phone another profile's defaults.
+func (tx *Tx) PhoneCodes(ctx context.Context) (map[string]string, error) {
+	rows, err := tx.Query(ctx, `SELECT r.key, coalesce(r.code,'')
+		FROM tenants t LEFT JOIN pbx_feature_settings s ON s.tenant_id=t.id
+		CROSS JOIN LATERAL pbx_feature_codes_resolve(coalesce(s.profile,'zenconnect'), s.codes) r
+		WHERE t.id=$1 AND r.key IN ('voicemail_access','pickup_directed','pickup_group','park_auto','park_slot','unpark_slot')`, tx.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	codes := make(map[string]string)
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		codes[k] = v
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(codes) != 6 {
+		return nil, fmt.Errorf("incomplete phone feature catalogue")
+	}
+	return codes, nil
+}

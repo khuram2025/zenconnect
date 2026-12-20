@@ -51,7 +51,7 @@ async function openPage(page: Page, name: string, url: RegExp): Promise<void> {
   await link.filter({ visible: true }).first().click();
   await expect(page).toHaveURL(url);
 }
-const openPhonePage = (page: Page) => openPage(page, "Phone", /\/acme\/phone/);
+const openPhonePage = (page: Page) => openPage(page, "Phone & people", /\/acme\/phone/);
 
 async function consolePage(): Promise<Page> {
   await expect.poll(() => app.windows().find((w) => w.url().startsWith(fake.origin)) !== undefined, { timeout: 30_000 }).toBe(true);

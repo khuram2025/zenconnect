@@ -1,9 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { Ctx } from "../app.js";
-import { requireTenant, requireUser, isPlatformAdmin } from "../auth/principal.js";
+import { TENANT_ROLES, requireTenant, requireUser, isPlatformAdmin } from "../auth/principal.js";
 import type { Audience } from "../auth/jwt.js";
 import { Problem, forbidden, notFound } from "../lib/problem.js";
 import { isUuid } from "../lib/db.js";
+import { rolesForService, supervisorScope } from "../auth/scope.js";
 
 /**
  * Backend-for-frontend proxy (ADR 0003 §5): the browser calls
@@ -37,12 +38,17 @@ export const SERVICES: Record<string, ServiceDef> = {
   "ivr-studio": { aud: "ivr-studio", port: 8092, ui: { dir: "studio", files: ["index.html", "app.js", "studio.css"], apiBaseVar: "ZC_IVR_API_BASE" } },
   "device-provisioning": { aud: "device-provisioning", port: 8094, publicGets: ["phone-models"] },
   integrations: { aud: "integrations", port: 8095, publicGets: ["integrations/connectors"] },
-  channels: { aud: "channels", port: 8100 },
+  // The live inbox (ADR 0030) is an event stream.
+  channels: { aud: "channels", port: 8100, streams: [/^tenants\/[0-9a-f-]{36}\/inbox\/stream$/] },
   "conv-intel": { aud: "conv-intel", port: 8102 },
   reporting: { aud: "reporting", port: 8104 },
   dialer: { aud: "dialer", port: 8105 },
   collab: { aud: "collab", port: 8107, streams: [/^tenants\/[0-9a-f-]{36}\/stream$/] },
-  recordings: { aud: "recordings", port: 8108, publicGets: ["recording-policy/default"] },
+  recordings: { aud: "recordings", port: 8108, platformRole: true, publicGets: ["recording-policy/default"] },
+  // Live AI calls and the AI agent catalogue (voice/sessions, voice/agents); supervisors watch and take over.
+  "voice-agent": { aud: "voice-agent", port: 8101 },
+  // Appliance operations (P6): System status, alerts, logs, support bundle, backups, licence, settings history.
+  ops: { aud: "ops", port: 8110, platformRole: true },
 };
 
 /** Base URL for a service: <NAME>_URL (e.g. IVR_STUDIO_URL), else http://<name>:<port> in production. */
@@ -88,7 +94,7 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
     if (!res.ok) throw new Problem(502, "service_error", "Dialer error", `The dialer answered ${res.status}.`);
     const body = (await res.json()) as { items?: Array<Record<string, unknown>> | null };
     const items = (body.items ?? [])
-      .filter((c) => c.mode === "preview" && c.status === "running")
+      .filter((c) => c.mode === "preview" && c.status === "running" && (!c.start_at || Date.parse(String(c.start_at)) <= Date.now()))
       .map((c) => ({
         id: c.id, name: c.name, description: c.description ?? null, queue_number: c.queue_number ?? null,
         preview_seconds: c.preview_seconds ?? null, preview_auto_dial: !!c.preview_auto_dial, dispositions: c.dispositions ?? [],
@@ -184,7 +190,10 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
       if (m) {
         tid = m[1]!;
         if (!isUuid(tid)) throw notFound("Tenant");
-        roles = (await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor", "agent", "developer"])).roles;
+        roles = (await requireTenant(req, ctx.db, tid, TENANT_ROLES)).roles;
+        // A supervisor limited to their own queues (migration 115): no supervisor role for services that cannot
+        // filter by queue yet, so they refuse instead of showing other queues.
+        if (roles.includes("supervisor")) roles = rolesForService(roles, await supervisorScope(ctx.db, tid, user), def.aud);
         if (def.platformRole && isPlatformAdmin(user)) roles = ["platform_admin", ...roles];
       } else {
         const platformOk = isPlatformAdmin(user) && (def.platformPaths ?? []).some((p) => path.startsWith(p));

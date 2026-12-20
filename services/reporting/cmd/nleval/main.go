@@ -6,7 +6,7 @@
 // one loaded with cmd/seed) and a running AI gateway with a provider key:
 //
 //	DATABASE_URL=postgres://zen_app:...@127.0.0.1:5432/zenconnect \
-//	AI_GATEWAY_URL=http://127.0.0.1:8091 AI_GATEWAY_TOKEN=<service token> \
+//	AI_GATEWAY_URL=http://127.0.0.1:8091 AI_GATEWAY_SIGNING_KEY=<reporting's hex seed> \
 //	  go run ./cmd/nleval -tenant <tenant uuid>
 //
 // Questions are recorded in the tenant's question history like real ones.
@@ -22,6 +22,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/khuram2025/zenconnect/services/reporting/internal/auth"
 	"github.com/khuram2025/zenconnect/services/reporting/internal/nlq"
 	"github.com/khuram2025/zenconnect/services/reporting/internal/report"
 	"github.com/khuram2025/zenconnect/services/reporting/internal/store"
@@ -45,7 +46,7 @@ func main() {
 
 func run(tid, file, route string) (float64, error) {
 	if tid == "" || os.Getenv("DATABASE_URL") == "" || os.Getenv("AI_GATEWAY_URL") == "" {
-		return 0, fmt.Errorf("set DATABASE_URL, AI_GATEWAY_URL (and AI_GATEWAY_TOKEN) and -tenant")
+		return 0, fmt.Errorf("set DATABASE_URL, AI_GATEWAY_URL, AI_GATEWAY_SIGNING_KEY and -tenant")
 	}
 	b, err := os.ReadFile(file)
 	if err != nil {
@@ -62,8 +63,12 @@ func run(tid, file, route string) (float64, error) {
 		return 0, err
 	}
 	defer st.Close()
+	sign, err := auth.ServiceSigner(os.Getenv("AI_GATEWAY_SIGNING_KEY"), envOr("AI_GATEWAY_SIGNING_KID", "reporting"), "reporting", "ai-gateway")
+	if err != nil {
+		return 0, fmt.Errorf("AI_GATEWAY_SIGNING_KEY: %w", err)
+	}
 	a := &nlq.Asker{Engine: report.NewEngine(st, 2, 30*time.Second), Store: st, Log: log, Route: route,
-		GW: &nlq.HTTPGateway{BaseURL: os.Getenv("AI_GATEWAY_URL"), Token: os.Getenv("AI_GATEWAY_TOKEN"), Client: &http.Client{Timeout: 2 * time.Minute}}}
+		GW: &nlq.HTTPGateway{BaseURL: os.Getenv("AI_GATEWAY_URL"), Sign: sign, Client: &http.Client{Timeout: 2 * time.Minute}}}
 	pass := 0
 	var model string
 	var total time.Duration
@@ -93,4 +98,11 @@ func run(tid, file, route string) (float64, error) {
 	fmt.Printf("\n%d of %d passed (%.0f%%), model %s, average %.1f s per question\n", pass, len(es), pct, model,
 		total.Seconds()/float64(len(es)))
 	return pct, nil
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
 }

@@ -12,8 +12,32 @@ export class ApiError extends Error {
   }
 }
 
+/** True when the server has no such endpoint (feature not installed on this system). */
+export const isMissing = (e: unknown) => e instanceof ApiError && (e.status === 404 || e.status === 501);
+
 let onUnauthorized: (() => void) | null = null;
 export const setUnauthorizedHandler = (fn: () => void) => (onUnauthorized = fn);
+
+/** Gateways sometimes reject a request before it reaches the JSON API. */
+export async function readJson(res: Response, path: string) {
+  const text = await res.text();
+  if (!text.trim() && res.ok) return null;
+  try {
+    const value = JSON.parse(text);
+    if (!res.ok && (!value || typeof value !== "object")) throw new Error();
+    return value;
+  } catch {
+    if (res.status === 401) throw new ApiError(401,"unauthorized","Please sign in again.");
+    if (res.status === 403) {
+      const phone=path.endsWith("/agent/sip");
+      throw new ApiError(403, "gateway_restricted", phone
+        ? "Browser calling requires an active extension and calling access."
+        : "This action is unavailable for the current session.");
+    }
+    if (res.status === 429) throw new ApiError(429,"rate_limited","Too many requests. Please wait a minute and try again.");
+    throw new ApiError(res.status || 502,"invalid_response","The service returned an unexpected response. Please try again later.");
+  }
+}
 
 export async function api<T = unknown>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
   const res = await fetch(`/api/v1${path}`, {
@@ -27,11 +51,10 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
   });
   if (res.status === 204) return undefined as T;
-  const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
+  if (res.status === 401 && !path.startsWith("/auth/login")) onUnauthorized?.();
+  const data = await readJson(res,path);
   if (!res.ok) {
-    if (res.status === 401 && !path.startsWith("/auth/login")) onUnauthorized?.();
-    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? res.statusText, data?.detail, data?.errors ?? [], data);
+    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? res.statusText, data?.detail, Array.isArray(data?.errors) ? data.errors : [], data);
   }
   return data as T;
 }

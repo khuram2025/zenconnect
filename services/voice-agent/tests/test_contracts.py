@@ -115,6 +115,52 @@ async def test_gateway_problem_carries_fallback_and_authorize_fails_closed():
         await srv.close()
 
 
+async def test_action_grant_reaches_integrations():
+    """ADR 0023: the gateway's grant comes back from authorize and goes, with the runtime's own token and
+    the canonical arguments, to integrations' invoke; a refusal there is a tool failure, not a result."""
+    key = Ed25519PrivateKey.generate()
+    verifier = JwtVerifier("integrations", jwks=jwks_for(key.public_key()))
+    seen: dict = {}
+
+    async def authz(req: web.Request) -> web.Response:
+        return web.json_response({"policy": {"decision": "allow", "arguments": {"subject": "Printer"}},
+                                  "grant": "g.r.ant", "grant_id": "gid-1"})
+
+    async def invoke(req: web.Request) -> web.Response:
+        seen["principal"] = await verifier.verify(req.headers["Authorization"][7:])
+        seen["body"] = await req.json()
+        seen["tool"] = req.match_info["tool"]
+        if seen["body"].get("grant") != "g.r.ant":
+            return web.json_response({"code": "grant_required"}, status=403)
+        return web.json_response({"result": {"ticket_id": "T-1"}, "grant_id": "gid-1"})
+
+    app = web.Application()
+    app.router.add_post(f"/api/v1/tenants/{TENANT}/ai/tool_authorizations", authz)
+    app.router.add_post(f"/api/v1/tenants/{TENANT}/integrations/tools/{{tool}}/invoke", invoke)
+    srv = await start(app)
+    minter = Ed25519Minter(key.private_bytes_raw().hex())
+    brain = GatewayBrain(str(srv.make_url("")), minter)
+    runner = ToolRunner(tokens=minter)
+    try:
+        policy = await brain.authorize(TENANT, "call-1", ToolCall("tc9", "create_ticket", {"subject": "Printer"}), {})
+        assert policy["grant"] == "g.r.ant" and policy["grant_id"] == "gid-1"
+        from voice_agent.agents import ToolSpec
+        spec = ToolSpec("create_ticket", "", {}, executor={"type": "integration", "url": str(srv.make_url(""))})
+        got = await runner.run(spec, policy["arguments"], tenant_id=TENANT, call_id="call-1", grant=policy["grant"],
+                               tool_call_id="tc9")
+        assert got == {"ticket_id": "T-1"} and seen["tool"] == "create_ticket"
+        assert seen["body"] == {"arguments": {"subject": "Printer"}, "conversation_id": "call-1", "tool_call_id": "tc9",
+                                "grant": "g.r.ant"}
+        assert seen["principal"].subject == "service:voice-agent" and seen["principal"].tenant_id == TENANT
+        from voice_agent.tools import ToolExecutionError
+        with pytest.raises(ToolExecutionError, match="403 grant_required"):
+            await runner.run(spec, {"subject": "Printer"}, tenant_id=TENANT, call_id="call-1")
+    finally:
+        await runner.close()
+        await brain.close()
+        await srv.close()
+
+
 # --- speech providers -----------------------------------------------------------------------------
 
 
@@ -374,3 +420,75 @@ async def test_knowledge_search_tool_uses_conv_intel():
     finally:
         await runner.close()
         await srv.close()
+
+
+# --- ADR 0024: the AI off switch is checked before a session takes a call ------------------------------
+
+
+async def test_feature_gate_sends_callers_to_people_when_ai_is_off_or_down():
+    from voice_agent.features import FeatureGate
+
+    state = {"status": 200, "enabled": True, "hits": 0}
+
+    async def features(req: web.Request) -> web.Response:
+        state["hits"] += 1
+        assert req.headers.get("Authorization") == "Bearer tok"
+        if state["status"] != 200:
+            return web.json_response({"code": "x"}, status=state["status"])
+        return web.json_response({"features": [
+            {"id": "copilot", "enabled": False, "off_by": "site"},
+            {"id": "voice_agent", "enabled": state["enabled"], "off_by": None if state["enabled"] else "company"}]})
+
+    gw = web.Application()
+    gw.router.add_get("/api/v1/tenants/{tid}/ai/features", features)
+    srv = await start(gw)
+    gate = FeatureGate(str(srv.make_url("")), StaticToken("tok"), ttl_s=0, fail_ttl_s=0)
+    brain, calls, sink = ScriptedBrain(), RecordingCallControl(), MemorySink()
+    m = make_manager(brain, calls, sink)
+    m.gate = gate
+    try:
+        # on: a session opens as before (copilot being off does not matter)
+        ok = await m.open_gated(TENANT, {"call_id": "g1", "agent_id": "support", "language": "ar"})
+        assert ok["ok"]
+        # off: refused, with the agent's handover queue (and its Arabic skill) as the fallback
+        state["enabled"] = False
+        reply = await handle_nats_command(m, f"zc.{TENANT}.voice.cmd.session_open",
+                                          json.dumps({"call_id": "g2", "agent_id": "support", "language": "ar"}).encode())
+        assert reply["ok"] is False and reply["code"] == "ai_off", reply
+        assert reply["fallback"]["type"] == "queue" and reply["fallback"]["value"] == "support"
+        assert reply["fallback"]["enqueue"]["required_skills"] == ["lang_ar"]
+        assert "company" in reply["message"]
+        # a call this runtime already holds keeps its session (pbx-control retries the open)
+        again = await m.open_gated(TENANT, {"call_id": "g1", "agent_id": "support"})
+        assert again["session_id"] == ok["session_id"]
+        # the gateway fails: refused as unavailable, same fallback
+        state["status"] = 500
+        reply = await handle_nats_command(m, f"zc.{TENANT}.voice.cmd.session_open",
+                                          json.dumps({"call_id": "g3", "agent_id": "reception"}).encode())
+        assert reply["code"] == "ai_unavailable" and reply["fallback"]["value"] == "reception", reply
+        # an older gateway without the switches: on
+        state["status"] = 404
+        assert (await m.open_gated(TENANT, {"call_id": "g4", "agent_id": "reception"}))["ok"]
+        # REST callers get the same refusal as a problem with the fallback
+        state["status"], state["enabled"] = 200, False
+        app = App(m, verifier=None, dev_insecure_auth=True)
+        api = await start(app.app)
+        try:
+            async with aiohttp.ClientSession() as http:
+                r = await http.post(f"{str(api.make_url('')).rstrip('/')}/api/v1/tenants/{TENANT}/voice/sessions",
+                                    json={"call_id": "g5", "agent_id": "reception"})
+                body = await r.json(content_type=None)
+                assert r.status == 503 and body["code"] == "ai_off" and body["fallback"]["value"] == "reception", body
+        finally:
+            await api.close()
+    finally:
+        await gate.close()
+        await srv.close()
+    # the gateway is not running at all
+    dead = FeatureGate("http://127.0.0.1:9", StaticToken(None), timeout_s=0.5)
+    try:
+        code, _ = await dead(TENANT)
+        assert code == "ai_unavailable"
+        assert await dead(TENANT) == (code, _)  # cached briefly, no second wait
+    finally:
+        await dead.close()

@@ -32,6 +32,26 @@ paths:
       responses:
         "200": { description: Policy, content: { application/json: { schema: { $ref: "#/components/schemas/Policy" } } } }
 
+  /api/v1/tenants/{tenant_id}/recording-storage:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Recording storage and admission status for tenant administrators
+      responses:
+        "200":
+          description: Tenant file usage and shared filesystem capacity
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  quota_bytes: { type: integer }
+                  used_bytes: { type: integer }
+                  available_bytes: { type: integer }
+                  reserve_bytes: { type: integer }
+                  status: { type: string, enum: [disabled, ready, low_space, quota_reached] }
+        "403": { description: Administrator required }
+        "507": { description: Cannot measure storage }
+
   /api/v1/tenants/{tenant_id}/recording-policy:
     parameters: [{ $ref: "#/components/parameters/TenantId" }]
     get:
@@ -60,7 +80,7 @@ paths:
     parameters: [{ $ref: "#/components/parameters/TenantId" }]
     get:
       summary: Recordings, newest first
-      description: Agents see recordings of calls with their own extension (JWT `ext`).
+      description: Agents see recordings of calls with their own extension (JWT `ext`). Supervisors limited to their own queues (migration 115, ADR 0035 s15) see recordings through those queues or with their agents' extensions or their own.
       parameters:
         - { name: from, in: query, schema: { type: string, format: date-time } }
         - { name: to, in: query, schema: { type: string, format: date-time } }
@@ -99,7 +119,7 @@ paths:
   /api/v1/tenants/{tenant_id}/recordings/{id}/events:
     parameters: [{ $ref: "#/components/parameters/TenantId" }, { $ref: "#/components/parameters/Id" }]
     get:
-      summary: Audit trail of the recording (supervisor, tenant_admin)
+      summary: Audit trail of the recording (supervisor, quality, tenant_admin; a supervisor limited to their own queues gets 404 outside them, ADR 0035 s15)
       responses:
         "200": { description: Events }
 

@@ -38,10 +38,12 @@ func (m *fakeMailer) Send(_ context.Context, to []string, subject, _ string, att
 	return nil
 }
 
-type fakeGW struct{ token string }
+type fakeGW struct{ token, req string }
 
-func (g *fakeGW) Chat(_ context.Context, _, token string, _ nlq.ChatRequest) (*nlq.ChatResponse, error) {
+func (g *fakeGW) Chat(_ context.Context, _, token string, req nlq.ChatRequest) (*nlq.ChatResponse, error) {
 	g.token = token
+	b, _ := json.Marshal(req)
+	g.req = string(b)
 	args := json.RawMessage(`{"metrics":["offered","service_level_pct"],"dimensions":["queue"],"period":{"preset":"last_7_days"}}`)
 	return &nlq.ChatResponse{StopReason: "tool_use", Provider: "mock-local", Model: "mock",
 		ToolCalls: []nlq.ToolCall{{ID: "c1", Name: nlq.ToolName, Arguments: args, Policy: &nlq.Decision{Decision: "allow", Arguments: args}}}}, nil
@@ -384,4 +386,33 @@ func TestQueryBatch(t *testing.T) {
 	e.want(e.do("POST", base+"/query/batch", sup, map[string]any{"queries": many}), 422)
 	e.want(e.do("POST", base+"/query/batch", sup, map[string]any{"queries": []any{}, "sql": "SELECT 1"}), 422)
 	e.want(e.do("POST", base+"/query/batch", sup, map[string]any{"time_zone": "Mars/Base", "queries": dup["queries"]}), 422)
+}
+
+// Customer history (P1-02): a customer's voice conversations with segments, for agents too; nothing across tenants.
+func TestCustomerConversations(t *testing.T) {
+	e := setup(t)
+	ctx := t.Context()
+	var cid string
+	var n int
+	if err := e.f.DB.Admin.QueryRow(ctx, `SELECT customer_id::text, count(*) FROM rpt_conversations
+	    WHERE tenant_id = $1 AND customer_id IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 1`, e.f.Tenant).Scan(&cid, &n); err != nil {
+		t.Fatalf("no conversation is linked to a customer: %v", err)
+	}
+	path := "/api/v1/tenants/" + e.f.Tenant + "/reporting/customers/" + cid + "/conversations?limit=100"
+	r := e.want(e.do("GET", path, e.token("u-agent", e.f.Tenant, "agent"), nil), 200).json(t)
+	items, _ := r["items"].([]any)
+	if len(items) != min(n, 100) {
+		t.Fatalf("customer %s: %d conversations, want %d", cid, len(items), n)
+	}
+	first, _ := items[0].(map[string]any)
+	if segs, _ := first["segments"].([]any); first["channel"] != "voice" || first["started_at"] == nil || segs == nil {
+		t.Fatalf("conversation shape: %v", first)
+	}
+	// Another company's people see none of them, even with the same customer id.
+	other := "/api/v1/tenants/" + e.f.Other + "/reporting/customers/" + cid + "/conversations"
+	if r := e.want(e.do("GET", other, e.token("u-other", e.f.Other, "tenant_admin"), nil), 200).json(t); len(r["items"].([]any)) != 0 {
+		t.Fatalf("other tenant sees %v", r["items"])
+	}
+	e.want(e.do("GET", path, e.token("u-none", e.f.Tenant), nil), 403)
+	e.want(e.do("GET", "/api/v1/tenants/"+e.f.Tenant+"/reporting/customers/nope/conversations", e.token("u-agent", e.f.Tenant, "agent"), nil), 400)
 }

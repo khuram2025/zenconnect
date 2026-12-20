@@ -6,7 +6,6 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
 import { Avatar, EmptyState, Skeleton } from "@/components/ui/misc";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
@@ -76,7 +75,8 @@ export function CallIcon({ item, size = "md" }: { item: Pick<HistoryItem, "direc
 
 const who = (i: HistoryItem) => i.party.name ?? (i.party.number ? fmtPhone(i.party.number) : "Unknown caller");
 
-export function CallHistoryView({ tid, ready, onCall, focusNumber, onFocusConsumed }: {
+export function CallHistoryView({ tid, ready, onCall, focusNumber, onFocusConsumed, initialFilter }: {
+  initialFilter?: string | null;
   tid: string;
   ready: boolean;
   onCall: (number: string, name?: string) => void;
@@ -85,7 +85,7 @@ export function CallHistoryView({ tid, ready, onCall, focusNumber, onFocusConsum
   onFocusConsumed: () => void;
 }) {
   const { prefs, save } = usePhonePrefs(tid);
-  const [type, setType] = useState<CallType>(prefs.calls?.default_type ?? "all");
+  const [type, setType] = useState<CallType>(initialFilter === "missed" || initialFilter === "incoming" || initialFilter === "outgoing" ? initialFilter : initialFilter ? "all" : prefs.calls?.default_type ?? "all");
   const [q, setQ] = useState("");
   const [term, setTerm] = useState("");
   const [preset, setPreset] = useState<DatePreset>("any");
@@ -93,7 +93,7 @@ export function CallHistoryView({ tid, ready, onCall, focusNumber, onFocusConsum
   const [customTo, setCustomTo] = useState("");
   const [scope, setScope] = useState<HistoryFilters["scope"]>("all");
   const [minSeconds, setMinSeconds] = useState(0);
-  const [recorded, setRecorded] = useState(false);
+  const [recorded, setRecorded] = useState(initialFilter === "recorded");
   const [withNumber, setWith] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [showFilters, setShowFilters] = useState(false);
@@ -154,7 +154,7 @@ export function CallHistoryView({ tid, ready, onCall, focusNumber, onFocusConsum
     <div className="space-y-3" data-testid="calls-view">
       {/* Type tabs + search + tools */}
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex rounded-xl bg-muted p-1" role="radiogroup" aria-label="Calls to show">
+        <div className="grid w-full grid-cols-2 rounded-xl bg-muted p-1 sm:flex sm:w-auto" role="radiogroup" aria-label="Calls to show">
           {TYPES.map((t) => (
             <button key={t.id} type="button" role="radio" aria-checked={type === t.id} onClick={() => setType(t.id)} data-testid={`calls-type-${t.id}`}
               className={cn("inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition",
@@ -164,7 +164,7 @@ export function CallHistoryView({ tid, ready, onCall, focusNumber, onFocusConsum
             </button>
           ))}
         </div>
-        <div className="relative min-w-[200px] flex-1">
+        <div className="relative w-full sm:min-w-[200px] sm:flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-fg" />
           <label htmlFor="calls-search" className="sr-only">Search calls</label>
           <Input id="calls-search" type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name or number" className="h-10 pl-9" data-testid="calls-search" />
@@ -235,9 +235,9 @@ export function CallHistoryView({ tid, ready, onCall, focusNumber, onFocusConsum
         </div>
       )}
 
-      <div className="grid min-h-[420px] gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,360px)]">
+      <div className={cn("grid min-w-0 gap-3",current && "lg:grid-cols-[minmax(0,1fr)_minmax(0,360px)]")}>
         {/* List */}
-        <div className="min-w-0 rounded-xl border border-border">
+        <div className={cn("min-w-0 rounded-xl border border-border",current && "hidden lg:block")}>
           {list.isPending ? (
             <div className="space-y-2 p-3" role="status" aria-busy="true" aria-label="Loading calls">{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} className="h-12" />)}</div>
           ) : list.isError ? (
@@ -268,14 +268,9 @@ export function CallHistoryView({ tid, ready, onCall, focusNumber, onFocusConsum
             </div>
           )}
         </div>
-        {/* Detail */}
-        <div className="min-w-0 rounded-xl border border-border bg-muted/20">
-          {current ? (
-            <CallDetail tid={tid} i={current} ready={ready} onCall={onCall} onClose={() => setSelected(null)} onSelect={setSelected} />
-          ) : (
-            <SummaryPanel tid={tid} />
-          )}
-        </div>
+        {current && <div className="min-w-0 rounded-xl border border-border bg-muted/20">
+          <CallDetail tid={tid} i={current} ready={ready} onCall={onCall} onClose={() => setSelected(null)} onSelect={setSelected} />
+        </div>}
       </div>
     </div>
   );
@@ -301,7 +296,7 @@ function CallRow({ tid, i, active, ready, onSelect, onCall, onHide, onWith }: {
   const missed = i.status === "missed";
   const name = who(i);
   return (
-    <li className={cn("group flex items-center gap-3 px-3 py-2 transition", active ? "bg-primary/5" : "hover:bg-muted/40")} data-testid="call-row">
+    <li className={cn("group flex items-center gap-1 px-2 py-2 transition sm:gap-3 sm:px-3", active ? "bg-primary/5" : "hover:bg-muted/40")} data-testid="call-row">
       <button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-center gap-3 text-left">
         <span className="sr-only">{STATUS_LABEL[i.status]} {i.direction} call: </span>
         <CallIcon item={i} size="lg" />
@@ -316,7 +311,7 @@ function CallRow({ tid, i, active, ready, onSelect, onCall, onHide, onWith }: {
             {i.via && <> · via {i.via}</>}
           </span>
         </span>
-        <span className="hidden shrink-0 flex-col items-end text-[12px] sm:flex">
+        <span className="flex shrink-0 flex-col items-end text-[11px] sm:text-[12px]">
           <span className="tabular text-muted-fg">{clock(i.started_at)}</span>
           <span className="flex items-center gap-1 text-muted-fg">
             {i.recorded && <Disc3 className="h-3 w-3 text-rose-500" aria-label="Recorded" />}
@@ -387,7 +382,7 @@ function CallDetail({ tid, i, ready, onCall, onClose, onSelect }: { tid: string;
             <div className="text-[12px] text-muted-fg">{new Date(i.started_at).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</div>
           </div>
         </div>
-        <dl className="grid grid-cols-[110px_1fr] gap-y-1.5 text-[12.5px]">
+        <dl className="grid grid-cols-[90px_minmax(0,1fr)] break-words gap-y-1.5 text-[12.5px]">
           <Fact k="Talk time" v={i.talk_seconds ? duration(i.talk_seconds) : "—"} />
           <Fact k={i.answered_at ? "Rang for" : "Rang"} v={`${ring}s`} />
           {i.via && <Fact k="Dialled" v={<span className="font-mono">{i.via}</span>} />}
@@ -418,40 +413,6 @@ function CallDetail({ tid, i, ready, onCall, onClose, onSelect }: { tid: string;
             </ol>
           )}
         </div>
-      </div>
-    </div>
-  );
-}
-
-/** Shown while no call is selected: today's numbers at a glance. */
-function SummaryPanel({ tid }: { tid: string }) {
-  const s = useCallSummary(tid);
-  const t = s.data?.today;
-  const max = Math.max(1, t?.incoming ?? 0, t?.outgoing ?? 0, t?.missed ?? 0);
-  const bar = (label: string, n: number, cls: string) => (
-    <div className="space-y-1">
-      <div className="flex justify-between text-[12.5px]"><span>{label}</span><span className="tabular font-medium">{n}</span></div>
-      <div className="h-2 overflow-hidden rounded-full bg-muted"><div className={cn("h-full rounded-full", cls)} style={{ width: `${(n / max) * 100}%` }} /></div>
-    </div>
-  );
-  return (
-    <div className="flex h-full flex-col p-5" data-testid="calls-summary">
-      <div className="text-[11.5px] font-semibold uppercase tracking-wide text-muted-fg">Today</div>
-      {!t ? (s.isError ? <p className="mt-3 text-[13px] text-muted-fg">Today's numbers are not available.</p> : <Skeleton className="mt-3 h-32" />) : (
-        <>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-[34px] font-semibold leading-none tabular">{t.total}</span>
-            <span className="text-[13px] text-muted-fg">calls · {shortDuration(t.talk_seconds)} talking</span>
-          </div>
-          <div className="mt-5 space-y-3">
-            {bar("Incoming", t.incoming, "bg-emerald-500")}
-            {bar("Outgoing", t.outgoing, "bg-sky-500")}
-            {bar("Missed", t.missed, "bg-rose-500")}
-          </div>
-        </>
-      )}
-      <div className="mt-auto flex items-center gap-2 pt-6 text-[12.5px] text-muted-fg">
-        <Badge tone="neutral"><History className="h-3 w-3" /></Badge>Pick a call to see its details, recording and your history with that person.
       </div>
     </div>
   );

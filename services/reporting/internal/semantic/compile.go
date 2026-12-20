@@ -137,7 +137,8 @@ func (c *Catalog) sourceQuery(b *builder, p *Plan, src string, rng Range, tz, fr
 			}
 		}
 	}
-	alias := strings.Fields(s.From)[1]
+	fields := strings.Fields(s.From)
+	alias := fields[len(fields)-1]
 	dimExprs := make([]string, len(p.Spec.Dimensions))
 	for i, d := range p.Spec.Dimensions {
 		def := c.Dimensions[d]
@@ -179,6 +180,25 @@ func (c *Catalog) sourceQuery(b *builder, p *Plan, src string, rng Range, tz, fr
 			cond = fmt.Sprintf("NOT coalesce(%s, false)", cond)
 		}
 		where = append(where, "("+cond+")")
+	}
+	if p.Scope != nil && s.Scope != nil {
+		for _, n := range s.Scope.Needs {
+			needs[n] = true
+		}
+		expr := s.Scope.Expr
+		for _, v := range []struct {
+			key  string
+			vals []string
+		}{{"{q}", p.Scope.Queues}, {"{e}", p.Scope.Extensions}, {"{a}", p.Scope.Agents}} {
+			if strings.Contains(expr, v.key) {
+				vals := v.vals
+				if vals == nil {
+					vals = []string{}
+				}
+				expr = strings.ReplaceAll(expr, v.key, b.lazy("scope"+v.key, vals, "text[]")())
+			}
+		}
+		where = append(where, "("+expr+")")
 	}
 
 	var q strings.Builder

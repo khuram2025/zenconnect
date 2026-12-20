@@ -1,11 +1,16 @@
 package report_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/khuram2025/zenconnect/services/reporting/internal/fixture"
+	"github.com/khuram2025/zenconnect/services/reporting/internal/ingest"
+	"github.com/khuram2025/zenconnect/services/reporting/internal/report"
 	"github.com/khuram2025/zenconnect/services/reporting/internal/semantic"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Call analytics (Analytics page): direction, missed calls, status, talk-time bands, the
@@ -138,5 +143,40 @@ func TestCallAnalytics(t *testing.T) {
 	r = f.Run(t, f.Other, semantic.Spec{Period: per, Metrics: []string{"calls"}})
 	if v := val(t, r.Totals, "calls"); v != 0 {
 		t.Errorf("other tenant sees %v calls", v)
+	}
+}
+
+func TestIvrBridgeReports(t *testing.T) {
+	f := fixture.SeedWith(t, 1, false)
+	ctx := t.Context()
+	id := "c0000000-0000-4000-8000-000000000046"
+	start := fixture.Start.Add(9 * time.Hour)
+	end := start.Add(33 * time.Second)
+	f.DB.Exec(t, `INSERT INTO cdrs (tenant_id, call_uuid, caller_id_number, caller_extension, destination_number, start_stamp,
+		answer_stamp, end_stamp, duration, billsec, hangup_cause) VALUES ($1,$2,'1003','1003','zc_ivr',$3,$3,$4,33,33,'NORMAL_CLEARING')`,
+		f.Tenant, id, start, end)
+	data, err := json.Marshal(map[string]any{"call_id": id, "started_at": start, "ended_at": end, "direction": "internal",
+		"destination_number": "8013", "extensions": []string{"1003", "1002"}, "bridge_extension": "1002", "bridge_at": end.Add(-9 * time.Second)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := &ingest.Envelope{Type: "zc.call.ended", Time: end, TenantID: f.Tenant, Data: data}
+	for range 2 {
+		if err := f.St.InTenant(ctx, f.Tenant, func(tx pgx.Tx) error { return ingest.Apply(ctx, tx, ev) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	per := semantic.Period{From: "2026-11-02", To: "2026-11-02"}
+	req := report.ListRequest{Key: "call_detail", Period: per, TimeZone: "UTC", Filters: map[string][]string{"number": {"8013"}, "answered": {"true"}}}
+	detail, err := f.Eng.List(ctx, f.Tenant, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Items) != 1 || detail.Items[0]["answered_by_extension"] != "1002" || detail.Items[0]["destination_number"] != "8013" || detail.Items[0]["talk_seconds"] != float64(9) {
+		t.Fatalf("wrong IVR detail: %v", detail.Items)
+	}
+	r := f.Run(t, f.Tenant, semantic.Spec{Period: per, Metrics: []string{"calls_answered", "total_call_talk_seconds"}, Dimensions: []string{"answered_extension"}})
+	if len(r.Rows) != 1 || r.Rows[0]["answered_extension"] != "1002" || val(t, r.Totals, "calls_answered") != 1 || val(t, r.Totals, "total_call_talk_seconds") != 9 {
+		t.Fatalf("wrong IVR totals: %v", r.Rows)
 	}
 }

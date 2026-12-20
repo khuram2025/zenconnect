@@ -138,14 +138,15 @@ func renderYealink(in Input) ([]File, error) {
 			}
 		}
 	}
-	vm := in.VoicemailCode
-	if vm == "" {
-		vm = "*98"
-	}
+	vm := in.voicemailCode()
 	w.set("voice_mail.number.1", vm)
-	w.set("features.pickup.direct_pickup_enable", 1)
+	w.set("features.pickup.direct_pickup_enable", b2i(in.pickupPrefix() != ""))
 	w.set("features.pickup.direct_pickup_code", in.pickupPrefix())
-	w.set("features.call_park.enable", 1)
+	if in.Codes != nil {
+		w.set("features.pickup.group_pickup_enable", b2i(in.Codes["pickup_group"] != ""))
+		w.set("features.pickup.group_pickup_code", in.Codes["pickup_group"])
+	}
+	w.set("features.call_park.enable", b2i(in.parkCode() != ""))
 	w.set("features.call_park.park_code", in.parkCode())
 
 	w.comment("Keys")

@@ -25,88 +25,6 @@ var handoverRe = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:` +
 // WantsHuman reports whether the customer asked for a person (the bot hands over at once).
 func WantsHuman(text string) bool { return handoverRe.MatchString(text) }
 
-// botTurn answers the latest customer message with the AI bot, or hands over.
-func (s *Service) botTurn(ctx context.Context, tid, convID string) {
-	unlock := s.locks.lock(convID)
-	defer unlock()
-	var c model.Conversation
-	var acct model.Account
-	var history []model.Message
-	err := s.Store.InTenant(ctx, tid, func(tx *store.Tx) error {
-		var err error
-		if c, err = tx.Conversation(ctx, convID); err != nil {
-			return err
-		}
-		if acct, err = tx.Account(ctx, c.AccountID); err != nil {
-			return err
-		}
-		history, err = tx.RecentMessages(ctx, convID, 20)
-		return err
-	})
-	if err != nil || c.Status != model.StatusBot {
-		return
-	}
-	// Only answer when the newest message is the customer's.
-	if len(history) == 0 || history[len(history)-1].Author != "customer" {
-		return
-	}
-	r := Routing(acct)
-	cfg := model.BotConfig{}
-	if r.Bot != nil {
-		cfg = *r.Bot
-	}
-	if cfg.MaxTurns <= 0 {
-		cfg.MaxTurns = 6
-	}
-	last := history[len(history)-1].Text
-	res := BotResult{Handover: true, Reason: "customer_asked"}
-	switch {
-	case s.Bot == nil || !cfg.Enabled:
-		res.Reason = "bot_disabled"
-	case WantsHuman(last):
-	case c.BotTurns >= cfg.MaxTurns:
-		res.Reason = "max_turns"
-	default:
-		bctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		res, err = s.Bot.Reply(bctx, tid, cfg, c, history)
-		cancel()
-		if err != nil {
-			s.log().Warn("bot unavailable, handing over", "conversation_id", convID, "err", err)
-			res = BotResult{Handover: true, Reason: "bot_error"}
-		}
-	}
-	if res.Text != "" {
-		if _, err := s.systemMessage(ctx, tid, convID, "bot", res.Text); err != nil {
-			s.log().Warn("bot reply", "conversation_id", convID, "err", err)
-		}
-	}
-	var prev string
-	err = s.Store.InTenant(ctx, tid, func(tx *store.Tx) error {
-		cc, err := tx.LockConversation(ctx, convID)
-		if err != nil {
-			return err
-		}
-		if cc.Status != model.StatusBot {
-			return ErrState
-		}
-		prev = cc.Status
-		cc.BotTurns++
-		if res.Handover {
-			cc.Status = model.StatusQueued
-		}
-		c = cc
-		return tx.SaveConversation(ctx, cc)
-	})
-	if err != nil {
-		return
-	}
-	if res.Handover {
-		s.log().Info("bot handed over", "conversation_id", convID, "reason", res.Reason)
-		s.statusChanged(ctx, c, prev)
-		s.enqueue(ctx, tid, convID, enqueueOpts{announce: true})
-	}
-}
-
 // ---------------------------------------------------------------------------
 // Outbound delivery
 // ---------------------------------------------------------------------------
@@ -310,6 +228,7 @@ var BacklogRetry = 60 * time.Second
 
 // TimersOnce runs one pass of the timer work.
 func (s *Service) TimersOnce(ctx context.Context) {
+	s.ResumeAIOnce(ctx)
 	now := s.now()
 	refs, err := s.Store.DueConversations(ctx, now.Add(-5*time.Minute), now.Add(-BacklogRetry), 200)
 	if err != nil {

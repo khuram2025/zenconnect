@@ -71,11 +71,19 @@ func TenantFromSubject(subject string) string {
 var StreamEvents = []string{
 	"created", "status_changed", "offered", "accepted", "offer_declined", "ended",
 	"message_received", "message_sent", "message_status",
+	"reminder.*", // reminder.scheduled|sent|skipped|failed|cancelled (P4-06)
 }
 
 // CoreOnly reports whether an event type is published on core NATS only.
+// The AI agent's live hints (ai_state, ai_step, ai_draft) are core-only: their durable
+// record is the audit log and chn_ai_steps / chn_ai_drafts (088, 089).
 func CoreOnly(typ string) bool {
-	return typ == "conversation.typing" || typ == "conversation.channel_health"
+	switch typ {
+	case "conversation.typing", "conversation.channel_health",
+		"conversation.ai_state", "conversation.ai_step", "conversation.ai_draft":
+		return true
+	}
+	return false
 }
 
 // StreamSubjects returns the ZC_CONVERSATION stream subjects.
@@ -367,6 +375,9 @@ func DecodeReply(b []byte, out any) error {
 	}
 	return json.Unmarshal(b, out)
 }
+
+// JetStream is the bus's JetStream context (the AI agent registry's key-value bucket).
+func (b *NATSBus) JetStream() jetstream.JetStream { return b.js }
 
 func (b *NATSBus) Ready() error {
 	if !b.nc.IsConnected() {

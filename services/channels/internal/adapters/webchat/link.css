@@ -1,0 +1,28 @@
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:#f3f4f6;color:#111827;font:15px/1.45 system-ui,-apple-system,"Segoe UI",Tahoma,"Noto Sans Arabic",sans-serif}
+.card{max-width:560px;margin:32px auto;background:#fff;border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.08);overflow:hidden;display:flex;flex-direction:column;min-height:540px}
+.head{padding:20px 24px;color:#fff;background:#2563eb}
+.head h1{margin:0;font-size:20px}
+.head p{margin:4px 0 0;opacity:.9}
+.greeting{margin:16px 24px 0;padding:12px 14px;background:#f9fafb;border-radius:10px;white-space:pre-wrap}
+.start{display:flex;flex-direction:column;gap:12px;padding:20px 24px}
+.start label{display:flex;flex-direction:column;gap:4px;font-weight:600;font-size:13px}
+input,textarea{font:inherit;padding:10px 12px;border:1px solid #d1d5db;border-radius:8px;resize:vertical}
+input:focus,textarea:focus{outline:2px solid #93c5fd;border-color:transparent}
+button{font:inherit;border:0;border-radius:8px;padding:10px 16px;color:#fff;background:#2563eb;cursor:pointer}
+button:disabled{opacity:.6;cursor:default}
+.err{color:#b91c1c;margin:0;min-height:1em}
+.note{color:#6b7280;font-size:12px;margin:0}
+.chat{display:flex;flex-direction:column;flex:1;min-height:0}
+.status{margin:12px 24px 0;color:#6b7280;font-size:13px}
+.log{list-style:none;margin:0;padding:12px 24px;flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:8px;max-height:60vh}
+.log li{max-width:80%;padding:8px 12px;border-radius:12px;white-space:pre-wrap;word-wrap:break-word;background:#f3f4f6}
+.log li.me{align-self:flex-end;color:#fff;background:#2563eb}
+.log li.sys{align-self:center;background:none;color:#6b7280;font-size:13px}
+.compose{display:flex;gap:8px;padding:12px 24px;border-top:1px solid #e5e7eb}
+.compose textarea{flex:1}
+.end{margin:0 24px 16px;background:none;color:#6b7280;padding:4px;align-self:flex-start}
+.gone{padding:32px 24px;text-align:center;color:#6b7280}
+[dir=rtl] .log li.me{align-self:flex-start}
+[dir=rtl] .log li{align-self:flex-end}
+[hidden]{display:none!important}

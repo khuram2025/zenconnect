@@ -12,11 +12,11 @@ import { makeEvent, PLATFORM } from "../events/envelope.js";
  * web/src/lib/session.ts RESERVED_SLUGS (with COMPANY_SECTIONS). */
 export const RESERVED_SLUGS = new Set([
   "account", "admin", "api", "app", "assets", "auth", "favicon", "healthz", "help", "login", "logout",
-  "platform", "readyz", "settings", "setup", "static", "svc", "t",
+  "platform", "readyz", "settings", "setup", "static", "svc", "t", "design-system",
   // A company's pages, which an appliance shows at the top level (/phone, /ai): COMPANY_SECTIONS there.
-  "overview", "extensions", "lines", "users", "queues", "ivr", "receptionist", "hours", "integrations", "ai",
+  "overview", "assistant", "extensions", "lines", "email", "users", "queues", "ivr", "receptionist", "hours", "integrations", "ai",
   "phones", "calls", "audit", "wallboard", "reports", "inbox", "campaigns", "channels", "agent", "team", "phone",
-  "call-rules", "departments",
+  "call-rules", "departments", "analytics", "quality", "intelligence", "meet", "recording", "dial-codes", "ai-agents", "system",
 ]);
 
 const domainRe = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;

@@ -230,6 +230,13 @@ export function MeetingRoom({ join, tenantId, media, onLeft }: { join: RoomJoin;
   const [meeting, setMeeting] = useState<Meeting>(join.meeting);
   const [state, setState] = useState<"connecting" | "connected" | "reconnecting">("connecting");
   const [panel, setPanel] = useState<null | "chat" | "people">(null);
+  const [portrait,setPortrait]=useState(()=>window.matchMedia("(orientation: portrait)").matches);
+  useEffect(()=>{
+    const media=window.matchMedia("(orientation: portrait)");
+    const update=()=>setPortrait(media.matches);
+    media.addEventListener("change",update);
+    return ()=>media.removeEventListener("change",update);
+  },[]);
   const [layout, setLayout] = useState<"auto" | "grid" | "speaker">("auto");
   const [pinned, setPinned] = useState<string | null>(null);
   const [page, setPage] = useState(0);
@@ -503,7 +510,7 @@ export function MeetingRoom({ join, tenantId, media, onLeft }: { join: RoomJoin;
         </div>
       </header>
 
-      <div className="flex min-h-0 flex-1 gap-3 px-3 pb-2">
+      <div className="relative flex min-h-0 flex-1 gap-3 px-3 pb-2">
         {/* stage */}
         <main className="relative flex min-w-0 flex-1 flex-col gap-2">
           {stage ? (
@@ -520,7 +527,7 @@ export function MeetingRoom({ join, tenantId, media, onLeft }: { join: RoomJoin;
           ) : (
             <div className="flex min-h-0 flex-1 flex-wrap content-center justify-center gap-2" data-testid="meet-grid">
               {shown.map((t) => {
-                const cols = gridCols(shown.length);
+                const cols = portrait ? Math.ceil(shown.length / gridCols(shown.length)) : gridCols(shown.length);
                 const rows = Math.ceil(shown.length / cols);
                 return (
                   <div key={t.key} style={{ width: `calc(${100 / cols}% - ${((cols - 1) * 8) / cols}px)`, height: `calc(${100 / rows}% - ${((rows - 1) * 8) / rows}px)` }}>
@@ -550,7 +557,7 @@ export function MeetingRoom({ join, tenantId, media, onLeft }: { join: RoomJoin;
 
         {/* side panel */}
         {panel && (
-          <aside className="flex w-[340px] shrink-0 flex-col overflow-hidden rounded-xl bg-white text-slate-900 dark:bg-slate-900 dark:text-white" data-testid={`meet-panel-${panel}`}>
+          <aside className="absolute inset-x-3 bottom-2 top-0 z-10 flex shrink-0 flex-col overflow-hidden rounded-xl bg-white md:static md:w-[340px] text-slate-900 dark:bg-slate-900 dark:text-white" data-testid={`meet-panel-${panel}`}>
             <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-700">
               <h2 className="text-[14.5px] font-semibold">{panel === "chat" ? "Meeting chat" : `People (${everyone.length})`}</h2>
               <button type="button" onClick={() => setPanel(null)} aria-label="Close panel" className="rounded-md p-1 hover:bg-slate-100 dark:hover:bg-slate-800"><X className="h-4 w-4" /></button>

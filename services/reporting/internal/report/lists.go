@@ -247,14 +247,14 @@ func callDetailSQL(rng semantic.Range, f map[string][]string, cur *cursor, limit
 	}
 	if vs, ok := f["extension"]; ok {
 		p := b.p(vs)
-		where = append(where, "(r.extensions && "+p+"::text[] OR r.answered_by_extension = ANY("+p+"::text[]) OR c.destination_number = ANY("+p+"::text[]) OR c.caller_id_number = ANY("+p+"::text[]))")
+		where = append(where, "(r.extensions && "+p+"::text[] OR r.answered_by_extension = ANY("+p+"::text[]) OR o.destination = ANY("+p+"::text[]) OR o.extension = ANY("+p+"::text[]) OR c.destination_number = ANY("+p+"::text[]) OR c.caller_id_number = ANY("+p+"::text[]))")
 	}
 	if vs, ok := f["number"]; ok {
 		var ors []string
 		for _, v := range vs {
 			pat := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(v) + "%"
 			p := b.p(pat)
-			ors = append(ors, "c.caller_id_number LIKE "+p+" OR c.destination_number LIKE "+p)
+			ors = append(ors, "c.caller_id_number LIKE "+p+" OR o.destination LIKE "+p+" OR c.destination_number LIKE "+p)
 		}
 		where = append(where, "("+strings.Join(ors, " OR ")+")")
 	}
@@ -264,9 +264,9 @@ func callDetailSQL(rng semantic.Range, f map[string][]string, cur *cursor, limit
 	if vs, ok := f["answered"]; ok {
 		if v, ok := boolFilter(ve, "answered", vs); ok {
 			if v {
-				where = append(where, "c.answer_stamp IS NOT NULL")
+				where = append(where, "o.answered")
 			} else {
-				where = append(where, "c.answer_stamp IS NULL")
+				where = append(where, "NOT o.answered")
 			}
 		}
 	}
@@ -282,13 +282,15 @@ func callDetailSQL(rng semantic.Range, f map[string][]string, cur *cursor, limit
 		where = append(where, "(c.start_stamp, c.id) < ("+b.p(cur.T)+"::timestamptz, "+b.p(cur.ID)+"::bigint)")
 	}
 	sql := `SELECT c.start_stamp AS started_at, coalesce(r.direction, 'unknown') AS direction, c.caller_id_number,
-	    r.caller_id_name, c.destination_number, r.answered_by_extension, coalesce(q.display_name, r.queue_id::text) AS queue,
-	    r.queue_id::text AS queue_id, c.duration::float8 AS duration_seconds, c.billsec::float8 AS talk_seconds, c.hangup_cause,
-	    (c.recording_path IS NOT NULL AND c.recording_path <> '') AS recorded, c.call_uuid::text AS call_id,
+	    r.caller_id_name, o.destination AS destination_number, o.extension AS answered_by_extension, coalesce(q.display_name, o.queue_id::text) AS queue,
+	    o.queue_id::text AS queue_id, c.duration::float8 AS duration_seconds, o.talk_seconds::float8 AS talk_seconds, c.hangup_cause,
+	    c.has_recording AS recorded, c.call_uuid::text AS call_id,
 	    r.contact_id::text AS contact_id, c.start_stamp AS _t, c.id AS _id
-	  FROM cdrs c
+	  FROM ` + semantic.DetailCalls + `
 	  LEFT JOIN rpt_calls r ON r.tenant_id = c.tenant_id AND r.call_id = c.call_uuid::text
-	  LEFT JOIN acd_queues q ON q.id = r.queue_id
+	  LEFT JOIN LATERAL rpt_call_outcome(c.tenant_id, c.call_uuid::text, c.destination_number,
+	    coalesce(c.caller_extension, c.caller_id_number), c.answer_stamp, c.end_stamp, c.billsec) o ON true
+	  LEFT JOIN acd_queues q ON q.id = o.queue_id
 	  WHERE ` + strings.Join(where, " AND ") + `
 	  ORDER BY c.start_stamp DESC, c.id DESC LIMIT ` + strconv.Itoa(limit+1)
 	return sql, b.args, nil

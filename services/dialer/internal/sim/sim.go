@@ -37,6 +37,13 @@ type Params struct {
 	AgentShiftLoss float64       // chance an agent goes away after a call (breaks)
 	StatsLag       time.Duration // ACD stats publish interval (at most once per interval)
 	TickEvery      time.Duration
+
+	// AI agent campaigns (on_answer type ai_agent): the voice agent's capacity, the time it needs to take a
+	// call, the mean AI call length and the share of calls it hands to a person (the fallback queue).
+	AISessions    int
+	AIStartDelay  time.Duration
+	AIMeanTalk    time.Duration
+	AIHandoffRate float64
 }
 
 // DefaultParams is a typical B2C list: 30% people, 15% machines, 5% busy.
@@ -110,6 +117,11 @@ type World struct {
 	MaxRatePct                                  float64 // highest window rate seen after 100 live answers
 	TalkTotal                                   time.Duration
 	ConnectWaits                                []time.Duration
+
+	// AI agent results
+	AIStarted, AIUnavailable, AIContained, AIHandoffs, AIMaxBusy int
+	AIDisclosed                                                  int // AI sessions whose node asked for the disclosure
+	aiBusy                                                       int
 }
 
 // New builds a world around an engine. Call Run to advance it.
@@ -176,6 +188,10 @@ func (w *World) Dial(_ context.Context, _ string, r campaign.DialRequest) campai
 				if r.AMD.Enabled {
 					w.call("amd", id, func(e *campaign.CallEvent) { e.AMD = "human" })
 				}
+				if r.OnAnswer.Type == "ai_agent" {
+					w.aiAnswer(id, r.OnAnswer, maxWait)
+					return
+				}
 				w.enqueue(id, maxWait, r.OnAnswer.PreferredExtension, time.Duration(r.OnAnswer.StickySeconds)*time.Second)
 			})
 		})
@@ -186,6 +202,10 @@ func (w *World) Dial(_ context.Context, _ string, r campaign.DialRequest) campai
 				w.at(w.P.AMDDelay, func() {
 					if w.rng.Float64() < w.P.AMDFalseHuman {
 						w.call("amd", id, func(e *campaign.CallEvent) { e.AMD = "human" })
+						if r.OnAnswer.Type == "ai_agent" {
+							w.aiAnswer(id, r.OnAnswer, maxWait)
+							return
+						}
 						w.enqueue(id, maxWait, "", 0)
 						return
 					}
@@ -216,6 +236,53 @@ func (w *World) Originate(_ context.Context, _ string, r campaign.OriginateReque
 		w.at(talk, func() { w.call("ended", id, func(e *campaign.CallEvent) { e.HangupCause = "NORMAL_CLEARING" }) })
 	})
 	return campaign.Reply{OK: true, CallID: id}
+}
+
+// aiAnswer is pbx-control opening a voice agent session for a live answer (ADR 0012 section 10). Without a free
+// session the caller goes to the fallback queue (call.ai_unavailable); the AI hands a share of its calls to a
+// person through the same queue.
+func (w *World) aiAnswer(callID string, oa campaign.OnAnswer, maxWait time.Duration) {
+	fallback := oa.Fallback != nil && oa.Fallback.Type == "queue"
+	if w.P.AISessions > 0 && w.aiBusy >= w.P.AISessions {
+		w.AIUnavailable++
+		w.call("ai_unavailable", callID, func(e *campaign.CallEvent) { e.AgentID = oa.Value; e.Reason = "at_capacity" })
+		if fallback {
+			w.enqueue(callID, maxWait, "", 0)
+			return
+		}
+		w.at(time.Second, func() { w.call("ended", callID, func(e *campaign.CallEvent) { e.HangupCause = "NORMAL_CLEARING" }) })
+		return
+	}
+	w.aiBusy++
+	if w.aiBusy > w.AIMaxBusy {
+		w.AIMaxBusy = w.aiBusy
+	}
+	if v, _ := oa.Node["disclosure_required"].(bool); v {
+		w.AIDisclosed++
+	}
+	sid := "s-" + callID
+	w.at(w.P.AIStartDelay, func() {
+		w.AIStarted++
+		w.call("ai_started", callID, func(e *campaign.CallEvent) { e.AgentID = oa.Value; e.SessionID = sid })
+		talk := w.exp(w.P.AIMeanTalk)
+		w.at(talk, func() {
+			w.aiBusy--
+			handoff := fallback && w.rng.Float64() < w.P.AIHandoffRate
+			res := campaign.AIResult{CallID: callID, AgentID: oa.Value, SessionID: sid, EndedAt: w.Now, Summary: "Simulated AI call."}
+			if handoff {
+				w.AIHandoffs++
+				res.Outcome, res.HandoffReason = "handoff", "customer_asked"
+				w.call("ai_ended", callID, nil)
+				w.enqueue(callID, maxWait, "", 0)
+			} else {
+				w.AIContained++
+				res.Outcome, res.FlowOutcome = "contained", []string{"promised", "not_interested", "wrong_person"}[w.rng.Intn(3)]
+				w.call("ai_ended", callID, nil)
+				w.call("ended", callID, func(e *campaign.CallEvent) { e.HangupCause = "NORMAL_CLEARING" })
+			}
+			w.Engine.OnAIResult(context.Background(), res)
+		})
+	})
 }
 
 func (w *World) enqueue(callID string, maxWait time.Duration, pref string, sticky time.Duration) {

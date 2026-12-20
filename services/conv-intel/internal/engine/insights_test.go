@@ -117,3 +117,31 @@ func TestUseRecording(t *testing.T) {
 		}
 	}
 }
+
+// Arabic spellings of the same words match a tracker phrase (P5-10): hamza forms, diacritics, tatweel,
+// ta marbuta typed as ha, the article after a preposition, Arabic-Indic digits and presentation forms.
+func TestTrackerHitsArabicSpellings(t *testing.T) {
+	trackers := []store.Tracker{
+		{ID: "delay", Name: "Delivery delay", Kind: "topic", Speaker: "customer", Phrases: []string{"تأخير التوصيل"}},
+		{ID: "invoice", Name: "Invoice", Kind: "topic", Speaker: "customer", Phrases: []string{"الفاتورة"}},
+		{ID: "code", Name: "Code 120", Kind: "topic", Speaker: "customer", Phrases: []string{"رمز 120"}},
+	}
+	for _, c := range []struct{ text, want string }{
+		{"عندي تاخير التوصيل من أسبوع", "delay"},
+		{"تأخيرُ التّوصيلِ مزعج", "delay"},
+		{"تأخـــير التوصيل", "delay"},
+		{"ابغى نسخة من الفاتوره", "invoice"},
+		{"مشكلة بالفاتورة", "invoice"},
+		{"وللفاتورة سؤال", "invoice"},
+		{"ظهر رمز ١٢٠ على الشاشة", "code"},
+		{"ﺗﺄﺧﻴﺮ ﺍﻟﺘﻮﺻﻴﻞ", "delay"}, // presentation forms, as copied from a PDF
+	} {
+		hits := TrackerHits([]store.Segment{seg(1, "customer", 0, 900, c.text)}, trackers)
+		if len(hits) != 1 || hits[0].TrackerID != c.want {
+			t.Errorf("%q: want %s, got %+v", c.text, c.want, hits)
+		}
+	}
+	if hits := TrackerHits([]store.Segment{seg(1, "customer", 0, 900, "التوصيل وصل بدون تأخير")}, trackers); len(hits) != 0 {
+		t.Errorf("words apart are not the phrase: %+v", hits)
+	}
+}

@@ -18,7 +18,7 @@
   ],
 
   "providers": [
-    { "id": "openrouter", "label": "OpenRouter", "description": "One key for 300+ models from every major vendor, billed by OpenRouter.", "type": "openai", "base_url": "https://openrouter.ai/api/v1", "max_tokens_field": "max_tokens", "capabilities": ["llm"], "key_required": true, "key_help_url": "https://openrouter.ai/settings/keys" },
+    { "id": "openrouter", "label": "OpenRouter", "description": "One key for 300+ models from every major vendor, billed by OpenRouter.", "type": "openai", "base_url": "https://openrouter.ai/api/v1", "max_tokens_field": "max_tokens", "capabilities": ["llm", "stt"], "key_required": true, "key_help_url": "https://openrouter.ai/settings/keys" },
     { "id": "openai", "label": "OpenAI", "type": "openai", "base_url": "https://api.openai.com/v1", "max_tokens_field": "max_completion_tokens", "capabilities": ["llm", "stt", "tts"], "key_required": true, "key_help_url": "https://platform.openai.com/api-keys" },
     { "id": "anthropic", "label": "Anthropic (Claude)", "type": "anthropic", "capabilities": ["llm"], "key_required": true, "key_help_url": "https://console.anthropic.com/settings/keys" },
     { "id": "gemini", "label": "Google Gemini (AI Studio)", "type": "gemini", "capabilities": ["llm"], "key_required": true, "key_help_url": "https://aistudio.google.com/apikey" },
@@ -45,8 +45,10 @@
     { "id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen", "vendor": "Google", "released": "2026-11-12", "kind": "llm", "price": { "input_per_mtok": 1.50, "output_per_mtok": 7.50 }, "ids": { "gemini": "gemini-4-hydrogen", "openrouter": "google/gemini-4-hydrogen" } },
     { "id": "gemini-4-neon", "label": "Gemini 4 Neon", "vendor": "Google", "released": "2026-11-18", "kind": "llm", "price": { "input_per_mtok": 3.00, "output_per_mtok": 15.00 }, "ids": { "gemini": "gemini-4-neon", "openrouter": "google/gemini-4-neon" } },
     { "id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite", "vendor": "Google", "released": "2026-07-21", "kind": "llm", "price": { "input_per_mtok": 0.30, "output_per_mtok": 2.50 }, "ids": { "gemini": "gemini-3.5-flash-lite", "openrouter": "google/gemini-3.5-flash-lite" } },
+    { "id": "deepseek-v4.1-flash-1214", "label": "DeepSeek V4.1 Flash 1214", "vendor": "DeepSeek", "kind": "llm", "price": { "input_per_mtok": 0.034, "output_per_mtok": 0.46 }, "ids": { "openrouter": "deepseek/deepseek-v4.1-flash-1214" } },
     { "id": "deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash", "vendor": "DeepSeek", "released": "2026-10-17", "kind": "llm", "price": { "input_per_mtok": 0.30, "output_per_mtok": 1.20 }, "ids": { "openrouter": "deepseek/deepseek-v4.1-flash" } },
     { "id": "glm-5.3-flash", "label": "GLM-5.3 Flash", "vendor": "Z.ai", "released": "2026-08-26", "kind": "llm", "price": { "input_per_mtok": 0.15, "output_per_mtok": 0.50 }, "ids": { "openrouter": "z-ai/glm-5.3-flash" } },
+    { "id": "qwen3.7-flash", "label": "Qwen3.7 Flash", "vendor": "Alibaba", "kind": "llm", "price_note": "Very low cost through OpenRouter. Provisional: passed short synthetic text checks (Arabic reply, order lookup, analytics) at the lowest cost of four models tried; not yet validated on real calls or speech.", "ids": { "openrouter": "qwen/qwen3.7-flash" } },
     { "id": "qwen4-35b-a3b", "label": "Qwen4 35B-A3B (self-hosted)", "vendor": "Alibaba (open weights)", "released": "2026-12-04", "kind": "llm", "price_note": "Runs on your own GPU server (vLLM). Check the exact model name your server reports.", "ids": { "openai-compatible": "Qwen/Qwen4-35B-A3B" } },
 
     { "id": "deepgram-nova-3", "label": "Deepgram Nova-3", "vendor": "Deepgram", "kind": "stt", "price_note": "About $0.0048-0.0077 per minute. Arabic covers 17 regional variants (ar-AE, ar-SA, ar-QA, ar-KW, ar-EG, ...).", "ids": { "deepgram": "nova-3" } },
@@ -92,6 +94,7 @@
       "used_by": ["channels"],
       "recommendations": [
         { "tier": "recommended", "model": "claude-haiku-5-5", "why": "Fast and cheap enough for every message, with good tone in Arabic and English." },
+        { "tier": "budget", "model": "qwen3.7-flash", "why": "Provisional low-cost text option through OpenRouter: passed short synthetic checks at the lowest cost. Validate on your own calls before relying on it." },
         { "tier": "budget", "model": "gpt-6-luna", "options": { "openai": { "reasoning_effort": "none" }, "openrouter": { "reasoning": { "effort": "none" } } }, "why": "Same price class; a second vendor for failover." },
         { "tier": "premium", "model": "gemini-4-hydrogen", "options": { "gemini": { "thinking_level": "low" } }, "why": "Noticeably smarter for complex requests at about 15 times the cost." }
       ]
@@ -107,14 +110,47 @@
       ]
     },
     {
+      "id": "admin-assistant", "kind": "llm", "label": "Company administration assistant",
+      "description": "Interpret a company administrator's message. The console resolves records, checks permissions and asks for confirmation.",
+      "used_by": ["web-admin"],
+      "recommendations": [
+        { "tier": "recommended", "model": "deepseek-v4.1-flash-1214", "why": "The administration service accepts only this model on OpenRouter." }
+      ]
+    },
+    {
+      "id": "voice-recording-summary", "kind": "llm", "label": "Recorded voice call summaries",
+      "description": "After-call summary, disposition and action items (JSON), wrap-up and CRM notes. Runs once per call, so volume drives the cost.",
+      "used_by": ["conv-intel"],
+      "recommendations": [
+        { "tier": "recommended", "model": "claude-haiku-5-5", "why": "Accurate, well-structured summaries at $0.10 / $0.50; a 5-minute call costs a fraction of a cent." },
+        { "tier": "budget", "model": "qwen3.7-flash", "why": "Provisional low-cost text option through OpenRouter: passed short synthetic checks at the lowest cost. Validate on your own calls before relying on it." },
+        { "tier": "alternative", "model": "gpt-6.1-terra", "why": "A second vendor in the same class." },
+        { "tier": "premium", "model": "gemini-4-hydrogen", "why": "Better on long or messy calls and mixed Arabic-English speech." },
+        { "tier": "on_prem", "model": "qwen4-35b-a3b", "why": "Open weights for on-premises sites." }
+      ]
+    },
+    {
       "id": "call-summary", "kind": "llm", "label": "Call summaries",
       "description": "After-call summary, disposition and action items (JSON), wrap-up and CRM notes. Runs once per call, so volume drives the cost.",
       "used_by": ["conv-intel"],
       "recommendations": [
         { "tier": "recommended", "model": "claude-haiku-5-5", "why": "Accurate, well-structured summaries at $0.10 / $0.50; a 5-minute call costs a fraction of a cent." },
+        { "tier": "budget", "model": "qwen3.7-flash", "why": "Provisional low-cost text option through OpenRouter: passed short synthetic checks at the lowest cost. Validate on your own calls before relying on it." },
         { "tier": "alternative", "model": "gpt-6.1-terra", "why": "A second vendor in the same class." },
         { "tier": "premium", "model": "gemini-4-hydrogen", "why": "Better on long or messy calls and mixed Arabic-English speech." },
         { "tier": "on_prem", "model": "qwen4-35b-a3b", "why": "Open weights for on-premises sites." }
+      ]
+    },
+    {
+      "id": "translate", "kind": "llm", "label": "Live translation",
+      "description": "Each live transcript line in the other side's language (Arabic and English) on the agent desktop. Runs on every line, within 1.5 seconds.",
+      "used_by": ["conv-intel"],
+      "recommendations": [
+        { "tier": "recommended", "model": "claude-haiku-5-5", "why": "Fast and accurate on short Arabic and English lines at the lowest price; it runs on every line of every call." },
+        { "tier": "budget", "model": "qwen3.7-flash", "why": "Provisional low-cost text option through OpenRouter. Have a bilingual reviewer check it on your own calls before relying on it." },
+        { "tier": "alternative", "model": "gpt-6-luna", "options": { "openai": { "reasoning_effort": "none" }, "openrouter": { "reasoning": { "effort": "none" } } }, "why": "A second vendor in the same price class." },
+        { "tier": "premium", "model": "gemini-4-hydrogen", "why": "Better with Gulf and Levantine dialect and mixed Arabic and English lines." },
+        { "tier": "on_prem", "model": "qwen4-35b-a3b", "why": "Open weights for on-premises sites; measure its delay on your hardware." }
       ]
     },
     {
@@ -123,6 +159,7 @@
       "used_by": ["conv-intel"],
       "recommendations": [
         { "tier": "recommended", "model": "claude-haiku-5-5", "why": "Reliable JSON extraction at the lowest price; insights run on every call." },
+        { "tier": "budget", "model": "qwen3.7-flash", "why": "Provisional low-cost text option through OpenRouter: passed short synthetic checks at the lowest cost. Validate on your own calls before relying on it." },
         { "tier": "alternative", "model": "gpt-6-luna", "options": { "openai": { "reasoning_effort": "none" }, "openrouter": { "reasoning": { "effort": "none" } } }, "why": "A second vendor in the same price class." },
         { "tier": "premium", "model": "gemini-4-hydrogen", "why": "Better topic grouping on long or mixed-language calls." },
         { "tier": "on_prem", "model": "qwen4-35b-a3b", "why": "Open weights for on-premises sites." }

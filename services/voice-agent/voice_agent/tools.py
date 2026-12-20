@@ -93,9 +93,14 @@ class ToolRunner:
         if self._http and not self._http.closed:
             await self._http.close()
 
-    async def run(self, spec: ToolSpec, arguments: dict[str, Any], *, tenant_id: str, call_id: str) -> Any:
+    async def run(self, spec: ToolSpec, arguments: dict[str, Any], *, tenant_id: str, call_id: str,
+                  grant: str | None = None, tool_call_id: str = "", dry_run: bool = False) -> Any:
+        """dry_run (test calls, P2-04): integration actions are checked but change nothing; plain HTTP
+        tools are not called at all, since nothing tells them it is a test."""
         ex = spec.executor or {}
         kind = ex.get("type", "mock")
+        if dry_run and kind == "http":
+            return {"test_call": True, "not_run": f"{spec.name} calls an outside address; a test call does not run it"}
         if kind == "mock":
             delay = float(ex.get("delay_ms", 0)) / 1000
             if delay:
@@ -118,6 +123,31 @@ class ToolRunner:
                         raise ToolExecutionError(f"HTTP {r.status}")
                     return await r.json(content_type=None)
             except (aiohttp.ClientError, TimeoutError) as e:
+                raise ToolExecutionError(str(e)) from e
+        if kind == "integration":
+            # An action run by services/integrations (ADR 0023): the runtime's service token plus the AI
+            # gateway's single-use grant for exactly these arguments. Write actions are refused without it.
+            http = await self._session()
+            tool = str(ex.get("tool") or spec.name)
+            url = f"{ex['url'].rstrip('/')}/api/v1/tenants/{tenant_id}/integrations/tools/{tool}/invoke"
+            headers = {"X-Correlation-Id": call_id}
+            tok = self.tokens.get("integrations", tenant_id) if self.tokens else None
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
+            body = {"arguments": arguments, "conversation_id": call_id, "tool_call_id": tool_call_id}
+            if dry_run:
+                body["dry_run"] = True
+            elif grant:
+                body["grant"] = grant
+            try:
+                async with http.post(url, json=body, headers=headers,
+                                     timeout=aiohttp.ClientTimeout(total=float(ex.get("timeout_ms", 8000)) / 1000)) as r:
+                    payload = await r.json(content_type=None)
+                    if r.status >= 300:
+                        code = payload.get("code") if isinstance(payload, dict) else None
+                        raise ToolExecutionError(f"{tool}: HTTP {r.status} {code or ''}".strip())
+                    return payload.get("result") if isinstance(payload, dict) else payload
+            except (aiohttp.ClientError, TimeoutError, ValueError) as e:
                 raise ToolExecutionError(str(e)) from e
         if kind == "knowledge":
             # Knowledge search of services/conv-intel (shared with the agent copilot, ADR 0010).

@@ -167,6 +167,7 @@ carries `customer_id`.
 | `zc.conversation.message_status` | `conversation_id`, `message_id`, `status` (`queued`, `sent`, `delivered`, `read`, `failed`), `error` |
 | `zc.conversation.typing` | `conversation_id`, `author` (core NATS only) |
 | `zc.conversation.channel_health` | `channel`, `account_id`, `status` (`ok`, `degraded`, `down`), `detail` (core NATS only) |
+| `zc.conversation.reminder.<status>` | `reminder_id`, `channel`, `status` (`scheduled`, `sent`, `skipped`, `failed`, `cancelled`), `source`, `send_at`, `ref_object`, `ref_id`, `reason`, `conversation_id`. No address or text (section 9) |
 
 Message text is personal data: ADR 0003 section 3 now lists `conversation`
 with `call`, `ai`, `ivr` and `integration`. Retention follows the tenant's
@@ -205,6 +206,36 @@ from `.env`), never returned by the API (write-only), never in events or logs.
   its health shows `down`.
 - WhatsApp voice calls (Business Calling API over SIP) are a separate,
   later task on the telephony side; they enter queues as `voice` contacts.
+
+### 9. Reminders (P4-06, migration 105)
+
+A reminder is one outbound message at a set time: an appointment reminder an AI agent arranges during a call,
+or a message another system schedules. `chn_reminders` holds them; `channels` owns sending.
+
+- **Who schedules.** Staff and services through `POST .../reminders` (source `person` / `api`), and the
+  integrations service's `schedule_reminder` action (source `ai`, ADR 0023 section 12). integrations cannot mint
+  tokens to call `channels`, so it inserts into `chn_reminders` in the shared database as `zen_app` under RLS,
+  with the same validation, and `channels` picks the row up like any other. The one quiet-hours rule lives in
+  SQL (`chn_reminder_due`), so both writers compute the same due time.
+- **Quiet hours.** Per company: time zone, quiet start and end (default 21:00-08:00 UTC). A send time inside
+  them moves to the end (`due_at`). With `not_after` (a booking's start) a due time after it is refused at
+  scheduling (422 on `send_at`), and a reminder still held when quiet hours would pass it is skipped.
+- **Sending.** A loop every 5 s takes due rows through `chn_due_reminders()` (SECURITY DEFINER, ids only, all
+  companies) and sends each in its company's transaction with `FOR UPDATE SKIP LOCKED`, so a reminder arrives
+  within seconds of its time and two replicas never send twice. The message is a `system` message in the
+  customer's open conversation on that account, otherwise in a new closed conversation (`close_reason`
+  `reminder`); a reply starts a normal conversation. It then goes through the outbox like any message. WhatsApp
+  uses the company's approved template (`{{1}}` name, `{{2}}` text) because a reminder is outside the 24-hour
+  window; no template set means `failed` with a reason. The account is the one in the settings, else the only
+  switched-on account of that kind.
+- **Opt-out across channels.** `STOP` / `توقف` (and the other stop words) over SMS or WhatsApp sets
+  `chn_customers.messages_opted_out_at`; `START` clears it; staff can set or clear it
+  (`PATCH customers/{id}` `messages_opt_out`). Merged customers share it. At send time an opted-out customer, or a
+  number on an active `dialer_dnc` entry, is `skipped` with the reason, on every channel.
+- **Cancelling.** `POST .../reminders/{id}/cancel`, and integrations cancels a booking's reminders when
+  `change_booking` moves or cancels it, or when the booking write is undone.
+- **Personal data.** Events carry no address or text. Customer erasure (ADR 0034) deletes a customer's reminders
+  (count `reminders`).
 
 ## Consequences
 

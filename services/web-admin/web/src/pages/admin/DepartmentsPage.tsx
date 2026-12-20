@@ -1,5 +1,5 @@
 import { useMemo, useState, type FormEvent, type ReactNode } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
@@ -96,13 +96,24 @@ export function DepartmentsPage() {
   const tid = useTenantId();
   const { data: me } = useMe();
   const admin = rolesIn(me).has("tenant_admin");
-  const [tab, setTab] = useState<Tab>("departments");
+  const [url,setUrl]=useSearchParams();
+  const key=url.get("tab");
+  const tab:Tab=key==="ring"||key==="paging"?key:"departments";
+  const setTab=(id:Tab)=>setUrl(id==="departments"?{}:{tab:id});
+  const depts=useQuery({queryKey:["departments",tid],queryFn:()=>api<Page<Department>>("/tenants/"+tid+"/departments")});
+  const rings=useQuery({queryKey:["ring-groups",tid,"all"],queryFn:()=>api<Page<RingGroup>>("/tenants/"+tid+"/ring-groups")});
+  const pages=useQuery({queryKey:["paging-groups",tid,"all"],queryFn:()=>api<Page<PagingGroup>>("/tenants/"+tid+"/paging-groups")});
+  const rows=depts.data?.items;
+  const counts=[["Departments",rows?.length],["Without a manager",rows?.filter(d=>!d.managers?.length).length],["Ring groups",rings.data?.items.length],["Paging & intercom",pages.data?.items.length]];
   return (
     <div className="mx-auto max-w-7xl px-6 py-8">
       <PageHeader
         title="Departments and groups"
         description="Teams with their own members, managers, office hours, receptionist and call routing, plus the ring groups and paging groups that reach them."
       />
+      <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">{counts.map(([label,n])=>
+        <Card className="p-4" key={label}><div className="text-xs text-muted-fg">{label}</div><div className="mt-1 text-2xl font-semibold">{n??"—"}</div></Card>
+      )}</div>
       <Tabs value={tab} onChange={setTab} tabs={[{ id: "departments", label: "Departments" }, { id: "ring", label: "Ring groups" }, { id: "paging", label: "Paging and intercom" }]} />
       {tab === "departments" && <DepartmentsTab tid={tid} admin={admin} />}
       {tab === "ring" && <RingGroupsTab tid={tid} canAdd={admin} />}
@@ -111,24 +122,46 @@ export function DepartmentsPage() {
   );
 }
 
+function ListError({retry}:{retry:()=>void}) {
+  return <div className="p-4 text-sm" role="alert">List unavailable. <button className="text-primary underline" onClick={retry}>Retry</button></div>;
+}
+function ListSearch({value,onChange,label}:{value:string;onChange:(s:string)=>void;label:string}) {
+  return <input type="search" className="mb-3 h-10 w-full max-w-md rounded-lg border border-border bg-card px-3 text-sm" aria-label={label} placeholder={label} value={value} onChange={e=>onChange(e.target.value)}/>;
+}
+
 function DepartmentsTab({ tid, admin }: { tid: string; admin: boolean }) {
   const list = useQuery({ queryKey: ["departments", tid], queryFn: () => api<Page<Department>>(`/tenants/${tid}/departments`) });
   const [creating, setCreating] = useState(false);
   const items = list.data?.items ?? [];
+  const [term,setTerm]=useState("");
+  const [attention,setAttention]=useState("all");
   const tree = useMemo(() => {
     const kids = new Map<string | null, Department[]>();
     for (const d of items) kids.set(d.parent_id && items.some((x) => x.id === d.parent_id) ? d.parent_id : null, [...(kids.get(d.parent_id && items.some((x) => x.id === d.parent_id) ? d.parent_id : null) ?? []), d]);
     const out: Array<{ d: Department; depth: number }> = [];
     const walk = (p: string | null, depth: number) => (kids.get(p) ?? []).forEach((d) => { out.push({ d, depth }); walk(d.id, depth + 1); });
     walk(null, 0);
-    return out;
-  }, [items]);
+    return out.filter(({d})=>{
+      const text=[d.name,d.description,d.operator_extension,...(d.managers??[])].join(" ").toLowerCase();
+      return text.includes(term.trim().toLowerCase()) && (attention==="all" ||
+        (attention==="manager"&&!d.managers?.length)||(attention==="empty"&&!d.member_count)||
+        (attention==="operator"&&!d.operator_extension)||(attention==="closed"&&d.hours_now!=="open"));
+    });
+  }, [items,term,attention]);
+  if(list.isError)return <ListError retry={()=>void list.refetch()}/>;
   return (
     <>
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <input className="h-10 min-w-0 flex-1 rounded-lg border border-border bg-card px-3 text-sm" type="search" value={term} onChange={e=>setTerm(e.target.value)} placeholder="Department, manager or operator" aria-label="Search departments"/>
+        <select className="h-10 rounded-lg border border-border bg-card px-3 text-sm" aria-label="Department filter" value={attention} onChange={e=>setAttention(e.target.value)}>
+          <option value="all">All departments</option><option value="manager">No manager</option><option value="operator">No operator</option>
+          <option value="empty">No members</option><option value="closed">Outside hours</option>
+        </select>
+      </div>
       <TableCard
         loading={list.isLoading}
-        toolbar={<><span className="text-[13px] text-muted-fg">{items.length} departments</span>{admin && <Button className="ml-auto" size="sm" onClick={() => setCreating(true)}><Plus className="h-4 w-4" />New department</Button>}</>}
-        empty={items.length === 0 ? (
+        toolbar={<><span className="text-[13px] text-muted-fg">{tree.length} of {items.length} departments</span>{admin && <Button className="ml-auto" size="sm" onClick={() => setCreating(true)}><Plus className="h-4 w-4" />New department</Button>}</>}
+        empty={items.length&&!tree.length?<EmptyState title="No matching departments"/>: items.length === 0 ? (
           <EmptyState icon={<Building2 />} title="No departments yet" description="A department groups people (Sales, Support, Finance) with their own managers, office hours, receptionist and after-hours routing." action={admin && <Button onClick={() => setCreating(true)}><Plus className="h-4 w-4" />New department</Button>} />
         ) : null}
       >
@@ -148,7 +181,7 @@ function DepartmentsTab({ tid, admin }: { tid: string; admin: boolean }) {
                 <Td className="text-right tabular">{d.member_count ?? 0}</Td>
                 <Td><div className="flex items-center gap-2">{hoursBadge(d.hours_now)}<span className="text-[12px] text-muted-fg">{d.hours_mode === "always" ? "Always open" : d.hours_schedule ?? "Parent's hours"}</span></div></Td>
                 <Td className="font-mono">{d.operator_extension ?? <span className="font-sans text-muted-fg">–</span>}</Td>
-                <Td className="text-[12.5px] text-muted-fg">{d.ring_group_count ?? 0} ring · {d.paging_group_count ?? 0} paging</Td>
+                <Td className="text-[12.5px] text-muted-fg"><Link className="text-primary hover:underline" to={tenantPath(tid,"departments/"+d.id+"?tab=groups")}>{d.ring_group_count ?? 0} ring · {d.paging_group_count ?? 0} paging</Link></Td>
               </tr>
             ))}
           </tbody>
@@ -237,7 +270,10 @@ export function DepartmentPage() {
   const admin = rolesIn(me).has("tenant_admin");
   const nav = useNavigate();
   const qc = useQueryClient();
-  const [tab, setTab] = useState<DTab>("members");
+  const [url,setUrl]=useSearchParams();
+  const key=url.get("tab");
+  const tab:DTab=key==="hours"||key==="groups"||key==="rights"||key==="options"?key:"members";
+  const setTab=(id:DTab)=>setUrl(id==="members"?{}:{tab:id});
   const [deleting, setDeleting] = useState(false);
   const q = useQuery({ queryKey: ["department", tid, deptId], queryFn: () => api<Department>(`/tenants/${tid}/departments/${deptId}`) });
   const remove = useMutation({
@@ -248,7 +284,7 @@ export function DepartmentPage() {
   const d = q.data;
   const rights = new Set(d?.my_rights ?? []);
   const can = (r: Right) => admin || rights.has(r);
-  if (q.isError) return <div className="mx-auto max-w-5xl px-6 py-8"><EmptyState icon={<Building2 />} title="Department not found" action={<Link to={tenantPath(tid, "departments")}><Button variant="secondary">Back to departments</Button></Link>} /></div>;
+  if (q.isError) return <div className="mx-auto max-w-5xl px-6 py-8"><EmptyState icon={<Building2 />} title={q.error instanceof ApiError && q.error.status===404?"Department not found":"Unable to load department"} description={errorText(q.error)} action={<Link to={tenantPath(tid, "departments")}><Button variant="secondary">Back to departments</Button></Link>} /></div>;
   return (
     <div className="mx-auto max-w-6xl px-6 py-8">
       <Link to={tenantPath(tid, "departments")} className="mb-3 inline-flex items-center gap-1.5 text-[13px] text-muted-fg hover:text-fg"><ArrowLeft className="h-4 w-4" />Departments</Link>
@@ -315,12 +351,14 @@ function MembersTab({ tid, d, canManage, admin }: { tid: string; d: Department; 
     mutationFn: (uid: string) => del(`/tenants/${tid}/departments/${d.id}/members/${uid}`),
     onSuccess: () => { toast.success("Removed from the department"); refresh(); }, onError: (e) => toast.error(errorText(e)),
   });
-  const members = d.members ?? [];
+  const [term,search]=useState("");
+  const members=(d.members??[]).filter(m=>[m.display_name,m.email,m.extension,m.role].join(" ").toLowerCase().includes(term.trim().toLowerCase()));
   return (
     <>
+      <ListSearch value={term} onChange={search} label="Search members by name, extension or role"/>
       <TableCard loading={false}
         toolbar={<><span className="text-[13px] text-muted-fg">{members.length} members</span>{canManage && <Button className="ml-auto" size="sm" onClick={() => setAdding(true)}><UserPlus className="h-4 w-4" />Add people</Button>}</>}
-        empty={members.length === 0 ? <EmptyState icon={<Users />} title="Nobody here yet" description="Add the people who work in this department. Members can pick up each other's calls with *8 and reach the receptionist with 0." action={canManage && <Button onClick={() => setAdding(true)}><UserPlus className="h-4 w-4" />Add people</Button>} /> : null}>
+        empty={term&&!members.length?<EmptyState title="No matching members"/>: members.length === 0 ? <EmptyState icon={<Users />} title="Nobody here yet" description="Add the people who work in this department. Members can pick up each other's calls with *8 and reach the receptionist with 0." action={canManage && <Button onClick={() => setAdding(true)}><UserPlus className="h-4 w-4" />Add people</Button>} /> : null}>
         <Table>
           <thead><tr><Th>Person</Th><Th>Extension</Th><Th>Status</Th><Th>Role in the department</Th>{canManage && <Th className="w-12" />}</tr></thead>
           <tbody>
@@ -334,7 +372,7 @@ function MembersTab({ tid, d, canManage, admin }: { tid: string; d: Department; 
                     <Select value={m.role} onValueChange={(v) => role.mutate({ uid: m.user_id, r: v as DeptRole })} options={ROLES.filter((r) => admin || r.value !== "manager").map((r) => ({ value: r.value, label: r.label }))} />
                   ) : <Badge tone={m.role === "manager" ? "info" : "neutral"}>{ROLES.find((r) => r.value === m.role)?.label}</Badge>}
                 </Td>
-                {canManage && <Td>{(admin || m.role !== "manager") && <Button variant="ghost" size="iconSm" aria-label={`Remove ${m.display_name}`} onClick={() => remove.mutate(m.user_id)}><X className="h-4 w-4" /></Button>}</Td>}
+                {canManage && <Td>{(admin || m.role !== "manager") && <Button variant="ghost" size="iconSm" aria-label={`Remove ${m.display_name}`} disabled={remove.isPending} onClick={() => {if(window.confirm("Remove "+m.display_name+" from "+d.name+"? This changes their access to this department."))remove.mutate(m.user_id)}}><X className="h-4 w-4" /></Button>}</Td>}
               </tr>
             ))}
           </tbody>
@@ -537,15 +575,18 @@ function RingGroupsTab({ tid, canAdd, departmentId }: { tid: string; canAdd: boo
   const [deleting, setDeleting] = useState<RingGroup | null>(null);
   const remove = useMutation({
     mutationFn: (g: RingGroup) => del(`/tenants/${tid}/ring-groups/${g.id}`),
-    onSuccess: () => { toast.success("Ring group deleted"); setDeleting(null); qc.invalidateQueries({ queryKey: ["ring-groups", tid] }); qc.invalidateQueries({ queryKey: ["department", tid] }); },
+    onSuccess: () => { toast.success("Ring group deleted"); setDeleting(null); qc.invalidateQueries({ queryKey: ["ring-groups", tid] }); qc.invalidateQueries({ queryKey: ["department", tid] }); qc.invalidateQueries({ queryKey: ["departments",tid] }); },
     onError: (e) => toast.error(errorText(e)),
   });
-  const items = list.data?.items ?? [];
+  const [term,search]=useState("");
+  const items=(list.data?.items??[]).filter(g=>[g.name,g.number,g.department_name,g.member_list].join(" ").toLowerCase().includes(term.trim().toLowerCase()));
+  if(list.isError)return <ListError retry={()=>void list.refetch()}/>;
   return (
     <>
+      <ListSearch value={term} onChange={search} label="Search groups by name, number or department"/>
       <TableCard loading={list.isLoading}
         toolbar={<><span className="text-[13px] font-medium">Ring groups</span><span className="text-[13px] text-muted-fg">{items.length}</span>{canAdd && <Button className="ml-auto" size="sm" onClick={() => setEditing("new")}><Plus className="h-4 w-4" />New ring group</Button>}</>}
-        empty={items.length === 0 ? <EmptyState icon={<Phone />} title="No ring groups" description="A ring group is a number that rings several people: all at once, in order, or taking turns. Point a phone number or IVR option at it." action={canAdd && <Button onClick={() => setEditing("new")}><Plus className="h-4 w-4" />New ring group</Button>} /> : null}>
+        empty={term&&!items.length?<EmptyState title="No matching groups"/>: items.length === 0 ? <EmptyState icon={<Phone />} title="No ring groups" description="A ring group is a number that rings several people: all at once, in order, or taking turns. Point a phone number or IVR option at it." action={canAdd && <Button onClick={() => setEditing("new")}><Plus className="h-4 w-4" />New ring group</Button>} /> : null}>
         <Table>
           <thead><tr><Th>Ring group</Th><Th>Number</Th>{!departmentId && <Th>Department</Th>}<Th>How it rings</Th><Th>Members</Th><Th>Now</Th><Th>No answer</Th><Th className="w-12" /></tr></thead>
           <tbody>
@@ -632,7 +673,7 @@ function RingGroupForm({ tid, g, departmentId, onClose, onSaved }: { tid: string
         </div>
         <div className="grid gap-4 sm:grid-cols-3">
           <Field label="How it rings"><Select value={f.strategy} onValueChange={(v) => set("strategy", v as RingGroup["strategy"])} options={STRATEGIES} /></Field>
-          <Field label={f.strategy === "ring_all" ? "Ring for (seconds)" : "Ring each for (seconds)"} error={fe(err, "ring_seconds")}><Input type="number" min={5} max={300} value={f.ring_seconds} onChange={(e) => set("ring_seconds", Number(e.target.value))} /></Field>
+          <Field label={f.strategy === "ring_all" ? "Ring for (seconds)" : "Ring each for (seconds)"} error={fe(err, "ring_seconds")}><Input type="number" min={1} max={300} value={f.ring_seconds} onChange={(e) => set("ring_seconds", Number(e.target.value))} /></Field>
           {f.strategy !== "ring_all" && <Field label="Times through the list" error={fe(err, "rounds")}><Select value={String(f.rounds)} onValueChange={(v) => set("rounds", Number(v))} options={[1, 2, 3].map((n) => ({ value: String(n), label: String(n) }))} /></Field>}
         </div>
         <Field label={`Members (${f.members.length})`} hint={f.strategy === "ring_all" ? "Everyone rings together." : "Rings top to bottom. Use the arrows to change the order."} error={fe(err, "members")}>
@@ -701,15 +742,18 @@ function PagingTab({ tid, canAdd, departmentId }: { tid: string; canAdd: boolean
   const [deleting, setDeleting] = useState<PagingGroup | null>(null);
   const remove = useMutation({
     mutationFn: (g: PagingGroup) => del(`/tenants/${tid}/paging-groups/${g.id}`),
-    onSuccess: () => { toast.success("Paging group deleted"); setDeleting(null); qc.invalidateQueries({ queryKey: ["paging-groups", tid] }); qc.invalidateQueries({ queryKey: ["department", tid] }); },
+    onSuccess: () => { toast.success("Paging group deleted"); setDeleting(null); qc.invalidateQueries({ queryKey: ["paging-groups", tid] }); qc.invalidateQueries({ queryKey: ["department", tid] }); qc.invalidateQueries({ queryKey: ["departments",tid] }); },
     onError: (e) => toast.error(errorText(e)),
   });
-  const items = list.data?.items ?? [];
+  const [term,search]=useState("");
+  const items=(list.data?.items??[]).filter(g=>[g.name,g.number,g.department_name,g.member_list].join(" ").toLowerCase().includes(term.trim().toLowerCase()));
+  if(list.isError)return <ListError retry={()=>void list.refetch()}/>;
   return (
     <>
+      <ListSearch value={term} onChange={search} label="Search groups by name, number or department"/>
       <TableCard loading={list.isLoading}
         toolbar={<><span className="text-[13px] font-medium">Paging and intercom</span><span className="text-[13px] text-muted-fg">{items.length}</span>{canAdd && <Button className="ml-auto" size="sm" onClick={() => setEditing("new")}><Plus className="h-4 w-4" />New paging group</Button>}</>}
-        empty={items.length === 0 ? <EmptyState icon={<Megaphone />} title="No paging groups" description="Dial one number to speak through the speakers of several desk phones at once (page), or have them answer hands-free so people can talk back (intercom)." action={canAdd && <Button onClick={() => setEditing("new")}><Plus className="h-4 w-4" />New paging group</Button>} /> : null}>
+        empty={term&&!items.length?<EmptyState title="No matching groups"/>: items.length === 0 ? <EmptyState icon={<Megaphone />} title="No paging groups" description="Dial one number to speak through the speakers of several desk phones at once (page), or have them answer hands-free so people can talk back (intercom)." action={canAdd && <Button onClick={() => setEditing("new")}><Plus className="h-4 w-4" />New paging group</Button>} /> : null}>
         <Table>
           <thead><tr><Th>Paging group</Th><Th>Number</Th>{!departmentId && <Th>Department</Th>}<Th>Type</Th><Th>Phones</Th><Th>Who can call it</Th><Th className="w-12" /></tr></thead>
           <tbody>

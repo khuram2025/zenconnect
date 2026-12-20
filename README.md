@@ -1,5 +1,7 @@
 # ZenConnect
 
+See the [cloud deployment and mobile release guide](docs/cloud-release.md) for the AWS services, private configuration and Android 1.1 build.
+
 AI-first IP-PBX and contact center, shipped as an on-site appliance.
 
 This repository currently holds:

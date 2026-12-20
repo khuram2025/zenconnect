@@ -471,12 +471,13 @@ func (s *Store) SetDelivery(ctx context.Context, tid, id string, to []string, de
 	})
 }
 
-// ListRuns lists recent runs, newest first.
-func (s *Store) ListRuns(ctx context.Context, tid string, scheduleID string, limit int, before *time.Time) ([]Run, error) {
+// ListRuns lists runs, newest first; requestedBy (when not empty) keeps only that person's.
+func (s *Store) ListRuns(ctx context.Context, tid string, scheduleID string, limit int, before *time.Time, requestedBy string) ([]Run, error) {
 	var out []Run
 	err := s.InTenant(ctx, tid, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT `+runCols+` FROM rpt_runs WHERE ($1 = '' OR schedule_id::text = $1)
-		    AND ($2::timestamptz IS NULL OR started_at < $2) ORDER BY started_at DESC LIMIT $3`, scheduleID, before, limit)
+		    AND ($2::timestamptz IS NULL OR started_at < $2) AND ($4 = '' OR requested_by = $4)
+		    ORDER BY started_at DESC LIMIT $3`, scheduleID, before, limit, requestedBy)
 		if err != nil {
 			return err
 		}
@@ -640,4 +641,21 @@ func nullJSON(b json.RawMessage) any {
 		return nil
 	}
 	return []byte(b)
+}
+
+// SupervisorScope is what a supervisor may see when the company limits supervisors to their own queues
+// (migration 115, access_supervisor_scope): ok is false for the whole company. Agents are the acd agent ids
+// of the extensions.
+func (s *Store) SupervisorScope(ctx context.Context, tid, user string) (ok bool, queues, extensions, agents []string, err error) {
+	err = s.InTenant(ctx, tid, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT x.scoped, x.queue_ids::text[], x.extensions,
+		    coalesce((SELECT array_agg(a.id::text ORDER BY a.id) FROM acd_agents a JOIN sip_subscribers u ON u.id = a.sip_subscriber_id
+		               WHERE u.username = ANY (x.extensions)), '{}')
+		  FROM access_supervisor_scope($1::uuid) x`, user).Scan(&ok, &queues, &extensions, &agents)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Not a person of this company (a service's or a test's token): the company rule does not apply.
+		return false, nil, nil, nil, nil
+	}
+	return
 }

@@ -21,6 +21,7 @@ export const SERVICE_LABEL: Record<string, string> = {
   "ai-gateway": "AI gateway",
   collab: "Team chat and presence",
   recordings: "Call recording",
+  ops: "System monitoring",
 };
 
 export function useServices() {

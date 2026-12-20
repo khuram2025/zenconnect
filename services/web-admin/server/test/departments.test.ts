@@ -123,6 +123,11 @@ suite("departments, ring groups and paging groups (migrations 033/034)", () => {
     expect(r.body).toMatchObject({ number: "6200", hours_mode: "department", department_name: "Sales", strategy: "round_robin" });
     expect(r.body.members.map((m: any) => m.extension ?? m.external_number)).toEqual(["1002", "1001", "+966501234567"]);
 
+    // A free 80xx number can belong to a group. A real queue still reserves its own number.
+    await dbi.admin.query("INSERT INTO acd_queues (tenant_id, name, display_name, number) VALUES ($1,'support','Support','8001')", [acme]);
+    const pilot = await root.post(`/tenants/${acme}/ring-groups`, { name: "Pilot", number: "8020" });
+    expect(pilot.status).toBe(201);
+    expect((await root.del(`/tenants/${acme}/ring-groups/${pilot.body.id}`)).status).toBe(204);
     for (const n of ["1001", "6200", "8001", "3001", "7001"]) {
       const x = await root.post(`/tenants/${acme}/ring-groups`, { name: "X", number: n });
       expect(x.status, n).toBe(422);

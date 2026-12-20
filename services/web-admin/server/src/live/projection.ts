@@ -46,6 +46,8 @@ export interface LiveCall {
   ended_at: number | null;
   sentiment: number | null;
   topic: string | null;
+  /** When an AI agent handed this call over with a brief (P2-06); the brief is in callDetail. */
+  ai_handoff_at?: number | null;
 }
 
 export interface LiveAgent {
@@ -83,10 +85,117 @@ export interface QueueStat {
   external?: boolean;
   /** ACD's figure: answered within SLA / (answered + abandoned - short abandons). */
   service_level_pct?: number | null;
+  /** Targets (P1-10, migration 073): the queue's own goal and abandon limit in %; null = none set. */
+  service_level_goal_pct?: number | null;
+  abandon_limit_pct?: number | null;
+  /** ACD's figure: abandoned (less short abandons) / (answered + abandoned - short abandons). */
+  abandon_rate_pct?: number | null;
+  /** Targets the queue misses now ("service_level", "abandon"), as the ACD judged them. */
+  below_target?: string[];
 }
 
-export interface Segment { at: number; speaker: "customer" | "agent" | "ai"; text: string; lang: string }
-export interface Suggestion { id: string; at: number; kind: string; title: string; text: string }
+/** Today's contacts a queue needs before its targets are judged (as the ACD's TargetMinContacts). */
+export const TARGET_MIN_CONTACTS = 10;
+/** Service level shown as a reference when a queue has no goal of its own (never called its goal). */
+export const SL_REFERENCE_PCT = 80;
+
+export interface QueueTargets {
+  serviceLevel: number | null;
+  abandonRate: number | null;
+  goal: number | null;
+  limit: number | null;
+  below: Array<"service_level" | "abandon">;
+}
+
+/**
+ * A queue against its own targets. ACD queues carry the ACD's judgement; simulated queues (demo
+ * companies) are judged here the same way: at least TARGET_MIN_CONTACTS contacts today, service
+ * level under the goal, abandon rate over the limit. No goal or limit set: never below target.
+ */
+export function queueTargets(q: QueueStat): QueueTargets {
+  const den = q.answered + q.abandoned;
+  const serviceLevel = q.service_level_pct ?? (q.sla_seconds > 0 && den ? Math.round((1000 * q.answered_in_sla) / den) / 10 : null);
+  const abandonRate = q.abandon_rate_pct ?? (den ? Math.round((1000 * q.abandoned) / den) / 10 : null);
+  const goal = q.service_level_goal_pct ?? null;
+  const limit = q.abandon_limit_pct ?? null;
+  let below: QueueTargets["below"];
+  if (q.external && q.below_target) below = q.below_target.filter((x): x is "service_level" | "abandon" => x === "service_level" || x === "abandon");
+  else {
+    below = [];
+    if (den >= TARGET_MIN_CONTACTS) {
+      if (goal != null && serviceLevel != null && serviceLevel < goal) below.push("service_level");
+      if (limit != null && abandonRate != null && abandonRate > limit) below.push("abandon");
+    }
+  }
+  return { serviceLevel, abandonRate, goal, limit, below };
+}
+
+export interface Segment {
+  at: number; speaker: "customer" | "agent" | "ai"; text: string; lang: string;
+  /** conv-intel's sequence number, and the live translation of the line when one arrived (P2-10). */
+  seq?: number; translation?: string; translation_lang?: string;
+}
+export interface Suggestion {
+  id: string; at: number; kind: string; title: string; text: string;
+  /** P2-09 replies: rule, knowledge or model; the customer's language; the reply in English when that is not en. */
+  source?: string; language?: string; english?: string; rephrase_of?: string;
+  citations?: Array<{ article_id: string; title: string }>;
+}
+/** A "detected so far" chip on a live call (P2-09, insight.detected_updated). */
+export interface DetectedChip { kind: string; label: string; value: string }
+/** What an AI agent tells the person taking over its call (P2-06, voice.handoff_requested). */
+export interface AiBrief {
+  at: number;
+  agent: { id: string | null; name: string | null };
+  /** One line, said or shown before the call connects. */
+  brief: string;
+  summary: string;
+  sentiment: "negative" | "neutral" | "positive" | null;
+  intent: string | null;
+  reason: string | null;
+  language: string | null;
+  /** Only whether and how the caller was verified, never other facts. */
+  identity: { verified: boolean; otp_verified?: boolean; method?: string };
+  actions: Array<{ tool: string; label: string; outcome: string }>;
+  queue: string | null;
+}
+
+const str = (v: unknown, max: number): string | null => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null);
+
+/** The brief from a voice.handoff_requested event, keeping only what the agent's screen needs. */
+export function briefFrom(env: Envelope): { callId: string; brief: AiBrief } | null {
+  if (env.type !== "zc.voice.handoff_requested") return null;
+  const d = (env.data ?? {}) as Record<string, any>;
+  const callId = callIdOf(env);
+  if (!callId) return null;
+  const ident = (d.identity && typeof d.identity === "object" ? d.identity : {}) as Record<string, unknown>;
+  const identity: AiBrief["identity"] = { verified: ident.verified === true };
+  if (ident.otp_verified === true) identity.otp_verified = true;
+  const method = str(ident.method, 40);
+  if (method) identity.method = method;
+  const sentiment = d.sentiment === "negative" || d.sentiment === "neutral" || d.sentiment === "positive" ? d.sentiment : null;
+  const actions = (Array.isArray(d.actions) ? d.actions : []).slice(-10).flatMap((a: any) => {
+    const tool = str(a?.tool, 64);
+    return tool ? [{ tool, label: str(a?.label, 80) ?? tool, outcome: str(a?.outcome, 40) ?? "done" }] : [];
+  });
+  return {
+    callId,
+    brief: {
+      at: Date.parse(d.handed_over_at ?? env.time) || Date.parse(env.time) || Date.now(),
+      agent: { id: str(d.agent?.id, 64), name: str(d.agent?.name, 120) },
+      brief: str(d.brief, 300) ?? "",
+      summary: str(d.summary, 1200) ?? "",
+      sentiment,
+      intent: str(d.intent, 80),
+      reason: str(d.reason, 40),
+      language: str(d.language, 16),
+      identity,
+      actions,
+      queue: str(d.queue, 120),
+    },
+  };
+}
+
 export interface Alert { id: string; at: number; severity: "info" | "warning" | "critical"; message: string; call_uuid?: string; agent_extension?: string }
 
 /** The call an event is about: ADR 0004 `call_id`, or the simulator's `call_uuid`. */
@@ -102,7 +211,27 @@ export function segmentFrom(env: Envelope): { callId: string; seg: Segment } | n
   const callId = callIdOf(env);
   if (!callId) return null;
   const speaker = d.speaker === "agent" ? "agent" : d.speaker === "system" || d.speaker === "ai" ? "ai" : "customer";
-  return { callId, seg: { at: Date.parse(env.time) || Date.now(), speaker, text: String(d.text ?? ""), lang: d.lang ?? "en" } };
+  const seg: Segment = { at: Date.parse(env.time) || Date.now(), speaker, text: String(d.text ?? ""), lang: d.lang ?? "en" };
+  if (typeof d.seq === "number") seg.seq = d.seq;
+  return { callId, seg };
+}
+
+/** A live translation of one transcript line (insight.segment_translated, P2-10). */
+export function translationFrom(env: Envelope): { callId: string; seq: number; translation: string; lang: string } | null {
+  if (env.type !== "zc.insight.segment_translated") return null;
+  const d = env.data as Record<string, any>;
+  const callId = callIdOf(env);
+  if (!callId || typeof d.seq !== "number" || typeof d.translation !== "string" || !d.translation) return null;
+  return { callId, seq: d.seq, translation: d.translation.slice(0, 2000), lang: String(d.target_lang ?? "") };
+}
+
+/** The transcript with one line's translation added (a new array when it changed). */
+export function withTranslation(segs: Segment[], t: { seq: number; translation: string; lang: string }): Segment[] {
+  const i = segs.findIndex((x) => x.seq === t.seq);
+  if (i < 0) return segs;
+  const out = segs.slice();
+  out[i] = { ...segs[i]!, translation: t.translation, translation_lang: t.lang };
+  return out;
 }
 
 /** A copilot suggestion carried by an event (insight.suggestion_made or the simulator's ai.suggestion_made). */
@@ -111,7 +240,22 @@ export function suggestionFrom(env: Envelope): { callId: string; sug: Suggestion
   const d = env.data as Record<string, any>;
   const callId = callIdOf(env);
   if (!callId) return null;
-  return { callId, sug: { id: d.suggestion_id ?? env.id, at: Date.parse(env.time) || Date.now(), kind: d.kind, title: d.title, text: d.text } };
+  const sug: Suggestion = { id: d.suggestion_id ?? env.id, at: Date.parse(env.time) || Date.now(), kind: d.kind, title: d.title, text: d.text };
+  if (typeof d.source === "string") sug.source = d.source;
+  if (typeof d.language === "string" && d.language) sug.language = d.language;
+  if (typeof d.english === "string" && d.english) sug.english = d.english;
+  if (typeof d.rephrase_of === "string" && d.rephrase_of) sug.rephrase_of = d.rephrase_of;
+  if (Array.isArray(d.citations) && d.citations.length) sug.citations = d.citations.map((c: any) => ({ article_id: String(c?.article_id ?? ""), title: String(c?.title ?? "") }));
+  return { callId, sug };
+}
+
+/** The "detected so far" chips carried by insight.detected_updated (P2-09). */
+export function detectedFrom(env: Envelope): { callId: string; chips: DetectedChip[] } | null {
+  if (env.type !== "zc.insight.detected_updated") return null;
+  const d = env.data as Record<string, any>;
+  const callId = callIdOf(env);
+  if (!callId || !Array.isArray(d.chips)) return null;
+  return { callId, chips: d.chips.slice(0, 12).map((c: any) => ({ kind: String(c?.kind ?? ""), label: String(c?.label ?? ""), value: String(c?.value ?? "") })) };
 }
 
 const SLA_SECONDS = 20;
@@ -124,6 +268,10 @@ export class TenantLive {
   alerts: Alert[] = [];
   transcripts = new Map<string, Segment[]>();
   suggestions = new Map<string, Suggestion[]>();
+  /** "Detected so far" chips by call id (P2-09). */
+  detected = new Map<string, DetectedChip[]>();
+  /** AI handover briefs by call id (P2-06); kept with the call, served only through callDetail. */
+  briefs = new Map<string, AiBrief>();
   /** ACD queue id -> queue name shown on screens. */
   queueNames = new Map<string, string>();
   /** ACD contact id -> call id, to place agents on the right call. */
@@ -131,12 +279,23 @@ export class TenantLive {
   day = new Date().toDateString();
   last_event_at = 0;
 
+  /** Targets of simulated queues (demo companies), by display name; ACD queues carry their own. */
+  targets = new Map<string, { goal: number | null; limit: number | null }>();
+
+  setTargets(name: string, goal: number | null, limit: number | null) {
+    this.targets.set(name, { goal, limit });
+    const q = this.queues.get(name);
+    if (q && !q.external) Object.assign(q, { service_level_goal_pct: goal, abandon_limit_pct: limit });
+  }
+
   /** Queue row by key: the ACD queue id when known, else the name (simulator). */
   private queue(key: string, name?: string | null): QueueStat {
     let q = this.queues.get(key);
     if (q && name) q.name = name;
     if (!q) {
-      q = { name: name ?? key, waiting: 0, longest_wait_since: null, offered: 0, answered: 0, abandoned: 0, answered_in_sla: 0, sla_seconds: SLA_SECONDS, handle_seconds: 0 };
+      const t = this.targets.get(name ?? key);
+      q = { name: name ?? key, waiting: 0, longest_wait_since: null, offered: 0, answered: 0, abandoned: 0, answered_in_sla: 0, sla_seconds: SLA_SECONDS, handle_seconds: 0,
+        service_level_goal_pct: t?.goal ?? null, abandon_limit_pct: t?.limit ?? null };
       this.queues.set(key, q);
     }
     return q;
@@ -187,6 +346,7 @@ export class TenantLive {
       ended_at: null,
       sentiment: null,
       topic: d.topic ?? d.intent ?? null,
+      ai_handoff_at: this.briefs.get(id)?.at ?? null,
     };
   }
 
@@ -261,6 +421,10 @@ export class TenantLive {
       sla_seconds: Number(d.sla_seconds ?? SLA_SECONDS),
       handle_seconds: Math.round(Number(d.avg_talk_seconds ?? 0) * Number(t.answered ?? 0)),
       service_level_pct: d.service_level_pct ?? null,
+      service_level_goal_pct: d.service_level_goal_pct ?? null,
+      abandon_limit_pct: d.abandon_limit_pct ?? null,
+      abandon_rate_pct: d.abandon_rate_pct ?? null,
+      below_target: Array.isArray(d.below_target) ? d.below_target.map(String) : [],
     });
   }
 
@@ -472,6 +636,14 @@ export class TenantLive {
       case "zc.queue.stats_updated":
         this.stats(d, at);
         break;
+      case "zc.queue.below_target":
+      case "zc.queue.on_target": {
+        // The ACD's crossing events: keep the flag even when the next stats snapshot is a while away.
+        const key = d.queue_id ? String(d.queue_id) : null;
+        const q = key ? this.queues.get(key) : undefined;
+        if (q) q.below_target = Array.isArray(d.below_target) ? d.below_target.map(String) : [];
+        break;
+      }
 
       // ---- transcripts, sentiment, copilot (conv-intel, ADR 0010; the simulator's call/ai events) ----
       case "zc.insight.segment_transcribed":
@@ -500,12 +672,35 @@ export class TenantLive {
         this.suggestions.set(s.callId, list);
         break;
       }
+      case "zc.insight.segment_translated": {
+        const x = translationFrom(env);
+        const list = x ? this.transcripts.get(x.callId) : undefined;
+        if (x && list) this.transcripts.set(x.callId, withTranslation(list, x));
+        break;
+      }
+      case "zc.insight.detected_updated": {
+        const x = detectedFrom(env);
+        if (x) this.detected.set(x.callId, x.chips);
+        break;
+      }
       case "zc.insight.alert_raised":
       case "zc.ai.alert_raised": {
         const alertId = d.alert_id ?? env.id;
         this.alerts = this.alerts.filter((x) => x.id !== alertId);
         this.alerts.unshift({ id: alertId, at, severity: d.severity ?? "warning", message: String(d.message), call_uuid: id ?? undefined, agent_extension: d.agent_extension ?? undefined });
         if (this.alerts.length > 30) this.alerts.pop();
+        break;
+      }
+      // ---- AI agent handover (voice-agent, ADR 0011 §5, P2-06) ----
+      case "zc.voice.handoff_requested": {
+        if (!id) break;
+        const b = briefFrom(env);
+        if (b) this.briefs.set(id, b.brief);
+        const c = this.calls.get(id);
+        if (c) {
+          c.ai_handoff_at = b?.brief.at ?? at;
+          if (b?.brief.intent) c.topic ??= b.brief.intent;
+        }
         break;
       }
       case "zc.insight.alert_resolved":
@@ -556,9 +751,13 @@ export class TenantLive {
         this.calls.delete(id);
         this.transcripts.delete(id);
         this.suggestions.delete(id);
+        this.detected.delete(id);
+        this.briefs.delete(id);
         if (c.contact_id) this.contacts.delete(c.contact_id);
       }
     }
+    // A brief for a call this projection never saw (e.g. started before a restart): drop it after a while.
+    for (const [id, b] of this.briefs) if (!this.calls.has(id) && now - b.at > 30 * 60_000) this.briefs.delete(id);
   }
 
   snapshot() {
@@ -583,6 +782,7 @@ export class TenantLive {
     s.queues.forEach((q) => {
       t.queues.set(q.id ?? q.name, { ...q });
       if (q.id) t.queueNames.set(q.id, q.name);
+      if (!q.external) t.targets.set(q.name, { goal: q.service_level_goal_pct ?? null, limit: q.abandon_limit_pct ?? null });
     });
     t.alerts = [...s.alerts];
     t.last_event_at = s.server_time;
@@ -592,6 +792,6 @@ export class TenantLive {
   callDetail(uuid: string) {
     const call = this.calls.get(uuid);
     if (!call) return null;
-    return { call, transcript: this.transcripts.get(uuid) ?? [], suggestions: this.suggestions.get(uuid) ?? [] };
+    return { call, transcript: this.transcripts.get(uuid) ?? [], suggestions: this.suggestions.get(uuid) ?? [], detected: this.detected.get(uuid) ?? [], brief: this.briefs.get(uuid) ?? null };
   }
 }

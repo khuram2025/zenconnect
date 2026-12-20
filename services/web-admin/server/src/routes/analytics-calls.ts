@@ -1,6 +1,8 @@
+import { recordedSql } from "../lib/recording-status.js";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { Ctx } from "../app.js";
-import { requireTenant } from "../auth/principal.js";
+import { REVIEWERS, requireTenant } from "../auth/principal.js";
+import { supervisorScope, type SupervisorScope } from "../auth/scope.js";
 import { audit, limitOf } from "../lib/audit.js";
 import { Problem } from "../lib/problem.js";
 
@@ -48,31 +50,28 @@ const NOT_PICKED_UP = ["NO_ANSWER", "ORIGINATOR_CANCEL", "NO_USER_RESPONSE", "AL
 export function allCallsSql(where: string[], tail: string): string {
   return `
     WITH base AS (
-      SELECT c.id, c.call_uuid, c.caller_id_number, c.destination_number, c.start_stamp,
-             CASE WHEN ql.queued THEN ql.answered_at ELSE c.answer_stamp END AS answer_stamp, c.end_stamp, c.duration,
-             CASE WHEN ql.answered_at IS NOT NULL THEN greatest(0, extract(epoch FROM c.end_stamp - ql.answered_at))::int
-                  WHEN ql.queued THEN 0 ELSE c.billsec END AS billsec,
-             c.hangup_cause, c.call_class, c.recording_path IS NOT NULL AS recorded,
-             r.direction AS rdir, r.caller_id_name, coalesce(r.answered_by_extension, ql.extension) AS answered_by_extension,
-             coalesce(r.queue_id, ql.queue_id) AS queue_id, r.extensions,
+      SELECT c.id, c.call_uuid, c.caller_id_number, outcome.destination AS destination_number, c.start_stamp,
+             outcome.answered, outcome.answered_at AS answer_stamp, c.end_stamp, c.duration,
+             outcome.talk_seconds AS billsec,
+             c.hangup_cause, c.call_class, ${recordedSql} AS recorded,
+             r.direction AS rdir, r.caller_id_name, outcome.extension AS answered_by_extension,
+             outcome.queue_id AS queue_id, r.extensions,
              r.destination_number AS dialled,
              cs.username AS from_ext, coalesce(cu.display_name, cs.display_name) AS from_dir,
              ds.username AS to_ext, coalesce(du.display_name, ds.display_name) AS to_dir,
              coalesce(au.display_name, asub.display_name) AS answered_by_name,
              q.display_name AS queue_name, t.name AS trunk_name, ch.cost::float8 AS cost, ch.currency
         FROM cdrs c
-        LEFT JOIN rpt_calls r ON r.call_id = c.call_uuid::text
-        LEFT JOIN LATERAL (SELECT true AS queued, min(l.answered_at) AS answered_at,
-                                  (array_agg(l.extension ORDER BY l.answered_at) FILTER (WHERE l.answered_at IS NOT NULL))[1] AS extension,
-                                  (array_agg(l.queue_id ORDER BY l.answered_at NULLS LAST, l.leg_started_at DESC))[1] AS queue_id
-                             FROM rpt_queue_legs l WHERE l.call_id = c.call_uuid::text HAVING count(*) > 0) ql ON true
+        LEFT JOIN rpt_calls r ON r.tenant_id = c.tenant_id AND r.call_id = c.call_uuid::text
+        LEFT JOIN LATERAL rpt_call_outcome(c.tenant_id, c.call_uuid::text, c.destination_number,
+          coalesce(c.caller_extension, c.caller_id_number), c.answer_stamp, c.end_stamp, c.billsec) outcome ON true
         LEFT JOIN LATERAL (SELECT id, username, display_name FROM sip_subscribers WHERE username = coalesce(c.caller_extension, c.caller_id_number) LIMIT 1) cs ON true
         LEFT JOIN web_users cu ON cu.sip_subscriber_id = cs.id AND NOT cu.disabled
-        LEFT JOIN LATERAL (SELECT id, username, display_name FROM sip_subscribers WHERE username = c.destination_number LIMIT 1) ds ON true
+        LEFT JOIN LATERAL (SELECT id, username, display_name FROM sip_subscribers WHERE username = outcome.destination LIMIT 1) ds ON true
         LEFT JOIN web_users du ON du.sip_subscriber_id = ds.id AND NOT du.disabled
-        LEFT JOIN LATERAL (SELECT id, display_name FROM sip_subscribers WHERE username = coalesce(r.answered_by_extension, ql.extension) LIMIT 1) asub ON true
+        LEFT JOIN LATERAL (SELECT id, display_name FROM sip_subscribers WHERE username = outcome.extension LIMIT 1) asub ON true
         LEFT JOIN web_users au ON au.sip_subscriber_id = asub.id AND NOT au.disabled
-        LEFT JOIN acd_queues q ON q.id = coalesce(r.queue_id, ql.queue_id)
+        LEFT JOIN acd_queues q ON q.id = outcome.queue_id
         LEFT JOIN sip_trunks t ON t.id = c.trunk_id
         LEFT JOIN call_charges ch ON ch.cdr_id = c.id
     ), x AS (
@@ -84,7 +83,7 @@ export function allCallsSql(where: string[], tail: string): string {
         FROM base b
     ), y AS (
       SELECT x.*,
-             CASE WHEN x.answer_stamp IS NOT NULL THEN 'answered'
+             CASE WHEN x.answered THEN 'answered'
                   WHEN x.answer_stamp IS NULL AND x.direction = 'inbound' AND x.queue_id IS NOT NULL THEN 'missed'
                   WHEN x.hangup_cause = 'USER_BUSY' THEN 'busy'
                   WHEN x.hangup_cause IS NULL OR x.hangup_cause = ANY ('{${NOT_PICKED_UP.join(",")}}'::text[]) THEN
@@ -166,10 +165,14 @@ function decodeKey(c: unknown): { sk: string; id: string } | null {
 
 const bad = (detail: string) => new Problem(422, "invalid", "Invalid filter", detail);
 
-/** Filters shared by the list, the totals and the export. Parameters are appended to args. */
-function filters(qs: Q["Querystring"], args: unknown[]): string[] {
+/**
+ * Filters shared by the list, the totals and the export. Parameters are appended to args. A supervisor limited to
+ * their own queues (migration 115) sees calls through those queues or answered by their agents.
+ */
+function filters(qs: Q["Querystring"], args: unknown[], scope: SupervisorScope | null = null): string[] {
   const where: string[] = [];
   const arg = (v: unknown) => { args.push(v); return `$${args.length}`; };
+  if (scope) where.push(`(queue_id = ANY (${arg([...scope.queueIds])}::uuid[]) OR answered_by_extension = ANY (${arg([...scope.extensions])}::text[]))`);
   for (const [k, op] of [["from", ">="], ["to", "<"]] as const) {
     const v = qs[k];
     if (!v) continue;
@@ -249,10 +252,10 @@ export function csvField(v: unknown): string {
 export async function analyticsCallRoutes(api: FastifyInstance, ctx: Ctx) {
   api.get<P & Q>("/tenants/:tid/analytics/calls", async (req, reply: FastifyReply) => {
     const { tid } = req.params;
-    const { principal } = await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor"]);
+    const { principal } = await requireTenant(req, ctx.db, tid, REVIEWERS);
     const qs = req.query;
     const args: unknown[] = [];
-    const where = filters(qs, args);
+    const where = filters(qs, args, await supervisorScope(ctx.db, tid, principal));
     const arg = (v: unknown) => { args.push(v); return `$${args.length}`; };
     const asc = qs.order === "oldest";
     if (qs.order && !["newest", "oldest"].includes(qs.order)) throw bad("order is newest or oldest");
@@ -287,9 +290,10 @@ export async function analyticsCallRoutes(api: FastifyInstance, ctx: Ctx) {
   // Totals for the same filters (the cards above the list).
   api.get<P & Q>("/tenants/:tid/analytics/calls/summary", async (req) => {
     const { tid } = req.params;
-    await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor"]);
+    const { principal } = await requireTenant(req, ctx.db, tid, REVIEWERS);
     const args: unknown[] = [];
-    const where = filters(req.query, args);
+    const scope = await supervisorScope(ctx.db, tid, principal);
+    const where = filters(req.query, args, scope);
     return ctx.db.tenant(tid, async (c) => {
       const t = await c.query<Record<string, unknown>>(
         `SELECT count(*)::int AS total,
@@ -314,7 +318,7 @@ export async function analyticsCallRoutes(api: FastifyInstance, ctx: Ctx) {
       );
       // Calls per dialled-number type, for the type tabs (the type filter itself is left out so every tab keeps its count).
       const args2: unknown[] = [];
-      const where2 = filters({ ...req.query, call_class: undefined }, args2);
+      const where2 = filters({ ...req.query, call_class: undefined }, args2, scope);
       const k = await c.query<{ cls: string; n: number }>(
         `SELECT coalesce(nullif(call_class, ''), 'none') AS cls, count(*)::int AS n FROM (${allCallsSql(where2, "")}) z GROUP BY 1`,
         args2,

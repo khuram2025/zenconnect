@@ -1,4 +1,4 @@
-import { connect, headers, type NatsConnection, type Subscription } from "nats";
+import { connect, headers, type KV, type NatsConnection, type Subscription } from "nats";
 import type { Envelope } from "./envelope.js";
 import { parseEnvelope } from "./envelope.js";
 
@@ -62,6 +62,40 @@ export class Bus {
     } catch {
       await jsm.streams.add({ name, subjects, duplicate_window: 120_000_000_000 });
     }
+  }
+
+  /**
+   * Key-value buckets (JetStream KV), for state another service watches, such as the published AI
+   * agents (ADR 0026). Without NATS the values stay in this process (tests read them from kvLocal).
+   */
+  readonly kvLocal = new Map<string, Map<string, string>>();
+  private kvs = new Map<string, Promise<KV>>();
+
+  private bucket(name: string): Promise<KV> {
+    let b = this.kvs.get(name);
+    if (!b) {
+      b = this.nc!.jetstream().views.kv(name, { history: 5 });
+      b.catch(() => this.kvs.delete(name));
+      this.kvs.set(name, b);
+    }
+    return b;
+  }
+
+  async kvPut(bucket: string, key: string, value: string): Promise<void> {
+    if (!this.nc) {
+      if (!this.kvLocal.has(bucket)) this.kvLocal.set(bucket, new Map());
+      this.kvLocal.get(bucket)!.set(key, value);
+      return;
+    }
+    await (await this.bucket(bucket)).put(key, value);
+  }
+
+  async kvDelete(bucket: string, key: string): Promise<void> {
+    if (!this.nc) {
+      this.kvLocal.get(bucket)?.delete(key);
+      return;
+    }
+    await (await this.bucket(bucket)).delete(key);
   }
 
   /** NATS request/reply (ADR 0003 commands). Replies are plain JSON objects. */

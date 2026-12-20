@@ -1,8 +1,11 @@
-export type Role = "platform_admin" | "tenant_admin" | "supervisor" | "agent" | "developer";
+export type Role = "platform_admin" | "tenant_admin" | "supervisor" | "agent" | "developer" | "quality" | "integration_admin" | "auditor";
+/** Company roles in the order the console offers them (migration 116 added the last three). */
+export const COMPANY_ROLES: Role[] = ["agent", "supervisor", "tenant_admin", "developer", "quality", "integration_admin", "auditor"];
 
 export interface Me {
-  user: { id: string; tenant_id: string | null; email: string; display_name: string; roles: Role[]; sip_subscriber_id: string | null; extension: string | null };
-  tenants: Array<{ id: string; slug: string; name: string; sip_domain: string | null }>;
+  user: { id: string; tenant_id: string | null; email: string; display_name: string; roles: Role[]; sip_subscriber_id: string | null; extension: string | null; recording_playback_allowed?: boolean; recording_delete_allowed?: boolean };
+  /** demo: a made-up demo company (tenants.demo, migration 066); the console labels its pages "Demo data". */
+  tenants: Array<{ id: string; slug: string; name: string; sip_domain: string | null; demo?: boolean }>;
   /**
    * appliance (default): one company per install; its pages have no company in the URL (/phone).
    * company_id is that company (the person's own for company accounts), null before setup.
@@ -23,6 +26,10 @@ export interface WebUser {
   id: string; email: string; display_name: string; roles: Role[]; disabled: boolean; last_login_at: string | null; created_at: string;
   sip_subscriber_id: string | null; extension: string | null; initial_password?: string;
   first_name?: string | null; last_name?: string | null; mobile?: string | null; language?: string | null; time_zone?: string | null;
+  /** Two-step sign-in is on (migration 111). */
+  mfa_enabled?: boolean;
+  /** Locked after too many wrong passwords until then (migration 113), or null. */
+  locked_until?: string | null;
 }
 
 export interface Cdr {
@@ -41,4 +48,7 @@ export const ROLE_LABEL: Record<Role, string> = {
   supervisor: "Supervisor",
   agent: "Agent",
   developer: "Developer",
+  quality: "Quality reviewer",
+  integration_admin: "Integration admin",
+  auditor: "Auditor",
 };

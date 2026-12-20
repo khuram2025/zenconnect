@@ -1,3 +1,4 @@
+import { useRecordingPolicy } from "@/lib/recording-policy";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -28,16 +29,65 @@ export function RecordingSettingsPage() {
         description="Which calls are recorded, how long recordings are kept, and how they are transcribed and analysed. Check the recording and consent rules where you and your callers are before recording calls; your greeting should tell callers when calls are recorded."
       />
       <div className="space-y-6">
-        <ServiceGate service="recordings"><PolicyCard tid={tid} admin={admin} /></ServiceGate>
+        <ServiceGate service="recordings">
+          {admin && <RecordingStorage tid={tid} />}
+          <PolicyCard tid={tid} admin={admin} />
+        </ServiceGate>
         <ServiceGate service="conv-intel"><AnalysisCard tid={tid} admin={admin} /></ServiceGate>
       </div>
     </div>
   );
 }
 
+type StorageInfo = {
+  status: "ready" | "disabled" | "quota_reached" | "low_space";
+  used_bytes: number;
+  quota_bytes: number;
+  available_bytes: number;
+  reserve_bytes: number;
+};
+
+function storageSize(bytes: number) {
+  const unit = bytes >= 1e9 ? "GB" : bytes >= 1e6 ? "MB" : bytes >= 1e3 ? "kB" : "B";
+  const divisor = { GB: 1e9, MB: 1e6, kB: 1e3, B: 1 }[unit];
+  return `${(bytes / divisor).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${unit}`;
+}
+
+function RecordingStorage({ tid }: { tid: string }) {
+  const { data, isError, isLoading } = useQuery({
+    queryKey: ["recording-storage", tid],
+    queryFn: () => svc<StorageInfo>("recordings", `tenants/${tid}/recording-storage`),
+    refetchInterval: 30_000,
+    retry: 1,
+  });
+  if (isLoading) return <Skeleton className="h-28" />;
+  if (isError || !data) return <Card><p role="alert" className="p-5 text-sm">Recording storage could not be checked. Verify the recording volume before taking calls.</p></Card>;
+  if (data.status === "disabled") return null;
+  const space = Math.max(0, data.available_bytes - data.reserve_bytes);
+  const remaining = data.quota_bytes ? Math.max(0, data.quota_bytes - data.used_bytes) : Infinity;
+  const blocked = data.status !== "ready";
+  const message = blocked
+    ? (data.status === "low_space" ? "Free space has reached the reserve." : "The recording quota has been reached.") + " New recordings are blocked. Calls and existing recordings continue."
+    : space < remaining && data.quota_bytes > 0
+      ? "The disk has less free space than the remaining quota. Add storage to make the full quota available."
+      : "New recordings can start. Usage refreshes every 30 seconds.";
+  return (
+    <Card>
+      <CardHeader title="Recording storage" description="The space available for new recordings is limited by both the company quota and free disk space above the reserve." />
+      <dl className="grid grid-cols-2 gap-4 px-5 sm:grid-cols-4">
+        {[["Company usage", storageSize(data.used_bytes)], ["Quota", data.quota_bytes ? storageSize(data.quota_bytes) : "Unlimited"],
+          ["Disk reserve", storageSize(data.reserve_bytes)], ["Available for recording", storageSize(Math.min(space, remaining))]].map(([label, value]) => (
+          <div key={label}><dt className="text-xs text-muted-fg">{label}</dt><dd className="mt-1 text-lg font-semibold tabular-nums">{value}</dd></div>
+        ))}
+      </dl>
+      <p role={blocked ? "alert" : "status"} className={cn("px-5 py-4 text-sm", blocked ? "font-semibold text-red-600" : "text-muted-fg")}>{message}</p>
+    </Card>
+  );
+}
+
 function PolicyCard({ tid, admin }: { tid: string; admin: boolean }) {
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["rec-policy", tid], queryFn: () => svc<RecordingPolicy>("recordings", `tenants/${tid}/recording-policy`) });
+  const q = useRecordingPolicy(tid);
   const acdUp = useServiceAvailable("acd");
   const queues = useQuery({
     queryKey: ["acd", tid, "queues"],
@@ -46,19 +96,22 @@ function PolicyCard({ tid, admin }: { tid: string; admin: boolean }) {
   });
   const [p, setP] = useState<RecordingPolicy | null>(null);
   const [exts, setExts] = useState("");
+  const [internal, setInternal] = useState<string | null>(null);
   const [excl, setExcl] = useState("");
   useEffect(() => {
     if (q.data) {
       setP(q.data);
       setExts((q.data.extensions ?? []).join(", "));
+      setInternal(q.data.internal_extensions?.join(", ") ?? null);
       setExcl((q.data.exclude_extensions ?? []).join(", "));
     }
   }, [q.data]);
   const save = useMutation({
-    mutationFn: () => svc<RecordingPolicy>("recordings", `tenants/${tid}/recording-policy`, { method: "PUT", body: { ...p, extensions: csv(exts), exclude_extensions: csv(excl) } }),
+    mutationFn: () => svc<{ policy: RecordingPolicy }>("recordings", `tenants/${tid}/recording-policy`, { method: "PUT", body: { ...p, extensions: csv(exts), internal_extensions: internal === null ? null : csv(internal), exclude_extensions: csv(excl) } }),
     onSuccess: () => { toast.success("Recording policy saved. It applies to calls answered from now on."); qc.invalidateQueries({ queryKey: ["rec-policy", tid] }); },
     onError: (e) => toast.error(errorText(e)),
   });
+  if (q.isError) return <Card><p className="p-5 text-sm" role="alert">The full recording policy could not be loaded. Check your access and the recording service.</p></Card>;
   if (q.isLoading || !p) return <Skeleton className="h-80" />;
   const set = (patch: Partial<RecordingPolicy>) => setP({ ...p, ...patch });
   const queueIds = p.queue_ids ?? [];
@@ -113,11 +166,17 @@ function PolicyCard({ tid, admin }: { tid: string; admin: boolean }) {
                 <Field label="Extensions" hint="Calls these extensions answer or make are recorded. Separate with commas.">
                   <Input value={exts} onChange={(e) => setExts(e.target.value)} placeholder="1001, 1002" />
                 </Field>
+                {p.directions.internal && (
+                  <Field label="Limit internal recording" hint="When enabled, only internal calls involving one of the listed extensions are recorded, including queue calls. An empty list disables automatic internal recording.">
+                    <Switch checked={internal !== null} onCheckedChange={(v) => setInternal(v ? "" : null)} />
+                    {internal !== null && <Input aria-label="Internal extensions" value={internal} onChange={(e) => setInternal(e.target.value)} placeholder="Choose from the extensions above" />}
+                  </Field>
+                )}
               </>
             )}
-            <Field label="Never record these extensions" hint="For example a doctor's or HR line. This wins over everything above.">
+            {p.mode === "always" && <Field label="Exclude extensions from automatic recording" hint="A call is excluded when all participating extensions are on this list.">
               <Input value={excl} onChange={(e) => setExcl(e.target.value)} placeholder="1050" />
-            </Field>
+            </Field>}
             <div>
               <div className="mb-2 text-[13px] font-medium">Agents may</div>
               <div className="grid gap-3 sm:grid-cols-3">
@@ -128,7 +187,7 @@ function PolicyCard({ tid, admin }: { tid: string; admin: boolean }) {
                   </label>
                 ))}
               </div>
-              <p className="mt-1.5 text-[12px] text-muted-fg">Pause is for card numbers and other sensitive details. Supervisors and admins can always control recordings.</p>
+              <p className="mt-1.5 text-[12px] text-muted-fg">Pause is for card numbers and other sensitive details. Each user also needs permission to control recordings.</p>
             </div>
           </>
         )}

@@ -30,7 +30,7 @@ IP=$SIP_IP; A=acme.local
 CAR_IP=127.0.0.3; CAR_PORT=5099
 DID_IVR=+97145552001; DID_UNPUB=+97145552002
 
-ALL=(publish say menu_queue unknown_queue direct_dial input_var http_private closed emergency unpublished)
+ALL=(publish say silence menu_queue unknown_queue direct_dial input_var http_private closed emergency unpublished)
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 declare -a SUMMARY=(); FAILED=0
 pass() { SUMMARY+=("PASS ($1) $2"); echo "PASS ($1) $2"; }
@@ -198,10 +198,16 @@ setup() {
     | .schedules.business_hours = {"ref": $s, "timezone": "Asia/Dubai", "weekly": [{"days": ["mon","tue","wed","thu","fri","sat","sun"], "open": "00:00", "close": "23:59"}]}
     | .nodes |= map(
         if .id == "main_menu" then .max_digits = 4 | .direct_dial = {"timeout_s": 15, "on_failure": "goodbye"}
+          | .options["5"] = {"next": "split_menu"}
           | .options["3"] = {"next": "acct"} | .options["4"] = {"next": "lookup"}
         elif .id == "route_sales" then .target.queue = "zc_dial" | .timeout_s = 8
         else . end)
     | .nodes += [
+        {"id": "split_menu", "type": "collect_dtmf", "mode": "menu", "prompt": {"say": {"en": "Press one."}},
+         "min_digits": 1, "max_digits": 1, "timeout_ms": 3000, "max_attempts": 1, "options": {"1": {"next": "goodbye"}},
+         "on_timeout": "silent_exit", "on_failure": "invalid_exit"},
+        {"id": "silent_exit", "type": "hangup", "reason": "no_input"},
+        {"id": "invalid_exit", "type": "hangup", "reason": "invalid_input"},
         {"id": "acct", "type": "collect_dtmf", "mode": "input", "prompt": {"say": {"en": "Enter your account number, then press hash."}},
          "min_digits": 4, "max_digits": 6, "timeout_ms": 6000, "terminator": "#", "max_attempts": 2, "save_as": "account",
          "next": "check_acct", "on_failure": "goodbye"},
@@ -259,6 +265,26 @@ check_say() {
   if [ "$mod" = true ] && [ "$files" -ge 1 ]; then
     pass say "English say prompts spoken by flite and rendered into the cache ($files files)"
   else fail say "mod_flite=$mod files=$files logs=$logs fslog=$fslog"; fi
+}
+
+check_silence() {
+  local seq ev expected rc
+  for expected in silent_exit invalid_exit; do
+    seq=$(zc last-seq ZC_IVR)
+    if [ "$expected" = invalid_exit ]; then
+      ivr_call "$expected" wait 25000 w2500 5 w4000 8
+    else
+      ivr_call "$expected" wait 25000 w2500 5
+    fi
+    rc=$?
+    sleep 1
+    ev=$(ivr_events "$seq")
+    if [ "$rc" -ne 0 ] || [[ "$(ended "$ev")" != "ended $expected hangup -" ]]; then
+      fail silence "expected $expected, rc=$rc, visited $(visited "$ev"), got $(ended "$ev")"
+      return
+    fi
+  done
+  pass silence "No digits and an invalid key reached separate exits on two SIP calls"
 }
 
 check_menu_queue() {

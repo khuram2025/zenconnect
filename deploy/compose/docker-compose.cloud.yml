@@ -1,0 +1,18 @@
+# Optional private release inputs. Docker must not create empty paths in their place.
+services:
+  web-admin:
+    volumes:
+      - type: bind
+        source: ./private/ZenConnect.apk
+        target: /app/mobile/ZenConnect.apk
+        read_only: true
+        bind:
+          create_host_path: false
+  voice-agent:
+    volumes:
+      - type: bind
+        source: ./private/care_audio
+        target: /app/voice_agent/care_audio
+        read_only: true
+        bind:
+          create_host_path: false

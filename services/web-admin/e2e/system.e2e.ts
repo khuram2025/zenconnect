@@ -1,0 +1,377 @@
+/**
+ * System page (build plan P6-03, P6-04, P6-09, P6-13). Serves dist/web with an in-memory stand-in for the
+ * ops service (the shapes in services/ops/openapi.yaml) holding synthetic data, and checks:
+ *   - Status: tiles (alerts firing, services up, free disk, last good backup), a down service named, the
+ *     firing alert listed, services grouped, data stores, certificates, the support bundle downloads;
+ *   - Alerts: firing list, Acknowledge reaches the API, rules table, channels with a field error from the
+ *     server, a Teams channel without its webhook marked, messages written shown as "not sent";
+ *   - Logs: search and level reach the API, lines show;
+ *   - Backups: failed backup and passed restore drill;
+ *   - Licence: grace state with its warning, calls never stopped, usage bars, install sends the file;
+ *   - Change history: list with who, the change dialog with before/after, Revert reaches the API;
+ *   - Export and import: download, chosen file is sent as the exact bytes, check result, Apply;
+ *   - ?tab= deep links and the Audit log page's link to the history; the page opens under the Audit log
+ *     menu item (/audit/system) until the menu has a System item, so a supervisor gets the access notice;
+ *   - axe (WCAG 2.1 A/AA), light and dark, 320/768/1440 px, no sideways scroll; axe on every tab at 1440.
+ *
+ *   npm run build && npx tsx e2e/system.e2e.ts      (SHOT=dir saves screenshots)
+ */
+import { createServer, type IncomingMessage } from "node:http";
+import { existsSync, readFileSync } from "node:fs";
+import { extname, join, resolve } from "node:path";
+import { createRequire } from "node:module";
+import type { AddressInfo } from "node:net";
+
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE ?? "playwright") as typeof import("playwright");
+type Page = import("playwright").Page;
+const AXE = readFileSync(require.resolve("axe-core/axe.min.js"), "utf8");
+
+const ROOT = resolve(import.meta.dirname, "..");
+const DIST = join(ROOT, "dist/web");
+const TID = "4e4f5254-4857-4e44-8000-000000000001";
+const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".png": "image/png", ".json": "application/json", ".wasm": "application/wasm" };
+
+const me = (roles: string[], name: string) => ({
+  user: { id: "00000000-0000-4000-8000-0000000000" + (roles.includes("tenant_admin") ? "01" : "02"), tenant_id: TID, email: "ops@northwind.demo", display_name: name, roles, sip_subscriber_id: null, extension: "2001" },
+  tenants: [{ id: TID, slug: "northwind", name: "Northwind Demo", sip_domain: "northwind.demo", demo: true }],
+  site: { deployment: "appliance", company_id: TID, setup_needed: false },
+});
+
+const now = Date.now();
+const ago = (s: number) => new Date(now - s * 1000).toISOString();
+const svcRow = (name: string, group: string, label: string, state = "up", extra: Record<string, unknown> = {}) => ({ name, group, label, check: "http", state, latency_ms: 4 + name.length, ...extra });
+const firingAlert = { id: 41, tenant_id: TID, rule: "queue_no_agents", subject: "queue:support", severity: "critical", state: "firing", summary: "Queue Support has 3 callers waiting and no agent signed in", started_at: ago(600), last_seen_at: ago(5) };
+let acked = false;
+const status = () => ({
+  at: ago(3), site: true, hostname: "zc-appliance", version: "1.0.0-dev",
+  services: [
+    svcRow("postgres", "data", "Database"), svcRow("nats", "data", "Event bus"), svcRow("valkey", "data", "Cache"),
+    svcRow("kamailio", "telephony", "SIP proxy"), svcRow("pbx-control", "telephony", "Phone system control"),
+    svcRow("acd", "contact_center", "Queues and routing"), svcRow("channels", "contact_center", "Messaging channels", "down", { detail: "connection refused" }),
+    svcRow("ai-gateway", "ai", "AI gateway"), svcRow("voice-agent", "ai", "AI voice agents", "down", { optional: true }),
+    svcRow("web-admin", "apps", "Console"),
+  ],
+  postgres: { up: true, connections: 41, max_connections: 200, size_bytes: 2_400_000_000 },
+  nats: { up: true, jetstream: true, storage_used: 120_000_000, storage_reserved: 1_073_741_824, connections: 17 },
+  disks: [{ name: "data", total_bytes: 40_000_000_000, free_bytes: 14_000_000_000 }],
+  certificates: [{ name: "server.pem", subject: "CN=zc-appliance", not_after: new Date(now + 20 * 86_400_000).toISOString() }],
+  trunks: [{ id: "t1", name: "Main carrier", state: "up" }],
+  queues: [{ id: "q1", name: "Support", waiting: 3, longest_wait_seconds: 140, agents_logged_in: 0, below_target: ["service_level"] }],
+  connectors: [{ id: "c1", name: "Northwind orders", kind: "sandbox", status: "ok" }],
+  ai_providers: [{ id: "p1", name: "Default", provider: "mock", status: "ok" }],
+  alerts_firing: acked ? [{ ...firingAlert, acked_at: ago(1), acked_by: "u1" }] : [firingAlert],
+  licence: { state: "grace" },
+  backups: { configured: true, last_backup: { id: "b2", kind: "backup", started_at: ago(3600), ok: false, error: "backup target /mnt/backup is not there (not mounted?)" }, last_success: ago(90_000), last_restore_test: { id: "r1", kind: "restore_test", started_at: ago(86400 * 9), ok: true, duration_ms: 412_000 }, last_restore_ok: ago(86400 * 9) },
+});
+const rules = { items: [
+  { id: "service_down", severity: "critical", area: "Services", title: "A service is down", when: "A required service fails its check", for: "1 minute", action: "Open System status and restart the service." },
+  { id: "queue_no_agents", severity: "critical", area: "Queues", title: "Callers wait with no agent", when: "Callers waiting and no agent signed in", for: "2 minutes", action: "Ask a supervisor to sign agents in." },
+  { id: "backup_failed", severity: "critical", area: "Backups", title: "Backup failed", when: "The last scheduled backup failed", for: "0 seconds", action: "See the runbook." },
+] };
+let channels: Array<Record<string, unknown>> = [
+  { id: "ch1", tenant_id: TID, kind: "email", name: "Network operations", target: "noc@example.com", min_severity: "warning", enabled: true, configured: true },
+  { id: "ch2", tenant_id: TID, kind: "teams", name: "Ops channel", target_hint: "https://…", min_severity: "critical", enabled: true, configured: false },
+];
+const notifications = { items: [{ id: 7, alert_id: 41, kind: "email", transition: "firing", status: "mocked", rendered: "Subject: [critical] Callers wait with no agent\n\nQueue Support has 3 callers waiting", created_at: ago(590), channel: "Network operations" }], delivery: "mocked" };
+const logLines = [
+  { at: ago(30), service: "channels", level: "error", message: "dial tcp 10.0.0.5:5432: connection refused" },
+  { at: ago(60), service: "acd", level: "warn", message: "queue support below target" },
+];
+const backups = () => ({ summary: status().backups, runs: [
+  { id: "b2", kind: "backup", started_at: ago(3600), ok: false, error: "backup target /mnt/backup is not there (not mounted?)" },
+  { id: "b1", kind: "backup", started_at: ago(90_000), ok: true, file_name: "zenconnect-zc-appliance-20261215T023000Z.zcbackup", size_bytes: 52_000_000, encrypted: true, duration_ms: 31_000 },
+  { id: "r1", kind: "restore_test", started_at: ago(86400 * 9), ok: true, duration_ms: 412_000, report: { tables: 312, rows_counted: 48210 } },
+], status_dir_mounted: true });
+const licence = { status: {
+  state: "grace", days_left: -3,
+  licence: { id: "LIC-0001", customer: "Northwind Demo", expires_at: ago(86400 * 3), not_before: ago(86400 * 365), limits: { agents: 25, ai_agents: 2, channels: 3 }, features: null },
+  usage: { agents: 27, ai_agents: 1, channels: 3 }, limits: { agents: 25, ai_agents: 2, channels: 3 }, can_add: { agents: true, ai_agents: true, channels: true },
+  warnings: [{ code: "expired", severity: "critical", message: "The licence expired 3 days ago. Warnings only for 27 more days: calls are not affected." }, { code: "over_limit", severity: "warning", resource: "agents", message: "27 agents in use, the licence allows 25." }],
+  calls_affected: false,
+}, history: [{ id: "h1", licence_id: "LIC-0001", customer: "Northwind Demo", expires_at: ago(86400 * 3), installed_at: ago(86400 * 360) }], appliance_id: "zc-3f9a1c2b7d", trusted_keys: ["k1"] };
+let reverted = false;
+const changes = () => ({ items: [
+  ...(reverted ? [{ id: 902, at: ago(1), table: "acd_queues", area: "Queues", label: "Queue", op: "update", key: { id: "q1" }, old: { max_wait_seconds: 600 }, new: { max_wait_seconds: 300 }, changed: ["max_wait_seconds"], actor_id: "u1", actor_name: "Nadia Admin", revert_of: 901, name: "Support" }] : []),
+  { id: 901, at: ago(900), table: "acd_queues", area: "Queues", label: "Queue", op: "update", key: { id: "q1" }, old: { max_wait_seconds: 300 }, new: { max_wait_seconds: 600 }, changed: ["max_wait_seconds"], actor_id: "u2", actor_name: "Sam Admin", name: "Support", ...(reverted ? { reverted_by: 902 } : {}) },
+  { id: 900, at: ago(1800), table: "ivr_flows", area: "IVR", label: "IVR flow", op: "insert", key: { id: "f1" }, new: { id: "f1", name: "Main menu", tenant_id: TID }, changed: [], actor_app: "ivr-studio", name: "Main menu" },
+], next_before: null });
+const EXPORT = '{"format":"zenconnect-config/v1","schema":"094","tables":{"acd_queues":[{"id":"q1","sla":80.50}]},"sha256":"ab"}';
+
+const seen: string[] = [];
+const bodies: Record<string, string> = {};
+const read = (req: IncomingMessage) => new Promise<string>((ok) => { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => ok(b)); });
+
+function serve(session: () => unknown): Promise<{ url: string; close: () => void }> {
+  if (!existsSync(join(DIST, "index.html"))) throw new Error("dist/web is missing: run npm run build first");
+  const srv = createServer(async (req, res) => {
+    const full = req.url ?? "/";
+    const path = decodeURIComponent(full.split("?")[0]!);
+    const method = req.method ?? "GET";
+    const json = (code: number, b: unknown) => res.writeHead(code, { "content-type": code >= 400 ? "application/problem+json" : "application/json" }).end(JSON.stringify(b));
+    if (path.startsWith("/api/")) {
+      const base = `/api/v1/svc/ops/tenants/${TID}/`;
+      if (path.startsWith(base)) {
+        const p = path.slice(base.length);
+        seen.push(`${method} ${p}${full.includes("?") ? "?" + full.split("?")[1] : ""}`);
+        if (method !== "GET") bodies[`${method} ${p}`] = await read(req);
+        if (p === "system/status") return json(200, status());
+        if (p === "system/alerts") return json(200, { items: full.includes("state=resolved") ? [] : status().alerts_firing, next_before: null });
+        if (p === "system/alerts/41/ack" && method === "POST") { acked = true; return json(200, { id: 41, acked_at: ago(0) }); }
+        if (p === "system/alert-rules") return json(200, rules);
+        if (p === "system/channels" && method === "GET") return json(200, { items: channels, delivery: "mocked" });
+        if (p === "system/channels" && method === "POST") {
+          const b = JSON.parse(bodies[`${method} ${p}`] || "{}");
+          if (!String(b.target).includes("@")) return json(422, { status: 422, code: "validation", title: "Check the highlighted fields", errors: [{ field: "target", message: "Enter an e-mail address" }] });
+          channels = [...channels, { id: "ch3", tenant_id: TID, kind: b.kind, name: b.name, target: b.target, min_severity: b.min_severity, enabled: true, configured: true }];
+          return json(201, { id: "ch3" });
+        }
+        if (p === "system/notifications") return json(200, notifications);
+        if (p === "system/logs") return json(200, { items: full.includes("q=refused") ? logLines.slice(0, 1) : logLines, services: ["acd", "channels"], stats: { days: 2, retention_days: 14 } });
+        if (p === "system/support-bundle") return res.writeHead(200, { "content-type": "application/gzip", "content-disposition": 'attachment; filename="zenconnect-support-20261216-101500.tar.gz"' }).end(Buffer.from([0x1f, 0x8b, 0, 0]));
+        if (p === "system/backups") return json(200, backups());
+        if (p === "system/licence" && method === "GET") return json(200, licence);
+        if (p === "system/licence" && method === "POST") return json(201, { installed: { id: "LIC-0002" }, status: licence.status });
+        if (p === "config/tables") return json(200, { items: [{ table: "acd_queues", area: "Queues", label: "Queue", exportable: true }, { table: "ivr_flows", area: "IVR", label: "IVR flow", exportable: true }] });
+        if (p === "config/changes") return json(200, changes());
+        if (p === "config/changes/901/revert" && method === "POST") { reverted = true; return json(200, { reverted: 901, change_id: 902 }); }
+        if (p === "config/export") return res.writeHead(200, { "content-type": "application/json" }).end(EXPORT);
+        if (p === "config/import") {
+          const dry = full.includes("dry_run=1");
+          return json(200, { id: "imp1", dry_run: dry, applied: !dry, warnings: ["Secrets are not in exports: enter webhook addresses again on this appliance."],
+            totals: { inserted: 1, updated: 2, unchanged: 30, failed: 0 },
+            tables: [{ table: "acd_queues", label: "Queues", inserted: 0, updated: 2, unchanged: 3, failed: 0 }, { table: "ivr_flows", label: "IVR flows", inserted: 1, updated: 0, unchanged: 0, failed: 0 }] });
+        }
+        return json(404, { title: "Not found", status: 404, detail: "No such route" });
+      }
+      if (path === "/api/v1/auth/session") return json(200, session());
+      if (path === "/api/v1/services") return json(200, { items: [{ name: "ops", available: true }] });
+      if (path.startsWith(`/api/v1/tenants/${TID}/audit`)) return json(200, path.endsWith("/integrity") ? { last_check: null, last_nightly: null, head: null, unsealed: 0 } : { items: [], next_cursor: null });
+      return json(404, { title: "Not found", status: 404, detail: "No such route" });
+    }
+    let file = join(DIST, path);
+    if (!file.startsWith(DIST) || !existsSync(file) || path.endsWith("/")) file = join(DIST, "index.html");
+    res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" }).end(readFileSync(file));
+  });
+  return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({ url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, close: () => srv.close() })));
+}
+
+const failures: string[] = [];
+const check = (ok: boolean, what: string, got?: unknown) => {
+  if (ok) console.log(`PASS ${what}`);
+  else { failures.push(what); console.log(`FAIL ${what}${got === undefined ? "" : `: ${JSON.stringify(got)}`}`); }
+};
+async function axe(page: Page): Promise<string[]> {
+  await page.addScriptTag({ content: AXE });
+  return page.evaluate(async () => {
+    const r = await (window as unknown as { axe: { run: (c: unknown, o: unknown) => Promise<{ violations: Array<{ id: string; nodes: unknown[] }> }> } }).axe.run(document, {
+      runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"] },
+      // shared main/Table scroller finding, fixed on the integration branch (see e2e/ai-agents.e2e.ts)
+      rules: { "scrollable-region-focusable": { enabled: false } },
+    });
+    return r.violations.map((x) => `${x.id} (${x.nodes.length}): ${(x.nodes as Array<{ html: string }>).map((n) => n.html.slice(0, 140)).join(" | ")}`);
+  });
+}
+const flat = async (page: Page, sel = "main") => (await page.locator(sel).first().innerText()).replace(/\s+/g, " ");
+const tab = (page: Page, name: string) => page.getByRole("tab", { name, exact: false });
+async function openTab(page: Page, name: string) {
+  await tab(page, name).click();
+  await page.waitForTimeout(150);
+}
+async function waitFor(fn: () => boolean, ms = 5000) {
+  const t = Date.now();
+  while (!fn() && Date.now() - t < ms) await new Promise((r) => setTimeout(r, 50));
+  return fn();
+}
+
+let session: unknown = me(["agent", "tenant_admin", "supervisor"], "Nadia Admin");
+const { url, close } = await serve(() => session);
+const browser = await chromium.launch();
+const shots = process.env.SHOT;
+try {
+  // ---- admin ----
+  {
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: shots ? 2 : 1, reducedMotion: "reduce", bypassCSP: true, acceptDownloads: true });
+    const page = await ctx.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.goto(url + "/audit/system");
+    await page.getByRole("list", { name: "Alerts firing" }).waitFor();
+
+    // Status.
+    check(await tab(page, "Status").getAttribute("aria-selected") === "true", "Status is the first tab");
+    const st = await flat(page);
+    check(st.includes("Alerts firing 1 1 critical"), "tile: one alert firing, critical", st.slice(0, 500));
+    check(st.includes("Services 8 of 10 up") && st.includes("Down: Messaging channels"), "tile: services up, the down one named (optional one not counted as down)", st.slice(0, 600));
+    check(st.includes("Free disk space 35%"), "tile: free disk space");
+    check(st.includes("Last good backup") && st.includes("The last run failed"), "tile: last good backup says the last run failed");
+    check(st.includes("Queue Support has 3 callers waiting and no agent signed in"), "firing alert listed under Needs attention");
+    const chan = page.locator("li[data-service=channels]");
+    check(await chan.getAttribute("data-state") === "down" && (await chan.innerText()).includes("down"), "down service shows down");
+    check((await page.locator("li[data-service=voice-agent]").innerText()).includes("not running"), "optional service that is off says not running");
+    check(st.includes("41 of 200 connections") && st.includes("17 clients"), "data stores: database and event bus");
+    check(st.includes("server.pem") && /\b(19|20) days left\b/.test(st), "certificate with days left");
+    check(st.includes("Trunk Main carrier") && st.includes("Queue Support") && st.includes("Northwind orders"), "trunks, queues, connections listed");
+    const dl = page.waitForEvent("download", { timeout: 5000 }).catch(() => null);
+    await page.getByRole("button", { name: "Download" }).click();
+    const d = await dl;
+    check(d?.suggestedFilename() === "zenconnect-support-20261216-101500.tar.gz", "support bundle downloads with its file name", d?.suggestedFilename());
+    if (shots) await page.screenshot({ path: join(shots, "system-status-1440.png"), fullPage: true });
+
+    // Alerts.
+    await openTab(page, "Alerts");
+    await page.getByRole("list", { name: "Alert list" }).waitFor();
+    check(await tab(page, "Alerts").getAttribute("aria-selected") === "true" && new URL(page.url()).search === "?tab=alerts", "Alerts tab is in the address", page.url());
+    const al = await flat(page);
+    check(al.includes("Callers wait with no agent") && al.includes("critical"), "alert shows its rule title and severity");
+    await page.getByRole("button", { name: "Acknowledge" }).click();
+    check(await waitFor(() => seen.includes("POST system/alerts/41/ack")), "Acknowledge reaches the API");
+    await page.waitForTimeout(400);
+    check((await flat(page)).includes("acknowledged"), "alert shows it was acknowledged");
+    check(al.includes("Alert rules (3)") && al.includes("service_down") && al.includes("Open System status and restart the service."), "rules table with what to do");
+    const ch = await flat(page, "ul[aria-label='Alert channels']");
+    check(ch.includes("Network operations") && ch.includes("noc@example.com") && ch.includes("Ops channel") && ch.includes("webhook not entered"), "channels listed, Teams without webhook marked", ch);
+    await page.getByText("Messages written (1)").click();
+    check((await flat(page, "ul[aria-label='Messages written']")).includes("not sent"), "messages written show as not sent");
+    await page.getByRole("button", { name: "Add channel" }).click();
+    const dlg = page.getByRole("dialog");
+    await dlg.getByLabel("Name").fill("Night shift");
+    await dlg.getByLabel("E-mail address").fill("not-an-address");
+    await dlg.getByRole("button", { name: "Add channel" }).click();
+    await dlg.getByText("Enter an e-mail address").waitFor({ timeout: 3000 }).catch(() => {});
+    check(await dlg.getByText("Enter an e-mail address").isVisible() && await dlg.getByLabel("E-mail address").getAttribute("aria-invalid") === "true", "server field error shows on the address");
+    if (shots) await page.screenshot({ path: join(shots, "system-channel-error-1440.png") });
+    check((await axe(page)).length === 0, "axe: add channel dialog with an error", await axe(page));
+    await dlg.getByLabel("E-mail address").fill("night@example.com");
+    await dlg.getByRole("button", { name: "Add channel" }).click();
+    await page.getByText("Night shift", { exact: true }).waitFor({ timeout: 3000 }).catch(() => {});
+    check(await page.getByRole("list", { name: "Alert channels" }).getByText("Night shift", { exact: true }).isVisible(), "new channel listed");
+    check(JSON.parse(bodies["POST system/channels"] ?? "{}").min_severity === "warning", "channel sent with its severity");
+    const av = await axe(page);
+    check(av.length === 0, "axe: alerts tab", av);
+
+    // Logs.
+    await openTab(page, "Logs");
+    await page.getByRole("list", { name: "Log lines" }).waitFor();
+    check((await flat(page)).includes("connection refused") && (await flat(page)).includes("Kept 14 days"), "log lines and retention shown");
+    await page.getByLabel("Search the logs").fill("refused");
+    await page.getByLabel("Search the logs").press("Enter");
+    check(await waitFor(() => seen.some((s) => s.startsWith("GET system/logs?") && s.includes("q=refused") && s.includes("level=warn"))), "search and level reach the API");
+    check((await axe(page)).length === 0, "axe: logs tab", await axe(page));
+
+    // Backups.
+    await openTab(page, "Backups");
+    await page.getByRole("table", { name: "Backup runs" }).waitFor();
+    const bk = await flat(page);
+    check(bk.includes("Failed: backup target /mnt/backup is not there (not mounted?)"), "failed backup shows why");
+    check(bk.includes("Restore drill") && bk.includes("312 tables, 48210 rows checked") && bk.includes("Restored and checked in 412 s (target 2 h)"), "restore drill with its checks and time");
+    check(bk.includes("zenconnect-zc-appliance-20261215T023000Z.zcbackup") && bk.includes("encrypted"), "backup file, encrypted");
+    check((await axe(page)).length === 0, "axe: backups tab", await axe(page));
+
+    // Licence.
+    await openTab(page, "Licence");
+    await page.getByTestId("licence-status").waitFor();
+    const li = await flat(page);
+    check(li.includes("Expired or over a limit: warnings only") && li.includes("Calls, chats and AI conversations are never stopped by the licence."), "grace state says calls are never stopped");
+    check(li.includes("The licence expired 3 days ago") && li.includes("27 agents in use, the licence allows 25."), "licence warnings listed");
+    check(li.includes("Agents27 of 25") || li.includes("Agents 27 of 25"), "usage against limits", li.slice(0, 800));
+    check(li.includes("zc-3f9a1c2b7d"), "appliance id shown for ordering");
+    await page.locator("input[aria-label='Licence file']").setInputFiles({ name: "northwind.lic", mimeType: "application/json", buffer: Buffer.from('{"format":"zenconnect-licence/v1","payload":"e30","signature":"AA"}') });
+    check(await waitFor(() => !!bodies["POST system/licence"]), "install sends the licence file");
+    check(JSON.parse(bodies["POST system/licence"] ?? "{}").format === "zenconnect-licence/v1", "licence file sent as it is");
+    check((await axe(page)).length === 0, "axe: licence tab", await axe(page));
+
+    // Change history.
+    await openTab(page, "Change history");
+    await page.getByRole("list", { name: "Settings changes" }).waitFor();
+    const hi = await flat(page);
+    check(hi.includes("Changed queue: Support (max wait seconds)") && hi.includes("Sam Admin"), "change says what and who", hi.slice(0, 600));
+    check(hi.includes("Added ivr flow: Main menu") && hi.includes("System (ivr-studio)"), "system change says which service");
+    await page.getByRole("button", { name: /Changed queue: Support/ }).click();
+    const cd = page.getByRole("dialog");
+    const cdt = (await cd.innerText()).replace(/\s+/g, " ");
+    check(cdt.includes("max_wait_seconds 300 600") && cdt.includes("by Sam Admin"), "dialog shows before and after", cdt);
+    check((await axe(page)).length === 0, "axe: change dialog", await axe(page));
+    await cd.getByRole("button", { name: "Revert this change" }).click();
+    check(await waitFor(() => seen.includes("POST config/changes/901/revert")), "Revert reaches the API");
+    await page.getByText("revert", { exact: true }).waitFor({ timeout: 3000 }).catch(() => {});
+    check(await page.getByText("reverted", { exact: true }).isVisible() && await page.getByText("revert", { exact: true }).isVisible(), "history shows the revert and the reverted change");
+    await page.getByLabel("Search changes").fill("Support");
+    await page.getByLabel("Search changes").press("Enter");
+    check(await waitFor(() => seen.some((s) => s.startsWith("GET config/changes?") && s.includes("q=Support"))), "history search reaches the API");
+    if (shots) await page.screenshot({ path: join(shots, "system-history-1440.png"), fullPage: true });
+
+    // Export and import.
+    await openTab(page, "Export and import");
+    const ex = page.waitForEvent("download", { timeout: 5000 }).catch(() => null);
+    await page.getByRole("button", { name: "Download settings" }).click();
+    const exd = await ex;
+    check(!!exd && /^zenconnect-settings-\d{4}-\d{2}-\d{2}\.json$/.test(exd.suggestedFilename()), "export downloads a dated settings file", exd?.suggestedFilename());
+    await page.locator("input[aria-label='Settings file']").setInputFiles({ name: "test-appliance.json", mimeType: "application/json", buffer: Buffer.from(EXPORT) });
+    await page.getByRole("button", { name: "Check" }).click();
+    await page.getByTestId("import-result").waitFor();
+    check(bodies["POST config/import"] === EXPORT, "import sends the exact bytes (80.50 stays 80.50)", bodies["POST config/import"]);
+    check(seen.some((s) => s.startsWith("POST config/import?") && s.includes("dry_run=1") && s.includes("strict=1")), "Check is a dry run");
+    const ir = await flat(page, "[data-testid=import-result]");
+    check(ir.includes("Check passed: nothing has changed yet") && ir.includes("1 to add · 2 to update · 30 unchanged · 0 failed") && ir.includes("Secrets are not in exports"), "check result with totals and warnings", ir);
+    await page.getByRole("button", { name: "Apply" }).click();
+    check(await waitFor(() => seen.some((s) => s.startsWith("POST config/import?") && s.includes("dry_run=0"))), "Apply imports for real");
+    await page.getByText("Imported", { exact: true }).waitFor({ timeout: 3000 }).catch(() => {});
+    check(await page.getByText("Imported", { exact: true }).isVisible(), "result says imported");
+    check((await axe(page)).length === 0, "axe: export and import tab", await axe(page));
+
+    // Deep link and the Audit log link.
+    await page.goto(url + "/audit/system?tab=licence");
+    await page.getByTestId("licence-status").waitFor();
+    check(await tab(page, "Licence").getAttribute("aria-selected") === "true", "?tab=licence opens the licence");
+    await page.goto(url + "/audit");
+    await page.getByRole("button", { name: "System and settings history" }).click();
+    await page.getByRole("list", { name: "Settings changes" }).waitFor({ timeout: 5000 }).catch(() => {});
+    check(new URL(page.url()).pathname === "/audit/system" && await tab(page, "Change history").getAttribute("aria-selected") === "true", "Audit log links to the change history", page.url());
+    check(errors.length === 0, "no page errors (admin)", errors);
+    await ctx.close();
+  }
+
+  // ---- supervisor ----
+  // Until the menu has a System item (AppShell owner), the page opens under the admin-only Audit log item,
+  // so a supervisor gets the access notice. The page itself already limits a supervisor to status, alerts,
+  // backups and licence (server checks the same roles: services/ops/internal/server).
+  session = me(["agent", "supervisor"], "Sara Supervisor");
+  {
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, reducedMotion: "reduce", bypassCSP: true });
+    const page = await ctx.newPage();
+    await page.goto(url + "/audit/system");
+    await page.getByText("Settings access required").waitFor({ timeout: 10_000 }).catch(() => {});
+    check(await page.getByText("Settings access required").isVisible() && !(await page.getByRole("tab", { name: "Change history" }).count()), "supervisor gets the access notice, no settings history");
+    await ctx.close();
+  }
+
+  // ---- axe, light and dark, three widths ----
+  session = me(["agent", "tenant_admin", "supervisor"], "Nadia Admin");
+  for (const theme of ["light", "dark"] as const) {
+    for (const width of [320, 768, 1440]) {
+      const ctx = await browser.newContext({ viewport: { width, height: 900 }, deviceScaleFactor: 1, reducedMotion: "reduce", colorScheme: theme, bypassCSP: true });
+      await ctx.addInitScript((t) => { try { localStorage.setItem("zc.theme", t); } catch { /* */ } }, theme);
+      const page = await ctx.newPage();
+      for (const t of ["", "?tab=history"]) {
+        await page.goto(url + "/audit/system" + t);
+        await page.getByRole("list", { name: t ? "Settings changes" : "Alerts firing" }).waitFor();
+        await page.waitForTimeout(300);
+        const v = await axe(page);
+        check(v.length === 0, `axe ${theme} ${width}px ${t || "status"}: no violations`, v);
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+        check(overflow <= 0, `${theme} ${width}px ${t || "status"}: no sideways scroll`, overflow);
+      }
+      if (shots && theme === "dark" && width !== 768) { await page.goto(url + "/audit/system"); await page.getByRole("list", { name: "Alerts firing" }).waitFor(); await page.screenshot({ path: join(shots, `system-dark-${width}.png`), fullPage: true }); }
+      await ctx.close();
+    }
+  }
+} finally {
+  await browser.close();
+  close();
+}
+if (failures.length) {
+  console.log(`\n${failures.length} check(s) failed`);
+  process.exit(1);
+}
+console.log("\nALL PASS");

@@ -37,8 +37,9 @@ function savedMedia(): { mic: boolean; cam: boolean; micId?: string; camId?: str
   }
 }
 
-export function MeetingPage() {
-  const { code = "" } = useParams();
+export function MeetingPage({roomCode,onClose}:{roomCode?:string;onClose?:()=>void}={}) {
+  const params = useParams();
+  const code = roomCode ?? params.code ?? "";
   const { data: me } = useMe();
   const info = useQuery({ queryKey: ["meet-public", code], queryFn: () => api<PublicMeeting>(`/public/meet/${code}`), retry: false });
   const [stage, setStage] = useState<Stage>({ s: "prejoin" });
@@ -54,7 +55,9 @@ export function MeetingPage() {
   const lobbyAbort = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    const oldTitle=document.title;
     document.title = m ? `${m.title} · ZenConnect` : "Meeting · ZenConnect";
+    return ()=>{document.title=oldTitle;};
   }, [m]);
   useEffect(() => {
     try {
@@ -132,7 +135,7 @@ export function MeetingPage() {
         join={stage.join}
         tenantId={member?.tenant_id ?? null}
         media={stage.media}
-        onLeft={(reason) => setStage({ s: "left", reason })}
+        onLeft={(reason) => onClose && reason==="left" ? onClose() : setStage({ s: "left", reason })}
       />
     );
   }
@@ -141,7 +144,10 @@ export function MeetingPage() {
     <div className="min-h-dvh bg-gradient-to-br from-slate-950 via-slate-900 to-slate-800 text-white">
       <header className="flex items-center gap-3 px-6 py-4">
         <Logo light className="h-7" />
-        {me && member?.tenant_slug && <Link to={`/${member.tenant_slug}/meet`} className="ml-auto text-[13px] text-white/70 hover:text-white">My meetings</Link>}
+        {onClose ? <button type="button" className="ml-auto rounded-lg bg-white/10 px-4 py-2 text-sm font-medium hover:bg-white/20" data-testid="close-meeting" onClick={()=>{
+          if(stage.s==="waiting")leaveLobby(stage.ticket);
+          onClose();
+        }}>Back to workspace</button> : me && member?.tenant_slug && <Link to={`/${member.tenant_slug}/meet`} className="ml-auto text-[13px] text-white/70 hover:text-white">My meetings</Link>}
       </header>
       <div className="mx-auto flex max-w-5xl flex-col items-center gap-8 px-6 pb-12 pt-6 lg:flex-row lg:items-start">
         {/* preview */}
@@ -181,7 +187,7 @@ export function MeetingPage() {
               <p className="mt-2 text-[14px] text-white/70">Check the link or the meeting code. The meeting may have been cancelled.</p>
             </div>
           ) : stage.s === "left" ? (
-            <LeftCard reason={stage.reason} onRejoin={() => setStage({ s: "prejoin" })} member={!!member} slug={member?.tenant_slug ?? null} />
+            <LeftCard reason={stage.reason} onRejoin={() => setStage({ s: "prejoin" })} member={!onClose && !!member} slug={member?.tenant_slug ?? null} />
           ) : (
             <div className="rounded-2xl bg-white/5 p-6 backdrop-blur" data-testid="meet-join-card">
               {m.company && <div className="text-[12.5px] uppercase tracking-wide text-white/50">{m.company}</div>}

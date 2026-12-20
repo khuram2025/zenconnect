@@ -45,6 +45,7 @@ type Engine struct {
 	Pub           events.Publisher
 	Cmd           Commander // nil: no NATS, nothing is started
 	Log           *slog.Logger
+	Capacity      *Capacity
 	RecordingsDir string // read-write mount of the recordings volume; empty = no file work
 	// Now is for tests.
 	Now func() time.Time
@@ -168,7 +169,7 @@ func (e *Engine) applyPolicy(ctx context.Context, c Call) bool {
 		return true
 	}
 	_, err = e.start(ctx, c, "policy", "policy")
-	if err != nil && !errors.Is(err, ErrCommand) {
+	if err != nil && !errors.Is(err, ErrCommand) && !errors.Is(err, ErrCapacity) {
 		return false
 	}
 	return true
@@ -202,6 +203,14 @@ func (e *Engine) command(ctx context.Context, tid, callID string, action policy.
 }
 
 func (e *Engine) start(ctx context.Context, c Call, reason, actor string) (store.Recording, error) {
+	limits, err := e.Storage(ctx, c.TenantID)
+	if err != nil || (limits.Status != "ready" && limits.Status != "disabled") {
+		e.Log.Warn("recording start declined", "call_id", c.CallID, "capacity", limits.Status, "err", err)
+		if auditErr := e.Store.AddEvent(ctx, c.TenantID, "", c.CallID, "start_failed", actor, map[string]any{"code": limits.Status, "reason": reason}); auditErr != nil {
+			e.Log.Error("capacity audit failed", "err", auditErr)
+		}
+		return store.Recording{}, fmt.Errorf("%w: %s", ErrCapacity, limits.Status)
+	}
 	r, err := e.command(ctx, c.TenantID, c.CallID, policy.Start, reason)
 	if err != nil {
 		e.Log.Info("recording start failed", "call_id", c.CallID, "err", err)

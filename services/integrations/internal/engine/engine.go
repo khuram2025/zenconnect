@@ -45,7 +45,12 @@ type Options struct {
 	CallLogRetention time.Duration
 	// PresenceInterval is the Teams presence poll period (default 30s).
 	PresenceInterval time.Duration
-	Now              func() time.Time
+	// HealthInterval is how often every enabled connection is checked
+	// (default 30s, so a broken connection shows well within a minute even when a
+	// check waits 10s for an answer; negative turns the check off). A status change is
+	// stored and published as integration.connection.status_changed.
+	HealthInterval time.Duration
+	Now            func() time.Time
 }
 
 // Engine is safe for concurrent use.
@@ -55,9 +60,12 @@ type Engine struct {
 
 	mu        sync.Mutex
 	instances map[string]*instance
-	breakers  map[string]*breaker
-	calls     *ttlCache[*callState]
-	lookups   *ttlCache[LookupResult]
+
+	actMu    sync.Mutex
+	act      map[store.ActivityKey]int // activity not yet written (P3-11)
+	breakers map[string]*breaker
+	calls    *ttlCache[*callState]
+	lookups  *ttlCache[LookupResult]
 	// presence[tenant][extension] from remote systems (Teams).
 	presence map[string]map[string]PresenceEntry
 	// onCall[tenant|extension] = set of active call ids.
@@ -79,6 +87,9 @@ func New(o Options) *Engine {
 	}
 	if o.PresenceInterval == 0 {
 		o.PresenceInterval = 30 * time.Second
+	}
+	if o.HealthInterval == 0 {
+		o.HealthInterval = 30 * time.Second
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -144,6 +155,13 @@ func (e *Engine) Instance(c store.Connection) (*instance, error) {
 	e.instances[c.ID] = in
 	e.mu.Unlock()
 	return in, nil
+}
+
+// ForgetLookups drops a company's cached look-ups. Called when one of its
+// connections is added, changed or deleted, so the card and screen-pops never
+// show a record from a removed or switched-off system (they were cached 60 s).
+func (e *Engine) ForgetLookups(tenantID string) {
+	e.lookups.delPrefix(tenantID + "|")
 }
 
 // Forget drops a cached instance (after delete).
@@ -359,6 +377,11 @@ func (e *Engine) Lookup(ctx context.Context, tenantID, raw string) (LookupResult
 			}
 			if src.Status != "timeout" {
 				e.record(j.c, err)
+			}
+			if src.Status == "ok" {
+				e.Count(tenantID, j.c.ID, store.ActRead, store.ActorSystem)
+			} else {
+				e.Count(tenantID, j.c.ID, store.ActFailed, store.ActorSystem)
 			}
 			for k := range m {
 				m[k].ConnectionID, m[k].Connector = j.c.ID, j.c.Connector

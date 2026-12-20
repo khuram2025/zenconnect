@@ -78,7 +78,11 @@ paths:
           description: A limit was reached (budget_exceeded, conversation_cost_exceeded, conversation_turns_exceeded). Carries `fallback`.
           content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
         "503":
-          description: Every provider failed (providers_unavailable) or a stream broke (stream_interrupted). Carries `fallback` and `attempts`.
+          description: |
+            Every provider failed (providers_unavailable) or a stream broke (stream_interrupted); carries `fallback`
+            and `attempts`. Or the call's AI feature is switched off (ai_feature_off, ADR 0024; also on
+            tool_authorizations), checked before any model is called; carries `feature`, `off_by`
+            (appliance | site | company) and `fallback`.
           content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
   /api/v1/tenants/{tenant_id}/ai/tool_authorizations:
     parameters:
@@ -91,6 +95,9 @@ paths:
         and then with `policy.arguments` (the canonical arguments that were
         checked). An allowed call counts toward the conversation's tool limits.
         `context` must come from systems the runtime trusts, never from model output.
+        When the decision is `allow` and the gateway has a grant key, the reply carries
+        `grant`: a 60-second, single-use action grant bound to the tenant, tool, canonical
+        arguments and the people who agreed (ADR 0023). Pass it to integrations' invoke.
       requestBody:
         required: true
         content:
@@ -113,6 +120,9 @@ paths:
                   id: { type: string }
                   conversation_id: { type: string }
                   policy: { $ref: "#/components/schemas/Decision" }
+                  grant: { type: string, description: "Action grant (compact JWS, typ zc-action-grant+jwt); only on allow" }
+                  grant_id: { type: string }
+                  grant_expires_at: { type: string, format: date-time }
         "400": { $ref: "#/components/responses/Problem" }
         "401": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
@@ -164,6 +174,106 @@ paths:
                   output_tokens: { type: integer }
                   requests: { type: integer }
                   monthly_budget_usd: { type: number }
+                  durable: { type: boolean, description: "false when the gateway has no database (usage kept in memory only)" }
+                  today:
+                    type: object
+                    description: Today's spend (UTC day) in total, per AI agent ("" = none) and per feature.
+                    properties:
+                      day: { type: string, examples: ["2026-12-16"] }
+                      cost_usd: { type: number }
+                      by_agent: { type: object, additionalProperties: { type: number } }
+                      by_feature: { type: object, additionalProperties: { type: number } }
+                      resets_at: { type: string, format: date-time }
+                  budgets: { type: array, items: { $ref: "#/components/schemas/AIBudgetState" } }
+  /api/v1/tenants/{tenant_id}/ai/usage/report:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+    get:
+      summary: Stored AI usage for a period, grouped (P2-19, migration 095)
+      description: >-
+        Services, tenant_admin, supervisor. Days are UTC. group=day|agent|feature|model|detail; format=csv
+        gives one row per day, agent, feature, route, provider and model for invoice checks.
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: group, in: query, schema: { type: string, enum: [day, agent, feature, model, detail] } }
+        - { name: format, in: query, schema: { type: string, enum: [json, csv] } }
+      responses:
+        "200":
+          description: Usage lines and their total
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  from: { type: string }
+                  to: { type: string }
+                  group: { type: string }
+                  items: { type: array, items: { $ref: "#/components/schemas/AIUsageLine" } }
+                  total: { $ref: "#/components/schemas/AIUsageLine" }
+            text/csv:
+              schema: { type: string }
+        "400": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/ai/usage/conversations:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+    get:
+      summary: This process's usage for conversations whose id starts with a prefix (evaluation test calls)
+      description: Services, tenant_admin, supervisor. In memory only; prefix is 6-128 characters.
+      parameters:
+        - { name: prefix, in: query, required: true, schema: { type: string, minLength: 6, maxLength: 128 } }
+      responses:
+        "200":
+          description: Totals for the matching conversations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversations: { type: integer }
+                  turns: { type: integer }
+                  cost_usd: { type: number }
+                  tool_calls: { type: integer }
+        "400": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/ai/budgets:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+    get:
+      summary: Daily AI budgets with today's spend
+      description: Services, tenant_admin, supervisor.
+      responses:
+        "200":
+          description: Budgets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  budgets: { type: array, items: { $ref: "#/components/schemas/AIBudgetState" } }
+                  can_edit: { type: boolean }
+                  durable: { type: boolean }
+                  resets_at: { type: string, format: date-time }
+                  features: { type: array, items: { type: object, properties: { id: { type: string }, label: { type: string } } } }
+    put:
+      summary: Replace the company's daily budgets
+      description: >-
+        tenant_admin or platform admin. A "stop" budget that is used up makes the gateway answer 429
+        daily_budget_exceeded with fallback human_queue (calls go to people) until the next UTC midnight; a
+        company-wide stop also switches every AI feature off with off_by "budget".
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [budgets]
+              properties:
+                budgets: { type: array, maxItems: 100, items: { $ref: "#/components/schemas/AIBudget" } }
+      responses:
+        "200": { description: Saved budgets with today's spend }
+        "403": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
   # ---- AI provider keys and per-task model choices (ADR 0016) ----
   /api/v1/ai/catalog:
     get:
@@ -289,6 +399,73 @@ paths:
         content: { application/json: { schema: { type: object, properties: { tasks: { $ref: "#/components/schemas/AITasks" } } } } }
       responses:
         "200": { description: Saved }
+  /api/v1/tenants/{tenant_id}/ai/features:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+    get:
+      summary: The AI off switches for this company (any signed-in user or service of the company; ADR 0024)
+      description: |
+        A call belongs to a feature by its caller (service:voice-agent -> voice_agent, service:channels ->
+        chat_bot, service:reporting -> analytics) or else its route (voice-fast, chat-fast, copilot,
+        call-summary, call-insights, qa-score, analytics, ivr-author). "all" turns every call off.
+        `switches_unavailable` means the database could not be read, so only the appliance list applies.
+      responses:
+        "200": { description: Switches, content: { application/json: { schema: { $ref: "#/components/schemas/AIFeatures" } } } }
+    put:
+      summary: Set which features are off for this company (tenant_admin; allowed even when the site manages the company's AI)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [off], properties: { off: { type: array, items: { type: string } } } } } }
+      responses:
+        "200": { description: "Saved; takes effect within 5 seconds on every gateway, at once on this one", content: { application/json: { schema: { $ref: "#/components/schemas/AIFeatures" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+        "503": { description: No database (no_database) or the save failed (save_failed) }
+  /api/v1/tenants/{tenant_id}/ai/permissions:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+    get:
+      summary: "Company AI action permissions (build plan P3-03, ADR 0023 s8): company admins, supervisors, services"
+      description: |
+        {tools: [{name, effect, rules: [{name, effect, approver_roles, reason}]}] (the policy file), items: [{tool, actor,
+        effect, max_amount, approver_roles, note, updated_by, updated_at}], actors: [{id, label}], effects, can_edit,
+        applies_within_seconds}. Actors: agent:<id>, ai_agent, copilot, chat_bot, role:<role>, *. Rows only make the
+        policy stricter; once a tool has rows, an actor no row names is denied. A change applies within 60 s.
+      responses:
+        "200": { description: Permissions, content: { application/json: { schema: { type: object } } } }
+        "503": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/ai/permissions/{tool}:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - { name: tool, in: path, required: true, schema: { type: string } }
+    put:
+      summary: "Replace one action's rules (tenant_admin); an empty list returns it to the policy file. Audited as ai.permissions.changed."
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [rules], properties: { rules: { type: array, items: { type: object, properties: { actor: { type: string }, effect: { type: string, enum: [allow, confirm, approve, deny] }, max_amount: { type: number }, approver_roles: { type: array, items: { type: string } }, note: { type: string } } } } } } } }
+      responses:
+        "200": { description: "Saved; the body is the GET answer", content: { application/json: { schema: { type: object } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/ai/permissions/report.csv:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+    get:
+      summary: "The permission set as a CSV report: company rows, the default deny of managed actions, and the policy file's effect for the others"
+      responses:
+        "200": { description: CSV, content: { text/csv: { schema: { type: string } } } }
+  /api/v1/ai/platform/features:
+    get:
+      summary: The site-wide AI off switches (platform_admin)
+      responses:
+        "200": { description: Switches, content: { application/json: { schema: { $ref: "#/components/schemas/AIFeatures" } } } }
+    put:
+      summary: Set which features are off for every company (platform_admin)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [off], properties: { off: { type: array, items: { type: string } } } } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/AIFeatures" } } } }
   /api/v1/ai/platform/credentials:
     get:
       summary: Site keys (platform_admin). The same {id}, {id}/test and {id}/models routes exist as for companies.
@@ -322,6 +499,58 @@ components:
       description: RFC 9457 problem
       content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
   schemas:
+    AIBudget:
+      type: object
+      required: [scope, daily_usd]
+      properties:
+        scope: { type: string, enum: [company, agent, feature] }
+        scope_id: { type: string, description: '"" for company, the AI agent id, or the feature id ("other" allowed)' }
+        daily_usd: { type: number, exclusiveMinimum: 0, maximum: 1000000 }
+        action: { type: string, enum: [stop, warn], default: stop }
+        warn_pct: { type: integer, minimum: 10, maximum: 99, default: 80 }
+        note: { type: string, maxLength: 200 }
+    AIBudgetState:
+      allOf:
+        - $ref: "#/components/schemas/AIBudget"
+        - type: object
+          properties:
+            spent_usd: { type: number }
+            state: { type: string, enum: [ok, warning, reached] }
+            stopped: { type: boolean, description: Reached and its action is stop }
+    AIUsageLine:
+      type: object
+      properties:
+        day: { type: string }
+        agent_id: { type: string }
+        feature: { type: string }
+        route: { type: string }
+        provider: { type: string }
+        model: { type: string }
+        requests: { type: integer }
+        unpriced_requests: { type: integer, description: Requests whose model has no price in the catalog }
+        input_tokens: { type: integer }
+        output_tokens: { type: integer }
+        cost_usd: { type: number }
+    AIFeatures:
+      type: object
+      properties:
+        features:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, enum: [voice_agent, chat_bot, copilot, call_summary, call_insights, qa_score, analytics, ivr_author] }
+              label: { type: string }
+              when_off: { type: string, description: What happens instead (the manual fallback) }
+              enabled: { type: boolean }
+              off_by: { type: string, enum: [appliance, site, company, budget] }
+        can_edit: { type: boolean }
+        budget_stopped:
+          description: Present while the company's daily AI budget is used up (until resets_at)
+          allOf: [{ $ref: "#/components/schemas/AIBudgetState" }]
+        resets_at: { type: string, format: date-time }
+        appliance_off: { type: array, items: { type: string }, description: AI_GATEWAY_FEATURES_OFF }
+        switches_unavailable: { type: boolean }
     AITasks:
       type: object
       description: Task id (gateway route name, or stt-live / stt-batch / tts) to up to three targets.
@@ -427,6 +656,7 @@ components:
             properties:
               role: { type: string }
               by: { type: string }
+        agent_id: { type: string, description: "The AI agent on the conversation, for the company's per-agent permissions (P3-03)" }
         facts:
           type: object
           description: 'Verified facts, e.g. {"identity": {"verified": true, "otp_verified": true}}' 
@@ -446,6 +676,20 @@ components:
           properties: { type: { type: string, enum: [json_object] } }
         stream: { type: boolean }
         context: { $ref: "#/components/schemas/CallContext" }
+        deny_topics:
+          type: array
+          maxItems: 50
+          items: { type: string, minLength: 2, maxLength: 80 }
+          description: >-
+            Topics that always go to a person for this conversation, from the AI agent's definition
+            (set by the runtime, never the model). They add to the company's deny list.
+        topic_action:
+          type: string
+          enum: [refuse, handover]
+          default: refuse
+          description: >-
+            What a blocked topic returns: the company's refusal message, or (handover) an empty answer
+            with stop_reason blocked so the runtime hands the caller to a person.
     Decision:
       type: object
       properties:
@@ -497,8 +741,13 @@ components:
           properties:
             redactions: { type: object, additionalProperties: { type: integer } }
             injection_findings: { type: integer }
+            injection_kinds:
+              type: array
+              items: { type: string, enum: [ignore_instructions, role_switch, system_prompt, jailbreak, bypass_checks, chat_markup, reveal_prompt, tool_bypass] }
+              description: What the injection findings looked like (P2-05).
             withheld_tool_outputs: { type: integer }
             topic_blocked: { type: string }
+            topic_source: { type: string, enum: [company, agent], description: Whose list the blocked topic came from. }
             tools_removed: { type: array, items: { type: string } }
     ProviderStatus:
       type: object

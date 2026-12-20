@@ -108,9 +108,16 @@ func classifyTransport(ctx context.Context, err error) error {
 // BlockedError is returned by the egress guard when a destination is not
 // allowed (see internal/netguard). It is declared here so connectors can
 // classify it without importing the guard.
-type BlockedError struct{ Addr string }
+type BlockedError struct {
+	Addr string
+	// Reason replaces the default hint (the per-company allow-list of custom actions and webhooks).
+	Reason string
+}
 
 func (e *BlockedError) Error() string {
+	if e.Reason != "" {
+		return "destination " + e.Addr + " " + e.Reason
+	}
 	return "destination " + e.Addr + " is on a private network; set INTEGRATIONS_ALLOW_PRIVATE_NETWORKS=true to allow it"
 }
 

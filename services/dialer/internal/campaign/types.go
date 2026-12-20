@@ -81,6 +81,37 @@ type PacingSettings struct {
 	WrapSeconds      float64 `json:"wrap_seconds,omitempty"`       // estimate of wrap-up time
 }
 
+// AISettings configure an ai_agent campaign (build plan P4-08).
+type AISettings struct {
+	// MaxConcurrent is how many calls the campaign may have with the AI agent at once
+	// (dials in flight count against it). Default 5.
+	MaxConcurrent int `json:"max_concurrent,omitempty"`
+	// Language the AI agent starts in ("" = the agent's default).
+	Language string `json:"language,omitempty"`
+	// Brief is the campaign's instructions for the AI agent on top of its own ("remind about the renewal").
+	Brief string `json:"brief,omitempty"`
+	// Opening replaces the agent's greeting on these calls, per language ("en", "ar").
+	Opening map[string]string `json:"opening,omitempty"`
+	// Disclose makes the agent say it is an automated AI call first, also where the pack does not require it.
+	Disclose bool `json:"disclose"`
+	// SuccessOutcomes are the AI agent's call outcomes that count as a conversion (default below).
+	SuccessOutcomes []string `json:"success_outcomes,omitempty"`
+}
+
+// DefaultSuccessOutcomes count as a conversion when the AI agent ends a call with them.
+var DefaultSuccessOutcomes = []string{"resolved", "promised", "paid", "renewed", "booked", "accepted", "success"}
+
+// BestTimeSettings turn on best-time dialling (build plan P4-11, ADR 0012 section 11).
+type BestTimeSettings struct {
+	Enabled bool `json:"enabled"`
+	// HoldoutPct of records (by record id) keep the default order, so connect rates with and
+	// without best time can be compared. 0-50, default 20.
+	HoldoutPct int `json:"holdout_pct"`
+	// MaxDelayHours: a record is held back for its best hour only if that hour comes within this
+	// time. 1-72, default 24.
+	MaxDelayHours int `json:"max_delay_hours,omitempty"`
+}
+
 // Campaign is a campaign's configuration.
 type Campaign struct {
 	ID                 string                  `json:"id"`
@@ -108,8 +139,18 @@ type Campaign struct {
 	DNCLists           []string                `json:"dnc_lists"`
 	PreviewSeconds     int                     `json:"preview_seconds"`
 	PreviewAutoDial    bool                    `json:"preview_auto_dial"`
-	CreatedAt          time.Time               `json:"created_at"`
-	UpdatedAt          time.Time               `json:"updated_at"`
+	AIAgentID          string                  `json:"ai_agent_id,omitempty"`
+	AI                 AISettings              `json:"ai"`
+	BestTime           BestTimeSettings        `json:"best_time"`
+	// ResultsToCRM writes the outcome and summary of every completed attempt to the
+	// company's CRM through the action framework (build plan P4-14).
+	ResultsToCRM bool `json:"results_to_crm"`
+	// StartAt holds a running campaign until this time ("Scheduled 16:00").
+	StartAt *time.Time `json:"start_at,omitempty"`
+	// Source names where the numbers came from, for people ("Salesforce", "CSV file").
+	Source    string    `json:"source,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 var (
@@ -119,6 +160,8 @@ var (
 	promptRe = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,120}$`)
 	numRe    = regexp.MustCompile(`^\+[1-9][0-9]{6,14}$`)
 	listRe   = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
+	agentRe  = regexp.MustCompile(`^[a-z][a-z0-9_-]{1,39}$`)
+	langRe   = regexp.MustCompile(`^[a-z]{2}$`)
 )
 
 // Outcomes that a retry rule can name.
@@ -185,6 +228,18 @@ func (c *Campaign) ApplyDefaults() {
 	if c.DNCLists == nil {
 		c.DNCLists = []string{}
 	}
+	if c.Mode == compliance.ModeAIAgent {
+		c.AIVoice = true
+		if c.AI.MaxConcurrent == 0 {
+			c.AI.MaxConcurrent = 5
+		}
+		if len(c.AI.SuccessOutcomes) == 0 {
+			c.AI.SuccessOutcomes = append([]string(nil), DefaultSuccessOutcomes...)
+		}
+	}
+	if c.BestTime.MaxDelayHours == 0 {
+		c.BestTime.MaxDelayHours = 24
+	}
 	c.DefaultCountry = strings.ToUpper(c.DefaultCountry)
 }
 
@@ -216,12 +271,53 @@ func (c *Campaign) Validate() error {
 		add("description", "at most 500 characters")
 	}
 	switch c.Mode {
-	case compliance.ModePreview, compliance.ModeProgressive, compliance.ModePredictive, compliance.ModePower:
+	case compliance.ModePreview, compliance.ModeProgressive, compliance.ModePredictive, compliance.ModePower, compliance.ModeAIAgent:
 	default:
-		add("mode", "preview, progressive, predictive or power")
+		add("mode", "preview, progressive, predictive, power or ai_agent")
 	}
-	if c.QueueID == "" || !queueRe.MatchString(c.QueueNumber) {
-		add("queue", "queue_id and queue_number (80xx) of the ACD queue whose members work this campaign are required")
+	if c.Mode == compliance.ModeAIAgent {
+		if !agentRe.MatchString(c.AIAgentID) {
+			add("ai_agent_id", "the AI agent that takes the answered calls is required (its id, e.g. rayan)")
+		}
+		if (c.QueueID != "" || c.QueueNumber != "") && (c.QueueID == "" || !queueRe.MatchString(c.QueueNumber)) {
+			add("queue", "leave the queue empty, or give queue_id and queue_number (80xx) together")
+		}
+		if c.AI.MaxConcurrent < 1 || c.AI.MaxConcurrent > 200 {
+			add("ai.max_concurrent", "1-200")
+		}
+		if c.AI.Language != "" && !langRe.MatchString(c.AI.Language) {
+			add("ai.language", "two-letter language code, e.g. en or ar")
+		}
+		if len(c.AI.Brief) > 2000 {
+			add("ai.brief", "at most 2000 characters")
+		}
+		for k, v := range c.AI.Opening {
+			if !langRe.MatchString(k) || len(v) > 300 {
+				add("ai.opening."+k, "language code with at most 300 characters")
+			}
+		}
+		for _, o := range c.AI.SuccessOutcomes {
+			if !codeRe.MatchString(o) {
+				add("ai.success_outcomes", "snake_case outcome names")
+				break
+			}
+		}
+	} else {
+		if c.AIAgentID != "" {
+			add("ai_agent_id", "only an ai_agent campaign names an AI agent")
+		}
+		if c.QueueID == "" || !queueRe.MatchString(c.QueueNumber) {
+			add("queue", "queue_id and queue_number (80xx) of the ACD queue whose members work this campaign are required")
+		}
+	}
+	if c.BestTime.HoldoutPct < 0 || c.BestTime.HoldoutPct > 50 {
+		add("best_time.holdout_pct", "0-50")
+	}
+	if c.BestTime.MaxDelayHours < 1 || c.BestTime.MaxDelayHours > 72 {
+		add("best_time.max_delay_hours", "1-72")
+	}
+	if len(c.Source) > 60 {
+		add("source", "at most 60 characters")
 	}
 	if c.CallerIDNumber != "" && !numRe.MatchString(c.CallerIDNumber) {
 		add("caller_id_number", "E.164, e.g. +97143000000")
@@ -373,6 +469,25 @@ type Attempt struct {
 	BlockReason     string     `json:"block_reason,omitempty"`
 	PreviewAgent    string     `json:"preview_agent,omitempty"` // extension holding a preview
 	PreviewUntil    *time.Time `json:"preview_until,omitempty"`
+	// AI agent campaigns (P4-08): what the AI did on the call (voice.ended).
+	AIAgentID       string     `json:"ai_agent_id,omitempty"`
+	AISessionID     string     `json:"ai_session_id,omitempty"`
+	AIStartedAt     *time.Time `json:"ai_started_at,omitempty"`
+	AIEndedAt       *time.Time `json:"ai_ended_at,omitempty"`
+	AIOutcome       string     `json:"ai_outcome,omitempty"` // contained | handoff | abandoned | error
+	AIFlowOutcome   string     `json:"ai_flow_outcome,omitempty"`
+	AIHandoffReason string     `json:"ai_handoff_reason,omitempty"`
+	AIDisclosed     *bool      `json:"ai_disclosed,omitempty"`
+	AISummary       string     `json:"ai_summary,omitempty"`
+	// Best time (P4-11): the group the record was in when it was dialled, and its best hour (UTC).
+	BestTimeGroup string `json:"best_time_group,omitempty"`
+	BestHour      *int   `json:"best_hour,omitempty"`
+	// CRM write-back (P4-14).
+	CRMStatus    string     `json:"crm_status,omitempty"` // pending | written | failed | skipped
+	CRMNextAt    *time.Time `json:"-"`
+	CRMRef       string     `json:"crm_ref,omitempty"`
+	CRMWrittenAt *time.Time `json:"crm_written_at,omitempty"`
+	CRMError     string     `json:"crm_error,omitempty"`
 
 	live       bool       // live answer known (counted once)
 	amdAt      *time.Time // when AMD's result arrived (not stored; EnqueuedAt stands in after a restart)
@@ -424,6 +539,34 @@ type Store interface {
 	PackFor(ctx context.Context, tid, country, fallback string) (compliance.Pack, error)
 	LiveAnswers(ctx context.Context, tid, campaignID string, since time.Time) ([]LiveAnswer, error)
 	SetCampaignStatus(ctx context.Context, tid, id, status, reason string) error
+	// ContactHours returns dials and live answers of a number by UTC hour (P4-11).
+	ContactHours(ctx context.Context, tid, phone string) ([24]HourStat, error)
+	// RecordDialHour adds one dial (and whether it was answered live) to a number's hour.
+	RecordDialHour(ctx context.Context, tid, phone string, at time.Time, answered bool) error
+	// SaveAIResult stores what the AI agent did on an attempt's call (P4-08), by attempt id.
+	SaveAIResult(ctx context.Context, tid, attemptID string, r AIResult) error
+}
+
+// HourStat is one hour of a number's dial history.
+type HourStat struct {
+	Dials   int
+	Answers int
+}
+
+// AIResult is the voice agent's end-of-session report for a campaign call (voice.ended).
+type AIResult struct {
+	CallID        string
+	SessionID     string
+	AgentID       string
+	Outcome       string // contained | handoff | abandoned | error
+	FlowOutcome   string
+	HandoffReason string
+	Summary       string
+	Disclosed     *bool
+	EndedAt       time.Time
+	// Provisional results come from pbx-control's call.ai_ended, for a voice.ended that is late or lost: they
+	// fill an empty AI result only, and voice.ended (the runtime's own report) replaces them.
+	Provisional bool
 }
 
 // Event is something the engine publishes (ADR 0012).
@@ -440,15 +583,21 @@ type Publisher interface {
 	Publish(tid string, e Event)
 }
 
-// OnAnswer tells pbx-control what to do with a live answer.
+// OnAnswer tells pbx-control what to do with a live answer: an ACD queue
+// (type queue), or a named AI agent (type ai_agent, build plan P4-08).
 type OnAnswer struct {
-	Type               string  `json:"type"` // queue
+	Type               string  `json:"type"` // queue | ai_agent
 	Value              string  `json:"value"`
-	Priority           int     `json:"priority"`
-	MaxWaitSeconds     int     `json:"max_wait_seconds"`
+	Priority           int     `json:"priority,omitempty"`
+	MaxWaitSeconds     int     `json:"max_wait_seconds,omitempty"`
 	OnTimeout          *Target `json:"on_timeout,omitempty"`
 	PreferredExtension string  `json:"preferred_extension,omitempty"`
 	StickySeconds      int     `json:"sticky_seconds,omitempty"`
+	// ai_agent only: the session_open fields pbx-control passes to the voice agent (ADR 0011 section 2).
+	Language string         `json:"language,omitempty"`
+	Node     map[string]any `json:"node,omitempty"`
+	Inputs   map[string]any `json:"inputs,omitempty"`
+	Fallback *Target        `json:"fallback,omitempty"` // when the AI cannot take the call
 }
 
 // Target is a transfer target.
@@ -500,7 +649,7 @@ type Placer interface {
 
 // CallEvent is a call or queue fact, normalised from NATS events.
 type CallEvent struct {
-	Kind        string // answered | amd | enqueued | connected | queue_gave_up | ended
+	Kind        string // answered | amd | enqueued | connected | queue_gave_up | ended | ai_started | ai_unavailable | ai_ended
 	CallID      string
 	AttemptID   string // origin.record_id when the event carries it
 	At          time.Time
@@ -510,6 +659,9 @@ type CallEvent struct {
 	Reason      string // queue_gave_up: max_wait | caller_hangup | ...
 	HangupCause string // ended
 	Billsec     int
+	AgentID     string // ai_started
+	SessionID   string // ai_started
+	Outcome     string // ai_ended: the end frame's outcome, if the runtime sent one
 }
 
 // QueueStats is the ACD's picture of a queue (queue.stats_updated).

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,16 +30,28 @@ class Pending:
 
 
 class OpenError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, fallback: dict[str, Any] | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.fallback = fallback  # where pbx-control sends the caller instead (the agent's handover queue)
+
+    def reply(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"ok": False, "code": self.code, "message": self.message}
+        if self.fallback:
+            out["fallback"] = self.fallback
+        return out
+
+
+# gate(tenant_id) -> None when AI sessions may run, else (code, message). See features.FeatureGate.
+Gate = Callable[[str], Awaitable[tuple[str, str] | None]]
 
 
 class SessionManager:
     def __init__(self, catalog: AgentCatalog, deps_for: Callable[[Profile], Deps], tokens: MediaTokens, *,
-                 media_url: str, max_sessions: int = 50, default_sample_rate: int = 8000):
+                 media_url: str, max_sessions: int = 50, default_sample_rate: int = 8000, gate: Gate | None = None):
         self.catalog = catalog
+        self.gate = gate
         self.deps_for = deps_for
         self.tokens = tokens
         self.media_url = media_url
@@ -48,6 +60,7 @@ class SessionManager:
         self.pending: dict[str, Pending] = {}
         self.live: dict[str, VoiceSession] = {}
         self.tenant_of: dict[str, str] = {}
+        self.durable: Any = None  # durable.Durable: checkpoints for a handover if this process dies (P2-07)
 
     def _expire(self) -> None:
         now = time.monotonic()
@@ -57,6 +70,24 @@ class SessionManager:
     @property
     def load(self) -> int:
         return len(self.live) + len(self.pending)
+
+    async def open_gated(self, tenant_id: str, req: dict[str, Any]) -> dict[str, Any]:
+        """open(), after the AI off switch (ADR 0024). When the voice agent is off for the company or the AI
+        gateway does not answer, refuse with the agent's handover queue as the fallback, so the caller goes
+        straight to people. A call this runtime already holds keeps its session (pbx-control retries)."""
+        agent_id = req.get("agent_id")
+        agent = self.catalog.agent(tenant_id, agent_id) if isinstance(agent_id, str) and agent_id else None
+        if self.gate is not None and agent is not None and not self._holds(tenant_id, req.get("call_id")):
+            verdict = await self.gate(tenant_id)
+            if verdict:
+                lang = req.get("language") if req.get("language") in agent.languages else agent.default_language
+                target, enqueue = handoff_target(agent, lang)
+                raise OpenError(verdict[0], verdict[1], fallback={**target, "enqueue": enqueue})
+        return self.open(tenant_id, req)
+
+    def _holds(self, tenant_id: str, call_id: Any) -> bool:
+        infos = [p.info for p in self.pending.values()] + [s.info for s in self.live.values()]
+        return any(i.call_id == call_id and i.tenant_id == tenant_id for i in infos)
 
     def open(self, tenant_id: str, req: dict[str, Any]) -> dict[str, Any]:
         """voice.cmd.session_open: check the agent and capacity, reserve a session, mint the media token."""
@@ -84,6 +115,9 @@ class SessionManager:
         except TypeError as e:
             raise OpenError("invalid", str(e)) from e
         agent = apply_overrides(agent, overrides)
+        from .care import PROFILE, configure
+        if agent.profile == PROFILE and not configure(agent, tenant_id, req):
+            raise OpenError("unknown_agent", "restricted test profile")
         profile = self.catalog.profile(agent.profile)
         rate = int(req.get("sample_rate") or self.default_sample_rate)
         if rate not in SAMPLE_RATES:
@@ -122,15 +156,29 @@ class SessionManager:
 
     async def run(self, p: Pending, transport: AudioTransport) -> None:
         deps = self.deps_for(p.profile)
-        session = VoiceSession(p.info, p.agent, p.profile, transport, deps)
+        from .care import CareSession, PROFILE
+        cls = CareSession if p.profile.name == PROFILE else VoiceSession
+        session = cls(p.info, p.agent, p.profile, transport, deps)
         sid = p.info.session_id
         self.live[sid] = session
         self.tenant_of[sid] = p.info.tenant_id
+        if self.durable is not None:
+            try:
+                await self.durable.save(session)  # before the caller hears anything
+            except Exception as e:
+                log.warning("checkpoint of %s not written: %s", sid, e)
+        direction = "outbound" if p.info.inputs.get("direction") == "outbound" else "inbound"
+        log.info("session %s started: call %s agent %s %s", sid, p.info.call_id, p.info.agent_id, direction)
+        result = None
         try:
-            await session.run()
+            result = await session.run()
         finally:
+            log.info("session %s ended: call %s outcome %s", sid, p.info.call_id,
+                     result.outcome if result else "interrupted")
             self.live.pop(sid, None)
             self.tenant_of.pop(sid, None)
+            if self.durable is not None:
+                await self.durable.forget(p.info.tenant_id, sid)
 
     def find(self, tenant_id: str, session_or_call_id: str) -> VoiceSession | None:
         for s in self.live.values():
@@ -169,8 +217,10 @@ class SessionManager:
             return await s.end(by)
         return {"ok": False, "code": "invalid", "message": f"unknown action {action!r}"}
 
-    async def drain(self, timeout_s: float = 30.0) -> None:
-        """On shutdown: stop taking sessions and let live ones finish (or hand them over)."""
+    async def drain(self, timeout_s: float = 5.0) -> None:
+        """On shutdown: stop taking sessions, let live ones finish for timeout_s, then hand the rest to people.
+        Keep timeout_s plus a few seconds for the handover under the container's stop grace period (10 s by
+        default): a process killed before it hands over leaves its callers to the media fallback (P2-07)."""
         self.max_sessions = 0
         end = time.monotonic() + timeout_s
         while self.live and time.monotonic() < end:

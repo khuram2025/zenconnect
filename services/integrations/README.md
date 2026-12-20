@@ -42,8 +42,34 @@ in front of the phone system.
 - **Click-to-dial**: `POST .../click_to_dial` checks that the signed-in
   person owns `from_extension` (web_users -> sip_subscribers), then sends
   `zc.<tid>.call.cmd.originate`.
-- **AI tools**: `crm_lookup_contact` is offered to AI agents; the runtime must
-  get an allow from the AI gateway's `tool_authorizations` first.
+- **AI actions** (ADR 0023): `crm_lookup_contact` (read) and `create_ticket` (write, on a webhook
+  connection's `ticket_url`) are declared with kind, risk, reversibility and a default policy at
+  `GET .../tools`. The runtime gets `allow` and a single-use action grant from the AI gateway's
+  `tool_authorizations`, then calls `invoke` with the grant; write actions are refused without a valid
+  grant for that tenant, action and arguments (`INTEGRATIONS_GRANT_JWKS_FILE`). Every attempt is written
+  to `audit_log` (`ai.action.executed|failed|refused`, no arguments) and published as
+  `zc.<tid>.integration.action.*`.
+- **Action framework** (ADR 0023 section 7, P3-02): record actions `get_record`, `search_records`,
+  `create_booking`, `update_case` and `undo_action` on the `record_read` / `record_write`
+  capability. Write runs are kept in `integration_action_runs` (migration 072) under an idempotency key,
+  so a retried call returns the first result (`replayed: true`); `dry_run` describes an action without
+  doing it; reversible actions can be undone by the model (`undo_action`) or by a supervisor
+  (`POST .../tools/runs/{run_id}/undo`) within 24 h, refused if the record changed since; per-tenant
+  rate limits per action (429); results trimmed to 4 KB for the model. The `sandbox` connector keeps
+  synthetic orders, bookings and cases in memory, with no network (`INTEGRATIONS_SANDBOX=0` hides it).
+- **Campaign call results** (P4-14, ADR 0012 section 12): `log_call_outcome` writes one activity per
+  completed dialer attempt (the attempt id is the tool-call id, so a retry returns the first record). Only
+  the dialer may run it: the caller token and the grant's source must both be `service:dialer`
+  (`caller_not_allowed` / `grant_invalid`, 403), so an AI agent cannot write call records. The sandbox
+  keeps them as `activity` records (`ACT-90001`...).
+
+- **Health and activity** (P3-11): every enabled connection is checked every
+  `INTEGRATIONS_HEALTH_INTERVAL` (default `30s`, `off` to stop; the worst case from a break to red is one interval plus the 10 s check timeout), four at a time, 10 s each; a change
+  of status is stored and published as `zc.<tid>.integration.connection.status_changed` with
+  `previous` and `source: health_check`, so a broken system turns red on the Integrations page within
+  a minute. Reads, writes, screen pops, failures and approved runs are counted per connection, hour
+  and actor (AI, person, system) in memory and written every 10 s to `integration_activity`
+  (migration 077, counts only, kept 35 days). `GET .../overview` serves the page.
 
 ### Offline and on-site behaviour
 
@@ -69,6 +95,21 @@ resolution; cloud metadata addresses are always refused.
   `005_integrations.sql`); cross-tenant background scans go through
   SECURITY DEFINER functions owned by `zen_definer` that return ids only.
 - Webhooks are signed per the Standard Webhooks spec.
+
+### Custom actions, write queue and webhooks (P3-10, P3-14, P3-13)
+
+- **No-code REST actions** (ADR 0023 section 11, migration 083): `/custom_actions` with templates, a test
+  that shows the masked request or sends it, and `/egress_allow` for the internal addresses a company's
+  actions and webhooks may reach. The AI runs them as `custom_action_read` / `custom_action_write`.
+- **Write queue** (ADR 0023 section 10, migration 084): writes to a system that is down are queued and sent
+  once it is back. `INTEGRATIONS_WRITE_QUEUE_INTERVAL` (default `2s`) is how often due writes are sent,
+  `INTEGRATIONS_WRITE_QUEUE_WINDOW` (default `24h`) how long they are kept trying. The sandbox connector's
+  `simulate_outage` setting makes it refuse every call, for tests.
+- **Signed webhooks** (ADR 0028, migration 085): `/webhooks` subscriptions with Standard Webhooks
+  signatures, retries for 24 hours, delivery log and 24-hour statistics. Events come from `ZC_CALL`,
+  `ZC_CALLBACK` and this service's own events. `INTEGRATIONS_WEBHOOKS=off` turns delivery off.
+- **mockcourier** (`cmd/mockcourier`, also `/mockcourier` in the image): a synthetic courier and payments
+  API with an outage switch, for tests and demos (`MOCK_COURIER_ADDR`, default `127.0.0.1:18096`).
 
 ## Run locally
 

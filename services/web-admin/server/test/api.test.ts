@@ -647,6 +647,16 @@ suite("live wallboard and agent desktop (simulated)", () => {
       expect((await alice.get(byCall(await uuidOf(foreign)))).body.code).toBe("recording_missing");
       expect((await alice.get(byCall("00000000-0000-4000-8000-000000000000"))).status).toBe(404);
       expect((await alice.get(byCall("not-a-uuid"))).status).toBe(404);
+      const restrict = (v: boolean) => dbi.admin.query(
+        "UPDATE web_users SET recording_playback_allowed=$1 WHERE tenant_id=$2 AND email='alice@acme.test'", [v, tid]);
+      await restrict(false);
+      try {
+        expect((await alice.get(url(own), { range: "bytes=0-99" })).status).toBe(403);
+        expect((await alice.get(byCall(await uuidOf(own)) + "?download=1")).status).toBe(403);
+        expect((await root.get(url(own))).status).toBe(200);
+      } finally {
+        await restrict(true);
+      }
     } finally {
       h.cfg.recordingsDir = null;
       rmSync(dir, { recursive: true, force: true });

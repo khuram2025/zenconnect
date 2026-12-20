@@ -163,18 +163,22 @@ type SearchFilter struct {
 	Speaker         string
 	From, To        *time.Time
 	AgentExtensions []string // nil = all
+	OrQueues        []string // with AgentExtensions: also conversations through these queues
 	Limit           int
 }
 
 // SearchTranscripts finds conversations whose transcript contains all the
-// query's words (PostgreSQL full-text, 'simple' configuration so English
-// and Arabic behave the same), newest first, with up to three lines each.
+// query's words, newest first, with up to three lines each. Text and query go
+// through kb_normalize and the kb_text configuration (Arabic and English
+// stemmers, migration 086), so Arabic spellings of a word find each other
+// (P5-10; the line's vector is stored, 102). The highlighted lines are the
+// transcript as spoken.
 func (s *Store) SearchTranscripts(ctx context.Context, tid string, f SearchFilter) ([]TranscriptHit, error) {
 	limit := f.Limit
 	if limit <= 0 || limit > 100 {
 		limit = 25
 	}
-	where := []string{"g.tenant_id = $1", "to_tsvector('simple', g.text) @@ plainto_tsquery('simple', $2)"}
+	where := []string{"g.tenant_id = $1", "g.search_tsv @@ plainto_tsquery('kb_text'::regconfig, kb_normalize($2))"}
 	args := []any{tid, f.Query}
 	add := func(cond string, v any) {
 		args = append(args, v)
@@ -189,11 +193,14 @@ func (s *Store) SearchTranscripts(ctx context.Context, tid string, f SearchFilte
 	if f.To != nil {
 		add("c.started_at < $%d", *f.To)
 	}
-	if f.AgentExtensions != nil {
+	if f.AgentExtensions != nil && len(f.OrQueues) > 0 {
+		args = append(args, f.AgentExtensions, f.OrQueues)
+		where = append(where, fmt.Sprintf("(c.agent_extension = ANY($%d) OR c.queue_id = ANY($%d))", len(args)-1, len(args)))
+	} else if f.AgentExtensions != nil {
 		add("c.agent_extension = ANY($%d)", f.AgentExtensions)
 	}
 	q := `SELECT c.id, c.call_id, c.channel, c.agent_extension, c.queue_id, c.direction, c.started_at, count(*) OVER (PARTITION BY c.id),
-			g.seq, g.speaker, g.start_ms, ts_headline('simple', g.text, plainto_tsquery('simple', $2), 'StartSel=«,StopSel=»,MaxWords=30,MinWords=12'),
+			g.seq, g.speaker, g.start_ms, ts_headline('kb_text'::regconfig, g.text, plainto_tsquery('kb_text'::regconfig, kb_normalize($2)), 'StartSel=«,StopSel=»,MaxWords=30,MinWords=12'),
 			row_number() OVER (PARTITION BY c.id ORDER BY g.seq)
 		FROM insight_segments g JOIN insight_conversations c ON c.id = g.conversation_id
 		WHERE ` + strings.Join(where, " AND ")
@@ -253,7 +260,8 @@ type AgentScore struct {
 }
 
 // AgentScores aggregates evaluations per agent extension between from and to.
-func (s *Store) AgentScores(ctx context.Context, tid string, from, to time.Time, exts []string) ([]AgentScore, error) {
+// lang ("" for all) keeps evaluations of conversations in that language.
+func (s *Store) AgentScores(ctx context.Context, tid string, from, to time.Time, exts []string, lang string) ([]AgentScore, error) {
 	out := []AgentScore{}
 	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
@@ -263,10 +271,12 @@ func (s *Store) AgentScores(ctx context.Context, tid string, from, to time.Time,
 			    FROM insight_evaluations e
 			    LEFT JOIN insight_call_insights i ON i.conversation_id = e.conversation_id
 			   WHERE e.agent_extension IS NOT NULL AND e.evaluated_at >= $1 AND e.evaluated_at < $2
-			     AND ($3::text[] IS NULL OR e.agent_extension = ANY($3))),
+			     AND ($3::text[] IS NULL OR e.agent_extension = ANY($3))
+			     AND ($4::text = '' OR EXISTS (SELECT 1 FROM insight_conversations c WHERE c.id = e.conversation_id AND c.language = $4))),
 			prev AS (
-			  SELECT agent_extension, avg(score_pct) AS p FROM insight_evaluations
+			  SELECT agent_extension, avg(score_pct) AS p FROM insight_evaluations p
 			   WHERE agent_extension IS NOT NULL AND evaluated_at >= $1 - ($2 - $1) AND evaluated_at < $1
+			     AND ($4::text = '' OR EXISTS (SELECT 1 FROM insight_conversations c WHERE c.id = p.conversation_id AND c.language = $4))
 			   GROUP BY agent_extension),
 			sec AS (
 			  SELECT ev.agent_extension, s->>'name' AS name, avg((s->>'score_pct')::float8) AS pct
@@ -276,7 +286,7 @@ func (s *Store) AgentScores(ctx context.Context, tid string, from, to time.Time,
 			       sum((status = 'disputed')::int), avg(customer_sentiment), avg(agent_talk_ratio),
 			       (SELECT coalesce(jsonb_object_agg(name, round(pct::numeric, 1)), '{}') FROM sec WHERE sec.agent_extension = ev.agent_extension),
 			       (SELECT p FROM prev WHERE prev.agent_extension = ev.agent_extension)
-			  FROM ev GROUP BY ev.agent_extension ORDER BY avg(score_pct) DESC`, from, to, exts)
+			  FROM ev GROUP BY ev.agent_extension ORDER BY avg(score_pct) DESC`, from, to, exts, lang)
 		if err != nil {
 			return err
 		}

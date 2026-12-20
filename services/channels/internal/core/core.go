@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/khuram2025/zenconnect/services/channels/internal/events"
 	"github.com/khuram2025/zenconnect/services/channels/internal/model"
@@ -52,18 +51,6 @@ func (e *PermanentError) Unwrap() error { return e.Err }
 // Permanent wraps err as permanent.
 func Permanent(err error) error { return &PermanentError{Err: err} }
 
-// Bot answers customers before a person does (ai-gateway client).
-type Bot interface {
-	Reply(ctx context.Context, tenantID string, cfg model.BotConfig, conv model.Conversation, history []model.Message) (BotResult, error)
-}
-
-// BotResult is one bot turn.
-type BotResult struct {
-	Text     string
-	Handover bool   // hand the conversation to a person
-	Reason   string // why (tool, fallback, error, max_turns)
-}
-
 // Service is the conversation engine.
 type Service struct {
 	Store    *store.Store
@@ -71,7 +58,11 @@ type Service struct {
 	Box      *secrets.Box
 	Adapters map[string]Adapter // by channel
 	Bot      Bot                // nil: bots disabled
-	Log      *slog.Logger
+	// Agents are the companies' published AI agents (ADR 0026); nil: only the plain bot.
+	Agents AgentLookup
+	// AIPause: how long the AI stays paused after a person's last keystroke (0: AIPause).
+	AIPause time.Duration
+	Log     *slog.Logger
 
 	// DeliveryTTL is how long an outbound message is retried (default 24 h).
 	DeliveryTTL time.Duration
@@ -83,6 +74,7 @@ type Service struct {
 	Now func() time.Time
 
 	locks keyedMutex
+	turns turnCancels // AI turns in flight, by conversation
 	wg    sync.WaitGroup
 	bg    context.Context
 }
@@ -184,22 +176,11 @@ func languageSkill(lang string) string {
 	return "lang_" + strings.SplitN(lang, "-", 2)[0]
 }
 
-// DetectLanguage is a cheap script check: Arabic script means "ar", Latin "en".
+// DetectLanguage is the language a text is clearly written in ("ar", "en"), or "" when it could be either
+// ("ok", "thank you", digits). Arabic letters, Arabizi and English words count (Detect, P5-07).
 func DetectLanguage(text string) string {
-	arabic, latin := 0, 0
-	for _, r := range text {
-		switch {
-		case unicode.Is(unicode.Arabic, r):
-			arabic++
-		case r < 0x250 && unicode.IsLetter(r):
-			latin++
-		}
-	}
-	switch {
-	case arabic > 0 && arabic >= latin/2:
-		return "ar"
-	case latin > 0:
-		return "en"
+	if d := Detect(text); d.Strength >= langOpening {
+		return d.Lang
 	}
 	return ""
 }
@@ -249,6 +230,17 @@ func (s *Service) messageEvent(ctx context.Context, c model.Conversation, m mode
 		"attachments": atts, "sent_at": at, "status": m.Status, "customer_id": c.CustomerID,
 		"agent_id": nullable(m.AgentID), "user_id": nullable(m.AgentUserID),
 	}
+	if m.Author == "bot" {
+		// The AI agent that wrote an AI answer (its registry id), for conversation scoring.
+		var mc struct {
+			AI struct {
+				AgentID string `json:"agent_id"`
+			} `json:"ai"`
+		}
+		if json.Unmarshal(m.Content, &mc) == nil && mc.AI.AgentID != "" {
+			data["ai_agent_id"] = mc.AI.AgentID
+		}
+	}
 	if c.Channel == model.ChannelEmail {
 		var mc model.MessageContent
 		_ = json.Unmarshal(m.Content, &mc)
@@ -264,10 +256,49 @@ func (s *Service) messageStatusEvent(ctx context.Context, c model.Conversation, 
 }
 
 func (s *Service) endedEvent(ctx context.Context, c model.Conversation, reason string) {
-	s.publish(ctx, c.TenantID, "ended", c, map[string]any{
+	data := map[string]any{
 		"conversation_id": c.ID, "contact_id": nullable(c.ContactID), "queue_id": nullable(c.QueueID),
-		"channel": c.Channel, "reason": reason, "agent_id": nullable(c.AgentID),
+		"channel": c.Channel, "reason": reason, "agent_id": nullable(c.AgentID), "resolved_by": nullable(c.ResolvedBy),
+	}
+	if reason != model.EndTransferred {
+		if ai := s.aiEndSummary(ctx, c); ai != nil {
+			data["ai"] = ai
+		}
+	}
+	s.publish(ctx, c.TenantID, "ended", c, data)
+}
+
+// aiEndSummary is what the AI agent's session on a conversation came to, for conversation scoring
+// (conv-intel scores AI-handled conversations with an AI scorecard, migration 100): nil when no AI
+// agent worked on it. Counts only; no arguments, results or text.
+func (s *Service) aiEndSummary(ctx context.Context, c model.Conversation) map[string]any {
+	var out map[string]any
+	_ = s.Store.InTenant(ctx, c.TenantID, func(tx *store.Tx) error {
+		sess, err := tx.AISession(ctx, c.ID)
+		if err != nil {
+			return err
+		}
+		steps, err := tx.AISteps(ctx, c.ID, 500)
+		if err != nil {
+			return err
+		}
+		denied, failed := 0, 0
+		for _, st := range steps {
+			switch st.Status {
+			case "denied":
+				denied++
+			case "failed":
+				failed++
+			}
+		}
+		out = map[string]any{
+			"agent_id": sess.AgentID, "state": sess.State, "outcome": nullable(sess.Outcome),
+			"handover_reason": nullable(sess.HandoverReason), "language": nullable(sess.Language),
+			"turns": sess.Turns, "tool_calls": sess.ToolCalls, "tools_denied": denied, "tools_failed": failed,
+		}
+		return nil
 	})
+	return out
 }
 
 func nullable(s string) any {
@@ -304,6 +335,11 @@ type Inbound struct {
 	Attachments    []model.Attachment
 	// SkipRouting stores the message without starting routing (pre-chat form only).
 	SkipRouting bool
+	// Chat links (053): the link's queue overrides the account's, the conversation records
+	// the link, and the link's greeting replaces the account's.
+	QueueName string
+	LinkID    string
+	Greeting  *string
 }
 
 // InboundResult says what happened.
@@ -323,6 +359,7 @@ func (s *Service) Receive(ctx context.Context, tid string, in Inbound) (InboundR
 	var prevStatus string
 	var reopened, start bool
 	var acct model.Account
+	var sv *surveyReply
 	now := s.now()
 	err := s.Store.InTenant(ctx, tid, func(tx *store.Tx) error {
 		var err error
@@ -352,6 +389,18 @@ func (s *Service) Receive(ctx context.Context, tid string, in Inbound) (InboundR
 				return err
 			}
 		}
+		// STOP over SMS or WhatsApp: no more reminders or other messages on any channel (P4-06); START undoes it.
+		if acct.Kind == model.ChannelSMS || acct.Kind == model.ChannelWhatsApp {
+			if stop, start := messagesOptOutKeyword(in.Text); stop {
+				if err := tx.SetMessagesOptOut(ctx, custID, &now, acct.Kind); err != nil {
+					return err
+				}
+			} else if start {
+				if err := tx.SetMessagesOptOut(ctx, custID, nil, ""); err != nil {
+					return err
+				}
+			}
+		}
 		conv, err := s.findConversation(ctx, tx, acct, custID, in)
 		switch {
 		case errors.Is(err, store.ErrNotFound):
@@ -360,6 +409,12 @@ func (s *Service) Receive(ctx context.Context, tid string, in Inbound) (InboundR
 			return err
 		}
 		if conv.ID != "" && conv.Status == model.StatusClosed {
+			// A score or STOP in reply to the closing survey is the answer, not a new request (P1-03).
+			if sv, err = s.matchSurveyReply(ctx, tx, conv, in.Text, now); err != nil {
+				return err
+			}
+		}
+		if conv.ID != "" && conv.Status == model.StatusClosed && sv == nil {
 			if conv.ClosedAt != nil && now.Sub(*conv.ClosedAt) < time.Duration(r.ReopenHours)*time.Hour {
 				reopened = true
 			} else {
@@ -371,8 +426,8 @@ func (s *Service) Receive(ctx context.Context, tid string, in Inbound) (InboundR
 			conv = model.Conversation{
 				ID: events.UUIDv7(), TenantID: tid, AccountID: acct.ID, Channel: acct.Kind, CustomerID: custID,
 				Status: model.StatusQueued, Subject: subject, Language: firstNonEmpty(r.Language, lang),
-				Priority: r.Priority, RequiredSkills: append([]string{}, r.RequiredSkills...), QueueName: r.QueueName,
-				ExternalThread: in.ExternalThread, CreatedAt: now,
+				Priority: r.Priority, RequiredSkills: append([]string{}, r.RequiredSkills...), QueueName: firstNonEmpty(in.QueueName, r.QueueName),
+				ExternalThread: in.ExternalThread, LinkID: in.LinkID, CreatedAt: now,
 			}
 			if prev, err := s.lastAgentFor(ctx, tx, custID); err == nil {
 				conv.LastAgentID = prev
@@ -389,7 +444,7 @@ func (s *Service) Receive(ctx context.Context, tid string, in Inbound) (InboundR
 		if reopened {
 			conv.Status, conv.ClosedAt, conv.CloseReason, conv.Disposition, conv.Note = model.StatusQueued, nil, "", "", ""
 			conv.ContactID, conv.QueueID, conv.AgentID, conv.UserID = "", "", "", ""
-			conv.QueueName = r.QueueName
+			conv.QueueName = firstNonEmpty(in.QueueName, r.QueueName)
 			start = true
 		}
 		if in.SkipRouting {
@@ -449,6 +504,10 @@ func (s *Service) Receive(ctx context.Context, tid string, in Inbound) (InboundR
 	}
 	s.messageEvent(ctx, c, res.Message)
 	s.statusChanged(ctx, c, prevStatus)
+	if sv != nil {
+		s.afterSurveyReply(ctx, c, acct, *sv)
+		return res, nil
+	}
 	if !start {
 		if c.Status == model.StatusBot {
 			s.goBG(func(ctx context.Context) { s.botTurn(ctx, tid, c.ID) })
@@ -456,9 +515,19 @@ func (s *Service) Receive(ctx context.Context, tid string, in Inbound) (InboundR
 		return res, nil
 	}
 	r := Routing(acct)
+	if in.Greeting != nil {
+		r.GreetingText = *in.Greeting
+	}
 	if c.Status == model.StatusBot {
-		if r.GreetingText != "" && res.Created {
-			_, _ = s.systemMessage(ctx, tid, c.ID, "bot", r.GreetingText)
+		greeting := r.GreetingText
+		if greeting == "" && res.Created && r.Bot != nil && c.Channel != model.ChannelEmail {
+			// The AI agent's own greeting (registry), in the customer's language.
+			if ag, ok := s.agentFor(tid, *r.Bot); ok && ag.ID != LegacyAgentID {
+				greeting = ag.Text(ag.Def.Greeting, answerLanguage(ag, c, []string{in.Text}))
+			}
+		}
+		if greeting != "" && res.Created {
+			_, _ = s.systemMessage(ctx, tid, c.ID, "bot", greeting)
 		}
 		s.goBG(func(ctx context.Context) { s.botTurn(ctx, tid, c.ID) })
 		return res, nil
@@ -717,7 +786,11 @@ type OfferCommand struct {
 	UserID              string `json:"user_id"`
 	OfferTimeoutSeconds int    `json:"offer_timeout_seconds"`
 	AutoAccept          bool   `json:"auto_accept"`
-	Target              *struct {
+	// Offers: a first_responder offer (052) to several agents at once, each with its own
+	// attempt; the first to accept wins. AgentID/UserID/Attempt then name the first leg
+	// and Attempt is the offer's base attempt.
+	Offers []model.OfferCandidate `json:"offers,omitempty"`
+	Target *struct {
 		Type  string `json:"type"`
 		Value string `json:"value"`
 	} `json:"target,omitempty"`
@@ -793,6 +866,12 @@ func (s *Service) offer(ctx context.Context, tid string, cmd OfferCommand) error
 		}
 		c.ContactID, c.QueueID = cmd.ContactID, firstNonEmpty(cmd.QueueID, c.QueueID)
 		c.OfferAttempt, c.OfferAgentID, c.OfferUserID = cmd.Attempt, cmd.AgentID, cmd.UserID
+		c.OfferCandidates = nil
+		if len(cmd.Offers) > 1 && !cmd.AutoAccept {
+			// Offered to several agents: nobody holds it until one of them accepts.
+			c.OfferAgentID, c.OfferUserID = "", ""
+			c.OfferCandidates = append([]model.OfferCandidate(nil), cmd.Offers...)
+		}
 		if cmd.AutoAccept {
 			c.Status, c.AgentID, c.UserID, c.LastAgentID = model.StatusAssigned, cmd.AgentID, cmd.UserID, cmd.AgentID
 			c.AssignedAt, c.OfferExpiresAt = tp(now), nil
@@ -818,11 +897,18 @@ func (s *Service) offer(ctx context.Context, tid string, cmd OfferCommand) error
 	if !preview_ && c.Subject != "" {
 		firstText = c.Subject
 	}
-	s.publish(ctx, tid, "offered", c, map[string]any{
-		"conversation_id": c.ID, "contact_id": c.ContactID, "queue_id": nullable(c.QueueID), "attempt": c.OfferAttempt,
-		"agent_id": c.OfferAgentID, "user_id": nullable(c.OfferUserID), "channel": c.Channel, "customer_id": c.CustomerID,
-		"expires_at": c.OfferExpiresAt, "preview": preview(firstText), "auto_accept": cmd.AutoAccept,
-	})
+	legs := c.OfferCandidates
+	if len(legs) == 0 {
+		legs = []model.OfferCandidate{{AgentID: c.OfferAgentID, UserID: c.OfferUserID, Attempt: c.OfferAttempt}}
+	}
+	for _, l := range legs { // one event per agent: each desktop shows its own offer
+		s.publish(ctx, tid, "offered", c, map[string]any{
+			"conversation_id": c.ID, "contact_id": c.ContactID, "queue_id": nullable(c.QueueID), "attempt": l.Attempt,
+			"agent_id": l.AgentID, "user_id": nullable(l.UserID), "channel": c.Channel, "customer_id": c.CustomerID,
+			"expires_at": c.OfferExpiresAt, "preview": preview(firstText), "auto_accept": cmd.AutoAccept,
+			"first_responder": len(c.OfferCandidates) > 0,
+		})
+	}
 	if cmd.AutoAccept {
 		s.acceptedEvent(ctx, c)
 	}
@@ -849,7 +935,7 @@ func (s *Service) cancelOffer(ctx context.Context, tid string, cmd OfferCommand)
 		if c.Status != model.StatusOffered || c.ContactID != cmd.ContactID || (cmd.Attempt != 0 && c.OfferAttempt != cmd.Attempt) {
 			return nil // already resolved: idempotent
 		}
-		c.Status, c.OfferExpiresAt = model.StatusQueued, nil
+		c.Status, c.OfferExpiresAt, c.OfferCandidates = model.StatusQueued, nil, nil
 		changed = true
 		return tx.SaveConversation(ctx, c)
 	})
@@ -886,7 +972,7 @@ func (s *Service) overflow(ctx context.Context, tid string, cmd OfferCommand) er
 		} else {
 			c.Status = model.StatusBacklog
 		}
-		c.ContactID, c.OfferExpiresAt = "", nil
+		c.ContactID, c.OfferExpiresAt, c.OfferCandidates = "", nil, nil
 		return tx.SaveConversation(ctx, c)
 	})
 	if err != nil || prev == c.Status {
@@ -913,10 +999,39 @@ func (s *Service) overflow(ctx context.Context, tid string, cmd OfferCommand) er
 type Actor struct {
 	UserID     string
 	Supervisor bool // supervisor, tenant_admin, platform_admin or a service
+	// Scope limits a supervisor to conversations through their queues or handled by their agents (migration
+	// 115, ADR 0035 s16). nil: the whole company.
+	Scope *Scope
+}
+
+// Scope is what a supervisor limited to their own queues oversees: queue ids and web user ids.
+type Scope struct {
+	Queues map[string]bool
+	Users  map[string]bool
+}
+
+// Oversees reports whether the actor acts as a supervisor on this conversation.
+func (a Actor) Oversees(c model.Conversation) bool {
+	if !a.Supervisor {
+		return false
+	}
+	if a.Scope == nil {
+		return true
+	}
+	if (c.QueueID != "" && a.Scope.Queues[c.QueueID]) || (c.UserID != "" && a.Scope.Users[c.UserID]) ||
+		(c.OfferUserID != "" && a.Scope.Users[c.OfferUserID]) {
+		return true
+	}
+	for _, o := range c.OfferCandidates {
+		if a.Scope.Users[o.UserID] {
+			return true
+		}
+	}
+	return false
 }
 
 func (a Actor) owns(c model.Conversation) bool {
-	return a.Supervisor || (a.UserID != "" && a.UserID == c.UserID)
+	return a.Oversees(c) || (a.UserID != "" && a.UserID == c.UserID)
 }
 
 // Accept takes an offered conversation.
@@ -931,7 +1046,20 @@ func (s *Service) Accept(ctx context.Context, tid, convID string, attempt int, a
 		if c.Status == model.StatusAssigned && c.UserID == a.UserID && (attempt == 0 || attempt == c.OfferAttempt) {
 			return errAlready
 		}
-		if c.Status != model.StatusOffered || (attempt != 0 && attempt != c.OfferAttempt) {
+		if c.Status != model.StatusOffered {
+			return ErrState
+		}
+		if len(c.OfferCandidates) > 0 {
+			// First responder: the first candidate to accept takes it; the ACD withdraws the rest.
+			leg, ok := c.CandidateFor(a.UserID)
+			if !ok {
+				return ErrForbidden
+			}
+			if attempt != 0 && attempt != c.OfferAttempt && attempt != leg.Attempt {
+				return ErrState
+			}
+			c.OfferAttempt, c.OfferAgentID, c.OfferUserID, c.OfferCandidates = leg.Attempt, leg.AgentID, leg.UserID, nil
+		} else if attempt != 0 && attempt != c.OfferAttempt {
 			return ErrState
 		}
 		if c.OfferUserID == "" || c.OfferUserID != a.UserID {
@@ -962,33 +1090,67 @@ func (s *Service) Decline(ctx context.Context, tid, convID string, attempt int, 
 func (s *Service) declineOffer(ctx context.Context, tid, convID string, attempt int, cause string, a *Actor) error {
 	var c model.Conversation
 	var agentID, userID string
+	var evAttempt int
+	partial := false
 	err := s.Store.InTenant(ctx, tid, func(tx *store.Tx) error {
 		var err error
 		c, err = tx.LockConversation(ctx, convID)
 		if err != nil {
 			return err
 		}
-		if c.Status != model.StatusOffered || (attempt != 0 && attempt != c.OfferAttempt) {
+		if c.Status != model.StatusOffered {
 			return ErrState
-		}
-		if a != nil && !a.Supervisor && c.OfferUserID != a.UserID {
-			return ErrForbidden
 		}
 		if a == nil && c.OfferExpiresAt != nil && c.OfferExpiresAt.After(s.now()) {
 			return ErrState
 		}
-		agentID, userID = c.OfferAgentID, c.OfferUserID
-		c.Status, c.OfferExpiresAt = model.StatusQueued, nil
+		evAttempt = c.OfferAttempt
+		if len(c.OfferCandidates) > 0 && a != nil {
+			// One agent of a first-responder offer says no: only their leg ends. A supervisor
+			// declining (no leg of their own) ends the whole offer.
+			if leg, ok := c.CandidateFor(a.UserID); ok {
+				if attempt != 0 && attempt != c.OfferAttempt && attempt != leg.Attempt {
+					return ErrState
+				}
+				agentID, userID, evAttempt = leg.AgentID, leg.UserID, leg.Attempt
+				rest := make([]model.OfferCandidate, 0, len(c.OfferCandidates))
+				for _, o := range c.OfferCandidates {
+					if o.Attempt != leg.Attempt {
+						rest = append(rest, o)
+					}
+				}
+				c.OfferCandidates = rest
+				if len(rest) > 0 {
+					partial = true
+					return tx.SaveConversation(ctx, c)
+				}
+			} else if !a.Oversees(c) {
+				return ErrForbidden
+			}
+		} else {
+			if attempt != 0 && attempt != c.OfferAttempt {
+				return ErrState
+			}
+			if a != nil && !a.Oversees(c) && c.OfferUserID != a.UserID {
+				return ErrForbidden
+			}
+			agentID, userID = c.OfferAgentID, c.OfferUserID
+		}
+		c.Status, c.OfferExpiresAt, c.OfferCandidates = model.StatusQueued, nil, nil
 		return tx.SaveConversation(ctx, c)
 	})
 	if err != nil {
 		return err
 	}
+	// A whole first-responder offer that ran out (or a supervisor's decline) carries no
+	// agent_id and the base attempt: the ACD ends every leg (ADR 0005 section 13).
 	s.publish(ctx, tid, "offer_declined", c, map[string]any{
-		"conversation_id": c.ID, "contact_id": c.ContactID, "queue_id": nullable(c.QueueID), "attempt": c.OfferAttempt,
+		"conversation_id": c.ID, "contact_id": c.ContactID, "queue_id": nullable(c.QueueID), "attempt": evAttempt,
 		"agent_id": agentID, "user_id": nullable(userID), "cause": cause, "channel": c.Channel,
 	})
-	s.statusChanged(ctx, c, model.StatusOffered)
+	if !partial {
+		s.statusChanged(ctx, c, model.StatusOffered)
+	}
 	return nil
 }
 
@@ -1001,6 +1163,8 @@ type ReplyRequest struct {
 	Subject string   `json:"subject,omitempty"`
 	Cc      []string `json:"cc,omitempty"`
 	AgentID string   `json:"-"`
+	// aiDraftID: the AI draft this message sends (ApproveDraft).
+	aiDraftID string
 }
 
 // WhatsAppWindow is Meta's customer service window: free-form replies are allowed
@@ -1023,6 +1187,8 @@ func (s *Service) Reply(ctx context.Context, tid, convID string, a Actor, req Re
 	}
 	var msg model.Message
 	var c model.Conversation
+	var sess model.AISession
+	var tookOver, hadAI bool
 	err := s.Store.InTenant(ctx, tid, func(tx *store.Tx) error {
 		var err error
 		c, err = tx.LockConversation(ctx, convID)
@@ -1034,6 +1200,19 @@ func (s *Service) Reply(ctx context.Context, tid, convID string, a Actor, req Re
 		}
 		if c.Status == model.StatusClosed && c.Channel == model.ChannelChat {
 			return ErrState
+		}
+		if c.Status == model.StatusBot && a.UserID != "" {
+			// A person writing in a conversation the AI is handling takes it over (P4-03).
+			if sess, hadAI, err = s.takeOverTx(ctx, tx, &c, a); err != nil {
+				return err
+			}
+			tookOver = true
+		}
+		if req.aiDraftID == "" {
+			// The person answered themselves: an AI draft waiting here is no longer needed.
+			if err := tx.SupersedeAIDrafts(ctx, c.ID); err != nil {
+				return err
+			}
 		}
 		now := s.now()
 		content := model.MessageContent{}
@@ -1067,6 +1246,9 @@ func (s *Service) Reply(ctx context.Context, tid, convID string, a Actor, req Re
 			Status: model.MsgQueued, NextAttemptAt: tp(now), CreatedAt: now,
 		}
 		msg.Content, _ = json.Marshal(content)
+		if req.aiDraftID != "" {
+			msg.Content = mergeContent(msg.Content, map[string]any{"ai_draft_id": req.aiDraftID})
+		}
 		if _, err := tx.InsertMessage(ctx, msg); err != nil {
 			return err
 		}
@@ -1079,10 +1261,26 @@ func (s *Service) Reply(ctx context.Context, tid, convID string, a Actor, req Re
 	if err != nil {
 		return msg, err
 	}
+	if tookOver {
+		s.afterTakeOver(ctx, tid, c, sess, hadAI, a)
+	}
 	s.messageEvent(ctx, c, msg)
 	id := msg.ID
 	s.goBG(func(ctx context.Context) { s.Deliver(ctx, tid, id) })
 	return msg, nil
+}
+
+// mergeContent adds fields to a message's content object.
+func mergeContent(raw json.RawMessage, extra map[string]any) json.RawMessage {
+	m := map[string]any{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &m)
+	}
+	for k, v := range extra {
+		m[k] = v
+	}
+	b, _ := json.Marshal(m)
+	return b
 }
 
 // CloseRequest closes a conversation.
@@ -1100,7 +1298,7 @@ func (s *Service) Close(ctx context.Context, tid, convID string, a Actor, req Cl
 		return model.Conversation{}, &FieldError{"note", "at most 4000 characters"}
 	}
 	return s.closeConv(ctx, tid, convID, model.ClosedByAgent, func(c model.Conversation) error {
-		if !a.owns(c) && !(a.Supervisor) {
+		if !a.owns(c) {
 			return ErrForbidden
 		}
 		return nil
@@ -1142,6 +1340,9 @@ func (s *Service) closeConv(ctx context.Context, tid, convID, reason string, che
 		if req.Note != "" {
 			c.Note = req.Note
 		}
+		if err := s.finishAISession(ctx, tx, &c, reason); err != nil {
+			return err
+		}
 		return tx.SaveConversation(ctx, c)
 	})
 	if errors.Is(err, errAlready) {
@@ -1150,11 +1351,13 @@ func (s *Service) closeConv(ctx context.Context, tid, convID, reason string, che
 	if err != nil {
 		return c, err
 	}
+	s.turns.cancel(c.ID)
 	s.endedEvent(ctx, c, reason)
 	s.statusChanged(ctx, c, prev)
 	if r := Routing(acct); r.ClosedText != "" && reason != model.ClosedByCustomer && c.Channel != model.ChannelEmail {
 		_, _ = s.systemMessage(ctx, tid, c.ID, "system", r.ClosedText)
 	}
+	s.sendSurvey(ctx, c, acct)
 	return c, nil
 }
 
@@ -1206,6 +1409,11 @@ func (s *Service) Transfer(ctx context.Context, tid, convID string, a Actor, req
 
 // systemMessage sends an automatic message (greeting, queued, offline, closed) or a bot reply.
 func (s *Service) systemMessage(ctx context.Context, tid, convID, author, text string) (model.Message, error) {
+	return s.systemMessageContent(ctx, tid, convID, author, text, nil)
+}
+
+// systemMessageContent is systemMessage with extra content fields (an AI agent's answer carries "ai").
+func (s *Service) systemMessageContent(ctx context.Context, tid, convID, author, text string, extra map[string]any) (model.Message, error) {
 	var msg model.Message
 	var c model.Conversation
 	err := s.Store.InTenant(ctx, tid, func(tx *store.Tx) error {
@@ -1224,6 +1432,9 @@ func (s *Service) systemMessage(ctx context.Context, tid, convID, author, text s
 		}
 		if c.Channel == model.ChannelEmail {
 			msg.Content, _ = json.Marshal(model.MessageContent{Subject: c.Subject})
+		}
+		if len(extra) > 0 {
+			msg.Content = mergeContent(msg.Content, extra)
 		}
 		if _, err := tx.InsertMessage(ctx, msg); err != nil {
 			return err

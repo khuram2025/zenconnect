@@ -92,10 +92,7 @@ func renderCisco(in Input) ([]File, error) {
 		}
 		f.set("Use_Pref_Codec_Only"+n, "Yes")
 	}
-	vm := in.VoicemailCode
-	if vm == "" {
-		vm = "*98"
-	}
+	vm := in.voicemailCode()
 	f.set("Voice_Mail_Number", vm)
 
 	f.comment("Keys")
@@ -182,6 +179,9 @@ func ciscoFnc(k models.Key, in Input) string {
 	}
 	switch k.Type {
 	case models.KeyBLF:
+		if in.pickupPrefix() == "" {
+			return "fnc=blf+sd;sub=" + k.Value + "@" + in.SIPDomain + nme + vid
+		}
 		return "fnc=blf+sd+cp;sub=" + k.Value + "@" + in.SIPDomain + nme + vid
 	case models.KeyParkSlot:
 		return "fnc=blf+sd;sub=" + k.Value + "@" + in.SIPDomain + nme + vid

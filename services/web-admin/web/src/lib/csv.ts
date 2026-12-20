@@ -19,6 +19,7 @@ export function parseCsv(text: string): string[][] {
       row = [];
     } else cell += ch;
   }
+  if (quoted) return [["__unclosed_quote__"]];
   row.push(cell);
   if (row.some((v) => v.trim() !== "")) rows.push(row);
   return rows;
@@ -29,6 +30,10 @@ export function csvToRecords(rows: string[][]) {
   const [head, ...body] = rows;
   if (!head) return { records: [], error: "The file is empty." };
   const cols = head.map((h) => h.trim().toLowerCase().replace(/\s+/g, "_"));
+  if (cols[0]==="__unclosed_quote__") return {records:[],error:"A quoted cell is incomplete. Close the quote and retry."};
+  if(new Set(cols).size!==cols.length||cols.some(c=>!c))return {records:[],error:"CSV headers must be unique and nonempty."};
+  const wrong=body.findIndex(r=>r.length>head.length);
+  if(wrong>=0)return {records:[],error:"Extra cells in row "+(wrong+2)+". Check fields containing commas."};
   const pi = cols.findIndex((c) => c === "phone" || c === "phone_number" || c === "number" || c === "mobile");
   if (pi < 0) return { records: [], error: "The file needs a column named phone." };
   const truthy = (v: string) => /^(1|true|yes|y)$/i.test(v.trim());
@@ -39,11 +44,12 @@ export function csvToRecords(rows: string[][]) {
       if (i === pi || v === "") return;
       if (c === "timezone") rec.timezone = v;
       else if (c === "external_ref") rec.external_ref = v;
-      else if (c === "priority" && /^\d$/.test(v)) rec.priority = Number(v);
+      else if (c === "priority") rec.priority = /^\d$/.test(v)?Number(v):-1;
       else if (c.startsWith("consent_")) (rec.consent ??= {})[c.slice(8)] = truthy(v);
       else (rec.fields ??= {})[head[i]!.trim()] = v;
     });
     return rec;
-  }).filter((r) => r.phone);
-  return { records, error: records.length ? undefined : "No rows with a phone number." };
+  });
+  const usable = records.filter(r => r.phone);
+  return { records: usable, missingPhones: records.length - usable.length, error: usable.length ? undefined : "No rows with a phone number." };
 }

@@ -425,7 +425,11 @@ func ValidateDevice(m *Model, lines []Line, keys []Key) []FieldError {
 			if n < 1 || n > len(lines) || fmt.Sprint(n) != k.Value {
 				add(f+".value", "must be a line number between 1 and %d", len(lines))
 			}
-		case KeyBLF, KeyPickup, KeyIntercom, KeyParkSlot:
+		case KeyParkSlot:
+			if !extRe.MatchString(k.Value) && !(len(k.Value) == 1 && k.Value[0] >= '0' && k.Value[0] <= '9') {
+				add(f+".value", "must be a one-digit slot or a park orbit")
+			}
+		case KeyBLF, KeyPickup, KeyIntercom:
 			if !extRe.MatchString(k.Value) {
 				add(f+".value", "must be an extension or park slot number")
 			}

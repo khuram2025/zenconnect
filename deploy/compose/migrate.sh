@@ -31,4 +31,10 @@ ALTER ROLE zen_cdr PASSWORD :'cp';
 ALTER ROLE zen_provision PASSWORD :'pp';
 ALTER ROLE zen_pbx_provisioner PASSWORD :'xp';
 SQL
+# The export role logs in only when exports are wanted (services/call-export): a password is set while
+# CALL_EXPORT_DB_PASSWORD is in .env and removed again when it is taken out.
+if [ -n "${CALL_EXPORT_DB_PASSWORD:-}" ]; then ep_sql="ALTER ROLE zen_call_export PASSWORD :'ep';"
+else ep_sql="ALTER ROLE zen_call_export PASSWORD NULL;"; fi
+echo "$ep_sql" | "${DC[@]}" exec -T -e EP="${CALL_EXPORT_DB_PASSWORD:-}" postgres sh -c \
+  'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -qtAX -v ep="$EP"' >/dev/null
 echo "migrations up to date: $(psql_admin -c "SELECT string_agg(version, ', ' ORDER BY version) FROM schema_migrations")"

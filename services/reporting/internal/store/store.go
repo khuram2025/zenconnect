@@ -166,11 +166,15 @@ func (s *Store) DueSchedules(ctx context.Context, max int) ([]DueSchedule, error
 
 // Settings are a tenant's report settings.
 type Settings struct {
-	TimeZone                string    `json:"time_zone"`
-	WeekStart               int       `json:"week_start"`
-	RetentionDays           int       `json:"retention_days"`
-	AllowedRecipientDomains []string  `json:"allowed_recipient_domains"`
-	UpdatedAt               time.Time `json:"updated_at,omitempty"`
+	TimeZone                string   `json:"time_zone"`
+	WeekStart               int      `json:"week_start"`
+	RetentionDays           int      `json:"retention_days"`
+	AllowedRecipientDomains []string `json:"allowed_recipient_domains"`
+	// OfficeHoursScheduleID is the business-hours schedule (ivr_schedules) reports use for office hours
+	// (migration 110). On PUT: absent keeps it, "" clears it (reports then use the company's only schedule,
+	// or one named "Business hours"). GET returns it only when set.
+	OfficeHoursScheduleID *string   `json:"office_hours_schedule_id,omitempty"`
+	UpdatedAt             time.Time `json:"updated_at,omitempty"`
 }
 
 // DefaultSettings apply until a tenant saves its own.
@@ -181,8 +185,10 @@ func DefaultSettings() Settings {
 // GetSettings returns the tenant's settings (defaults when none are saved).
 func GetSettings(ctx context.Context, tx pgx.Tx) (Settings, error) {
 	st := DefaultSettings()
-	err := tx.QueryRow(ctx, `SELECT time_zone, week_start, retention_days, allowed_recipient_domains, updated_at
-	    FROM rpt_settings`).Scan(&st.TimeZone, &st.WeekStart, &st.RetentionDays, &st.AllowedRecipientDomains, &st.UpdatedAt)
+	err := tx.QueryRow(ctx, `SELECT time_zone, week_start, retention_days, allowed_recipient_domains,
+	      office_hours_schedule_id::text, updated_at
+	    FROM rpt_settings`).Scan(&st.TimeZone, &st.WeekStart, &st.RetentionDays, &st.AllowedRecipientDomains,
+		&st.OfficeHoursScheduleID, &st.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return DefaultSettings(), nil
 	}
@@ -206,12 +212,26 @@ func (s *Store) PutSettings(ctx context.Context, tenantID string, st Settings) (
 		st.AllowedRecipientDomains = []string{}
 	}
 	err := s.InTenant(ctx, tenantID, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `INSERT INTO rpt_settings (tenant_id, time_zone, week_start, retention_days, allowed_recipient_domains)
-		    VALUES ($1, $2, $3, $4, $5)
+		// $6 NULL keeps the saved schedule, '' clears it.
+		return tx.QueryRow(ctx, `INSERT INTO rpt_settings (tenant_id, time_zone, week_start, retention_days, allowed_recipient_domains,
+		      office_hours_schedule_id)
+		    VALUES ($1, $2, $3, $4, $5, nullif($6::text, '')::uuid)
 		    ON CONFLICT (tenant_id) DO UPDATE SET time_zone = EXCLUDED.time_zone, week_start = EXCLUDED.week_start,
 		      retention_days = EXCLUDED.retention_days, allowed_recipient_domains = EXCLUDED.allowed_recipient_domains,
+		      office_hours_schedule_id = CASE WHEN $6::text IS NULL THEN rpt_settings.office_hours_schedule_id
+		                                      ELSE EXCLUDED.office_hours_schedule_id END,
 		      updated_at = now()
-		    RETURNING updated_at`, tenantID, st.TimeZone, st.WeekStart, st.RetentionDays, st.AllowedRecipientDomains).Scan(&st.UpdatedAt)
+		    RETURNING office_hours_schedule_id::text, updated_at`, tenantID, st.TimeZone, st.WeekStart, st.RetentionDays,
+			st.AllowedRecipientDomains, st.OfficeHoursScheduleID).Scan(&st.OfficeHoursScheduleID, &st.UpdatedAt)
 	})
 	return st, err
+}
+
+// ScheduleExists reports whether the tenant has the business-hours schedule id.
+func (s *Store) ScheduleExists(ctx context.Context, tenantID, id string) (bool, error) {
+	var ok bool
+	err := s.InTenant(ctx, tenantID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ivr_schedules WHERE id = $1::uuid)`, id).Scan(&ok)
+	})
+	return ok, err
 }

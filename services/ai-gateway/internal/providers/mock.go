@@ -70,21 +70,24 @@ func (m *Mock) Complete(ctx context.Context, req ai.Request) (*ai.Response, erro
 		}
 	}
 	out := &ai.Response{Provider: m.name, Model: req.Model, StopReason: "end_turn"}
-	for _, t := range req.Tools {
-		if strings.Contains(last, t.Name) {
-			args := map[string]any{}
-			if n := numberRe.FindString(last); n != "" {
-				var f float64
-				fmt.Sscan(n, &f)
-				args["amount"] = f
+	if n := len(req.Messages); n > 0 && req.Messages[n-1].Role == ai.RoleTool {
+		// A tool result came back: answer once instead of calling the same tool again.
+		res := req.Messages[n-1].Content
+		if len(res) > 80 {
+			res = res[:80]
+		}
+		out.Text = fmt.Sprintf("mock reply: %s returned %s", req.Messages[n-1].Name, res)
+	} else {
+		for _, t := range req.Tools {
+			if i := strings.Index(last, t.Name); i >= 0 {
+				b, _ := json.Marshal(mockArgs(t.Parameters, last, strings.Fields(last[i+len(t.Name):])))
+				out.ToolCalls = []ai.ToolCall{{ID: fmt.Sprintf("mock_call_%d", m.calls.Load()), Name: t.Name, Arguments: b}}
+				out.StopReason = "tool_use"
+				break
 			}
-			b, _ := json.Marshal(args)
-			out.ToolCalls = []ai.ToolCall{{ID: fmt.Sprintf("mock_call_%d", m.calls.Load()), Name: t.Name, Arguments: b}}
-			out.StopReason = "tool_use"
-			break
 		}
 	}
-	if len(out.ToolCalls) == 0 {
+	if len(out.ToolCalls) == 0 && out.Text == "" {
 		out.Text = "mock reply: " + last
 	}
 	in := len(req.System)
@@ -109,4 +112,50 @@ func (m *Mock) Stream(ctx context.Context, req ai.Request, emit func(string) err
 		}
 	}
 	return r, nil
+}
+
+// mockArgs fills a tool call's arguments for dev and tests: "amount" from the first number in the text, and
+// each other required property from the words after the tool name (or a placeholder), so that the call
+// passes the tool's schema. Without a readable schema only "amount" is set.
+func mockArgs(schema json.RawMessage, text string, after []string) map[string]any {
+	args := map[string]any{}
+	var sc struct {
+		Properties map[string]struct {
+			Type string `json:"type"`
+			Enum []any  `json:"enum"`
+		} `json:"properties"`
+		Required []string `json:"required"`
+	}
+	known := json.Unmarshal(schema, &sc) == nil && sc.Properties != nil
+	if n := numberRe.FindString(text); n != "" {
+		if _, ok := sc.Properties["amount"]; ok || !known {
+			var f float64
+			fmt.Sscan(n, &f)
+			args["amount"] = f
+		}
+	}
+	if !known {
+		return args
+	}
+	for i, name := range sc.Required {
+		if _, ok := args[name]; ok {
+			continue
+		}
+		p := sc.Properties[name]
+		switch {
+		case len(p.Enum) > 0:
+			args[name] = p.Enum[0]
+		case p.Type == "number" || p.Type == "integer":
+			args[name] = 1
+		case p.Type == "boolean":
+			args[name] = true
+		default:
+			v := "test"
+			if i < len(after) {
+				v = strings.Trim(after[i], ".,?!")
+			}
+			args[name] = v
+		}
+	}
+	return args
 }

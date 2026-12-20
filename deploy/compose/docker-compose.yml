@@ -31,7 +31,10 @@ services:
       - ./initdb:/docker-entrypoint-initdb.d:ro
     ports:
       - "127.0.0.1:5432:5432"
-    mem_limit: 512m
+    # Sized for the 2 GB dev VM. On a bigger appliance set POSTGRES_MEM_LIMIT in .env (for example 2g on
+    # 16 GB): at 512m the container runs at its limit under a long test run and the kernel kills a backend,
+    # which restarts the database for every service (seen on the 16 GB build server, 2026-12-16).
+    mem_limit: ${POSTGRES_MEM_LIMIT:-512m}
     shm_size: 128m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\" -h 127.0.0.1"]
@@ -150,6 +153,7 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
+      ZC_RTP_ADVERTISE_IP: ${ZC_RTP_ADVERTISE_IP:-}
       SIP_IP: ${SIP_IP:?SIP_IP must be set in .env}
     mem_limit: 128m
     healthcheck:
@@ -179,6 +183,7 @@ services:
       PGPASSWORD: ${PBX_PROVISIONER_DB_PASSWORD:?PBX_PROVISIONER_DB_PASSWORD must be set in .env}
       FS_ESL_PASSWORD: ${FS_ESL_PASSWORD:?FS_ESL_PASSWORD must be set in .env}
       HEALTH_PORT: "8098"
+      ZC_DIRECT_CALL_TENANTS: ${ZC_DIRECT_CALL_TENANTS:-}
       # trunk gateways use the edge (SIP_IP:5060) as proxy; trusted carrier addresses go to Kamailio (ADR 0014)
       SIP_IP: ${SIP_IP:?SIP_IP must be set in .env}
     volumes:
@@ -319,8 +324,17 @@ services:
       DIALER_LAB_PREFIX: ${LAB_TRUNK_PREFIX-+99900}
       # web-admin's signing key + the dev key for tests (web-admin-keys.sh writes secrets/service-jwks.json)
       AUTH_JWKS_FILE: /keys/jwks.json
+      # P4-14: campaign results to the CRM through the action framework, with the dialer's own key
+      # (service-keys.sh: secrets/dialer/signing.seed; its public key is in service-jwks.json, bound to
+      # service:dialer in the AI gateway). Without the key the dialer runs with results to CRM off.
+      DIALER_SIGNING_KEY_FILE: /keys/dialer/signing.seed
+      DIALER_SIGNING_KEY_ID: dialer
+      AI_GATEWAY_URL: http://ai-gateway:8091
+      INTEGRATIONS_URL: http://integrations:8095
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"   # reads its 600 signing key, owned by the host user
     volumes:
       - ./secrets/service-jwks.json:/keys/jwks.json:ro
+      - ./secrets/dialer:/keys/dialer:ro
     ports:
       - "127.0.0.1:8105:8105"
     mem_limit: 64m
@@ -341,6 +355,8 @@ services:
       # Not required for `compose config` (lint); the start steps always run web-admin-keys.sh first.
       - path: ./secrets/web-admin.env
         required: false
+      - path: ./secrets/company-mail.env
+        required: false
     environment:
       PORT: "8090"
       HOST: 0.0.0.0
@@ -358,15 +374,19 @@ services:
       NATS_URL: nats://nats:4222
       NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
       NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
-      LIVE_SIMULATOR: "0"
+      # demo: only demo companies (deploy/demo, tenants.demo) get simulated live calls; 1 = every company (dev)
+      LIVE_SIMULATOR: ${LIVE_SIMULATOR:-demo}
       # one company per install (appliance, default) or several (multi); ZC_SITE_COMPANY picks the
       # company when the database holds more than one (services/web-admin/README.md)
       ZC_DEPLOYMENT: ${ZC_DEPLOYMENT:-appliance}
+      RECORDING_AI_TENANT: ${RECORDING_AI_TENANT:-}
       ZC_SITE_COMPANY: ${ZC_SITE_COMPANY:-}
       # meetings: LIVEKIT_API_KEY/SECRET come from secrets/web-admin.env; browsers use wss://<host>/lk
       LIVEKIT_URL: http://livekit:7880
       # the address in meeting invites and calendar files (not taken from the request's Host)
       PUBLIC_URL: ${ZC_PUBLIC_URL:-https://${SIP_IP}:9443}
+      # phone app set-up QR codes carry this CA's fingerprint so the app trusts the console (migration 125)
+      MOBILE_CA_CERT_FILE: /certs/ca.crt
     ports:
       # only the console's TLS proxy (webphone nginx, host network) talks to it
       - "127.0.0.1:8090:8090"
@@ -375,6 +395,8 @@ services:
       - zc_recordings:/recordings:ro
       # voicemail boxes, read-only: each signed-in user streams only their own extension's messages
       - zc_voicemail:/voicemail:ro
+      # the install's CA certificate only (public; certs.sh), for the phone app's QR codes
+      - ./certs/ca.crt:/certs/ca.crt:ro
     group_add: ["101"]
     mem_limit: 192m
     depends_on:
@@ -394,6 +416,10 @@ services:
     build: ../../services/ivr-studio
     image: zenconnect/ivr-studio:dev
     restart: unless-stopped
+    env_file:
+      # AI_GATEWAY_SIGNING_KEY/_KID: the IVR builder's own key for AI gateway tokens (service-keys.sh, 600, git-ignored)
+      - path: ./secrets/ivr-studio.env
+        required: false   # service-keys.sh creates it before every start; optional for `compose config` lint
     environment:
       NODE_ENV: production
       HOST: 0.0.0.0
@@ -403,6 +429,9 @@ services:
       NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
       NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
       AUTH_JWKS_FILE: /keys/jwks.json
+      # AI builder through the gateway; without model keys it falls back to the built-in rule-based builder.
+      IVR_GENERATOR: ${IVR_GENERATOR:-gateway}
+      AI_GATEWAY_URL: http://ai-gateway:8091
     volumes:
       - ./secrets/service-jwks.json:/keys/jwks.json:ro
     ports:
@@ -476,8 +505,18 @@ services:
       NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
       AUTH_ISSUER: zenconnect
       AUTH_AUDIENCE: ai-gateway
+      # dev and test appliances without model keys: 1 turns on the gateway's mock models (fake answers; never in
+      # production). tests/phase1l_test.sh needs it for its scripted AI call.
+      AI_GATEWAY_ENABLE_MOCK_PROVIDER: ${AI_GATEWAY_ENABLE_MOCK_PROVIDER:-0}
+      # AI off switches for the whole appliance (ADR 0024), e.g. "voice_agent,copilot" or "all".
+      # Works without the database; company and site switches are set in the console.
+      AI_GATEWAY_FEATURES_OFF: ${AI_GATEWAY_FEATURES_OFF:-}
       AUTH_JWKS_FILE: /keys/jwks.json
+      # One <service>.json per service that signs its own 60 s tokens; each key signs only for
+      # service:<service>, and the directory is re-read on change (key rotation, ADR 0025).
       AUTH_JWKS_DIR: /keys/callers
+      # Keys in the shared JWKS that belong to one service (ADR 0025).
+      AUTH_BOUND_KEYS: voice-agent=service:voice-agent,dialer=service:dialer
       # Optional keys for the built-in policy file's chain (console keys need none of these).
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -512,11 +551,77 @@ services:
       AUTH_ISSUER: zenconnect
       AUTH_AUDIENCE: integrations
       AUTH_JWKS_FILE: /keys/jwks.json
+      # Copilot actions (P2-11) and the messaging AI agent (ADR 0030): conv-intel's and channels' own keys
+      # from the AI gateway's caller directory, each for its own service:<name> only (AUTH_JWKS_DIR_ONLY);
+      # other callers' keys there are ignored.
+      AUTH_JWKS_DIR: /keys/callers
+      AUTH_JWKS_DIR_ONLY: conv-intel,channels
+      # AI action grants (ADR 0023): only the AI gateway's grant key (service-keys.sh); write actions need a grant.
+      INTEGRATIONS_GRANT_JWKS_FILE: /keys/grant-jwks.json
+      INTEGRATIONS_REQUIRE_GRANT_FOR_READS: ${INTEGRATIONS_REQUIRE_GRANT_FOR_READS:-0}
+      # On-site appliance: CRMs, helpdesks and webhook receivers are usually on the customer's LAN. Cloud metadata
+      # addresses stay blocked. Set 0 when the appliance must only reach public endpoints.
+      INTEGRATIONS_ALLOW_PRIVATE_NETWORKS: ${INTEGRATIONS_ALLOW_PRIVATE_NETWORKS:-1}
+      # In-memory sandbox connector (synthetic orders/bookings/cases) for P3 action tests; 0 hides it.
+      INTEGRATIONS_SANDBOX: ${INTEGRATIONS_SANDBOX:-1}
     volumes:
       - ./secrets/service-jwks.json:/keys/jwks.json:ro
+      - ./secrets/action-grant-jwks.json:/keys/grant-jwks.json:ro
+      - ./secrets/ai-gateway-callers:/keys/callers:ro
     ports:
       - "127.0.0.1:8095:8095"
     mem_limit: 64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
+  # Appliance operations (services/ops, build plan P6): System status and /metrics for every service,
+  # documented alerts with mocked notifications, central logs (syslog in on 127.0.0.1:5514/udp, opt-in
+  # override docker-compose.logging.yml), support bundle, backup status, offline licence, settings
+  # history with revert and export/import.
+  ops:
+    build: ../../services/ops
+    image: zenconnect/ops:dev
+    restart: unless-stopped
+    environment:
+      OPS_ADDR: ":8110"
+      OPS_DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      OPS_NATS_MONITOR_URL: http://nats:8222
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD:?VALKEY_PASSWORD must be set in .env}
+      AUTH_ISSUER: zenconnect
+      AUTH_AUDIENCE: ops
+      AUTH_JWKS_FILE: /keys/jwks.json
+      OPS_SIP_IP: ${SIP_IP:?SIP_IP must be set in .env}
+      OPS_CERTS_DIR: /certs
+      OPS_SYSLOG_ADDR: ":5514"
+      OPS_LOG_RETENTION_DAYS: ${OPS_LOG_RETENTION_DAYS:-7}
+      OPS_BACKUP_STATUS_DIR: /backup-status
+      OPS_LICENCE_TRUST_DIR: /licence-keys
+      OPS_MACHINE_ID_FILE: /host/machine-id
+      # The log volume sits on the disk that holds Docker's data (database, recordings, voicemail).
+      OPS_DISKS: data=/var/lib/zc-ops/logs
+      ZC_DEPLOYMENT: ${ZC_DEPLOYMENT:-appliance}
+      ZC_VERSION: ${ZC_VERSION:-dev}
+    volumes:
+      - ./secrets/service-jwks.json:/keys/jwks.json:ro
+      # Only the public certificates (the keys stay out of reach).
+      - ./certs/ca.crt:/certs/ca.crt:ro
+      - ./certs/server.pem:/certs/server.pem:ro
+      # zenctl's backup and restore-drill status files (/opt/zenconnect/backups/status on an appliance).
+      - ${OPS_BACKUP_STATUS_HOST_DIR:-../backups/status}:/backup-status:ro
+      # Licence signing keys this appliance trusts (*.pub; optional).
+      - ${OPS_LICENCE_TRUST_HOST_DIR:-./licence-keys}:/licence-keys:ro
+      - /etc/machine-id:/host/machine-id:ro
+      - zc_ops_logs:/var/lib/zc-ops/logs
+    ports:
+      - "127.0.0.1:8110:8110"
+      - "127.0.0.1:5514:5514/udp"
+    mem_limit: 96m
     depends_on:
       postgres:
         condition: service_healthy
@@ -530,7 +635,7 @@ services:
     image: zenconnect/channels:dev
     restart: unless-stopped
     env_file:
-      # CHANNELS_SECRET_KEYS, CHANNELS_VISITOR_KEY (service-keys.sh, 600, git-ignored)
+      # CHANNELS_SECRET_KEYS, CHANNELS_VISITOR_KEY and AI_GATEWAY_SIGNING_KEY/_KID (service-keys.sh, 600, git-ignored)
       - path: ./secrets/channels.env
         required: false   # service-keys.sh creates it before every start; optional for `compose config` lint
     environment:
@@ -544,6 +649,10 @@ services:
       AUTH_ISSUER: zenconnect
       AUTH_AUDIENCE: channels
       AUTH_JWKS_FILE: /keys/jwks.json
+      # Chat bots (only where a routing rule turns one on) call the AI gateway with channels' own tokens.
+      AI_GATEWAY_URL: http://ai-gateway:8091
+      # AI agents' business actions (ADR 0030): integrations' tool catalogue and invoke, with the same key.
+      CHANNELS_INTEGRATIONS_URL: http://integrations:8095
     volumes:
       - ./secrets/service-jwks.json:/keys/jwks.json:ro
     ports:
@@ -592,6 +701,10 @@ services:
     build: ../../services/reporting
     image: zenconnect/reporting:dev
     restart: unless-stopped
+    env_file:
+      # AI_GATEWAY_SIGNING_KEY/_KID: reporting's own key for AI gateway tokens (service-keys.sh, 600, git-ignored)
+      - path: ./secrets/reporting.env
+        required: false   # service-keys.sh creates it before every start; optional for `compose config` lint
     environment:
       REPORTING_ADDR: ":8104"
       DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
@@ -601,6 +714,8 @@ services:
       AUTH_ISSUER: zenconnect
       AUTH_AUDIENCE: reporting
       AUTH_JWKS_FILE: /keys/jwks.json
+      # "Ask your reports": web-admin forwards a 60 s token for the asking user; reporting signs its own otherwise.
+      AI_GATEWAY_URL: http://ai-gateway:8091
     volumes:
       - ./secrets/service-jwks.json:/keys/jwks.json:ro
     ports:
@@ -672,33 +787,157 @@ services:
       # the media gateway (host network) streams live call audio here
       MEDIA_STREAM_URL: ws://127.0.0.1:8102/media/v1/streams
       RECORDINGS_DIR: /recordings
+      RECORDING_AI_TENANT: ${RECORDING_AI_TENANT:-}
+      RECORDING_AI_FROM: ${RECORDING_AI_FROM:-}
+      ZC_INTERNAL_SCORECARD: ${ZC_INTERNAL_SCORECARD:-}
+      ZC_SERVICE_SCORECARD: ${ZC_SERVICE_SCORECARD:-}
       SPEECH_PROVIDERS: ${SPEECH_PROVIDERS:-mock}
       WHISPER_URL: ${WHISPER_URL:-}
       WHISPER_MODEL: ${WHISPER_MODEL:-}
       WHISPER_API_KEY: ${WHISPER_API_KEY:-}
       WHISPER_LOCALITY: ${WHISPER_LOCALITY:-local}
       DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+      # offline mock only: what the "caller" says to an AI voice agent, {label: [lines]} (tests/phase1l_test.sh
+      # writes it; no file = "(speech, 1.4 s)" placeholders)
+      SPEECH_MOCK_SCRIPT: /speech-mock/script.json
       # summaries, call insights and AI QA questions; without a reachable gateway they fall back to rules
       AI_GATEWAY_URL: ${CONV_INTEL_AI_GATEWAY_URL:-http://ai-gateway:8091}
-      AI_GATEWAY_SIGNING_KID: conv-intel
+      # copilot actions (P2-11): the action catalogue and runs, signed with conv-intel's own key
+      INTEGRATIONS_URL: ${CONV_INTEL_INTEGRATIONS_URL:-http://integrations:8095}
+      COPILOT_APPROVAL_WAIT_S: ${COPILOT_APPROVAL_WAIT_S:-120}
+      # topic surge check (P2-14): seconds between checks of each topic's last hour, 0 = off
+      INSIGHT_TOPIC_CHECK_SECONDS: ${INSIGHT_TOPIC_CHECK_SECONDS:-300}
     volumes:
       - ./secrets/service-jwks.json:/keys/jwks.json:ro
+      - ./secrets/speech-mock:/speech-mock:ro
       # recordings, read-only (FreeSWITCH writes them as gid 101, directories 750)
       - zc_recordings:/recordings:ro
     group_add: ["101"]
     ports:
       - "127.0.0.1:8102:8102"
-    mem_limit: 128m
+    mem_limit: ${CONV_INTEL_MEM_LIMIT:-256m}
     depends_on:
       postgres:
         condition: service_healthy
       nats:
         condition: service_healthy
 
+  # AI voice agent runtime (services/voice-agent, ADR 0011; build plan task P0-10). pbx-control asks it for a
+  # session (zc.<tid>.voice.cmd.session_open on NATS) when a call reaches an ai_agent target or IVR node; the media
+  # gateway (host network) then streams the caller's audio to ws://127.0.0.1:8101/media/v1/streams. Speech comes
+  # from conv-intel (on-site recognizer) and replies from the AI gateway; both trust its own key (service-keys.sh).
+  # Agents: ./voice-agent/agents.json (profile "appliance" needs no API keys; "cascade_cloud" uses OPENAI_API_KEY),
+  # plus the agents each company publishes in the console (ADR 0026), which win over a file agent of the same id.
+  voice-agent:
+    build: ../../services/voice-agent
+    image: zenconnect/voice-agent:dev
+    restart: unless-stopped
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    env_file:
+      # VOICE_MEDIA_SECRET (service-keys.sh, 600, git-ignored)
+      - path: ./secrets/voice-agent/media.env
+        required: false
+    environment:
+      VOICE_AGENT_ADDR: 0.0.0.0:8101
+      VOICE_AGENT_MEDIA_URL: ws://127.0.0.1:8101/media/v1/streams
+      VOICE_AGENT_AGENTS_FILE: /config/agents.json
+      # ADR 0026: agents published in the console arrive through the NATS bucket zc_ai_agents; their
+      # knowledge and integration tools always call these addresses, never ones from a definition.
+      VOICE_AGENT_KNOWLEDGE_URL: http://conv-intel:8102
+      VOICE_AGENT_INTEGRATIONS_URL: http://integrations:8095
+      VOICE_AGENT_CHANNELS_URL: http://channels:8100   # end-of-call surveys and opt-outs (P1-03)
+      VOICE_AGENT_SAMPLE_RATE: "16000"
+      ZC_CARE_PROFILE: ${ZC_CARE_PROFILE:-}
+      ZC_CARE_AGENT: ${ZC_CARE_AGENT:-}
+      ZC_CARE_TENANT: ${ZC_CARE_TENANT:-}
+      ZC_CARE_AR_QUEUE: ${ZC_CARE_AR_QUEUE:-}
+      ZC_CARE_AR_NUMBER: ${ZC_CARE_AR_NUMBER:-}
+      VOICE_AGENT_MAX_SESSIONS: ${VOICE_AGENT_MAX_SESSIONS:-20}
+      AI_GATEWAY_URL: http://ai-gateway:8091
+      # ADR 0024: ask the gateway's off switch before taking a call; when it is off or the gateway
+      # does not answer within this time, the caller goes straight to the agent's handover queue.
+      VOICE_AGENT_FEATURE_CHECK_TIMEOUT_S: ${VOICE_AGENT_FEATURE_CHECK_TIMEOUT_S:-1.5}
+      SERVICE_SIGNING_KEY_FILE: /keys/signing.seed
+      SERVICE_SIGNING_KEY_ID: voice-agent
+      AUTH_JWKS_FILE: /keys/jwks.json
+      NATS_URL: nats://nats:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LOG_LEVEL: ${VOICE_AGENT_LOG_LEVEL:-INFO}
+    volumes:
+      - ./voice-agent/agents.json:/config/agents.json:ro
+      - ./secrets/voice-agent/signing.seed:/keys/signing.seed:ro
+      - ./secrets/service-jwks.json:/keys/jwks.json:ro
+    ports:
+      - "127.0.0.1:8101:8101"
+    mem_limit: 256m
+    depends_on:
+      nats:
+        condition: service_healthy
+      ai-gateway:
+        condition: service_started
+      conv-intel:
+        condition: service_started
+
   # Meetings SFU (LiveKit, Apache-2.0). Browsers reach signalling through the console proxy
   # (wss://SIP_IP:9443/lk -> 127.0.0.1:7880) and send media to SIP_IP:7882/udp (TCP 7881 fallback).
   # web-admin mints join tokens and calls the room API at http://livekit:7880; LiveKit posts room
   # webhooks back to web-admin. API key "zenconnect" + secret come from web-admin-keys.sh (git-ignored).
+  # Mock order system of the Northwind Demo company (deploy/demo, build plan P0-04): made-up
+  # orders and customers that deploy/demo/northwind.py writes to deploy/demo/out/orders.json, a
+  # caller lookup and a ticket endpoint for the integrations webhook connector. Only with
+  # `--profile demo` (make demo); reachable on the compose network only.
+  demo-orders:
+    profiles: [demo]
+    image: python:3.13-alpine
+    restart: unless-stopped
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    command: ["python", "/app/server.py"]
+    environment:
+      ORDERS_FILE: /data/orders.json
+      ORDERS_PUBLIC_URL: http://demo-orders:8080
+    volumes:
+      - ../demo/orders/server.py:/app/server.py:ro
+      - ../demo/out:/data:ro
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz')"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
+  # Optional exports that leave the appliance (services/call-export, docs/csat-and-cdr-export.md):
+  # 3CX-compatible CDR Active Socket and the CSAT webhook. Only with `--profile exports`, and even
+  # then it sends nothing until a process switch, an allow-list entry and the company setting are all
+  # on. zen_call_export has no password until CALL_EXPORT_DB_PASSWORD is set in .env (make migrate).
+  call-export:
+    profiles: [exports]
+    build: ../../services/call-export
+    image: zenconnect/call-export:dev
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      PGHOST: 127.0.0.1
+      PGDATABASE: ${POSTGRES_DB:-zenconnect}
+      PGUSER: zen_call_export
+      PGPASSWORD: ${CALL_EXPORT_DB_PASSWORD:-}
+      HEALTH_PORT: "8109"
+      CALL_EXPORT_CDR_SOCKET: ${CALL_EXPORT_CDR_SOCKET:-off}
+      CALL_EXPORT_CDR_ALLOW: ${CALL_EXPORT_CDR_ALLOW:-}
+      CALL_EXPORT_CSAT_WEBHOOK: ${CALL_EXPORT_CSAT_WEBHOOK:-off}
+      CALL_EXPORT_WEBHOOK_ALLOW: ${CALL_EXPORT_WEBHOOK_ALLOW:-}
+      CALL_EXPORT_WEBHOOK_SECRET: ${CALL_EXPORT_WEBHOOK_SECRET:-}
+    mem_limit: 64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8109/readyz | grep -q ok"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
   livekit:
     image: livekit/livekit-server:v1.13.11
     restart: unless-stopped
@@ -713,7 +952,7 @@ services:
           tcp_port: 7881
           udp_port: 7882
           use_external_ip: false
-          node_ip: ${SIP_IP:?SIP_IP must be set in .env}
+          node_ip: ${ZC_LIVEKIT_IP:-${SIP_IP:?SIP_IP must be set in .env}}
         room:
           empty_timeout: 300
           departure_timeout: 30
@@ -761,3 +1000,5 @@ volumes:
   # voicemail boxes (FreeSWITCH mod_voicemail writes; web-admin reads at /voicemail)
   zc_voicemail:
     name: zc_voicemail
+  # central log store of the ops service (one file per day, OPS_LOG_RETENTION_DAYS)
+  zc_ops_logs:

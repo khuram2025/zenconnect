@@ -6,7 +6,7 @@ set -eu
 : "${SIP_IP:?SIP_IP not set}"
 exec rtpengine --config-file=none --foreground --log-stderr --log-level="${RTPE_LOG_LEVEL:-5}" \
   --table=-1 \
-  --interface="pub/${SIP_IP}" --interface="priv/127.0.0.1" \
+  --interface="pub/${SIP_IP}${ZC_RTP_ADVERTISE_IP:+!${ZC_RTP_ADVERTISE_IP}}" --interface="priv/127.0.0.1" \
   --listen-ng=127.0.0.1:2223 \
   --listen-cli=127.0.0.1:9900 \
   --port-min="${RTP_PORT_MIN:-16384}" --port-max="${RTP_PORT_MAX:-16584}" \

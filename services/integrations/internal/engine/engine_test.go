@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -449,4 +450,51 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("condition not met in time")
+}
+
+// partlyFailing writes activity like the Memory store but refuses one company, after the
+// others were written (as the Postgres store does, one transaction per company).
+type partlyFailing struct {
+	*store.Memory
+	bad string
+}
+
+func (p *partlyFailing) AddActivity(ctx context.Context, deltas map[store.ActivityKey]int) error {
+	good := map[store.ActivityKey]int{}
+	for k, n := range deltas {
+		if k.TenantID != p.bad {
+			good[k] = n
+			delete(deltas, k)
+		}
+	}
+	_ = p.Memory.AddActivity(ctx, good)
+	if len(deltas) > 0 {
+		return errors.New("company refused")
+	}
+	return nil
+}
+
+// A company whose counters cannot be written must not make the others count twice on the
+// retries (seen on ZCC: one deleted test company inflated every company's screen-pops).
+func TestFlushActivityRetriesOnlyWhatFailed(t *testing.T) {
+	h := newHarness(t, 0)
+	const other = "0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0bad"
+	st := &partlyFailing{Memory: h.st, bad: other}
+	e := New(Options{Store: st, Registry: connector.NewRegistry(), Bus: h.bus, Now: h.clk.Now})
+	ctx := context.Background()
+	e.Count(tenant, "c1", store.ActScreenPop, store.ActorSystem)
+	e.Count(other, "c2", store.ActScreenPop, store.ActorSystem)
+	for i := 0; i < 3; i++ {
+		e.FlushActivity(ctx)
+	}
+	rows, err := h.st.ActivitySince(ctx, tenant, h.clk.Now().Add(-time.Hour))
+	if err != nil || len(rows) != 1 || rows[0].N != 1 {
+		t.Fatalf("after three flushes, one failing: %+v %v", rows, err)
+	}
+	e.actMu.Lock()
+	left := len(e.act)
+	e.actMu.Unlock()
+	if left != 1 {
+		t.Fatalf("pending counters %d, want only the failing company's", left)
+	}
 }

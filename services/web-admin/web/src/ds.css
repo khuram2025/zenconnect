@@ -1,0 +1,24 @@
+/* Design-system tokens added for the deck's screens (build plan P0-02, docs/design-system.md).
+   Kept apart from styles.css so the base palette stays one file. HSL triples like the base tokens.
+   Plain CSS (not a Tailwind layer): this file is imported after styles.css. */
+:root {
+  --ai: 255 62% 50%;          /* AI agents, copilot, tool calls (violet); text on --ai/10 passes AA */
+  --ai-fg: 0 0% 100%;
+  --live: 152 70% 28%;        /* "live" dots */
+  --demo: 38 92% 30%;         /* "Demo data" marker (amber) */
+  --series-7: #6a4ce2; --series-8: #ec4647;
+  --radius-card: 12px;
+  --radius-control: 8px;
+  --shadow-segment: 0 1px 2px rgb(16 23 40 / 0.12);
+}
+.dark {
+  --ai: 255 85% 76%;
+  --ai-fg: 255 40% 10%;
+  --live: 152 60% 45%;
+  --demo: 38 92% 62%;
+  --series-7: #8d74ef; --series-8: #f26b6c;
+  --shadow-segment: 0 1px 2px rgb(0 0 0 / 0.5);
+}
+/* Arabic and code in bundled fonts (main.tsx), so they look the same on every computer and in screenshot checks. */
+[dir="rtl"], .lang-ar { font-family: "Noto Sans Arabic Variable", "IBM Plex Sans Arabic", "Noto Sans Arabic", "Inter Variable", ui-sans-serif, system-ui, sans-serif; }
+.ds-mono { font-family: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace; }

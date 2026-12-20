@@ -1,3 +1,4 @@
+import {usePhone} from "@/lib/phone";
 import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -102,7 +103,8 @@ export function usePeopleRows(tid: string) {
   return { rows, loading, error, refetch: () => { void collabDir.refetch(); void basic.refetch(); }, fav };
 }
 
-export function PeopleView({ tid, ready, onCall, onHistory }: {
+export function PeopleView({ tid, ready, onCall, onHistory, initialSearch = "" }: {
+  initialSearch?: string;
   tid: string;
   /** The phone can place a call now. */
   ready: boolean;
@@ -120,7 +122,7 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
   const group = pp.group ?? "";
   const setPeople = (p: NonNullable<PhonePrefs["people"]>) => void save({ people: p });
 
-  const [q, setQ] = useState("");
+  const [q, setQ] = useState(initialSearch);
   const [filter, setFilter] = useState<Filter>("all");
   const [open, setOpen] = useState<PersonRow | null>(null);
   const [addSpeed, setAddSpeed] = useState(false);
@@ -132,8 +134,10 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
   const [scheduleWith, setScheduleWith] = useState<PersonRow | null>(null);
   // Video: a one-to-one SIP video call to their extension when my browser phone is ready, otherwise
   // a video meeting that rings them (people with an account).
-  const canVideo = (p: PersonRow | null) => !!p && !p.is_me && ((ready && !!p.extension) || !!p.user_id);
+  const {phone:line}=usePhone();
+  const canVideo = (p: PersonRow | null) => !line?.call && !!p && !p.is_me && ((ready && !!p.extension) || !!p.user_id);
   const videoCall = (p: PersonRow) => {
+    setOpen(null);
     if (ready && p.extension) onCall(p.extension, p.name, { video: true });
     else if (p.user_id) void meetNow({ userIds: [p.user_id], title: `Video call with ${p.name}` });
   };
@@ -318,7 +322,7 @@ export function PeopleView({ tid, ready, onCall, onHistory }: {
       )}
 
       <PersonDialog tid={tid} p={open} presence={open ? presenceOf(open) : null} ready={ready} onOpenChange={(v) => !v && setOpen(null)}
-        onCall={onCall} onChat={(id) => void openChat(id)} onFav={() => { if (open) { toggleFav(open); setOpen({ ...open, favorite: !open.favorite }); } }}
+        onCall={(n,name)=>{setOpen(null);onCall(n,name)}} onChat={(id) => void openChat(id)} onFav={() => { if (open) { toggleFav(open); setOpen({ ...open, favorite: !open.favorite }); } }}
         onHistory={(n) => { setOpen(null); onHistory(n); }} chat={!!(c?.enabled && open?.user_id)}
         onVideo={open && canVideo(open) ? () => videoCall(open) : undefined} onSchedule={open?.user_id ? () => { setScheduleWith(open); setOpen(null); } : undefined} />
       {scheduleWith?.user_id && (
@@ -383,7 +387,7 @@ function PersonCard({ p, presence, view, ready, chat, onOpen, onCall, onChat, on
       </MenuTrigger>
       <MenuContent>
         <MenuItem icon={<UserRound className="h-4 w-4" />} onSelect={onOpen}>Open profile</MenuItem>
-        {onVideo && <MenuItem icon={<Video className="h-4 w-4" />} onSelect={onVideo}>Meet now</MenuItem>}
+        {onVideo && <MenuItem icon={<Video className="h-4 w-4" />} onSelect={onVideo}>Video call</MenuItem>}
         {onSchedule && <MenuItem icon={<CalendarPlus className="h-4 w-4" />} onSelect={onSchedule}>Schedule a meeting</MenuItem>}
         {p.extension && <MenuItem icon={<History className="h-4 w-4" />} onSelect={onHistory}>Calls with {p.name.split(" ")[0]}</MenuItem>}
         {p.extension && <MenuItem icon={<Copy className="h-4 w-4" />} onSelect={() => { void navigator.clipboard?.writeText(p.extension!); toast.success("Extension copied"); }}>Copy extension</MenuItem>}
@@ -394,7 +398,7 @@ function PersonCard({ p, presence, view, ready, chat, onOpen, onCall, onChat, on
     </Menu>
   );
   const actions = (
-    <div className="flex items-center gap-1">
+    <div className="flex items-center justify-center gap-1">
       <Tip label={ready ? `Call ${p.extension}` : "The phone is not connected"}>
         <span>
           <button type="button" data-dir-call="" disabled={!ready || !p.extension} onClick={onCall} aria-label={`Call ${p.name}, extension ${p.extension}`}
@@ -423,13 +427,13 @@ function PersonCard({ p, presence, view, ready, chat, onOpen, onCall, onChat, on
           <Star className={cn("h-4 w-4", p.favorite && "fill-current")} />
         </button>
       </Tip>
-      {more}
+      {view==="list" && more}
     </div>
   );
 
   if (view === "list") {
     return (
-      <div className="flex items-center gap-3 px-3 py-2.5 hover:bg-muted/40" data-testid="person-row">
+      <div className="flex flex-col items-stretch gap-3 px-3 py-2.5 hover:bg-muted/40 sm:flex-row sm:items-center" data-testid="person-row">
         <button type="button" onClick={onOpen} className="flex min-w-0 flex-1 items-center gap-3 text-left">
           <span className={cn("relative rounded-full ring-2 ring-offset-2 ring-offset-card", RING[a])}><Avatar name={p.name} size={34} /></span>
           <span className="min-w-0 flex-1">

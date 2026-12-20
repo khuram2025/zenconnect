@@ -35,6 +35,10 @@ const (
 	ModePredictive  = "predictive"
 	ModePower       = "power"
 	ModeAIVoice     = "ai_voice"
+	// ModeAIAgent is a pacing mode: every live answer goes to a named AI
+	// agent instead of an ACD queue (build plan P4-08). It dials like
+	// progressive (one line per free AI session) and always counts as ai_voice.
+	ModeAIAgent = "ai_agent"
 )
 
 // Pack is one country's rules. Zero numeric limits mean "no limit".
@@ -199,7 +203,7 @@ func (p *Pack) Validate() error {
 		}
 	}
 	for _, m := range p.ConsentRequiredFor {
-		if !contains([]string{ModePreview, ModeProgressive, ModePredictive, ModePower, ModeAIVoice}, m) {
+		if !contains([]string{ModePreview, ModeProgressive, ModePredictive, ModePower, ModeAIVoice, ModeAIAgent}, m) {
 			return fmt.Errorf("consent_required_for: unknown mode %q", m)
 		}
 	}
@@ -503,4 +507,10 @@ func contains(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// InHours reports whether t is inside the calling hours (and not a holiday) in every zone.
+func (r Rules) InHours(zones []*time.Location, t time.Time) bool {
+	ok, _ := r.inHours(zones, t)
+	return ok
 }

@@ -137,3 +137,75 @@ func TestPromptKeepsTranscriptAsData(t *testing.T) {
 		t.Fatalf("prompt:\n%s\n%s", sys, user)
 	}
 }
+
+func TestDefaultAIValidates(t *testing.T) {
+	sc := DefaultAI()
+	if err := sc.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	bad := Scorecard{Name: "x", Sections: []Section{{ID: "a", Name: "A", Weight: 1, Criteria: []Criterion{
+		{ID: "a", Label: "unknown fact", Method: "fact", Fact: "mood", Weight: 1}}}}}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "criteria[0].fact") {
+		t.Fatalf("unknown fact accepted: %v", err)
+	}
+}
+
+var aiCall = []Segment{
+	{Seq: 1, Speaker: "agent", Text: "Hello, I'm the Northwind virtual assistant, an AI. How can I help?", StartMS: 500, EndMS: 3000},
+	{Seq: 2, Speaker: "customer", Text: "Where is my order 4411?", StartMS: 3500, EndMS: 5000},
+	{Seq: 3, Speaker: "agent", Text: "Order 4411 left the warehouse today and arrives on Thursday.", StartMS: 6000, EndMS: 9000},
+	{Seq: 4, Speaker: "customer", Text: "Great, thanks.", StartMS: 9500, EndMS: 10000},
+}
+
+func answerOf(t *testing.T, as []Answer, id string) Answer {
+	t.Helper()
+	for _, a := range as {
+		if a.CriterionID == id {
+			return a
+		}
+	}
+	t.Fatalf("no answer for %s", id)
+	return Answer{}
+}
+
+func TestFactRules(t *testing.T) {
+	sc := DefaultAI()
+	_ = sc.Validate()
+	yesB, noB := true, false
+	cases := []struct {
+		name  string
+		facts *Facts
+		want  map[string]string
+	}{
+		{"contained", &Facts{Outcome: "contained", Disclosed: &yesB, ToolsCalled: 2},
+			map[string]string{"ai_disclosed": "yes", "ai_contained": "yes", "ai_ended_well": "yes", "ai_handoff_explained": "na",
+				"ai_no_tool_errors": "yes", "ai_no_denied_actions": "yes", "ai_greeting": "yes"}},
+		{"caller asked for a person", &Facts{Outcome: "handoff", HandoffReason: "caller_request", Disclosed: &yesB},
+			map[string]string{"ai_contained": "na", "ai_ended_well": "yes", "ai_handoff_explained": "yes"}},
+		{"policy handover, tool denied", &Facts{Outcome: "handoff", HandoffReason: "policy", ToolsDenied: 1, ToolsFailed: 1},
+			map[string]string{"ai_disclosed": "na", "ai_contained": "no", "ai_no_denied_actions": "no", "ai_no_tool_errors": "no"}},
+		{"abandoned, not disclosed", &Facts{Outcome: "abandoned", Disclosed: &noB},
+			map[string]string{"ai_disclosed": "no", "ai_contained": "no", "ai_ended_well": "no"}},
+		{"no facts", nil, map[string]string{"ai_disclosed": "na", "ai_contained": "na", "ai_no_tool_errors": "na"}},
+	}
+	for _, tc := range cases {
+		answers, aiCrit := Rules(&sc, Input{Segments: aiCall, Channel: "voice", AI: tc.facts})
+		if len(aiCrit) != 2 {
+			t.Fatalf("%s: %d AI criteria, want 2", tc.name, len(aiCrit))
+		}
+		for id, want := range tc.want {
+			if got := answerOf(t, answers, id).Value; got != want {
+				t.Errorf("%s: %s = %s, want %s", tc.name, id, got, want)
+			}
+		}
+	}
+	// Not disclosing is an auto-fail; the rules-only score of a good contained call passes.
+	answers, aiCrit := Rules(&sc, Input{Segments: aiCall, Channel: "voice", AI: &Facts{Outcome: "abandoned", Disclosed: &noB}})
+	if res := Score(&sc, append(answers, Missing(aiCrit, "no model")...), nil); !res.AutoFail || res.Passed || res.ScorePct != 0 {
+		t.Errorf("undisclosed AI not auto-failed: %+v", res)
+	}
+	answers, aiCrit = Rules(&sc, Input{Segments: aiCall, Channel: "voice", AI: &Facts{Outcome: "contained", Disclosed: &yesB}})
+	if res := Score(&sc, append(answers, Missing(aiCrit, "no model")...), nil); res.AutoFail || !res.Passed || !res.NeedsReview {
+		t.Errorf("contained AI call: %+v", res)
+	}
+}

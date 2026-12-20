@@ -27,6 +27,10 @@ Go 1.26, one static binary. Dev port 8105 (ADR 0003).
 | Events | `zc.<tid>.dialer.attempt.completed`, `dialer.attempt.dispositioned` and `dialer.campaign.state_changed` (stream `ZC_DIALER`), and `dialer.campaign.stats_updated` on core NATS every 2 s per loaded campaign. No phone numbers in events. |
 | Data | Migration `deploy/compose/migrations/012_dialer.sql`: six `dialer_*` tables, all with `tenant_id` and FORCE row-level security. `zen_report_reader` gets read access without `phone_e164`. |
 | Restart | Records caught mid-dial go back to the list; open attempts are closed as `lost` when no events arrive; abandon counts are rebuilt from the database. |
+| AI agent campaigns | Mode `ai_agent` (migration 090, ADR 0012 section 10): every live answer goes to a named AI agent (`ai_agent_id`) through pbx-control's `on_answer` type `ai_agent`, with the campaign brief, the record's fields and the pack's disclosure rule. The optional queue takes calls the AI cannot. One line per free AI session (`ai.max_concurrent`). The AI's outcome, flow outcome, summary and whether it said it is automated are stored on the attempt. |
+| Best time to call | `best_time.enabled` (migration 091, ADR 0012 section 11): each number's answers per UTC hour are kept in `dialer_contact_hours`. A record is held for its best-ranked hour (smoothed answer rate) when that hour comes within `max_delay_hours` and inside calling hours. Numbers without history and a holdout share keep the default order. `GET .../best_time` reports connect rates per group. |
+| Results to CRM | `results_to_crm` (ADR 0012 section 12): every completed attempt goes through the AI gateway's binding check and integrations' `log_call_outcome` action, once per attempt (attempt id = tool-call id). Needs `DIALER_SIGNING_KEY_FILE`, `AI_GATEWAY_URL` and `INTEGRATIONS_URL`; `deploy/compose/service-keys.sh` makes the key. |
+| Campaigns page | `GET .../campaigns/overview?tz=`: today's tiles and, per campaign, figures, funnel, calls per hour, calling window, lines and source, for web-admin's Campaigns page. |
 
 ## Pacing results (simulator)
 

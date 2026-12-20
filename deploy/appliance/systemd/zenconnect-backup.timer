@@ -1,0 +1,11 @@
+# Daily at 02:30 local time (randomised by up to 20 minutes); a missed run starts at the next boot.
+[Unit]
+Description=Daily ZenConnect backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

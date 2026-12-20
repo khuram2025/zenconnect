@@ -10,7 +10,7 @@ import { rolesIn, useMe, useTenantId, tenantPath } from "@/lib/session";
 import { ServiceGate } from "@/lib/svc";
 import { cn } from "@/lib/cn";
 import {
-  browserTimezone, ivr, isReceptionist, RECEPTIONIST_PREFIX, STATE_LOOK, useRoutingContext,
+  browserTimezone, ivr, isReceptionist, RECEPTIONIST_PREFIX, STATE_LOOK, queueTargets, useRoutingContext,
   type AssistantAction, type AssistantReply, type Did, type IvrFlowRecord, type PromptMeta, type ReceptionistSpec, type ScheduleRecord, type SimResult,
 } from "@/lib/ivr";
 import type { Page } from "@/lib/types";
@@ -190,7 +190,7 @@ function ReceptionistChat({ tid, flow, onBack }: { tid: string; flow?: IvrFlowRe
     }),
     [ctx.queues, ctx.extensions, ctx.dids],
   );
-  const validationContext = { queues: ctx.queues.map((q) => q.name), extensions: ctx.extensions.map((x) => x.number) };
+  const validationContext = { queues: queueTargets(ctx.queues), extensions: ctx.extensions.map((x) => x.number) };
 
   const turn = useMutation({
     mutationFn: (input: { messages: Msg[]; spec?: ReceptionistSpec; initial?: boolean; quiet?: boolean }) =>

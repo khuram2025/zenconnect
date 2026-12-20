@@ -1,6 +1,7 @@
 // Entry point. Configuration comes from the environment (see .env.example).
 
 import { CachedJwks } from "./auth/jwt.js";
+import { serviceSigner } from "./auth/signer.js";
 import { MemoryPublisher, NatsPublisher, type EventPublisher } from "./events/index.js";
 import { GatewayFlowGenerator, MockFlowGenerator, type FlowGenerator } from "./generator/index.js";
 import type { AssistantModel } from "./receptionist/assistant.js";
@@ -24,8 +25,11 @@ async function main() {
   if (!jwks && !devInsecureAuth) throw new Error("Set AUTH_JWKS_URL (web-admin's /api/v1/auth/jwks.json) or AUTH_MODE=dev-insecure");
 
   let store: FlowStore;
-  if (env.DATABASE_URL) store = new PostgresFlowStore(env.DATABASE_URL);
-  else {
+  if (env.DATABASE_URL) {
+    const size = Number(env.IVR_DB_POOL_SIZE ?? 5);
+    if (!Number.isSafeInteger(size) || size < 1 || size > 100) throw new Error("IVR_DB_POOL_SIZE must be an integer from 1 to 100");
+    store = new PostgresFlowStore(env.DATABASE_URL, size);
+  } else {
     if (env.NODE_ENV === "production") throw new Error("DATABASE_URL is required in production");
     log("warn", "DATABASE_URL unset: flows are kept in memory and lost on restart.");
     store = new MemoryFlowStore();
@@ -43,11 +47,17 @@ async function main() {
   let assistantModel: AssistantModel | undefined;
   if ((env.IVR_GENERATOR ?? "mock") === "gateway") {
     if (!env.AI_GATEWAY_URL) throw new Error("IVR_GENERATOR=gateway needs AI_GATEWAY_URL");
+    if (!env.AI_GATEWAY_SIGNING_KEY) throw new Error("IVR_GENERATOR=gateway needs AI_GATEWAY_SIGNING_KEY (service-keys.sh)");
     const gw = {
       baseUrl: env.AI_GATEWAY_URL,
       route: env.AI_GATEWAY_ROUTE || "ivr-author",
-      // Until web-admin defines service-to-service tokens, a dev token can come from the environment.
-      token: () => env.AI_GATEWAY_TOKEN || undefined,
+      // Own 60 s tokens (ADR 0025); the gateway trusts ai-gateway-callers/ivr-studio.json for service:ivr-studio only.
+      token: serviceSigner({
+        seedHex: env.AI_GATEWAY_SIGNING_KEY ?? "",
+        kid: env.AI_GATEWAY_SIGNING_KID || "ivr-studio",
+        service: "ivr-studio",
+        audience: "ai-gateway",
+      }),
     };
     generator = new GatewayFlowGenerator(gw);
     assistantModel = new GatewayAssistantModel(gw);

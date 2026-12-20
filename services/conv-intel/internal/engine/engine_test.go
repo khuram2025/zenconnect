@@ -15,11 +15,11 @@ func TestParseSuggestions(t *testing.T) {
 		{"kind":"refund","title":"Give refund","text":"x"},
 		{"kind":"next_action","title":"","text":"no title"},
 		{"kind":"next_action","title":"Book engineer","text":"Book a visit."},
-		{"kind":"reply","title":"Third","text":"capped"}]}`, offered)
+		{"kind":"reply","title":"Third","text":"capped"}]}`, offered, nil)
 	if len(got) != 2 || got[0].Citations[0].ArticleID != "a1" || len(got[0].Citations) != 1 || got[1].Title != "Book engineer" {
 		t.Fatalf("%+v", got)
 	}
-	if parseSuggestions("mock reply: hello", offered) != nil {
+	if parseSuggestions("mock reply: hello", offered, nil) != nil {
 		t.Fatal("non-JSON accepted")
 	}
 }

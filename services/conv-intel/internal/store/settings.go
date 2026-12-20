@@ -2,8 +2,11 @@ package store
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
+
+var langCode = regexp.MustCompile(`^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$`)
 
 // Settings is a tenant's conversation-intelligence configuration
 // (insight_settings.settings). Missing fields take defaults.
@@ -16,9 +19,11 @@ type Settings struct {
 	RetentionDays int      `json:"retention_days"`
 	// OnPremOnly keeps audio and text away from cloud speech providers
 	// (the AI gateway enforces the same for models with its own setting).
-	OnPremOnly        bool               `json:"on_prem_only"`
-	ModelSuggestions  bool               `json:"model_suggestions"`
-	Dispositions      []Disposition      `json:"dispositions"`
+	OnPremOnly       bool          `json:"on_prem_only"`
+	ModelSuggestions bool          `json:"model_suggestions"`
+	Dispositions     []Disposition `json:"dispositions"`
+	// Reasons are the company's contact reasons: the wrap-up proposes one (P2-12).
+	Reasons           []Disposition      `json:"reasons"`
 	EscalationPhrases []string           `json:"escalation_phrases"`
 	CompliancePrompts []CompliancePrompt `json:"compliance_prompts"`
 	// QARequiresReview keeps AI evaluations provisional until a person
@@ -34,6 +39,20 @@ type Settings struct {
 	// Trackers are phrases to count on every call (cancellation intent,
 	// competitor names, complaints...), shown per call and across calls.
 	Trackers []Tracker `json:"trackers"`
+	// LiveTranslation translates live transcript segments through the AI gateway (P2-10); nil means on.
+	// TranslateTo is the agents' language (default "en"): customer segments are translated into it and agent
+	// segments into the customer's language.
+	LiveTranslation *bool  `json:"live_translation,omitempty"`
+	TranslateTo     string `json:"translate_to,omitempty"`
+}
+
+// Translation reports whether live translation is on and the agents' language.
+func (s Settings) Translation() (bool, string) {
+	to := s.TranslateTo
+	if to == "" {
+		to = "en"
+	}
+	return s.LiveTranslation == nil || *s.LiveTranslation, to
 }
 
 // Tracker is a named list of phrases spotted in transcripts.
@@ -74,6 +93,15 @@ func DefaultSettings() Settings {
 			{Code: "escalated", Label: "Escalated", Keywords: []string{"escalate", "supervisor", "manager", "retention", "تصعيد", "المدير", "المشرف"}},
 			{Code: "information", Label: "Information given", Keywords: []string{"balance", "opening hours", "price", "how to", "رصيد", "سعر", "دوام"}},
 			{Code: "sale", Label: "Sale", Keywords: []string{"upgrade", "new plan", "subscribe", "order placed", "ترقية", "اشتراك"}},
+			{Code: "other", Label: "Other"},
+		},
+		Reasons: []Disposition{
+			{Code: "billing", Label: "Billing and payments", Keywords: []string{"bill", "invoice", "charge", "charged", "payment", "refund", "فاتورة", "دفع", "استرجاع", "مبلغ"}},
+			{Code: "delivery", Label: "Order and delivery", Keywords: []string{"order", "delivery", "delivered", "parcel", "shipment", "tracking", "طلب", "توصيل", "شحنة"}},
+			{Code: "account_access", Label: "Account access", Keywords: []string{"password", "log in", "login", "locked", "sign in", "account", "كلمة السر", "الحساب", "مقفل"}},
+			{Code: "technical", Label: "Technical problem", Keywords: []string{"not working", "broken", "error", "internet", "slow", "outage", "connection", "ما يشتغل", "عطل", "الانترنت", "بطيء"}},
+			{Code: "cancellation", Label: "Cancellation", Keywords: []string{"cancel", "cancellation", "terminate", "close my account", "الغاء", "إلغاء"}},
+			{Code: "sales", Label: "New service or upgrade", Keywords: []string{"upgrade", "new plan", "subscribe", "offer", "buy", "ترقية", "اشتراك", "عرض"}},
 			{Code: "other", Label: "Other"},
 		},
 		EscalationPhrases: []string{"cancel my contract", "cancel the contract", "cancel my account", "cancel my subscription",
@@ -120,6 +148,9 @@ func (s *Settings) Fill() {
 	if s.Dispositions == nil {
 		s.Dispositions = d.Dispositions
 	}
+	if s.Reasons == nil {
+		s.Reasons = d.Reasons
+	}
 	if s.EscalationPhrases == nil {
 		s.EscalationPhrases = d.EscalationPhrases
 	}
@@ -164,6 +195,16 @@ func (s *Settings) Validate() error {
 		}
 		seen[d.Code] = true
 	}
+	if len(s.Reasons) > 100 {
+		errs = append(errs, "reasons: at most 100")
+	}
+	seenR := map[string]bool{}
+	for i, d := range s.Reasons {
+		if d.Code == "" || len(d.Code) > 60 || seenR[d.Code] {
+			errs = append(errs, fmt.Sprintf("reasons[%d].code: unique, 1-60 characters", i))
+		}
+		seenR[d.Code] = true
+	}
 	if len(s.EscalationPhrases) > 200 {
 		errs = append(errs, "escalation_phrases: at most 200")
 	}
@@ -171,6 +212,9 @@ func (s *Settings) Validate() error {
 		if p.ID == "" || len(p.Phrases) == 0 || p.WithinSeconds <= 0 {
 			errs = append(errs, fmt.Sprintf("compliance_prompts[%d]: id, phrases and within_seconds are required", i))
 		}
+	}
+	if s.TranslateTo != "" && !langCode.MatchString(s.TranslateTo) {
+		errs = append(errs, "translate_to: a language code such as en or ar")
 	}
 	if s.NegativeSentimentAt < -1 || s.NegativeSentimentAt > 0 {
 		errs = append(errs, "negative_sentiment_at: -1 to 0")

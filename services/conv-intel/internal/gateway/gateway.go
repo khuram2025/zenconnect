@@ -24,7 +24,8 @@ import (
 // TokenSource returns a bearer token for a tenant.
 type TokenSource func(tenantID string) (string, error)
 
-// StaticToken always returns the same token (dev: AI_GATEWAY_TOKEN).
+// StaticToken always returns the same token (tests only: the service signs its
+// own short-lived tokens, ADR 0025).
 func StaticToken(tok string) TokenSource {
 	return func(string) (string, error) { return tok, nil }
 }
@@ -44,6 +45,12 @@ func SigningKey(path, kid string) (TokenSource, error) {
 // SigningKeyHex is SigningKey with the hex Ed25519 seed given directly
 // (AI_GATEWAY_SIGNING_KEY, from an env file).
 func SigningKeyHex(hexSeed, kid string) (TokenSource, error) {
+	return SigningKeyHexFor(hexSeed, kid, "ai-gateway")
+}
+
+// SigningKeyHexFor mints the same 60-second service tokens for another
+// audience: integrations accepts conv-intel's key for copilot actions (P2-11).
+func SigningKeyHexFor(hexSeed, kid, aud string) (TokenSource, error) {
 	seed, err := hex.DecodeString(strings.TrimSpace(hexSeed))
 	if err != nil || len(seed) != ed25519.SeedSize {
 		return nil, errors.New("signing key: want a hex Ed25519 seed")
@@ -52,7 +59,7 @@ func SigningKeyHex(hexSeed, kid string) (TokenSource, error) {
 	return func(tid string) (string, error) {
 		now := time.Now()
 		return auth.Mint(priv, kid, map[string]any{
-			"iss": "zenconnect", "sub": "service:conv-intel", "aud": "ai-gateway", "tid": tid,
+			"iss": "zenconnect", "sub": "service:conv-intel", "aud": aud, "tid": tid,
 			"iat": now.Unix(), "exp": now.Add(60 * time.Second).Unix(), "jti": fmt.Sprint(now.UnixNano()),
 		})
 	}, nil
@@ -212,4 +219,96 @@ func (c *Client) SpeechTargets(ctx context.Context, tid, task string) ([]speech.
 		return nil, fmt.Errorf("ai gateway speech settings: bad answer")
 	}
 	return out.Targets, nil
+}
+
+// Person is the signed-in user a copilot action runs for (P2-11).
+type Person struct {
+	UserID string   `json:"user_id"`
+	Roles  []string `json:"roles"`
+}
+
+// Approval is a person's approval of one tool call.
+type Approval struct {
+	Role string `json:"role"`
+	By   string `json:"by"`
+}
+
+// AuthorizeRequest is the binding check before an action runs.
+type AuthorizeRequest struct {
+	TenantID        string
+	ConversationID  string
+	ToolCallID      string
+	Tool            string
+	Arguments       json.RawMessage
+	CallerConfirmed bool
+	Approvals       []Approval
+	OnBehalfOf      *Person
+}
+
+// Decision is the gateway's verdict and, on allow, the single-use action grant.
+type Decision struct {
+	Decision      string          `json:"decision"`
+	Required      string          `json:"required_effect"`
+	Reasons       []string        `json:"reasons"`
+	ApproverRoles []string        `json:"approver_roles"`
+	Arguments     json.RawMessage `json:"arguments"`
+	Grant         string          `json:"-"`
+	GrantID       string          `json:"-"`
+}
+
+// Authorize calls POST /api/v1/tenants/{tid}/ai/tool_authorizations.
+func (c *Client) Authorize(ctx context.Context, r AuthorizeRequest) (Decision, error) {
+	if c == nil || c.BaseURL == "" {
+		return Decision{}, ErrDisabled
+	}
+	cc := map[string]any{"caller_confirmed": r.CallerConfirmed}
+	if len(r.Approvals) > 0 {
+		cc["approvals"] = r.Approvals
+	}
+	if r.OnBehalfOf != nil {
+		cc["on_behalf_of"] = r.OnBehalfOf
+	}
+	body, _ := json.Marshal(map[string]any{"conversation_id": r.ConversationID,
+		"tool_call": map[string]any{"id": r.ToolCallID, "name": r.Tool, "arguments": r.Arguments}, "context": cc})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		strings.TrimRight(c.BaseURL, "/")+"/api/v1/tenants/"+r.TenantID+"/ai/tool_authorizations", bytes.NewReader(body))
+	if err != nil {
+		return Decision{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Correlation-Id", r.ConversationID)
+	if c.Token != nil {
+		tok, err := c.Token(r.TenantID)
+		if err != nil {
+			return Decision{}, fmt.Errorf("ai gateway token: %w", err)
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 10 * time.Second}
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return Decision{}, fmt.Errorf("ai gateway: %w", err)
+	}
+	defer resp.Body.Close()
+	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != 200 {
+		p := &Problem{Status: resp.StatusCode}
+		_ = json.Unmarshal(rb, p)
+		return Decision{}, p
+	}
+	var out struct {
+		Policy  Decision `json:"policy"`
+		Grant   string   `json:"grant"`
+		GrantID string   `json:"grant_id"`
+	}
+	if err := json.Unmarshal(rb, &out); err != nil || out.Policy.Decision == "" {
+		return Decision{}, fmt.Errorf("ai gateway: bad authorization answer")
+	}
+	out.Policy.Grant, out.Policy.GrantID = out.Grant, out.GrantID
+	return out.Policy, nil
 }

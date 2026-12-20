@@ -169,8 +169,10 @@ check_auto_answer() {
 
 echo "ZenConnect Phase 1c tests - $(date -u '+%Y-%m-%dT%H:%M:%SZ') - checks: ${CHECKS[*]}"
 OUT='{}'
-"${DC[@]}" stop acd >/dev/null 2>&1   # the ACD answers enqueue for every tenant; these tests use stubs
+# the ACD answers enqueue and the voice agent answers session_open for every tenant; these tests use stubs
+"${DC[@]}" stop acd voice-agent >/dev/null 2>&1
 need_spike
+"${DC[@]}" start voice-agent >/dev/null 2>&1
 for c in "${CHECKS[@]}"; do
   if declare -F "check_$c" >/dev/null; then "check_$c"; else echo "unknown check '$c'" >&2; FAILED=1; fi
 done

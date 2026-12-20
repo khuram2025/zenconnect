@@ -29,15 +29,16 @@ type Result struct {
 }
 
 var (
-	// 13-19 digits, optionally grouped by single spaces or dashes.
-	cardRe = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
-	// Country code, check digits, then 11-30 alphanumerics, optionally grouped by spaces.
-	ibanRe = regexp.MustCompile(`\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b`)
+	// 13-19 digits, optionally grouped by up to two spaces, dots or dashes.
+	cardRe = regexp.MustCompile(`\b\d(?:[ .\-]{0,2}\d){12,18}\b`)
+	// Country code, check digits, then 11-30 alphanumerics, optionally
+	// grouped by spaces, in either case.
+	ibanRe = regexp.MustCompile(`(?i)\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b`)
 	// Emirates ID (784-YYYY-NNNNNNN-N), Pakistani CNIC (NNNNN-NNNNNNN-N),
 	// Saudi national/iqama ID (10 digits starting 1 or 2, Luhn-checked).
 	emiratesRe = regexp.MustCompile(`\b784-?\d{4}-?\d{7}-?\d\b`)
 	cnicRe     = regexp.MustCompile(`\b\d{5}-\d{7}-\d\b`)
-	saudiRe    = regexp.MustCompile(`\b[12]\d{9}\b`)
+	saudiRe    = regexp.MustCompile(`\b[12](?:[ \-]?\d){9}\b`)
 	emailRe    = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
 	// International or local numbers with 8-15 digits.
 	phoneRe = regexp.MustCompile(`(?:\+|\b)\d(?:[ \-().]{0,2}\d){7,14}\b`)
@@ -70,13 +71,29 @@ func Redact(text string, categories []string) Result {
 		}
 		return false
 	}
+	// addAll adds every match that passes valid. A match that fails is
+	// tried again without its trailing groups, because a greedy match can run
+	// on into the next word or number ("4111 1111 1111 1111. 12") and fail
+	// its checksum although its start is a real number. Unbroken digit runs
+	// are not shortened, so an order number does not lose its tail to a
+	// lucky checksum.
 	addAll := func(re *regexp.Regexp, cat string, valid func(string) bool) {
 		for _, loc := range re.FindAllStringIndex(norm, -1) {
 			if taken(loc[0], loc[1]) {
 				continue
 			}
-			if valid == nil || valid(norm[loc[0]:loc[1]]) {
+			if valid == nil {
 				spans = append(spans, span{loc[0], loc[1], cat})
+				continue
+			}
+			for end := loc[1]; end > loc[0]; end-- {
+				if end < loc[1] && !(isSep(norm[end]) && !isSep(norm[end-1])) {
+					continue
+				}
+				if valid(norm[loc[0]:end]) {
+					spans = append(spans, span{loc[0], end, cat})
+					break
+				}
 			}
 		}
 	}
@@ -86,13 +103,13 @@ func Redact(text string, categories []string) Result {
 		}
 		switch cat {
 		case Card:
-			addAll(cardRe, Card, func(s string) bool { return luhn(digitsOnly(s)) })
+			addAll(cardRe, Card, func(s string) bool { d := digitsOnly(s); return len(d) >= 13 && luhn(d) })
 		case IBAN:
-			addAll(ibanRe, IBAN, func(s string) bool { return ibanValid(strings.ReplaceAll(s, " ", "")) })
+			addAll(ibanRe, IBAN, func(s string) bool { return ibanValid(strings.ToUpper(strings.ReplaceAll(s, " ", ""))) })
 		case NationalID:
 			addAll(emiratesRe, NationalID, nil)
 			addAll(cnicRe, NationalID, nil)
-			addAll(saudiRe, NationalID, luhn)
+			addAll(saudiRe, NationalID, func(s string) bool { d := digitsOnly(s); return len(d) == 10 && luhn(d) })
 		case Email:
 			addAll(emailRe, Email, nil)
 		case Phone:
@@ -117,7 +134,8 @@ func Redact(text string, categories []string) Result {
 	return Result{Text: b.String(), Counts: counts}
 }
 
-// normaliseDigits maps Arabic-Indic digits to ASCII. toOrig maps every byte
+// normaliseDigits maps Arabic-Indic, Extended Arabic-Indic and full-width
+// digits to ASCII. toOrig maps every byte
 // offset of the result (including len) to the matching offset in s.
 func normaliseDigits(s string) (string, []int) {
 	var b strings.Builder
@@ -128,6 +146,8 @@ func normaliseDigits(s string) (string, []int) {
 			r = '0' + (r - '٠')
 		case r >= '۰' && r <= '۹':
 			r = '0' + (r - '۰')
+		case r >= '０' && r <= '９':
+			r = '0' + (r - '０')
 		}
 		n := utf8.RuneLen(r)
 		if n < 0 {
@@ -143,6 +163,8 @@ func normaliseDigits(s string) (string, []int) {
 	toOrig = append(toOrig, len(s))
 	return b.String(), toOrig
 }
+
+func isSep(c byte) bool { return c == ' ' || c == '.' || c == '-' || c == '(' || c == ')' }
 
 func digitsOnly(s string) string {
 	var b strings.Builder

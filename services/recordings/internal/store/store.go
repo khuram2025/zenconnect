@@ -70,6 +70,39 @@ func mapErr(err error) error {
 	return err
 }
 
+// UserAccess only reduces the privileges supplied by the token and policy.
+type UserAccess struct {
+	Playback bool
+	Delete   bool
+	Controls bool
+}
+
+func (s *Store) RecordingAccess(ctx context.Context, tid, user string) (UserAccess, error) {
+	var a UserAccess
+	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT recording_playback_allowed, recording_delete_allowed, recording_controls_allowed
+			FROM web_users WHERE id=$1 AND tenant_id=$2 AND NOT disabled`, user, tid).Scan(&a.Playback, &a.Delete, &a.Controls)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UserAccess{}, ErrNotFound
+	}
+	return a, err
+}
+
+// SupervisorScope reads what a supervisor limited to their own queues may see (migration 115, ADR 0035 s15):
+// the queues they supervise and the extensions of those queues' agents plus their own. No row (the subject is not
+// a person of this company) means not limited.
+func (s *Store) SupervisorScope(ctx context.Context, tid, user string) (limited bool, queues, exts []string, err error) {
+	err = s.Tx(ctx, tid, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT scoped, coalesce(queue_ids::text[], '{}'), coalesce(extensions, '{}')
+			FROM access_supervisor_scope($1::uuid)`, user).Scan(&limited, &queues, &exts)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil, nil, nil
+	}
+	return limited, queues, exts, mapErr(err)
+}
+
 // ---------- policy ----------
 
 // PolicyRow is a stored policy.
@@ -355,17 +388,21 @@ func collect(rows pgx.Rows) ([]Recording, error) {
 
 // Filter narrows a recording list.
 type Filter struct {
-	From, To   *time.Time
-	Direction  string
-	Extension  string // agent_extension or any extension on the call
-	QueueID    string
-	Status     string
-	LegalHold  *bool
-	CallID     string
-	OnlyExt    string // agents: only calls with this extension
-	Limit      int
-	CursorTime *time.Time
-	CursorID   string
+	From, To  *time.Time
+	Direction string
+	Extension string // agent_extension or any extension on the call
+	QueueID   string
+	Status    string
+	LegalHold *bool
+	CallID    string
+	OnlyExt   string // agents: only calls with this extension
+	// Supervisors limited to their own queues: only calls through these queues or with these extensions.
+	Scoped      bool
+	ScopeQueues []string
+	ScopeExts   []string
+	Limit       int
+	CursorTime  *time.Time
+	CursorID    string
 }
 
 // List returns recordings newest first, with keyset pagination.
@@ -393,6 +430,11 @@ func (s *Store) List(ctx context.Context, tid string, f Filter) ([]Recording, er
 	}
 	if f.QueueID != "" {
 		add("queue_id = ?", f.QueueID)
+	}
+	if f.Scoped {
+		args = append(args, f.ScopeQueues, f.ScopeExts)
+		q, e := len(args)-1, len(args)
+		where = append(where, fmt.Sprintf("(queue_id = ANY($%d::text[]) OR agent_extension = ANY($%d::text[]) OR extensions && $%d::text[])", q, e, e))
 	}
 	if f.Status != "" {
 		add("status = ?", f.Status)

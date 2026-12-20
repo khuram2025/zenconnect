@@ -21,6 +21,7 @@ type MemStore struct {
 
 	pending map[string]*recQueue // campaign -> pending records
 	byPhone map[string][]*Attempt
+	hours   map[string]*[24]HourStat
 }
 
 // recQueue holds pending records in two heaps: by due time, and (once due)
@@ -75,7 +76,7 @@ func newRecQueue() *recQueue {
 func NewMemStore() *MemStore {
 	return &MemStore{Campaigns: map[string]*Campaign{}, Records: map[string]*Record{}, Attempts: map[string]*Attempt{},
 		DNC: map[string]DNCEntry{}, Packs: map[string]compliance.Pack{},
-		pending: map[string]*recQueue{}, byPhone: map[string][]*Attempt{}}
+		pending: map[string]*recQueue{}, byPhone: map[string][]*Attempt{}, hours: map[string]*[24]HourStat{}}
 }
 
 func (m *MemStore) RunningCampaigns(_ context.Context, _ string) ([]Campaign, error) {
@@ -167,6 +168,16 @@ func (m *MemStore) SaveAttempt(_ context.Context, _ string, a *Attempt) error {
 	defer m.mu.Unlock()
 	c := *a
 	if old, ok := m.Attempts[a.ID]; ok {
+		if c.AIOutcome == "" && old.AIOutcome != "" { // the AI result is written on its own (SaveAIResult)
+			c.AIOutcome, c.AIFlowOutcome, c.AIHandoffReason, c.AISummary = old.AIOutcome, old.AIFlowOutcome, old.AIHandoffReason, old.AISummary
+			c.AIDisclosed, c.AIEndedAt = old.AIDisclosed, old.AIEndedAt
+			if c.AISessionID == "" {
+				c.AISessionID = old.AISessionID
+			}
+		}
+		if old.CRMStatus != "" && old.CRMStatus != "pending" {
+			c.CRMStatus, c.CRMRef, c.CRMWrittenAt, c.CRMError = old.CRMStatus, old.CRMRef, old.CRMWrittenAt, old.CRMError
+		}
 		*old = c
 		return nil
 	}
@@ -276,5 +287,47 @@ func (m *MemStore) SetCampaignStatus(_ context.Context, _, id, status, reason st
 	if c, ok := m.Campaigns[id]; ok {
 		c.Status, c.StatusReason = status, reason
 	}
+	return nil
+}
+
+// ContactHours implements Store.
+func (m *MemStore) ContactHours(_ context.Context, _, phone string) ([24]HourStat, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if h := m.hours[phone]; h != nil {
+		return *h, nil
+	}
+	return [24]HourStat{}, nil
+}
+
+// RecordDialHour implements Store.
+func (m *MemStore) RecordDialHour(_ context.Context, _, phone string, at time.Time, answered bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h := m.hours[phone]
+	if h == nil {
+		h = &[24]HourStat{}
+		m.hours[phone] = h
+	}
+	hr := at.UTC().Hour()
+	h[hr].Dials++
+	if answered {
+		h[hr].Answers++
+	}
+	return nil
+}
+
+// SaveAIResult implements Store.
+func (m *MemStore) SaveAIResult(_ context.Context, _, attemptID string, r AIResult) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.Attempts[attemptID]
+	if !ok {
+		return ErrNotFound
+	}
+	if r.Provisional && a.AIOutcome != "" {
+		return nil
+	}
+	applyAIResult(a, r)
 	return nil
 }

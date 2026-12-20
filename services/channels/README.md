@@ -41,13 +41,32 @@ API: [openapi.yaml](openapi.yaml). Port 8100, JWT audience `channels`.
   A customer writing again within 24 hours reopens the same conversation and
   it goes back to the agent who had it. Email threads by `In-Reply-To` and
   `References`, then by the `[#ZC-xxxxxxxx]` subject tag.
-- **Bot (optional).** With `config.bot.enabled` and `AI_GATEWAY_URL` set, a bot
-  answers first through ai-gateway (`POST /api/v1/tenants/{tid}/ai/chat`, route
-  `chat`). It hands over to the queue when the model calls
-  `transfer_to_agent`, when the gateway falls back or refuses, after
-  `max_turns`, or at once when the customer asks for a person ("agent",
-  "human", "موظف", ...). The tenant's gateway policy must allow the
-  `transfer_to_agent` tool.
+- **AI agent (optional, ADR 0030).** With `config.bot.enabled` and `AI_GATEWAY_URL` set, an AI agent
+  answers first through ai-gateway (`POST /api/v1/tenants/{tid}/ai/chat`, route `config.bot.route`, default
+  `default`). `config.bot.agent_id` names an agent from the company's registry (ADR 0026, the NATS bucket
+  `zc_ai_agents` the voice agent also follows): its instructions, languages, greeting, tools and hand-over
+  rules; without it a built-in assistant uses `config.bot.system_prompt`. Business tools run through the same
+  action framework as voice (ADR 0023): the gateway's binding check, then integrations
+  (`CHANNELS_INTEGRATIONS_URL`) with the grant, knowledge search (`CHANNELS_KNOWLEDGE_URL`) or the
+  definition's mock. A write the policy marks "confirm" is asked first ("Reply YES to confirm"). It answers in
+  the customer's language (Arabic or English), hands over on `transfer_to_human`, on a gateway fallback,
+  after `max_turns`, or at once when the customer asks for a person ("agent", "موظف", ...), and ends the
+  conversation on `end_conversation`. A person typing pauses it at once (a turn in flight is dropped);
+  supervisors take over and release. Every source read and action taken is a row in `chn_ai_steps` with
+  its `audit_log` row (088). Email replies wait as drafts for a person (089) unless
+  `config.bot.email_auto_send`. "Resolved by AI" follows one rule (ADR 0030 s4). The Inbox API
+  (`/inbox`, `/inbox/stats`, `/inbox/stream`, `/conversations/{id}/ai`) gives the console one list with a
+  chip per conversation.
+
+- **Satisfaction surveys** (P1-03, migration 078). With `config.survey.enabled`, a chat or messaging
+  conversation that a person or the bot answered gets one question when it closes: a score from 1 to 5,
+  in English or Arabic by the conversation's language. A reply that is only a score (`4`, `٤`, `4/5`,
+  `⭐⭐⭐⭐`) is stored as the answer and thanked, and the conversation stays closed; any other reply reopens
+  it as before. `STOP` / `توقف` opts the customer out of every survey on every channel. WhatsApp sends the
+  question only inside the 24-hour window. The voice agent asks at the end of calls it handled
+  (`GET .../surveys/voice/check`, `POST .../surveys/voice`). Rows keep who handled the conversation
+  (person, AI agent or bot), the agent, AI agent and queue; events `conversation.survey_sent`,
+  `survey_answered`, `survey_opted_out`.
 
 ### Channels
 
@@ -117,8 +136,10 @@ server; there are none for this project yet. Before a customer relies on it:
 - **Email**: tested with an in-memory IMAP server and an SMTP sink, using
   username and password. Microsoft 365 and Gmail need OAuth2 (XOAUTH2) for IMAP
   and SMTP; that is not built.
-- **Service token for the bot**: like ivr-studio, the call to ai-gateway uses
-  `AI_GATEWAY_TOKEN` from the environment until web-admin issues
-  service-to-service tokens (ADR 0003 tokens live 5 minutes).
+- **Service token for the AI agent**: channels signs its own 60 s token per call
+  with `AI_GATEWAY_SIGNING_KEY` (ADR 0025); the gateway accepts that key only
+  for `service:channels`, and so does integrations (`AUTH_JWKS_DIR_ONLY` lists
+  `channels`). Knowledge search in conv-intel does not trust that key yet, so
+  `CHANNELS_KNOWLEDGE_URL` stays unset in compose and knowledge tools fail closed.
 - **CRM**: conversations are not logged to CRMs yet. integrations can consume
   `conversation.ended` the way it consumes `call.ended`.

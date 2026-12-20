@@ -39,8 +39,8 @@ export function effectiveRights(stored: Record<string, unknown> | null | undefin
   return out;
 }
 
-/** Numbers the dial plan already uses for something else (render.py): conference 30xx, park 70xx, queues 80xx, echo, hold. */
-const RESERVED = [/^30[0-9]{2}$/, /^70[0-9]{2}$/, /^80[0-9]{2}$/, /^9196$/, /^9300$/];
+/** Numbers the dial plan already uses for something else (render.py): conference 30xx, park 70xx, echo, hold. */
+const RESERVED = [/^30[0-9]{2}$/, /^70[0-9]{2}$/, /^9196$/, /^9300$/];
 
 export const DEST_TYPES = ["voicemail", "extension", "ring_group", "queue", "external", "operator", "hangup"] as const;
 const DestSchema = z.object({ type: z.enum(DEST_TYPES), value: z.string().trim().max(32).optional() });
@@ -89,7 +89,7 @@ const RgBase = {
   number: Ext,
   department_id: z.uuid().nullable(),
   strategy: z.enum(["ring_all", "hunt", "round_robin"]),
-  ring_seconds: z.number().int().min(5).max(300),
+  ring_seconds: z.number().int().min(1).max(300),
   rounds: z.number().int().min(1).max(3),
   caller_id_prefix: z.string().max(20).nullable(),
   ringback: z.enum(["ring", "music"]),
@@ -143,7 +143,11 @@ async function tenantUser(req: FastifyRequest, ctx: Ctx, tid: string) {
 
 // ----------------------------------------------------------------------------- numbers and destinations
 export async function numberProblem(c: Tx, number: string, own: { ring?: string; paging?: string } = {}): Promise<string | null> {
-  if (RESERVED.some((re) => re.test(number))) return `${number} is reserved by the phone system (30xx conference, 70xx park, 80xx queues, 9196, 9300)`;
+  if (RESERVED.some((re) => re.test(number))) return `${number} is reserved by the phone system (30xx conference, 70xx park, 9196, 9300)`;
+  if (/^80[0-9]{2}$/.test(number)) {
+    const used = await c.query("SELECT 1 FROM acd_queues WHERE number=$1 UNION ALL SELECT 1 FROM ivr_numbers WHERE number=$1", [number]);
+    if (used.rowCount) return `A queue or IVR already uses ${number}`;
+  }
   const s = await c.query("SELECT 1 FROM sip_subscribers WHERE username = $1", [number]);
   if (s.rowCount) return `Extension ${number} already uses this number`;
   const rg = await c.query("SELECT name FROM ring_groups WHERE number = $1 AND id IS DISTINCT FROM $2", [number, own.ring ?? null]);

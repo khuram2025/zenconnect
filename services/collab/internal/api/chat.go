@@ -69,10 +69,11 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hidden := r.URL.Query().Get("include_hidden") == "true"
+	channels := r.URL.Query().Get("include_channels") == "true"
 	var items []store.Conversation
 	err := s.Store.InTenant(r.Context(), c.TenantID, func(tx *store.Tx) error {
 		var err error
-		items, err = tx.Conversations(r.Context(), c.UserID, hidden, int(limit))
+		items, err = tx.Conversations(r.Context(), c.UserID, hidden, channels, int(limit))
 		return err
 	})
 	if err != nil {
@@ -290,6 +291,17 @@ func (s *Server) patchConversation(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		if kind == "channel" {
+			// Any team member can set a channel's description; renaming is for the team's owners.
+			if b.Title != nil && *b.Title != derefStr(before.Title) {
+				if role != "owner" {
+					return forbid("Only the team's owners can rename a channel.")
+				}
+				if before.IsGeneral {
+					return forbid("The General channel keeps its name.")
+				}
+			}
+		}
 		if err := tx.UpdateConversation(r.Context(), id, b.Title, b.Topic, topicSet); err != nil {
 			return err
 		}
@@ -404,6 +416,9 @@ func (s *Server) addMembers(w http.ResponseWriter, r *http.Request) {
 		if kind == "direct" {
 			return forbid("Start a group to chat with more people.")
 		}
+		if kind == "channel" {
+			return forbid("Add people to the team; they join its channels.")
+		}
 		if kind == "announcement" && role != "owner" {
 			return forbid("Only the channel's owners can add people.")
 		}
@@ -477,6 +492,9 @@ func (s *Server) patchMember(w http.ResponseWriter, r *http.Request) {
 		if kind == "direct" {
 			return forbid("Direct chats have no owners.")
 		}
+		if kind == "channel" {
+			return forbid("Channel owners are the team's owners.")
+		}
 		if err := tx.SetMemberRole(r.Context(), id, target, b.Role); err != nil {
 			return err
 		}
@@ -503,6 +521,9 @@ func (s *Server) removeMember(w http.ResponseWriter, r *http.Request) {
 		}
 		if kind == "direct" {
 			return forbid("You can close a direct chat, but not leave it.")
+		}
+		if kind == "channel" {
+			return forbid("Leave the team to leave its channels.")
 		}
 		if target != c.UserID && role != "owner" {
 			return forbid("Only the group's owners can remove people.")
@@ -618,13 +639,19 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "invalid_parameter", "Use before or after, not both", "")
 		return
 	}
+	thread := r.URL.Query().Get("thread")
+	if thread != "" && !uuidRe.MatchString(thread) {
+		problem(w, 404, "not_found", "Not found", "")
+		return
+	}
+	posts := r.URL.Query().Get("posts") == "true"
 	var items []store.Message
 	err := s.Store.InTenant(r.Context(), c.TenantID, func(tx *store.Tx) error {
 		if _, err := s.requireMember(r.Context(), tx, c, id, false); err != nil {
 			return err
 		}
 		var err error
-		items, err = tx.Messages(r.Context(), id, before, after, int(limit))
+		items, err = tx.Messages(r.Context(), id, store.Page{Before: before, After: after, Limit: int(limit), Posts: posts && thread == "", Thread: thread})
 		return err
 	})
 	if err != nil {
@@ -647,6 +674,10 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		FileIDs  []string       `json:"file_ids"`
 		Kind     string         `json:"kind"`
 		Meta     map[string]any `json:"meta"`
+		// Channels: thread_root answers a post; subject heads a new post. Any text: priority.
+		ThreadRoot *string `json:"thread_root"`
+		Subject    *string `json:"subject"`
+		Priority   string  `json:"priority"`
 	}
 	if !decode(w, r, &b) {
 		return
@@ -656,8 +687,33 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 	if b.Kind == "" {
 		b.Kind = "text"
 	}
-	if b.Kind != "text" && b.Kind != "call" {
-		invalid(w, "kind", "Kind is text or call.")
+	if b.Kind != "text" && b.Kind != "call" && b.Kind != "meeting" {
+		invalid(w, "kind", "Kind is text, call or meeting.")
+		return
+	}
+	switch b.Priority {
+	case "", "normal", "important", "urgent":
+	default:
+		invalid(w, "priority", "Priority is normal, important or urgent.")
+		return
+	}
+	if b.Priority != "" && b.Priority != "normal" && b.Kind != "text" {
+		invalid(w, "priority", "Only messages can be marked important or urgent.")
+		return
+	}
+	if b.Subject != nil {
+		b.Subject = nilIfEmpty(cleanText(*b.Subject))
+		if b.Subject != nil && runes(*b.Subject) > 120 {
+			invalid(w, "subject", "Use a subject of up to 120 characters.")
+			return
+		}
+	}
+	if b.ThreadRoot != nil && !uuidRe.MatchString(*b.ThreadRoot) {
+		invalid(w, "thread_root", "Unknown post.")
+		return
+	}
+	if b.ThreadRoot != nil && b.Subject != nil {
+		invalid(w, "subject", "Replies have no subject.")
 		return
 	}
 	if runes(b.Body) > maxBodyText {
@@ -680,8 +736,16 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if b.Kind == "text" && len(b.Meta) > 0 {
-		invalid(w, "meta", "Only call cards carry details.")
+		invalid(w, "meta", "Only call and meeting cards carry details.")
 		return
+	}
+	if b.Kind == "meeting" {
+		code, _ := b.Meta["code"].(string)
+		title, _ := b.Meta["title"].(string)
+		if !meetingCodeRe.MatchString(code) || runes(title) > 120 || len(b.Meta) > 2 || (b.Meta["title"] != nil && title == "") {
+			invalid(w, "meta", "A meeting card has the meeting code and an optional title.")
+			return
+		}
 	}
 	if b.Kind == "call" {
 		for k, v := range b.Meta {
@@ -731,6 +795,9 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		if kind == "announcement" && role != "owner" {
 			return forbid("Only the channel's owners can post here. You can react to posts.")
 		}
+		if kind != "channel" && (b.ThreadRoot != nil || b.Subject != nil) {
+			return errNotChannel
+		}
 		if b.ClientID != nil {
 			if m, err = tx.MessageByClientID(r.Context(), id, c.UserID, *b.ClientID); err == nil {
 				dup = true
@@ -746,6 +813,7 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		mid, err := tx.InsertMessage(r.Context(), store.NewMessage{
 			Conversation: id, Sender: &me, Kind: b.Kind, Body: b.Body, ReplyTo: b.ReplyTo,
 			Mentions: mentionsIn(b.Body, members), Meta: b.Meta, ClientID: b.ClientID, FileIDs: b.FileIDs,
+			ThreadRoot: b.ThreadRoot, Subject: b.Subject, Priority: b.Priority,
 		})
 		if err != nil {
 			return err
@@ -753,6 +821,10 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		m, err = tx.Message(r.Context(), id, mid)
 		return err
 	})
+	if errors.Is(err, errNotChannel) {
+		invalid(w, "thread_root", "Threads and subjects are for channel posts.")
+		return
+	}
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -762,6 +834,9 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Hub.ToUsers(c.TenantID, members, "message.created", map[string]any{"conversation_id": id, "message": m})
+	if m.ThreadRoot != nil {
+		s.threadUpdated(r.Context(), c, id, *m.ThreadRoot, members)
+	}
 	s.Bus.Publish(c.TenantID, "collab.message.created", "conversation/"+id, map[string]any{
 		"conversation_id": id, "message_id": m.ID, "seq": m.Seq, "sender_id": c.UserID, "kind": m.Kind,
 		"mentions": m.Mentions, "has_files": len(m.Files) > 0, "member_count": len(members),
@@ -773,12 +848,21 @@ func (s *Server) editMessage(w http.ResponseWriter, r *http.Request) {
 	c := who(r)
 	id, mid := r.PathValue("id"), r.PathValue("mid")
 	var b struct {
-		Body string `json:"body"`
+		Body    string  `json:"body"`
+		Subject *string `json:"subject"`
 	}
 	if !decode(w, r, &b) {
 		return
 	}
 	b.Body = strings.TrimSpace(strings.ToValidUTF8(b.Body, ""))
+	setSubject := b.Subject != nil
+	if b.Subject != nil {
+		b.Subject = nilIfEmpty(cleanText(*b.Subject))
+		if b.Subject != nil && runes(*b.Subject) > 120 {
+			invalid(w, "subject", "Use a subject of up to 120 characters.")
+			return
+		}
+	}
 	if runes(b.Body) > maxBodyText {
 		invalid(w, "body", fmt.Sprintf("Messages can be up to %d characters.", maxBodyText))
 		return
@@ -800,7 +884,10 @@ func (s *Server) editMessage(w http.ResponseWriter, r *http.Request) {
 		if b.Body == "" && len(cur.Files) == 0 {
 			return errEmptyEdit
 		}
-		if err := tx.EditMessage(r.Context(), id, mid, c.UserID, b.Body, mentionsIn(b.Body, members)); err != nil {
+		if setSubject && cur.ThreadRoot != nil {
+			return errNotChannel
+		}
+		if err := tx.EditMessage(r.Context(), id, mid, c.UserID, b.Body, mentionsIn(b.Body, members), b.Subject, setSubject); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return forbid("You can edit only your own messages.")
 			}
@@ -813,16 +900,47 @@ func (s *Server) editMessage(w http.ResponseWriter, r *http.Request) {
 		invalid(w, "body", "A message can't be empty. Delete it instead.")
 		return
 	}
+	if errors.Is(err, errNotChannel) {
+		invalid(w, "subject", "Only channel posts have a subject.")
+		return
+	}
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
 	s.Hub.ToUsers(c.TenantID, members, "message.updated", map[string]any{"conversation_id": id, "message": m})
+	if m.ThreadRoot != nil {
+		s.threadUpdated(r.Context(), c, id, *m.ThreadRoot, members)
+	}
 	s.Bus.Publish(c.TenantID, "collab.message.updated", "conversation/"+id, map[string]any{"conversation_id": id, "message_id": mid})
 	writeJSON(w, 200, m)
 }
 
 var errEmptyEdit = errors.New("empty edit")
+
+var errNotChannel = errors.New("not a channel")
+
+var meetingCodeRe = regexp.MustCompile(`^[a-z]{3}-?[a-z]{4}-?[a-z]{3}$`)
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// threadUpdated sends a post's new thread summary (count, repliers, newest replies) to the channel.
+func (s *Server) threadUpdated(ctx context.Context, c caller, conv, root string, members []string) {
+	var post store.Message
+	err := s.Store.InTenant(ctx, c.TenantID, func(tx *store.Tx) error {
+		var err error
+		post, err = tx.Post(ctx, conv, root)
+		return err
+	})
+	if err == nil {
+		s.Hub.ToUsers(c.TenantID, members, "thread.updated", map[string]any{"conversation_id": conv, "post": post})
+	}
+}
 
 func (s *Server) deleteMessage(w http.ResponseWriter, r *http.Request) {
 	c := who(r)
@@ -855,6 +973,9 @@ func (s *Server) deleteMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Hub.ToUsers(c.TenantID, members, "message.deleted", map[string]any{"conversation_id": id, "message": m})
+	if m.ThreadRoot != nil {
+		s.threadUpdated(r.Context(), c, id, *m.ThreadRoot, members)
+	}
 	s.Bus.Publish(c.TenantID, "collab.message.deleted", "conversation/"+id, map[string]any{"conversation_id": id, "message_id": mid})
 	w.WriteHeader(204)
 }

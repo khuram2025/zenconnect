@@ -141,7 +141,7 @@ paths:
   /api/v1/tenants/{tenant_id}/directory:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
-      summary: The Team directory - every extension (with its person, if any) and every person without one
+      summary: The Team directory - each visible extension (with its person, if any) and every person without one
       description: >
         Extensions nobody signs in with (a reception desk phone) are listed with user_id null: they can
         be called and show their line state, but cannot be chatted with. Disabled people are left out.
@@ -165,7 +165,7 @@ paths:
     get:
       summary: Colleagues (enabled people), favourites first, with presence
       parameters:
-        - { name: q, in: query, schema: { type: string, maxLength: 80 }, description: name, email, extension prefix, title or department }
+        - { name: q, in: query, schema: { type: string, maxLength: 80 }, description: "name, email, extension prefix, title or department" }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 200 } }
       responses:
         "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Person" } }, next_cursor: { type: "null" } } } } } }
@@ -182,6 +182,7 @@ paths:
       summary: My conversations, pinned first, newest activity first
       parameters:
         - { name: include_hidden, in: query, schema: { type: boolean } }
+        - { name: include_channels, in: query, schema: { type: boolean }, description: "also the channels of my teams (kind channel, team_id, is_general); older apps leave it out" }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
       responses: { "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Conversation" } } } } } } } }
     post:
@@ -206,6 +207,7 @@ paths:
   /api/v1/tenants/{tenant_id}/conversations/{id}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
     get: { summary: One conversation (members only; others get 404), responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } } } }
+    delete: { summary: "Delete a channel (team owners; not General). Chats are closed or left instead.", responses: { "204": { description: ok }, "403": { description: not an owner, General, or not a channel } } }
     patch:
       summary: Rename a group or set its topic ("" clears it)
       requestBody: { content: { application/json: { schema: { type: object, additionalProperties: false, properties: { title: { type: string }, topic: { type: string } } } } } }
@@ -246,6 +248,8 @@ paths:
         - { name: before, in: query, schema: { type: integer }, description: older than this seq }
         - { name: after, in: query, schema: { type: integer }, description: newer than this seq (catch up after a reconnect) }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: posts, in: query, schema: { type: boolean }, description: "channels: posts only (no replies), ordered by last activity (activity_seq), each with its thread summary" }
+        - { name: thread, in: query, schema: { type: string, format: uuid }, description: "channels: the replies to this post" }
       responses: { "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Message" } }, has_more: { type: boolean } } } } } } }
     post:
       summary: Send a message or a call card
@@ -260,10 +264,13 @@ paths:
                 reply_to: { type: string, format: uuid }
                 client_id: { type: string, maxLength: 64, description: retries with the same id return the first message (200) }
                 file_ids: { type: array, maxItems: 10, items: { type: string, format: uuid }, description: your unsent uploads to this conversation }
-                kind: { type: string, enum: [text, call], default: text }
+                kind: { type: string, enum: [text, call, meeting], default: text }
                 meta:
                   type: object
-                  description: "call cards only: call_id, number, name, direction, queue, started_at, duration_sec"
+                  description: "call cards: call_id, number, name, direction, queue, started_at, duration_sec; meeting cards: code, title"
+                thread_root: { type: string, format: uuid, description: "channels: reply in this post's thread (posts only; 422 for a reply or outside a channel)" }
+                subject: { type: string, maxLength: 120, description: "channel posts only" }
+                priority: { type: string, enum: [normal, important, urgent], default: normal }
       responses:
         "201": { description: sent, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } }
         "200": { description: a retry of an earlier send }
@@ -275,13 +282,19 @@ paths:
       summary: Edit your own message
       requestBody: { content: { application/json: { schema: { type: object, additionalProperties: false, required: [body], properties: { body: { type: string, maxLength: 8000 } } } } } }
       responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } } }
+    get: { summary: One message (a post with its thread summary), responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Message" } } } } } }
     delete: { summary: "Delete your own message (group owners and supervisors: any message in a group)", responses: { "204": { description: ok } } }
+  /api/v1/tenants/{tenant_id}/conversations/{id}/messages/{mid}/saved:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }, { $ref: "#/components/parameters/mid" }]
+    put: { summary: Save a message for yourself, responses: { "204": { description: ok } } }
+    delete: { summary: Unsave, responses: { "204": { description: ok } } }
   /api/v1/tenants/{tenant_id}/conversations/{id}/messages/{mid}/reactions/{emoji}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }, { $ref: "#/components/parameters/mid" }, { name: emoji, in: path, required: true, schema: { type: string }, description: URL-encoded emoji }]
     put: { summary: React, responses: { "204": { description: ok } } }
     delete: { summary: Remove my reaction, responses: { "204": { description: ok } } }
   /api/v1/tenants/{tenant_id}/conversations/{id}/files:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    get: { summary: "The files shared in the conversation, newest first (the Files tab)", responses: { "200": { description: ok } } }
     post:
       summary: Upload a file (up to 10 MB), then send it with a message's file_ids within a day
       parameters: [{ name: filename, in: query, required: true, schema: { type: string } }]
@@ -302,6 +315,45 @@ paths:
         - { name: conversation_id, in: query, schema: { type: string, format: uuid } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 30 } }
       responses: { "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Message" } } } } } } } }
+  /api/v1/tenants/{tenant_id}/teams:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: My teams; with discover=true also public teams I'm not in (my_role null)
+      parameters: [{ name: discover, in: query, schema: { type: boolean } }]
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Team" } } } } } } } }
+    post:
+      summary: Make a team (you are its owner; a General channel is made with it)
+      requestBody: { content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string, maxLength: 80 }, description: { type: string, maxLength: 500 }, visibility: { type: string, enum: [public, private], default: private }, color: { type: string, enum: [indigo, violet, sky, teal, emerald, amber, rose, slate] }, user_ids: { type: array, items: { type: string, format: uuid } } } } } } }
+      responses: { "201": { description: made, content: { application/json: { schema: { $ref: "#/components/schemas/Team" } } } }, "422": { $ref: "#/components/responses/Invalid" } }
+  /api/v1/tenants/{tenant_id}/teams/{team_id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/team" }]
+    get: { summary: "A team with its members (private teams: members only, else 404)", responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Team" } } } } } }
+    patch: { summary: "Rename, describe, change privacy or colour (owners)", responses: { "200": { description: ok } } }
+    delete: { summary: Delete the team and its channels (owners), responses: { "204": { description: ok } } }
+  /api/v1/tenants/{tenant_id}/teams/{team_id}/join:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/team" }]
+    post: { summary: Join a public team (adds you to every channel), responses: { "200": { description: ok } } }
+  /api/v1/tenants/{tenant_id}/teams/{team_id}/members:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/team" }]
+    post: { summary: Add people (owners), requestBody: { content: { application/json: { schema: { type: object, required: [user_ids], properties: { user_ids: { type: array, items: { type: string, format: uuid } } } } } } }, responses: { "200": { description: ok } } }
+  /api/v1/tenants/{tenant_id}/teams/{team_id}/members/{user_id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/team" }, { $ref: "#/components/parameters/uid" }]
+    patch: { summary: "Make owner or member (owners)", requestBody: { content: { application/json: { schema: { type: object, properties: { role: { type: string, enum: [owner, member] } } } } } }, responses: { "200": { description: ok } } }
+    delete: { summary: "Remove someone (owners) or leave (yourself); the last owner can't leave while others remain (409 last_owner)", responses: { "204": { description: ok }, "409": { description: last_owner } } }
+  /api/v1/tenants/{tenant_id}/teams/{team_id}/channels:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/team" }]
+    post: { summary: Add a channel (any member; every team member is in it), requestBody: { content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string, maxLength: 50 }, description: { type: string, maxLength: 250 } } } } } }, responses: { "201": { description: made, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } } } }
+  /api/v1/tenants/{tenant_id}/saved:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: My saved messages, newest first, responses: { "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Message" } } } } } } } } }
+  /api/v1/tenants/{tenant_id}/activity:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Activity, last 30 days: mentions, replies in threads I posted or replied in, reactions to my messages"
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { type: object, properties: { type: { type: string, enum: [mention, reply, reaction] }, at: { type: string, format: date-time }, actor_id: { type: [string, "null"] }, conversation_id: { type: string }, emoji: { type: string }, unread: { type: boolean }, message: { $ref: "#/components/schemas/Message" } } } }, unread: { type: integer }, seen_at: { type: [string, "null"] } } } } } } }
+  /api/v1/tenants/{tenant_id}/activity/seen:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post: { summary: Mark Activity seen, responses: { "204": { description: ok } } }
 components:
   securitySchemes:
     bearer: { type: http, scheme: bearer, bearerFormat: JWT }
@@ -310,9 +362,23 @@ components:
     id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
     mid: { name: mid, in: path, required: true, schema: { type: string, format: uuid } }
     uid: { name: user_id, in: path, required: true, schema: { type: string, format: uuid } }
+    team: { name: team_id, in: path, required: true, schema: { type: string, format: uuid } }
   responses:
     Invalid: { description: "validation failed (RFC 9457 problem with errors[])", content: { application/problem+json: {} } }
   schemas:
+    Team:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: [string, "null"] }
+        visibility: { type: string, enum: [public, private] }
+        color: { type: string }
+        created_by: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        member_count: { type: integer }
+        my_role: { type: [string, "null"], enum: [owner, member, null] }
+        members: { type: array, items: { type: object, properties: { user_id: { type: string }, role: { type: string }, joined_at: { type: string } } } }
     Presence:
       type: object
       properties:
@@ -328,7 +394,7 @@ components:
         message_until: { type: [string, "null"], format: date-time }
         agent_state: { type: [string, "null"], description: "ACD state: available, reserved, on_call, wrap_up, away" }
         agent_reason: { type: [string, "null"] }
-        clients: { type: array, items: { type: string }, description: apps open now (web, desktop, chrome, android) }
+        clients: { type: array, items: { type: string }, description: "apps open now (web, desktop, chrome, android)" }
         on_call_since: { type: [string, "null"], format: date-time }
         phone_online: { type: [boolean, "null"], description: "a phone is registered on the person's extension (null: no extension, unknown, or appearing offline). With no app open this makes the person available (label Available on phone)" }
         since: { type: string, format: date-time, description: when the dot or activity last changed }
@@ -442,7 +508,12 @@ components:
         conversation_id: { type: string, format: uuid }
         seq: { type: integer }
         sender_id: { type: [string, "null"] }
-        kind: { type: string, enum: [text, system, call] }
+        kind: { type: string, enum: [text, system, call, meeting] }
+        thread_root: { type: [string, "null"], description: "channels: the post this is a reply to" }
+        subject: { type: [string, "null"] }
+        priority: { type: string, enum: [normal, important, urgent] }
+        activity_seq: { type: integer, description: "seq of the post's latest reply, else seq (Posts order)" }
+        thread: { type: [object, "null"], description: "posts with replies: count, last_at, user_ids, latest (the newest two replies)" }
         body: { type: string, description: empty when deleted }
         reply_to: { type: [object, "null"], properties: { id: { type: string }, sender_id: { type: [string, "null"] }, preview: { type: string }, deleted: { type: boolean } } }
         mentions: { type: array, items: { type: string } }

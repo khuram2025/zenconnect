@@ -99,7 +99,7 @@ const V2_OPTIONAL = [
   "srtp", "dtmf_mode", "t38", "allow_refer", "allow_replaces", "send_diversion", "identity_header", "privacy", "public_address",
   "allow_inbound", "allow_outbound", "max_inbound", "max_outbound", "max_cps", "max_call_s", "inbound_e164",
 ] as const;
-const NewTrunk = z.object({
+export const NewTrunk = z.object({
   ...TrunkFields,
   port: TrunkFields.port.default(5060),
   transport: TrunkFields.transport.default("udp"),
@@ -119,12 +119,13 @@ const NewTrunk = z.object({
   password: TrunkFields.password.optional(),
   ...Object.fromEntries(V2_OPTIONAL.map((k) => [k, TrunkFields[k].optional()])) as { [K in (typeof V2_OPTIONAL)[number]]: z.ZodOptional<(typeof TrunkFields)[K]> },
 });
-const EditTrunk = z.object(TrunkFields).partial();
+export const EditTrunk = z.object(TrunkFields).partial();
 
 const DidFields = {
   e164: PhoneInput,
+  exact: z.boolean().optional(),
   trunk_id: z.string().refine(isUuid, "Unknown trunk").nullable(),
-  target_type: z.enum(["extension", "queue", "ivr", "voicemail"]),
+  target_type: z.enum(["extension", "queue", "ivr", "voicemail", "ring_group"]),
   target_value: z.string().trim().min(1, "Required").max(64),
   description: z.string().trim().max(200).nullable(),
   enabled: z.boolean(),
@@ -176,6 +177,8 @@ const CONSTRAINT_FIELDS: Record<string, FieldError> = {
   sip_trunks_tenant_id_outbound_prefix_key: { field: "outbound_prefix", message: "Another trunk already uses this prefix" },
   sip_trunks_default_outbound_key: { field: "is_default_outbound", message: "Another trunk is already the default" },
   sip_trunks_srtp_needs_tls: { field: "srtp", message: "Requiring SRTP needs the TLS transport, so the keys are not sent in the clear" },
+  did_numbers_public_uq: { field: "e164", message: "This number is already in use on this system" },
+  did_numbers_exact_uq: { field: "e164", message: "These digits already exist on the selected trunk" },
   did_numbers_e164_key: { field: "e164", message: "This number is already in use on this system" },
 };
 
@@ -192,7 +195,7 @@ export function trunkProblem(e: unknown): Problem | null {
 }
 
 type TrunkShape = {
-  auth_mode: string; username?: string | null; register: boolean; inbound_cidrs: string[]; caller_id_mode: string; caller_id_number?: string | null;
+  enabled?: boolean; auth_mode: string; username?: string | null; register: boolean; inbound_cidrs: string[]; caller_id_mode: string; caller_id_number?: string | null;
   srtp?: string; transport?: string; max_channels?: number | null; max_inbound?: number | null; max_outbound?: number | null;
   outbound_proxy?: string | null; outbound_proxy_port?: number | null;
 };
@@ -203,7 +206,7 @@ export function trunkRuleErrors(t: TrunkShape): FieldError[] {
   const add = (c: string) => out.push(CONSTRAINT_FIELDS[c]!);
   if (t.auth_mode === "register" && !t.username) add("sip_trunks_username_required");
   if (t.auth_mode === "ip" && t.register) add("sip_trunks_ip_not_registered");
-  if (t.auth_mode === "ip" && !t.inbound_cidrs.length) add("sip_trunks_inbound_cidrs_required");
+  if (t.enabled !== false && t.auth_mode === "ip" && !t.inbound_cidrs.length) add("sip_trunks_inbound_cidrs_required");
   if (t.caller_id_mode === "trunk_number" && !t.caller_id_number) add("sip_trunks_caller_id_number_required");
   if (t.srtp === "required" && t.transport && t.transport !== "tls") add("sip_trunks_srtp_needs_tls");
   for (const k of ["max_inbound", "max_outbound"] as const) {
@@ -234,6 +237,9 @@ async function checkTarget(c: Tx, type: string, value: string) {
   if (type === "extension" || type === "voicemail") {
     const r = await c.query("SELECT 1 FROM sip_subscribers WHERE username = $1", [value]);
     if (!r.rowCount) throw fail(`There is no extension ${value}`);
+  } else if (type === "ring_group") {
+    const r = await c.query("SELECT 1 FROM ring_groups WHERE number = $1", [value]);
+    if (!r.rowCount) throw fail("Choose an existing ring group");
   } else if (type === "queue") {
     // Queue numbers are 80xx (006 acd_queues.number); the dial plan routes only those.
     const r = await c.query("SELECT 1 FROM acd_queues WHERE number = $1", [value]);
@@ -242,6 +248,13 @@ async function checkTarget(c: Tx, type: string, value: string) {
     const r = isUuid(value) ? await c.query("SELECT 1 FROM ivr_flows WHERE id = $1", [value]) : { rowCount: 0 };
     if (!r.rowCount) throw fail("Choose one of your IVR flows");
   }
+}
+
+function exactNumber(input: string, trunk?: string | null, cid?: boolean) {
+  if (!trunk || cid || !/^[0-9]{3,15}$/.test(input)) {
+    throw badRequest("Exact digits require a specific trunk, 3 to 15 digits and caller ID off");
+  }
+  return input;
 }
 
 const DIALING_COLS = "country_code, national_prefix, international_prefix, emergency_numbers, emergency_trunk_id, emergency_caller_id, updated_at";
@@ -534,7 +547,7 @@ export async function trunkRoutes(api: FastifyInstance, ctx: Ctx) {
     const b = parse(NewDid, req.body);
     let handedOver: Array<{ id: string; e164: string }> = [];
     const row = await mapped(() => ctx.db.tenant(tid, async (c) => {
-      b.e164 = e164Of(b.e164, await loadDialing(c), "e164");
+      b.e164 = b.exact ? exactNumber(b.e164, b.trunk_id, b.use_as_caller_id) : e164Of(b.e164, await loadDialing(c), "e164");
       if (b.target_type !== "extension") b.use_as_caller_id = false;
       if (b.trunk_id) await oneTrunk(c, b.trunk_id).catch(() => { throw badRequest("Unknown trunk", [{ field: "trunk_id", message: "Unknown trunk" }]); });
       await checkTarget(c, b.target_type, b.target_value);
@@ -562,7 +575,12 @@ export async function trunkRoutes(api: FastifyInstance, ctx: Ctx) {
     let handedOver: Array<{ id: string; e164: string }> = [];
     const { before, row } = await mapped(() => ctx.db.tenant(tid, async (c) => {
       const before = await oneDid(c, id);
-      if (b.e164 !== undefined) b.e164 = e164Of(b.e164, await loadDialing(c), "e164");
+      const exact = b.exact ?? !before.e164.startsWith("+");
+      if (exact) {
+        exactNumber(b.e164 ?? before.e164, b.trunk_id === undefined ? before.trunk_id : b.trunk_id, b.use_as_caller_id ?? before.use_as_caller_id);
+      } else if (b.e164 !== undefined || b.exact !== undefined) {
+        b.e164 = e164Of(b.e164 ?? before.e164, await loadDialing(c), "e164");
+      }
       const type = b.target_type ?? before.target_type;
       const value = b.target_value ?? before.target_value;
       if (type !== "extension") {

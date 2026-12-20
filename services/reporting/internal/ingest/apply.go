@@ -67,6 +67,13 @@ func Parse(subject string, body []byte) (*Envelope, error) {
 // Apply writes one event's facts in tx (already scoped to the event's tenant).
 // Unknown types are ignored.
 func Apply(ctx context.Context, tx pgx.Tx, e *Envelope) error {
+	if err := applyFacts(ctx, tx, e); err != nil {
+		return err
+	}
+	return refreshConversation(ctx, tx, e)
+}
+
+func applyFacts(ctx context.Context, tx pgx.Tx, e *Envelope) error {
 	switch e.Type {
 	case "zc.queue.contact.enqueued":
 		return applyEnqueued(ctx, tx, e)
@@ -367,6 +374,9 @@ func applyAgentState(ctx context.Context, tx pgx.Tx, e *Envelope) error {
 // --- call facts (ADR 0004 section 3) ---------------------------------------------
 
 type callData struct {
+	ConsultLegID        *string          `json:"consult_leg_id"`
+	BridgeAt            *time.Time       `json:"bridge_at"`
+	BridgeExtension     *string          `json:"bridge_extension"`
 	CallID              *string          `json:"call_id"`
 	SIPCallID           *string          `json:"sip_call_id"`
 	Direction           *string          `json:"direction"`
@@ -422,8 +432,8 @@ func applyCall(ctx context.Context, tx pgx.Tx, e *Envelope) error {
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO rpt_calls (tenant_id, call_id, sip_call_id, direction, caller_id_number, caller_id_name,
 	      destination_number, extensions, answered_by_extension, contact_id, queue_id, origin, started_at, answered_at,
-	      ended_at, duration_sec, billsec, hangup_cause, recording)
-	    VALUES (app_current_tenant(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15, $16, $17, $18)
+	      ended_at, duration_sec, billsec, hangup_cause, recording, bridge_at, bridge_extension, consult_leg_id)
+	    VALUES (app_current_tenant(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
 	    ON CONFLICT (tenant_id, call_id) DO UPDATE SET
 	      sip_call_id = coalesce(EXCLUDED.sip_call_id, rpt_calls.sip_call_id),
 	      direction = coalesce(EXCLUDED.direction, rpt_calls.direction),
@@ -441,10 +451,13 @@ func applyCall(ctx context.Context, tx pgx.Tx, e *Envelope) error {
 	      duration_sec = coalesce(EXCLUDED.duration_sec, rpt_calls.duration_sec),
 	      billsec = coalesce(EXCLUDED.billsec, rpt_calls.billsec),
 	      hangup_cause = coalesce(EXCLUDED.hangup_cause, rpt_calls.hangup_cause),
-	      recording = coalesce(EXCLUDED.recording, rpt_calls.recording)`,
+	      bridge_at = coalesce(rpt_calls.bridge_at, EXCLUDED.bridge_at),
+	      bridge_extension = coalesce(rpt_calls.bridge_extension, EXCLUDED.bridge_extension),
+	      consult_leg_id = coalesce(EXCLUDED.consult_leg_id, rpt_calls.consult_leg_id),
+          recording = coalesce(EXCLUDED.recording, rpt_calls.recording)`,
 		*d.CallID, str(d.SIPCallID), str(d.Direction), str(d.CallerIDNumber), str(d.CallerIDName), str(d.DestinationNumber),
 		ext, answeredBy, uuidOrNil(d.ContactID), uuidOrNil(d.QueueID), origin, started, d.AnsweredAt, d.EndedAt,
-		intOrNil(d.DurationSec), intOrNil(d.Billsec), str(d.HangupCause), d.Recording)
+		intOrNil(d.DurationSec), intOrNil(d.Billsec), str(d.HangupCause), d.Recording, d.BridgeAt, str(d.BridgeExtension), uuidOrNil(d.ConsultLegID))
 	return err
 }
 

@@ -20,8 +20,8 @@ export interface GatewayConfig {
   path?: string;
   /** Gateway route (policy name) that picks provider and model. */
   route?: string;
-  /** Returns a bearer token for the gateway (service JWT per ADR 0003). */
-  token?: () => Promise<string | undefined> | string | undefined;
+  /** Returns a bearer token for the gateway: a short-lived service JWT for this tenant (ADR 0025). */
+  token?: (tenantId: string) => Promise<string | undefined> | string | undefined;
   timeoutMs?: number;
   maxOutputTokens?: number;
   fetchImpl?: typeof fetch;
@@ -54,7 +54,7 @@ export class GatewayFlowGenerator implements FlowGenerator {
   async generate(req: GenerateRequest, repair?: RepairInput): Promise<GeneratorOutput> {
     const tenant = req.tenant_id ?? "_platform";
     const url = new URL(this.cfg.path.replace("{tenant_id}", encodeURIComponent(tenant)), this.cfg.baseUrl);
-    const token = await this.cfg.token?.();
+    const token = await this.cfg.token?.(tenant);
     const headers: Record<string, string> = { "content-type": "application/json", accept: "application/json" };
     if (token) headers.authorization = `Bearer ${token}`;
     if (req.correlation_id) headers["x-correlation-id"] = req.correlation_id;

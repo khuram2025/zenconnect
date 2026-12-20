@@ -26,7 +26,7 @@ export const STATE: Record<TrunkState | "pending" | "off" | "accepting", { label
   unknown: { label: "Unknown", tone: "neutral", dot: "bg-muted-fg" },
   pending: { label: "Waiting for the phone system", tone: "neutral", dot: "bg-muted-fg" },
   // IP-authenticated trunks are not pinged, so the phone system reports them as unknown by design.
-  accepting: { label: "Accepting calls from the carrier's addresses", tone: "success", dot: "bg-success/60" },
+  accepting: { label: "IP authentication · no status reported", tone: "neutral", dot: "bg-muted-fg/60" },
   off: { label: "Off", tone: "neutral", dot: "bg-muted-fg/60" },
 };
 export const stateOf = (t: Trunk) => {

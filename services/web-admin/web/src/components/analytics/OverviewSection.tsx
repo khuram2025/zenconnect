@@ -5,6 +5,7 @@ import { dateTime, phone } from "@/lib/format";
 import { periodRange } from "@/lib/analytics";
 import { Badge } from "@/components/ui/badge";
 import { Table, Td, Th } from "@/components/ui/misc";
+import { useQueueTargets } from "@/lib/queueTargets";
 import { computeFindings, daysBetween, findingsQuery, FindingsList } from "./Findings";
 import type { CallItem } from "./AllCallsSection";
 import { ArrowRight, Clock, Hourglass, PhoneIncoming, PhoneMissed, PhoneOutgoing, Phone, Repeat, Timer } from "lucide-react";
@@ -97,7 +98,8 @@ export function OverviewSection({ tid, sel, go }: { tid: string; sel: PeriodSel;
   const kt = r("kpi")?.totals;
   const dirParts = DIRECTION_PARTS.map((p) => ({ ...p, value: num(kt, p.key) ?? 0 }));
   const heat = heatLookup(r("heat"), heatBy === "volume" ? "calls" : "inbound_answer_rate_pct");
-  const findings = computeFindings(r("findings"));
+  const targets = useQueueTargets(tid).data;
+  const findings = computeFindings(r("findings"), targets);
   const { from, to } = periodRange(sel);
   const recent = useQuery({
     queryKey: ["analytics-recent", tid, sel.tp, sel.from, sel.to],

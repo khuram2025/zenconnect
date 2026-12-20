@@ -47,6 +47,16 @@ Install the boot unit so an update interrupted by a power cut is rolled back at 
 install -m 644 systemd/zenconnect.service /etc/systemd/system/ && systemctl enable zenconnect
 ```
 
+Scheduled backups and the monthly restore drill (setup, checks and restoring onto new hardware:
+[docs/runbooks/backup-restore.md](../../docs/runbooks/backup-restore.md)):
+
+```sh
+zenctl backup --scheduled      # encrypted backup to backup-policy.json's target, prune, status for the ops service
+zenctl restore-test            # restore the newest backup into a scratch database, check it, time it (target 2 h)
+install -m 644 systemd/zenconnect-backup.* systemd/zenconnect-restore-test.* /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now zenconnect-backup.timer zenconnect-restore-test.timer
+```
+
 What an update does, in order: verify the bundle (nothing changes if it fails), load its
 images, take a full backup, stop the current release, switch the files (site files are never
 touched), run the start sequence (data plane, `migrate.sh`, `provision.py`, everything), wait

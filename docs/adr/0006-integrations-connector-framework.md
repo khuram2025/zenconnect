@@ -58,6 +58,17 @@ unreachable.
     AI agents and invoked only by service tokens after the AI gateway's
     `tool_authorizations` allows the call. Write tools come later behind the
     same check.
+11. **Customer facts on the card** (build plan P3-12, 2026-12-16): a lookup
+    match may carry a `profile` (segment, lifetime value, up to 3 open cases
+    and 3 recent orders, each with a link). The connector fills it inside the
+    same lookup, so it shares the 900 ms budget and the 60 s cache, rides on
+    `integration.contact.matched` and reaches the Customer 360 card with the
+    screen-pop. Only the first match of an account carries it. The sandbox
+    builds it from its synthetic orders and cases; Salesforce reads it with
+    one SOQL query (account segment and value fields named in the connection,
+    open Cases, Orders) when the connection's `profile` switch is on, and a
+    failed query leaves the matches without facts. Not yet verified on a real
+    org; HubSpot and the ERP connectors (P3-06) follow the same shape.
 
 First connectors: Salesforce, HubSpot, Microsoft Teams (presence and
 missed-call notifications; calling needs a certified SBC) and the webhook

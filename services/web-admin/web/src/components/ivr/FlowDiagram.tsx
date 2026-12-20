@@ -45,7 +45,11 @@ export function FlowDiagram({ flow, selected, onSelect, issues, path }: {
   const height = Math.max(...[...pos.values()].map((p) => p.y + BOX.h), 200) + 40;
 
   const edges: Array<{ from: FlowNode; label: string; to: string; key: string }> = [];
-  for (const n of flow.nodes) for (const p of portsOf(n)) if (p.target && pos.has(p.target)) edges.push({ from: n, label: p.short ?? p.label, to: p.target, key: `${n.id}:${p.key}` });
+  for (const n of flow.nodes) for (const p of portsOf(n)) if (p.target && pos.has(p.target)) {
+    const other=edges.find(x=>x.from===n&&x.to===p.target);
+    if(other)other.label+=" / "+(p.short??p.label);
+    else edges.push({ from:n,label:p.short??p.label,to:p.target,key:n.id+":"+p.key });
+  }
 
   return (
     <div className="relative" style={{ width, height }}>
@@ -57,7 +61,7 @@ export function FlowDiagram({ flow, selected, onSelect, issues, path }: {
         {edges.map((e, i) => {
           const a = pos.get(e.from.id)!;
           const b = pos.get(e.to)!;
-          const hot = pathEdges.has(`${e.from.id}>${e.to}`);
+          const hot = selected===e.from.id || pathEdges.has(`${e.from.id}>${e.to}`);
           const back = b.x <= a.x;
           const x1 = a.x + BOX.w, y1 = a.y + BOX.h / 2;
           const x2 = back ? b.x + BOX.w / 2 : b.x, y2 = back ? b.y + BOX.h : b.y + BOX.h / 2;
@@ -69,7 +73,7 @@ export function FlowDiagram({ flow, selected, onSelect, issues, path }: {
           return (
             <g key={e.key}>
               <path d={d} fill="none" strokeWidth={hot ? 2.2 : 1.3} strokeDasharray={back ? "4 3" : undefined} className={hot ? "stroke-primary" : "stroke-muted-fg/40"} markerEnd={`url(#${hot ? "arrow-hot" : "arrow"})`} />
-              {e.from.type !== "answer" && e.from.type !== "play" && (
+              <title>{e.label}</title>{(hot||(!back&&edges.filter(x=>x.to===e.to).length===1)) && e.from.type !== "answer" && e.from.type !== "play" && (
                 <text x={back ? mx : x2 - 8} y={back ? my - 3 : y2 - 6} textAnchor={back ? "middle" : "end"} className={cn("text-[10px]", hot ? "fill-primary font-medium" : "fill-muted-fg")}>
                   {e.label.length > 14 ? `${e.label.slice(0, 13)}…` : e.label}
                 </text>

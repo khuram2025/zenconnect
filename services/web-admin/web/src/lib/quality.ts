@@ -36,7 +36,7 @@ export interface Answer {
 
 export interface Evaluation {
   id: string; conversation_id: string; call_id: string; scorecard_id: string; scorecard_name: string; scorecard_version: number;
-  agent_extension: string | null; status: "auto" | "reviewed" | "disputed" | "resolved"; evaluator: "ai" | "human"; score_pct: number;
+  agent_extension: string | null; ai_agent_id?: string | null; status: "auto" | "reviewed" | "disputed" | "resolved"; evaluator: "ai" | "human"; score_pct: number;
   passed: boolean; auto_fail: boolean; needs_review: boolean; answers?: Answer[] | null; overrides?: Answer[] | null;
   sections?: Array<{ id: string; name: string; score_pct: number | null }> | null; evaluated_at: string;
   history?: Array<{ kind: string; by_user: string | null; by_role: string | null; comment: string | null; score_pct: number | null; created_at: string }> | null;
@@ -48,6 +48,13 @@ export interface Scorecard { id: string; name: string; current_version: number; 
 export interface AgentScore {
   agent_extension: string; evaluations: number; avg_score_pct: number; pass_rate: number; auto_fails: number; needs_review: number; disputed: number;
   avg_customer_sentiment: number | null; avg_agent_talk_ratio: number | null; sections: Record<string, number> | null; prev_avg_score_pct: number | null;
+}
+
+/** One AI agent's quality over a period (conv-intel quality/ai-agents: AI-handled conversations, migration 100). */
+export interface AIAgentScore {
+  ai_agent_id: string; evaluations: number; conversations: number; avg_score_pct: number; pass_rate: number; auto_fails: number;
+  needs_review: number; contained: number; handed_over: number; abandoned: number; avg_customer_sentiment: number | null;
+  sections: Record<string, number> | null; prev_avg_score_pct: number | null;
 }
 
 export interface Count { label: string; count: number }
@@ -70,7 +77,7 @@ export interface InsightSettings { mode: "live" | "post_call" | "off"; recording
 export interface RecordingPolicy {
   mode: "always" | "selected" | "on_demand" | "off";
   directions: { inbound: boolean; outbound: boolean; internal: boolean };
-  queue_ids: string[]; extensions: string[]; exclude_extensions: string[];
+  queue_ids: string[]; extensions: string[]; internal_extensions?: string[] | null; exclude_extensions: string[];
   agent_controls: { start: boolean; pause: boolean; stop: boolean };
   retention_days: number;
 }

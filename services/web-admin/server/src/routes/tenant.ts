@@ -1,3 +1,6 @@
+import {parse,z} from "../lib/validate.js";
+import {badRequest,notFound} from "../lib/problem.js";
+import { recordedSql } from "../lib/recording-status.js";
 import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
@@ -5,6 +8,12 @@ import { decodeCursor, encodeCursor, limitOf } from "../lib/audit.js";
 
 type P = { Params: { tid: string } };
 type Q = { Querystring: { limit?: string; cursor?: string; q?: string; direction?: string } };
+
+// FreeSWITCH can end a call in a named routing step. Present the dialled
+// number for these calls while retaining the original value for diagnostics.
+const displayDestination = `CASE WHEN c.destination_number ~ '^(zc_|zxd_[0-9]+$|zx_cause$)'
+  THEN coalesce(nullif(r.destination_number, ''), c.destination_number) ELSE c.destination_number END`;
+const callsWithReport = `FROM cdrs c LEFT JOIN rpt_calls r ON r.tenant_id=c.tenant_id AND r.call_id=c.call_uuid::text`;
 
 export async function tenantRoutes(api: FastifyInstance, ctx: Ctx) {
   // Overview: tenant, counts, and today's call stats from CDRs.
@@ -32,49 +41,104 @@ export async function tenantRoutes(api: FastifyInstance, ctx: Ctx) {
           GROUP BY h ORDER BY h`,
       );
       const recent = await c.query(
-        `SELECT id::text, caller_id_number, destination_number, start_stamp, billsec, hangup_cause, answer_stamp IS NOT NULL AS answered
-           FROM cdrs ORDER BY start_stamp DESC LIMIT 6`,
+        `SELECT c.id::text, c.caller_id_number, ${displayDestination} AS destination_number, c.start_stamp,
+                c.billsec, c.hangup_cause, c.answer_stamp IS NOT NULL AS answered
+           ${callsWithReport} ORDER BY c.start_stamp DESC LIMIT 6`,
       );
       return { tenant: t.rows[0], counts: counts.rows[0], today: today.rows[0], hourly: hourly.rows, recent_calls: recent.rows };
     });
   });
 
-  // Call history (read-only: cdrs are written by the PBX as zen_cdr).
+  // Apply every predicate before pagination. Local calendar dates arrive as explicit ISO instants.
   api.get<P & Q>("/tenants/:tid/cdrs", async (req) => {
-    const { tid } = req.params;
-    await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor"]);
-    const limit = limitOf(req.query.limit);
-    const cursor = decodeCursor(req.query.cursor);
-    const q = (req.query.q ?? "").trim();
-    const r = await ctx.db.tenant(tid, (c) =>
-      c.query(
-        `SELECT id::text, call_uuid, caller_id_number, destination_number, context, start_stamp, answer_stamp,
-                end_stamp, duration, billsec, hangup_cause, route_tag, recording_path IS NOT NULL AS recorded
-           FROM cdrs
-          WHERE ($1::bigint IS NULL OR id < $1)
-            AND ($2 = '' OR caller_id_number ILIKE '%' || $2 || '%' OR destination_number ILIKE '%' || $2 || '%')
-          ORDER BY cdrs.id DESC LIMIT $3`,
-        [cursor, q, limit + 1],
-      ),
-    );
-    const items = r.rows.slice(0, limit);
-    return { items, next_cursor: r.rows.length > limit ? encodeCursor(items[items.length - 1].id) : null };
+    const { tid }=req.params;
+    const {roles}=await requireTenant(req,ctx.db,tid,["tenant_admin","supervisor"]);
+    const admin=roles.includes("tenant_admin");
+    const query=parse(z.object({
+      limit:z.string().optional(),cursor:z.string().optional(),q:z.string().trim().max(150).default(""),
+      from:z.string().datetime().optional(),until:z.string().datetime().optional(),
+      outcome:z.enum(["answered","unanswered","all","recordings"]).default("all"),
+      direction:z.enum(["inbound","outbound","internal"]).optional(),
+      route:z.string().max(150).optional(),trunk:z.string().uuid().optional(),
+      code:z.string().regex(/^(?:[1-6][0-9]{2}|[1-6]xx|none)$/).optional(),
+      signal:z.string().regex(/^(?:[1-6][0-9]{2}|[1-6]xx|any)$/).optional(),
+      cause:z.string().max(120).optional(),metrics:z.literal("1").optional()
+    }),req.query);
+    if(query.from&&query.until&&Date.parse(query.from)>=Date.parse(query.until))throw badRequest("Invalid date range");
+    const limit=limitOf(query.limit);
+    const cursor=decodeCursor(query.cursor);
+    const args:unknown[]=[tid];
+    const predicates=["c.tenant_id=$1"];
+    const bind=(v:unknown)=>"$"+args.push(v);
+    if(query.q){
+      const q=bind(query.q);
+      predicates.push("(strpos(lower(c.caller_id_number),lower("+q+"))>0 OR strpos(lower(c.destination_number),lower("+q+"))>0 OR strpos(lower(r.destination_number),lower("+q+"))>0 OR c.call_uuid::text="+q+(admin?" OR c.sip_call_id="+q:"")+")");
+    }
+    const signalMatch="s.tenant_id=c.tenant_id AND s.call_uuid=c.call_uuid AND s.at>now()-interval '7 days'";
+    if(query.signal){
+      if(!admin)throw badRequest("Signaling filters require a company administrator.");
+      const cond=query.signal==="any"?"":query.signal.endsWith("xx")?" AND s.sip_status/100="+bind(Number(query.signal[0])):" AND s.sip_status="+bind(Number(query.signal));
+      predicates.push("EXISTS (SELECT 1 FROM zc_call_signals s WHERE "+signalMatch+cond+")");
+    }
+    if(query.from)predicates.push("c.start_stamp >= "+bind(query.from));
+    if(query.until)predicates.push("c.start_stamp < "+bind(query.until));
+    if(query.direction)predicates.push("c.direction="+bind(query.direction));
+    if(query.route)predicates.push("COALESCE(NULLIF(c.route_tag,''),'Direct')="+bind(query.route));
+    if(query.trunk)predicates.push("c.trunk_id="+bind(query.trunk));
+    if(query.cause)predicates.push("c.hangup_cause="+bind(query.cause));
+    if(query.code==="none")predicates.push("c.sip_code IS NULL");
+    else if(query.code)predicates.push(query.code.endsWith("xx")?"c.sip_code/100="+bind(Number(query.code[0])):"c.sip_code="+bind(Number(query.code)));
+    if(query.outcome==="answered")predicates.push("c.answer_stamp IS NOT NULL");
+    if(query.outcome==="unanswered")predicates.push("c.answer_stamp IS NULL");
+    if(query.outcome==="recordings")predicates.push(recordedSql);
+    const where=" WHERE "+predicates.join(" AND ");
+    return ctx.db.tenant(tid, async db=>{
+      let metrics;
+      if(query.metrics && !cursor){
+        const source=query.q?callsWithReport:"FROM cdrs c";
+        const totals=await db.query(`
+          WITH matched AS MATERIALIZED (
+            SELECT c.call_uuid,c.sip_code, c.hangup_cause, c.billsec,c.answer_stamp IS NOT NULL AS answered,
+                   coalesce(nullif(c.route_tag,''),'Direct') AS route, ${recordedSql} AS recorded
+            ${source} ${where}
+          )
+          SELECT count(*)::int AS total,count(*) FILTER(WHERE answered)::int AS answered,
+                 count(*) FILTER(WHERE recorded)::int AS recorded,
+                 round(avg(billsec) FILTER(WHERE answered))::int AS average,
+                 coalesce(sum(billsec),0)::float8 AS seconds,
+                 ${admin?"(SELECT json_agg(x) FROM (SELECT s.sip_status AS code,count(DISTINCT s.call_uuid)::int AS n FROM zc_call_signals s JOIN matched m ON m.call_uuid=s.call_uuid WHERE s.tenant_id=$1 AND s.at>now()-interval '7 days' AND s.sip_status IS NOT NULL GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 12) x) AS observed,":""}
+                 (SELECT json_agg(x) FROM (SELECT sip_code AS code,count(*)::int AS n FROM matched GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 12) x) AS codes,
+                 (SELECT json_agg(x) FROM (SELECT hangup_cause AS cause,count(*)::int AS n FROM matched WHERE NOT answered AND hangup_cause IS NOT NULL GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6) x) AS causes,
+                 (SELECT array_agg(DISTINCT route ORDER BY route) FROM matched) AS routes
+          FROM matched`,args);
+        metrics=totals.rows[0];
+      }
+      const seek=cursor?" AND c.id < "+bind(cursor)+"::bigint":"";
+      const result=await db.query(`SELECT c.id::text,c.call_uuid,c.caller_id_number,${displayDestination} AS destination_number,
+          c.destination_number AS raw_destination,c.context,c.start_stamp,c.answer_stamp,c.end_stamp,
+          c.duration,c.billsec,c.hangup_cause,c.route_tag,${recordedSql} AS recorded,c.direction,
+          ${admin?"ARRAY(SELECT DISTINCT s.sip_status FROM zc_call_signals s WHERE "+signalMatch+" AND s.sip_status IS NOT NULL ORDER BY 1) AS leg_codes,":""}
+          c.trunk_id,t.name AS trunk_name,c.sip_code,c.read_codec,c.write_codec,c.pdd_ms,
+          c.mos::float8 AS mos,c.jitter_ms::float8 AS jitter_ms,c.loss_pct::float8 AS loss_pct
+          ${callsWithReport} LEFT JOIN sip_trunks t ON t.id=c.trunk_id AND t.tenant_id=c.tenant_id
+          ${where}${seek} ORDER BY c.id DESC LIMIT ${bind(limit+1)}`,args);
+      const items=result.rows.slice(0,limit);
+      return {items,next_cursor:result.rows.length>limit?encodeCursor(items[items.length-1].id):null,metrics};
+    });
   });
 
-  api.get<P & Q>("/tenants/:tid/audit", async (req) => {
-    const { tid } = req.params;
-    await requireTenant(req, ctx.db, tid, ["tenant_admin"]);
-    const limit = limitOf(req.query.limit);
-    const cursor = decodeCursor(req.query.cursor);
-    const r = await ctx.db.tenant(tid, (c) =>
-      c.query(
-        `SELECT a.id::text, a.action, a.target, a.detail, a.at, a.actor_user_id, u.display_name AS actor_name
-           FROM audit_log a LEFT JOIN web_users u ON u.id = a.actor_user_id
-          WHERE ($1::bigint IS NULL OR a.id < $1) ORDER BY a.id DESC LIMIT $2`,
-        [cursor, limit + 1],
-      ),
-    );
-    const items = r.rows.slice(0, limit);
-    return { items, next_cursor: r.rows.length > limit ? encodeCursor(items[items.length - 1].id) : null };
+  api.get<{Params:{tid:string;id:string}}>("/tenants/:tid/cdrs/:id/signaling",async(req,reply)=>{
+    const {tid,id}=req.params;
+    await requireTenant(req,ctx.db,tid,["tenant_admin"]);
+    if(!/^[0-9]{1,18}$/.test(id))throw badRequest("Invalid call record");
+    reply.header("Cache-Control","private, no-store");
+    return ctx.db.tenant(tid,async db=>{
+      const rec=(await db.query("SELECT call_uuid,sip_call_id FROM cdrs WHERE tenant_id=$1 AND id=$2",[tid,id])).rows[0];
+      if(!rec)throw notFound("Call");
+      const events=await db.query(`SELECT s.at,s.leg,s.method,s.sip_status,s.phrase,s.disposition,s.q850,s.source,t.name AS trunk
+        FROM zc_call_signals s LEFT JOIN sip_trunks t ON t.tenant_id=s.tenant_id AND t.id=s.trunk_id
+        WHERE s.tenant_id=$1 AND s.call_uuid=$2 AND s.at>now()-interval '7 days' ORDER BY s.at LIMIT 64`,[tid,rec.call_uuid]);
+      return {sip_call_id:rec.sip_call_id,items:events.rows};
+    });
   });
 }

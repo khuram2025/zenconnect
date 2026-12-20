@@ -8,6 +8,11 @@ import { initTheme } from "@/lib/theme";
 import { setUnauthorizedHandler } from "@/lib/api";
 import { App } from "./App";
 import "./styles.css";
+import "./ds.css";
+import "./enterprise.css";
+// Arabic in the same font on every computer (transcripts, names, the Arabic UI to come); loaded only for Arabic glyphs.
+import "@fontsource-variable/noto-sans-arabic";
+import "@fontsource-variable/jetbrains-mono";
 
 initTheme();
 const qc = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } });

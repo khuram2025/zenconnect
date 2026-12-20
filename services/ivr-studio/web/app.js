@@ -117,6 +117,7 @@ function edgesOf(n) {
       for (const [d, o] of Object.entries(n.options || {})) add(`option:${d}`, o && o.next);
       add("next", n.next);
       add("on_failure", n.on_failure);
+      add("on_timeout", n.on_timeout);
       break;
     case "condition":
       (n.branches || []).forEach((b, i) => add(`branch:${i}`, b && b.next));
@@ -395,7 +396,7 @@ function renameNode(n, newId) {
   n.id = newId;
   if (state.flow.start === old) state.flow.start = newId;
   for (const m of state.flow.nodes) {
-    for (const k of ["next", "on_failure", "on_error", "else"]) if (m[k] === old) m[k] = newId;
+    for (const k of ["next", "on_failure", "on_timeout", "on_error", "else"]) if (m[k] === old) m[k] = newId;
     for (const o of Object.values(m.options || {})) if (o.next === old) o.next = newId;
     for (const b of m.branches || []) if (b.next === old) b.next = newId;
     for (const k of Object.keys(m.outcomes || {})) if (m.outcomes[k] === old) m.outcomes[k] = newId;
@@ -439,6 +440,7 @@ function renderInspector() {
         num("max_attempts", "Attempts"),
         field("Terminator", n.terminator, (v) => ((n.terminator = v || undefined), changed()), { options: [["", "none"], ["#", "#"], ["*", "*"]] }),
         portField(n, "on_failure", "After failed attempts"),
+        portField(n, "on_timeout", "No digits on final try (optional)"),
       );
       if (n.mode === "menu") {
         n.options = n.options || {};

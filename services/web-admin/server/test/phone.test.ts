@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { PHONES_TTL_MS } from "../src/routes/phone.js";
 import { createServer, type Server } from "node:http";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -89,6 +90,24 @@ suite("phone features for native clients and the console", () => {
     }
   });
 
+  it("omits hidden staff and shared phones before phonebook search and pagination", async () => {
+    await dbi.admin.query(
+      "INSERT INTO extension_settings (tenant_id,subscriber_id,hidden) VALUES ($1,$2,true),($1,$3,true) ON CONFLICT (subscriber_id) DO UPDATE SET hidden=true",
+      [acme, ids.acme1002, ids.acme1003],
+    );
+    try {
+      const path = `/tenants/${acme}/directory`;
+      const d = await alice.get(path + "?limit=1");
+      expect(d.body.items.map((x: any) => x.extension)).toEqual(["1001"]);
+      expect(d.body.truncated).toBe(false);
+      for (const q of ["1002", "bob", "lobby", "1003"]) {
+        expect((await alice.get(path + "?q=" + q)).body.items).toEqual([]);
+      }
+    } finally {
+      await dbi.admin.query("UPDATE extension_settings SET hidden=false WHERE tenant_id=$1", [acme]);
+    }
+  });
+
   it("lists the tenant's directory to its members only, without e-mail addresses", async () => {
     const r = await alice.get(`/tenants/${acme}/directory`);
     expect(r.status).toBe(200);
@@ -105,6 +124,58 @@ suite("phone features for native clients and the console", () => {
     // Another tenant's directory does not exist for this user; signed-out callers get nothing.
     expect((await alice.get(`/tenants/${globex}/directory`)).status).toBe(404);
     expect((await client(h.app).get(`/tenants/${acme}/directory`)).status).toBe(401);
+  });
+
+  it("says which colleagues have a phone signed in, from the phone system, hidden staff left out", async () => {
+    const path = `/tenants/${acme}/agent/phones`;
+    // No phone system connection: a clear "unavailable" state (the dialer then shows no online hint).
+    expect((await alice.get(path)).body.code).toBe("phone_system_unavailable");
+    const asked: string[] = [];
+    let answer: Record<string, unknown> = { ok: true, extensions: ["1001", "1003", "1009", "../x", 7] };
+    const bus = h.bus as any;
+    const orig = bus.request;
+    Object.defineProperty(bus, "hasNats", { get: () => true, configurable: true });
+    bus.request = async (subject: string) => {
+      asked.push(subject);
+      return answer;
+    };
+    await dbi.admin.query(
+      "INSERT INTO extension_settings (tenant_id,subscriber_id,hidden) VALUES ($1,$2,true) ON CONFLICT (subscriber_id) DO UPDATE SET hidden=true",
+      [acme, ids.acme1003],
+    );
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const r = await alice.get(path);
+      expect(r.status).toBe(200);
+      expect(r.headers["cache-control"]).toBe("no-store");
+      // 1003 is hidden staff, 1009 is not an extension of this company, the rest is not an extension at all.
+      expect(r.body.online).toEqual(["1001"]);
+      expect(asked).toEqual([`zc.${acme}.pbx.cmd.registrations`]);
+      // A room of open dialers asks the phone system once every few seconds.
+      expect((await dev.get(path)).body.online).toEqual(["1001"]);
+      expect(asked).toHaveLength(1);
+      now += PHONES_TTL_MS + 1;
+      answer = { ok: true, extensions: ["1002"] };
+      expect((await alice.get(path)).body.online).toEqual(["1002"]);
+      expect(asked).toHaveLength(2);
+      now += PHONES_TTL_MS + 1;
+      answer = { ok: false, code: "failed" };
+      expect((await alice.get(path)).status).toBe(502);
+      // No extensions given to the phone system yet: nobody can be signed in.
+      now += PHONES_TTL_MS + 1;
+      answer = { ok: false, code: "unknown_tenant" };
+      expect((await alice.get(path)).body).toMatchObject({ online: [] });
+      // Another company's phones are not this user's business; signed-out callers get nothing.
+      expect((await alice.get(`/tenants/${globex}/agent/phones`)).status).toBe(404);
+      expect((await client(h.app).get(path)).status).toBe(401);
+      expect(asked.every((s) => s.startsWith(`zc.${acme}.`))).toBe(true);
+    } finally {
+      clock.mockRestore();
+      bus.request = orig;
+      delete bus.hasNats;
+      await dbi.admin.query("UPDATE extension_settings SET hidden=false WHERE tenant_id=$1", [acme]);
+    }
   });
 
   it("serves only the caller's own voicemail, from their own box, through pbx-control", async () => {

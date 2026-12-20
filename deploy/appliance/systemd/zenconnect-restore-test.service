@@ -1,0 +1,14 @@
+# Monthly restore drill: restores the newest scheduled backup into a throwaway, network-less PostgreSQL
+# container, checks it and removes it. The running appliance is not touched. Fails (and ops raises
+# restore_test_failed) when the restore or a check fails or it takes longer than drill_max_minutes.
+[Unit]
+Description=ZenConnect restore drill
+Requires=docker.service
+After=docker.service zenconnect.service zenconnect-backup.service
+
+[Service]
+Type=oneshot
+Environment=ZC_ROOT=/opt/zenconnect
+ExecStart=/usr/local/sbin/zenctl restore-test
+Nice=10
+TimeoutStartSec=3h

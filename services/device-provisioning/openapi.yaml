@@ -31,7 +31,7 @@ paths:
     get:
       security: []
       responses:
-        "200": { description: Database (and NATS, if configured) reachable, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
+        "200": { description: "Database (and NATS, if configured) reachable", content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
         "503": { description: Not ready }
   /api/v1/phone-models:
     get:
@@ -63,7 +63,7 @@ paths:
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
         - { name: cursor, in: query, schema: { type: string } }
-        - { name: q, in: query, description: MAC, label or extension, schema: { type: string } }
+        - { name: q, in: query, description: "MAC, label or extension", schema: { type: string } }
       responses:
         "200":
           description: Phones
@@ -333,7 +333,7 @@ components:
         vendor: { type: string, enum: [yealink, poly, cisco] }
         name: { type: string }
         max_lines: { type: integer }
-        line_keys: { type: integer, description: Programmable keys on the phone, all pages }
+        line_keys: { type: integer, description: "Programmable keys on the phone, all pages" }
         panel:
           type: object
           properties:
@@ -358,7 +358,7 @@ components:
       type: object
       required: [index, type]
       properties:
-        module: { type: integer, minimum: 0, description: 0 = phone, 1.. = expansion module }
+        module: { type: integer, minimum: 0, description: "0 = phone, 1.. = expansion module" }
         index: { type: integer, minimum: 1 }
         type: { $ref: "#/components/schemas/KeyType" }
         value: { type: string }

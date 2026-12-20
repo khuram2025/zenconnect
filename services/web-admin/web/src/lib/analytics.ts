@@ -171,4 +171,9 @@ export const UP_IS_GOOD: Record<string, boolean> = {
   handled: true, offers_missed: false, offer_answer_rate_pct: true, occupancy_pct: true, utilization_pct: true,
   avg_talk_seconds: true, avg_acw_seconds: false, logged_in_seconds: true, away_seconds: false, overflowed: false,
   short_abandoned: false, max_call_talk_seconds: true,
+  conversations: true, conversations_resolved: true, conversation_resolution_rate_pct: true, ai_resolution_rate_pct: true,
+  resolved_by_ai: true, resolved_by_agent: true, csat_avg: true, conversations_rated: true, fcr_rate_pct: true,
+  conversation_avg_handle_seconds: false,
+  survey_csat_avg: true, survey_satisfied_pct: true, surveys_sent: true, survey_response_rate_pct: true, surveys_answered: true,
+  surveys_declined: false,
 };

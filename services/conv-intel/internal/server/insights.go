@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,18 @@ func period(w http.ResponseWriter, r *http.Request) (time.Time, time.Time, bool)
 	return from, to, true
 }
 
+var langCode = regexp.MustCompile(`^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$`)
+
+// language reads the optional language filter (a BCP-47 code such as en or ar; empty for all).
+func language(w http.ResponseWriter, r *http.Request) (string, bool) {
+	l := r.URL.Query().Get("language")
+	if l != "" && !langCode.MatchString(l) {
+		problem(w, 400, "invalid", "language must be a language code such as en or ar", "")
+		return "", false
+	}
+	return l, true
+}
+
 // searchTranscripts finds calls and chats by what was said.
 func (s *Server) searchTranscripts(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -62,7 +75,7 @@ func (s *Server) searchTranscripts(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	f.AgentExtensions = own
+	f.AgentExtensions, f.OrQueues = own, ownQueues(r)
 	hits, err := s.Store.SearchTranscripts(r.Context(), r.PathValue("tenant_id"), f)
 	if err != nil {
 		s.fail(w, err)
@@ -78,6 +91,10 @@ func (s *Server) agentScores(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	lang, ok := language(w, r)
+	if !ok {
+		return
+	}
 	own, err := s.ownExtensions(r)
 	if err != nil {
 		s.fail(w, err)
@@ -90,7 +107,7 @@ func (s *Server) agentScores(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"from": from, "to": to, "items": []any{}})
 		return
 	}
-	items, err := s.Store.AgentScores(r.Context(), r.PathValue("tenant_id"), from, to, own)
+	items, err := s.Store.AgentScores(r.Context(), r.PathValue("tenant_id"), from, to, own, lang)
 	if err != nil {
 		s.fail(w, err)
 		return

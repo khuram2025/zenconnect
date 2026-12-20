@@ -25,6 +25,54 @@ export interface Usage { in: number; out: number; at: number }
 const STALE_MS = 30_000;
 
 export async function trunkHealthRoutes(api: FastifyInstance, ctx: Ctx) {
+  const traceQuery=z.object({
+    before:z.string().regex(/^\d{1,18}$/).optional(), trunk:z.string().uuid().optional(),
+    method:z.enum(["REGISTER","INVITE","ACK","BYE","CANCEL","UPDATE","PRACK","INFO","REFER","NOTIFY","OPTIONS"]).optional(),
+    call:z.string().uuid().optional(),dialog:z.string().regex(/^\d{1,18}$/).optional(),
+    direction:z.enum(["sent","received"]).optional(), hop:z.enum(["peer","pbx","probe"]).optional(),
+    code:z.string().regex(/^[1-6](?:xx|\d\d)$/).optional(),
+    window:z.enum(["5","15","60","360","1440"]).optional(),
+    q:z.string().trim().min(2).max(160).optional()
+  });
+  api.get<{Params:{tid:string}}>("/tenants/:tid/sip-trace", async(req,reply)=>{
+    const {tid}=req.params;
+    await requireTenant(req,ctx.db,tid,["tenant_admin"]);
+    reply.header("Cache-Control","private, no-store");
+    const q=parse(traceQuery,req.query);
+    return ctx.db.tenant(tid,async db=>{
+      const args:unknown[]=[tid,Number(q.window||1440)];
+      const bind=(v:unknown)=>"$"+args.push(v);
+      const where=["s.tenant_id=$1","s.at>now()-$2::int*interval '1 minute'"];
+      if(q.before)where.push("s.id<"+bind(q.before));
+      if(q.trunk)where.push("s.trunk_id="+bind(q.trunk));
+      if(q.method)where.push("s.method="+bind(q.method));
+      if(q.direction)where.push("s.direction="+bind(q.direction));
+      if(q.hop)where.push("s.hop="+bind(q.hop));
+      if(q.dialog)where.push("s.cid=(SELECT cid FROM zc_sip_trace WHERE tenant_id=$1 AND id="+bind(q.dialog)+")");
+      if(q.code)where.push(q.code.endsWith("xx")?"s.status/100="+bind(Number(q.code[0])):"s.status="+bind(Number(q.code)));
+      if(q.call){
+        const key=bind(q.call);
+        where.push("(s.cid IN (SELECT cid FROM zc_sip_leg WHERE tenant_id=$1 AND call_uuid="+key+
+          " UNION SELECT sip_call_id FROM cdrs WHERE tenant_id=$1 AND call_uuid="+key+") AND EXISTS (SELECT 1 FROM cdrs c WHERE c.tenant_id=$1 AND c.call_uuid="+key+" AND s.at BETWEEN c.start_stamp-interval '30 seconds' AND COALESCE(c.end_stamp,now())+interval '30 seconds'))");
+      }
+      if(q.q){
+        const needle=bind(q.q.toLowerCase());
+        where.push("(strpos(lower(s.cid),"+needle+")>0 OR strpos(lower(s.message),"+needle+")>0 OR strpos(s.src,"+needle+")>0 OR strpos(s.dst,"+needle+")>0)");
+      }
+      const result=await db.query("SELECT s.id::text,s.at,s.trunk_id,t.name AS trunk,s.cid,s.seq,s.method,s.status,s.direction,s.transport,s.src,s.dst,s.hop,s.line FROM zc_sip_trace s LEFT JOIN sip_trunks t ON t.tenant_id=s.tenant_id AND t.id=s.trunk_id WHERE "+where.join(" AND ")+" ORDER BY s.id DESC LIMIT 101",args);
+      return {items:result.rows.slice(0,100),more:result.rows.length>100};
+    });
+  });
+  api.get<P>("/tenants/:tid/sip-trace/:id",async(req,reply)=>{
+    const {tid,id}=req.params;
+    await requireTenant(req,ctx.db,tid,["tenant_admin"]);
+    reply.header("Cache-Control","private, no-store");
+    if(!/^\d{1,18}$/.test(id))throw notFound("Message");
+    const row=await ctx.db.tenant(tid,async db=>(await db.query("SELECT id::text,message FROM zc_sip_trace WHERE tenant_id=$1 AND id=$2",[tid,id])).rows[0]);
+    if(!row)throw notFound("Message");
+    return row;
+  });
+
   const usage = new Map<string, Usage>(); // trunk_id -> usage
   ctx.bus.subscribe("zc.*.pbx.trunk.usage", (_subject, env) => {
     const trunks = (env.data as { trunks?: Array<{ trunk_id?: string; in?: number; out?: number }> })?.trunks;
@@ -41,9 +89,9 @@ export async function trunkHealthRoutes(api: FastifyInstance, ctx: Ctx) {
 
   const trunkExists = async (tid: string, id: string) => {
     if (!isUuid(id)) throw notFound("Trunk");
-    const r = await ctx.db.tenant(tid, (c) => c.query("SELECT id, name, max_channels, max_inbound, max_outbound FROM sip_trunks WHERE id = $1", [id]));
+    const r = await ctx.db.tenant(tid, (c) => c.query("SELECT id, name, enabled, max_channels, max_inbound, max_outbound FROM sip_trunks WHERE id = $1", [id]));
     if (!r.rows[0]) throw notFound("Trunk");
-    return r.rows[0] as { id: string; name: string; max_channels: number | null; max_inbound: number | null; max_outbound: number | null };
+    return r.rows[0] as { id: string; name: string; enabled:boolean; max_channels: number | null; max_inbound: number | null; max_outbound: number | null };
   };
 
   // Live channels for every trunk, for the cards and the overview.
@@ -154,7 +202,8 @@ export async function trunkHealthRoutes(api: FastifyInstance, ctx: Ctx) {
   api.post<P>("/tenants/:tid/trunks/:id/check", async (req) => {
     const { tid, id } = req.params;
     const { principal } = await requireTenant(req, ctx.db, tid, ["tenant_admin"]);
-    await trunkExists(tid, id);
+    const trunk=await trunkExists(tid,id);
+    if(!trunk.enabled) throw new Problem(409,"trunk_disabled","Trunk disabled","Review the settings first. No diagnostic traffic was sent.");
     if (!ctx.bus.hasNats) throw new Problem(503, "pbx_unavailable", "Phone system unavailable", "This console is not connected to the phone system.");
     const ev = makeEvent({ tenantId: tid, domain: "pbx", event: "cmd.trunk_check", data: { trunk_id: id } });
     let res: Record<string, unknown>;
@@ -164,11 +213,12 @@ export async function trunkHealthRoutes(api: FastifyInstance, ctx: Ctx) {
       throw new Problem(504, "check_timeout", "No answer", "The phone system did not answer the check. It may not support it yet, or it is busy; try again in a moment.");
     }
     const reg = res.register as { ok?: boolean; code?: number; reason?: string } | null | undefined;
-    const ok = res.ok !== false && (res.dns as { ok?: boolean } | undefined)?.ok !== false && res.options_rtt_ms != null && (!reg || reg.ok !== false);
+    const optionsCode=typeof res.options_status==="string"?Number(res.options_status.split(" ")[0]):null;
+    const ok = (!optionsCode || optionsCode<400) && res.ok !== false && (res.dns as { ok?: boolean } | undefined)?.ok !== false && res.options_rtt_ms != null && (!reg || reg.ok !== false);
     await ctx.db.tenant(tid, (c) => c.query(
       "INSERT INTO trunk_events (tenant_id, trunk_id, kind, severity, detail, data) VALUES ($1, $2, 'check_run', $3, $4, $5)",
       [tid, id, ok ? "info" : "warning", `Check run by ${principal.display_name ?? principal.email ?? "an admin"}: ${ok ? "passed" : "problems found"}`, res],
     ));
-    return { ok, ...res };
+    return { ...res, ok };
   });
 }

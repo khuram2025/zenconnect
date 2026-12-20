@@ -14,14 +14,18 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/khuram2025/zenconnect/services/integrations/internal/auth"
 	"github.com/khuram2025/zenconnect/services/integrations/internal/connector"
 	"github.com/khuram2025/zenconnect/services/integrations/internal/engine"
 	"github.com/khuram2025/zenconnect/services/integrations/internal/events"
+	"github.com/khuram2025/zenconnect/services/integrations/internal/grant"
+	"github.com/khuram2025/zenconnect/services/integrations/internal/netguard"
 	"github.com/khuram2025/zenconnect/services/integrations/internal/secrets"
 	"github.com/khuram2025/zenconnect/services/integrations/internal/store"
+	"github.com/khuram2025/zenconnect/services/integrations/internal/webhooks"
 )
 
 const maxBody = 256 << 10
@@ -34,6 +38,27 @@ type Server struct {
 	Log      *slog.Logger
 	// Ready reports dependency health for /readyz (nil = always ready).
 	Ready func(ctx context.Context) error
+	// Grants checks AI gateway action grants (ADR 0023). Nil: write actions
+	// are refused.
+	Grants *grant.Verifier
+	// RequireGrantForReads makes a grant compulsory for read actions too.
+	RequireGrantForReads bool
+
+	limitOnce sync.Once
+	limits    *rateLimiter
+
+	cbOnce sync.Once
+	cbs    *breakerSet // custom-action circuit breakers (P3-14)
+
+	// Egress builds the guarded clients of custom actions and webhooks (per-company allow-list, P3-10).
+	Egress     *netguard.Egress
+	allowMu    sync.Mutex
+	allowCache map[string]allowCached
+
+	// WriteQueueWindow is how long a queued write keeps trying (default 24h, P3-14).
+	WriteQueueWindow time.Duration
+	// Hooks fans events out to webhook subscriptions (P3-13); nil turns webhooks off.
+	Hooks *webhooks.Dispatcher
 }
 
 // Handler returns the routes.
@@ -59,12 +84,46 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET "+t+"/calls/{call_id}/screen_pop", s.authed(s.screenPop, agents))
 	mux.HandleFunc("POST "+t+"/click_to_dial", s.authed(s.clickToDial, agents))
 	mux.HandleFunc("GET "+t+"/presence", s.authed(s.presence, agents))
+	mux.HandleFunc("GET "+t+"/audiences", s.authed(s.listAudiences, supervisors))
+	mux.HandleFunc("GET "+t+"/audiences/{connection_id}/{audience_id}/members", s.authed(s.audienceMembers, supervisors))
 
 	mux.HandleFunc("GET "+t+"/call_logs", s.authed(s.listCallLogs, supervisors))
+	mux.HandleFunc("GET "+t+"/overview", s.authed(s.overview, supervisors))
 	mux.HandleFunc("POST "+t+"/call_logs/{call_log_id}/retry", s.authed(s.retryCallLog, admins))
 
 	mux.HandleFunc("GET "+t+"/tools", s.authed(s.listTools, agents))
 	mux.HandleFunc("POST "+t+"/tools/{tool}/invoke", s.authed(s.invokeTool, services))
+	mux.HandleFunc("GET "+t+"/tools/runs", s.authed(s.listActionRuns, supervisors))
+	mux.HandleFunc("GET "+t+"/tools/runs/{run_id}", s.authed(s.getActionRun, supervisors))
+	mux.HandleFunc("POST "+t+"/tools/runs/{run_id}/undo", s.authed(s.undoByPerson, supervisors))
+
+	// No-code REST actions and the outbound address allow-list (P3-10).
+	mux.HandleFunc("GET "+t+"/custom_actions", s.authed(s.listCustomActions, admins))
+	mux.HandleFunc("POST "+t+"/custom_actions", s.authed(s.createCustomAction, admins))
+	mux.HandleFunc("GET "+t+"/custom_actions/templates", s.authed(s.customTemplates, admins))
+	mux.HandleFunc("GET "+t+"/custom_actions/{action_id}", s.authed(s.getCustomAction, admins))
+	mux.HandleFunc("PATCH "+t+"/custom_actions/{action_id}", s.authed(s.updateCustomAction, admins))
+	mux.HandleFunc("DELETE "+t+"/custom_actions/{action_id}", s.authed(s.deleteCustomAction, admins))
+	mux.HandleFunc("POST "+t+"/custom_actions/{action_id}/test", s.authed(s.testCustomAction, admins))
+	mux.HandleFunc("GET "+t+"/egress_allow", s.authed(s.listEgressAllow, admins))
+	mux.HandleFunc("POST "+t+"/egress_allow", s.authed(s.addEgressAllow, admins))
+	mux.HandleFunc("DELETE "+t+"/egress_allow/{entry_id}", s.authed(s.deleteEgressAllow, admins))
+
+	// Write queue (P3-14).
+	mux.HandleFunc("GET "+t+"/write_queue", s.authed(s.listWrites, supervisors))
+	mux.HandleFunc("POST "+t+"/write_queue/{write_id}/retry", s.authed(s.retryWrite, admins))
+	mux.HandleFunc("POST "+t+"/write_queue/{write_id}/discard", s.authed(s.discardWrite, admins))
+
+	// Outbound webhooks (P3-13).
+	mux.HandleFunc("GET /api/v1/integrations/webhook_event_types", s.authed(s.webhookEventTypes, anyone))
+	mux.HandleFunc("GET "+t+"/webhooks", s.authed(s.listWebhookSubs, admins))
+	mux.HandleFunc("POST "+t+"/webhooks", s.authed(s.createWebhookSub, admins))
+	mux.HandleFunc("PATCH "+t+"/webhooks/{webhook_id}", s.authed(s.patchWebhookSub, admins))
+	mux.HandleFunc("DELETE "+t+"/webhooks/{webhook_id}", s.authed(s.deleteWebhookSub, admins))
+	mux.HandleFunc("POST "+t+"/webhooks/{webhook_id}/rotate_secret", s.authed(s.rotateWebhookSecret, admins))
+	mux.HandleFunc("POST "+t+"/webhooks/{webhook_id}/test", s.authed(s.testWebhookSub, admins))
+	mux.HandleFunc("GET "+t+"/webhooks/{webhook_id}/deliveries", s.authed(s.listWebhookDeliveries, admins))
+	mux.HandleFunc("POST "+t+"/webhook_deliveries/{delivery_id}/redeliver", s.authed(s.redeliverWebhook, admins))
 	return mux
 }
 
@@ -76,9 +135,11 @@ type access struct {
 }
 
 var (
-	anyone      = access{roles: []string{"*"}, services: true}
-	admins      = access{roles: []string{"tenant_admin"}}
-	supervisors = access{roles: []string{"tenant_admin", "supervisor"}}
+	anyone = access{roles: []string{"*"}, services: true}
+	// Integration administrators (migration 116) run everything here: connections, custom actions, the
+	// outbound allow list, the write queue and webhooks; nothing else in the company.
+	admins      = access{roles: []string{"tenant_admin", "integration_admin"}}
+	supervisors = access{roles: []string{"tenant_admin", "supervisor", "integration_admin"}}
 	agents      = access{roles: []string{"tenant_admin", "supervisor", "agent"}, services: true}
 	services    = access{services: true}
 )
@@ -164,6 +225,21 @@ func problem(w http.ResponseWriter, status int, code, title, detail string, fe .
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(problemBody{Type: "https://zenconnect.dev/errors/" + code, Title: title,
 		Status: status, Detail: detail, Code: code, Errors: fe})
+}
+
+// problemExt is problem with extension members (RFC 9457 section 3.2).
+func problemExt(w http.ResponseWriter, status int, code, title, detail string, ext map[string]any) {
+	body := map[string]any{"type": "https://zenconnect.dev/errors/" + code, "title": title, "status": status, "code": code}
+	if detail != "" {
+		body["detail"] = detail
+	}
+	for k, v := range ext {
+		body[k] = v
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 func (s *Server) internal(w http.ResponseWriter, r *http.Request, err error) {
@@ -364,6 +440,7 @@ func (s *Server) createConnection(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, r, err)
 		return
 	}
+	s.Engine.ForgetLookups(created.TenantID)
 	s.audit(r, "integration.connection.created", created)
 	writeJSON(w, 201, toJSON(created))
 }
@@ -503,6 +580,7 @@ func (s *Server) patchConnection(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, r, err)
 		return
 	}
+	s.Engine.ForgetLookups(updated.TenantID)
 	s.audit(r, "integration.connection.updated", updated)
 	writeJSON(w, 200, toJSON(updated))
 }
@@ -517,6 +595,7 @@ func (s *Server) deleteConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Engine.Forget(c.ID)
+	s.Engine.ForgetLookups(c.TenantID)
 	s.audit(r, "integration.connection.deleted", c)
 	w.WriteHeader(204)
 }
@@ -815,61 +894,4 @@ func (s *Server) retryCallLog(w http.ResponseWriter, r *http.Request) {
 		s.Engine.Kick()
 		writeJSON(w, 200, logJSON(l))
 	}
-}
-
-// ---- AI tools ------------------------------------------------------------------------
-
-// Tools are offered to AI agents through the agent runtime. The runtime
-// must get an "allow" from the AI gateway's tool_authorizations before
-// invoking, and then call with the gateway's canonical arguments; only
-// service tokens may invoke. Only read-only tools exist so far.
-var tools = []map[string]any{{
-	"name":        "crm_lookup_contact",
-	"description": "Find the caller's record in the connected CRMs by phone number. Returns names, companies and record links.",
-	"input_schema": map[string]any{
-		"type": "object", "additionalProperties": false, "required": []string{"phone"},
-		"properties": map[string]any{"phone": map[string]any{"type": "string", "description": "Phone number, ideally E.164"}},
-	},
-	"side_effects": "none",
-}}
-
-func (s *Server) listTools(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, 200, map[string]any{"items": tools, "next_cursor": nil})
-}
-
-func (s *Server) invokeTool(w http.ResponseWriter, r *http.Request) {
-	if r.PathValue("tool") != "crm_lookup_contact" {
-		problem(w, 404, "not_found", "Unknown tool", "")
-		return
-	}
-	var req struct {
-		Arguments struct {
-			Phone string `json:"phone"`
-		} `json:"arguments"`
-		AuthorizationID string `json:"authorization_id"`
-	}
-	if !decode(w, r, &req) {
-		return
-	}
-	res, err := s.Engine.Lookup(r.Context(), r.PathValue("tenant_id"), req.Arguments.Phone)
-	if errors.Is(err, engine.ErrBadPhone) {
-		problem(w, 422, "validation_failed", "Invalid phone", "", connector.FieldError{Field: "arguments.phone", Message: "not a phone number"})
-		return
-	}
-	if err != nil {
-		s.internal(w, r, err)
-		return
-	}
-	// Give the model only what it needs: no internal ids or owner ids.
-	type slim struct {
-		Name    string `json:"name"`
-		Type    string `json:"type"`
-		Company string `json:"company,omitempty"`
-		Source  string `json:"source"`
-	}
-	out := []slim{}
-	for _, m := range res.Matches {
-		out = append(out, slim{Name: m.DisplayName, Type: m.Type, Company: m.Company, Source: m.Connector})
-	}
-	writeJSON(w, 200, map[string]any{"result": map[string]any{"phone": res.Phone, "matches": out}})
 }

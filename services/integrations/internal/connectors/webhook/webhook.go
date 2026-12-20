@@ -33,7 +33,7 @@ var Manifest = connector.Manifest{
 	Category:    "automation",
 	Description: "Signed call events to any HTTPS endpoint (Zapier, Make, n8n, Power Automate, in-house systems), and optional caller lookup from your own API.",
 	Capabilities: []connector.Capability{
-		connector.CapCallEvents, connector.CapCallLogging, connector.CapContactLookup,
+		connector.CapCallEvents, connector.CapCallLogging, connector.CapContactLookup, connector.CapTicketCreate,
 	},
 	Fields: []connector.Field{
 		{Name: "url", Label: "Event URL", Type: connector.FieldURL, Required: true,
@@ -45,6 +45,8 @@ var Manifest = connector.Manifest{
 		{Name: "log_internal_calls", Label: "Include internal calls", Type: connector.FieldBool, Default: false},
 		{Name: "lookup_url", Label: "Caller lookup URL", Type: connector.FieldURL,
 			Help: "Optional. GET with ?phone=+E164, signed; answer {\"matches\": [{\"id\", \"type\", \"display_name\", \"company\", \"email\", \"phone\", \"url\"}]}"},
+		{Name: "ticket_url", Label: "Ticket URL (AI agents)", Type: connector.FieldURL,
+			Help: "Optional. AI agents' create_ticket action POSTs a signed zc.integration.ticket.create event here; answer {\"id\", \"url\"}. The event id repeats on retries, so drop duplicates by it"},
 	},
 	Egress: []string{"the configured URLs"},
 	Docs:   "Verify each request's webhook-signature with the signing secret and reject timestamps older than 5 minutes.",
@@ -223,6 +225,49 @@ func (c *Conn) LookupContacts(ctx context.Context, p connector.Phone) ([]connect
 		})
 	}
 	return out, nil
+}
+
+// CreateTicket posts a signed zc.integration.ticket.create event to
+// ticket_url. The event id is derived from the idempotency key (the AI tool
+// call), so a retried action carries the same id and the receiver can return
+// the ticket it already made.
+func (c *Conn) CreateTicket(ctx context.Context, req connector.TicketRequest) (connector.TicketRef, error) {
+	tu := c.cfg.String("ticket_url")
+	if tu == "" {
+		return connector.TicketRef{}, connector.ErrNotConfigured
+	}
+	msgID := "ticket-" + req.IdempotencyKey
+	if req.IdempotencyKey == "" {
+		msgID = events.UUIDv7()
+	}
+	body, err := json.Marshal(map[string]any{
+		"specversion": "1.0", "id": msgID, "type": "zc.integration.ticket.create", "source": events.Source,
+		"time": c.now().UTC(), "tenantid": c.cfg.TenantID, "correlationid": req.ConversationID,
+		"datacontenttype": "application/json", "data": req,
+	})
+	if err != nil {
+		return connector.TicketRef{}, err
+	}
+	h := c.headers(msgID, body)
+	h.Set("Content-Type", "application/cloudevents+json")
+	var res struct {
+		ID  any    `json:"id"`
+		URL string `json:"url"`
+	}
+	if _, err := connector.Do(ctx, c.deps.HTTP, connector.Request{Method: "POST", URL: tu, Header: h, Raw: body, Out: &res}); err != nil {
+		return connector.TicketRef{}, err
+	}
+	ref := connector.TicketRef{}
+	switch v := res.ID.(type) {
+	case string:
+		ref.ID = clip(v, 255)
+	case float64:
+		ref.ID = strconv.FormatFloat(v, 'f', -1, 64)
+	}
+	if pu, err := connector.CheckURL(res.URL, false); err == nil && res.URL != "" {
+		ref.URL = pu.String()
+	}
+	return ref, nil
 }
 
 func clip(s string, n int) string {

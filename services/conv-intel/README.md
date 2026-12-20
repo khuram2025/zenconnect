@@ -48,7 +48,7 @@ for text. Anything else can be fed as text through
 
 | Area | What it does |
 |------|--------------|
-| Speech-to-text | `speech.Recognizer` with providers `mock` (offline, scripted), `whisper` (any OpenAI-compatible `/v1/audio/transcriptions`: local faster-whisper, whisper.cpp, vLLM, or OpenAI), `deepgram` (streaming) and `elevenlabs` (Scribe, batch). Keys picked in the console's AI settings come first: conv-intel reads them from the AI gateway (`GET .../ai/speech/stt-live` for live audio, `stt-batch` for recordings, cached 60 s, never logged); tenants without picks use `SPEECH_PROVIDERS` (`SPEECH_FROM_AI_SETTINGS=0` turns the lookup off). Tried in order; tenants marked on-prem-only skip cloud providers. Partials at most 300 ms apart, `finalize` flushes at once, language hints can change mid-stream, languages are BCP-47. |
+| Speech-to-text | `speech.Recognizer` with providers `mock` (offline, scripted; `SPEECH_MOCK_SCRIPT` names a JSON file `{label: [lines]}` read for every stream, each call starting at line 1, for end-to-end tests of the AI voice agent), `whisper` (any OpenAI-compatible `/v1/audio/transcriptions`: local faster-whisper, whisper.cpp, vLLM, or OpenAI), `deepgram` (streaming) and `elevenlabs` (Scribe, batch). Keys picked in the console's AI settings come first: conv-intel reads them from the AI gateway (`GET .../ai/speech/stt-live` for live audio, `stt-batch` for recordings, cached 60 s, never logged); tenants without picks use `SPEECH_PROVIDERS` (`SPEECH_FROM_AI_SETTINGS=0` turns the lookup off). Tried in order; tenants marked on-prem-only skip cloud providers. Partials at most 300 ms apart, `finalize` flushes at once, language hints can change mid-stream, languages are BCP-47. |
 | STT for other services | `GET /api/v1/tenants/{tid}/speech/stt` (WebSocket): JSON config frame, binary 20 ms L16 mono, JSON `ready` / `partial` / `final` / `error` back. The voice agent runtime uses it. |
 | Card data never stored | Every result passes `redact`: card numbers in digits, spoken words ("four double one ..."), Arabic-Indic digits and Arabic number words, Luhn-checked (near-cards masked too when card words are near), CVV after security-code phrases, expiry after expiry phrases. A result ending in digits is held up to 2 s and merged with the next one, so a number split across two results is still caught. Partials mask every 4+ digit run. During a payment pause (`{"type":"pause"}` from the media gateway) audio is dropped, not transcribed; DTMF frames are never stored. The database refuses any 13-19 digit run in transcript and summary text as a last line of defence. No card digit reaches NATS, the AI gateway or PostgreSQL (asserted by the end-to-end test). |
 | Live copilot | Knowledge suggestions (PostgreSQL full-text search over the tenant's articles, Arabic and English), model suggestions through the AI gateway (route `copilot`, at most one call in flight per call, citations limited to the articles offered), escalation alerts on phrases such as "cancel my contract" / "أبغى ألغي", compliance prompts when the agent has not said a required phrase in time, long-silence alerts. |
@@ -107,6 +107,47 @@ No AI or speech API key exists and there is no GPU, so:
 
 - Azure and Google speech adapters; speaker diarisation for mono recordings.
 - Supervisor features: live "join this call" ranking, coaching plans, QA sampling rules.
-- Service-to-service token for the AI gateway (ADR 0003 has none yet; dev uses `AI_GATEWAY_TOKEN` or a signing key registered in the gateway's JWKS).
-- Embedding search for knowledge (full-text only today); URL / PDF / Confluence import.
+- Knowledge base: a real multilingual embedding model (owner decision; the mock is used today), OCR for scanned PDFs,
+  Confluence / SharePoint import, per-company synonyms.
 - Mid-call recording stops: `recording_ready` then arrives while the call is live and is retried for about 25 s only.
+
+## Topics and signals (P2-14)
+
+Topics found per conversation (`insight_call_insights.topics`) are counted under a folded key (lower case,
+single spaces) and passed through the company's managed list (migration 076 `insight_topics`: rename, merge
+one level deep, mark as an opportunity, hide). `GET .../insights/topics` compares a period with the one before
+(signals new_spike, rising, falling, opportunity, steady), `GET .../insights/mood` gives the daily share of
+positive and negative customers, and every `INSIGHT_TOPIC_CHECK_SECONDS` (300; 0 = off) each topic's last hour is
+compared with the same hour on the 7 days before; a surge is stored once per topic and hour
+(`insight_topic_signals`) and published as `zc.<tid>.insight.topic_signal`. Rules-based topics are deterministic;
+the model path's rerun agreement (plan: 90%) is not measured while the model is a mock.
+
+## Every conversation scored (P2-13)
+
+Every ended conversation with a transcript gets its post-call job (summary, insights, QA) within seconds,
+retried with backoff up to 6 times; a company without a scorecard gets the starter one on its first call.
+`GET .../quality/coverage` shows how many ended conversations were scored, how many within 10 minutes, p50/p95
+latency and a reason for each unscored one (no transcript, waiting, failed, post-call off, no scorecard), overall
+and per language. `GET .../quality/agreement` compares the AI's score with the score after a person's review
+(plan: 85% within 10 points per language on 200 reviewed calls each). Customer mood comes from customer lines
+only (`sentiment.Score` refuses other speakers). AI-handled calls (voice agent, no human agent) are not scored
+yet, and the agreement target can only be measured once real reviews exist: the model is a mock.
+
+## Knowledge base (P2-08)
+
+Documents (PDF, Word .docx, HTML, Markdown, text, web pages by address, and the knowledge articles above)
+are read into sections with citations ("Title › Heading, p. 3") and searched three ways at once: Arabic-
+and English-aware full text, trigram similarity for misspellings, and embeddings; the lists are fused by
+rank. Knowledge sets decide which AI agents and whether the copilot use a document; only published
+documents are ever searched. Design and numbers: [ADR 0028](../../docs/adr/0028-knowledge-base.md);
+migrations 086-087; API under `/knowledge/` in `openapi.yaml`; console page AI agents > Knowledge base.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `KB_EMBEDDINGS` | `mock` | Embedding provider; only the deterministic offline mock exists until a model is chosen |
+| `KB_MIN_SIMILARITY` | `0.3` | Lowest embedding similarity that counts as a match |
+| `KB_INDEXER` | on | `off` stops the background indexer (documents are still read when added) |
+| `KB_WEB_ALLOW_HOSTS` | none | Hosts (or `.domain`) on private addresses that web pages may be fetched from |
+
+Evaluation: `go test ./internal/itest -run TestKnowledgeBase -v` (set `KB_EVAL_OUT=report.json` for the
+misses), or `make test-phase2p` on a running stack.

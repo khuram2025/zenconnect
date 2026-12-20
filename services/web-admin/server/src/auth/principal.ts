@@ -3,9 +3,14 @@ import type { Db } from "../lib/db.js";
 import { isUuid } from "../lib/db.js";
 import { forbidden, notFound, unauthorized } from "../lib/problem.js";
 
-export const ROLES = ["platform_admin", "tenant_admin", "supervisor", "agent", "developer"] as const;
+export const ROLES = ["platform_admin", "tenant_admin", "supervisor", "agent", "developer", "quality", "integration_admin", "auditor"] as const;
 export type Role = (typeof ROLES)[number];
-export const TENANT_ROLES: Role[] = ["tenant_admin", "supervisor", "agent", "developer"];
+export const TENANT_ROLES: Role[] = ["tenant_admin", "supervisor", "agent", "developer", "quality", "integration_admin", "auditor"];
+
+/** Who reviews calls (migration 116): quality reviews, coaching, team call history, recordings. */
+export const REVIEWERS: Role[] = ["tenant_admin", "supervisor", "quality"];
+/** Who may read (never change) security, access and audit settings (migration 116). */
+export const SECURITY_READERS: Role[] = ["tenant_admin", "auditor"];
 
 export interface Principal {
   id: string;

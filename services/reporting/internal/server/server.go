@@ -106,6 +106,12 @@ func (s *Server) Handler() http.Handler {
 	h("POST "+t+"/analytics/ask", read, s.ask)
 	h("GET "+t+"/analytics/questions", read, s.listQuestions)
 
+	// Customer history (P1-02): agents see it while serving the customer.
+	h("GET "+t+"/customers/{customer_id}/conversations", roles("agent", "supervisor", "tenant_admin"), s.customerConversations)
+
+	// Intraday forecast (P1-05): the wallboard's grey bars.
+	h("GET "+t+"/forecast/intraday", read, s.intradayForecast)
+
 	h("GET "+t+"/settings", read, s.getSettings)
 	h("PUT "+t+"/settings", admin, s.putSettings)
 	return mux
@@ -173,8 +179,34 @@ func (s *Server) authed(tenant bool, allow access, h http.HandlerFunc) http.Hand
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, MaxBody)
-		h(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, c)))
+		ctx := context.WithValue(r.Context(), ctxKey{}, c)
+		if tenant && limitable(c) {
+			ok, queues, exts, agents, err := s.Store.SupervisorScope(ctx, r.PathValue("tenant_id"), c.Subject)
+			if err != nil {
+				s.fail(w, r, err)
+				return
+			}
+			if ok {
+				ctx = report.WithScope(ctx, &semantic.Scope{Queues: queues, Extensions: exts, Agents: agents})
+			}
+		}
+		h(w, r.WithContext(ctx))
 	}
+}
+
+// limitable: a person who is a supervisor and not an administrator, whom the company may limit to their own
+// queues (migration 115). Services and administrators always see the whole company.
+func limitable(c *auth.Claims) bool {
+	return c.HasRole("supervisor") && !c.HasRole("tenant_admin") && !c.HasRole("platform_admin") && uuidRe.MatchString(c.Subject)
+}
+
+// refuseScoped answers 403 for what cannot be limited to a supervisor's queues yet; true when it did.
+func refuseScoped(w http.ResponseWriter, r *http.Request, what string) bool {
+	if report.ScopeFrom(r.Context()) == nil {
+		return false
+	}
+	problem(w, 403, "not_available", what+" is not available to supervisors limited to their own queues", "")
+	return true
 }
 
 func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
@@ -264,7 +296,25 @@ func (s *Server) entities(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	if sc := report.ScopeFrom(r.Context()); sc != nil {
+		q, a = keep(q, sc.Queues), keep(a, sc.Agents)
+	}
 	writeJSON(w, 200, map[string]any{"queues": nonNil(q), "agents": nonNil(a)})
+}
+
+// keep is the entities whose id is in ids.
+func keep(es []store.Entity, ids []string) []store.Entity {
+	in := map[string]bool{}
+	for _, id := range ids {
+		in[id] = true
+	}
+	out := []store.Entity{}
+	for _, e := range es {
+		if in[e.ID] {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func nonNil[T any](v []T) []T {
@@ -1029,6 +1079,9 @@ func (s *Server) listSchedules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createSchedule(w http.ResponseWriter, r *http.Request) {
+	if refuseScoped(w, r, "Scheduled reports") { // they run later for everyone they are sent to
+		return
+	}
 	sc, ok := s.scheduleFromInput(w, r, claimsFrom(r.Context()).Subject)
 	if !ok {
 		return
@@ -1066,6 +1119,9 @@ func (s *Server) ownSchedule(w http.ResponseWriter, r *http.Request) (store.Sche
 }
 
 func (s *Server) updateSchedule(w http.ResponseWriter, r *http.Request) {
+	if refuseScoped(w, r, "Scheduled reports") { // they run later for everyone they are sent to
+		return
+	}
 	old, ok := s.ownSchedule(w, r)
 	if !ok {
 		return
@@ -1095,6 +1151,9 @@ func (s *Server) deleteSchedule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runScheduleNow(w http.ResponseWriter, r *http.Request) {
+	if refuseScoped(w, r, "Scheduled reports") { // they run later for everyone they are sent to
+		return
+	}
 	if _, ok := s.ownSchedule(w, r); !ok {
 		return
 	}
@@ -1168,7 +1227,16 @@ func (s *Server) writeRun(w http.ResponseWriter, r *http.Request, tid, id string
 		s.fail(w, r, err)
 		return
 	}
+	if !s.ownRun(r, run) {
+		problem(w, 404, "not_found", "Not found", "")
+		return
+	}
 	writeJSON(w, status, run)
+}
+
+// ownRun: everyone sees every run, except a limited supervisor, who sees only their own.
+func (s *Server) ownRun(r *http.Request, run store.Run) bool {
+	return report.ScopeFrom(r.Context()) == nil || run.RequestedBy == claimsFrom(r.Context()).Subject
 }
 
 func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
@@ -1191,7 +1259,11 @@ func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 		}
 		before = &t
 	}
-	items, err := s.Store.ListRuns(r.Context(), r.PathValue("tenant_id"), sid, limit+1, before)
+	mine := ""
+	if report.ScopeFrom(r.Context()) != nil { // a limited supervisor sees only their own exports
+		mine = claimsFrom(r.Context()).Subject
+	}
+	items, err := s.Store.ListRuns(r.Context(), r.PathValue("tenant_id"), sid, limit+1, before, mine)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -1213,6 +1285,10 @@ func (s *Server) downloadRun(w http.ResponseWriter, r *http.Request) {
 	run, content, err := s.Store.RunContent(r.Context(), r.PathValue("tenant_id"), r.PathValue("id"))
 	if err != nil {
 		s.fail(w, r, err)
+		return
+	}
+	if !s.ownRun(r, run) {
+		problem(w, 404, "not_found", "Not found", "")
 		return
 	}
 	if run.Status != "succeeded" || run.Filename == nil || run.ContentType == nil {
@@ -1309,6 +1385,20 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.AllowedRecipientDomains == nil {
 		in.AllowedRecipientDomains = []string{}
+	}
+	if id := in.OfficeHoursScheduleID; id != nil && *id != "" {
+		ok := uuidRe.MatchString(*id)
+		if ok {
+			var err error
+			if ok, err = s.Store.ScheduleExists(r.Context(), r.PathValue("tenant_id"), *id); err != nil {
+				s.fail(w, r, err)
+				return
+			}
+		}
+		if !ok {
+			ve.Problems = append(ve.Problems, semantic.FieldError{Field: "office_hours_schedule_id",
+				Message: "the id of one of the company's business-hours schedules, or \"\" for automatic"})
+		}
 	}
 	if len(ve.Problems) > 0 {
 		writeValidation(w, ve)

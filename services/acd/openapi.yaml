@@ -229,9 +229,15 @@ components:
           default: [voice]
           description: contact channels this queue takes
         auto_answer: {type: boolean, default: false, description: "voice bridges carry auto_answer (the agent phone answers by itself) and digital offers carry auto_accept; for outbound campaign queues"}
-        strategy: {type: string, enum: [longest_idle, fewest_answered, most_skilled], default: longest_idle}
+        strategy:
+          type: string
+          enum: [longest_idle, fewest_answered, most_skilled, round_robin, hunt, ring_all]
+          default: longest_idle
+          description: "round_robin = next member after the last one offered (member order); hunt = first free member in member order; ring_all = every free member rings at once, first to answer wins (voice; chats fall back to longest_idle). ADR 0005 section 12."
         default_priority: {type: integer, minimum: 0, maximum: 9, default: 0}
-        sla_seconds: {type: integer, minimum: 1, maximum: 3600, default: 20}
+        sla_seconds: {type: integer, minimum: 0, maximum: 3600, default: 20, description: "0 = no service level (within_sla null, service_level_pct null)"}
+        service_level_goal_pct: {type: [number, "null"], exclusiveMinimum: 0, maximum: 100, description: "Target % answered within sla_seconds (2 decimals). null = no goal; consoles then show 80% as a reference only (migration 073)"}
+        abandon_limit_pct: {type: [number, "null"], minimum: 0, maximum: 100, description: "Most % abandoned while waiting, short abandons left out. null = no limit (migration 073)"}
         short_abandon_seconds: {type: integer, minimum: 0, maximum: 120, default: 5}
         ring_timeout_seconds: {type: integer, minimum: 5, maximum: 120, default: 20}
         wrap_up_seconds: {type: integer, minimum: 0, maximum: 3600, default: 10}
@@ -243,7 +249,27 @@ components:
         overflow: {oneOf: [{$ref: "#/components/schemas/Target"}, {type: "null"}]}
         enabled: {type: boolean, default: true}
         skills: {type: array, items: {$ref: "#/components/schemas/SkillRef"}}
-        members: {type: array, items: {type: string, format: uuid}, description: agent ids}
+        members: {type: array, items: {type: string, format: uuid}, description: "agent ids; the list order is the member order (round_robin, hunt, ring_all)"}
+        intro_prompt: {type: [string, "null"], pattern: "^[a-z0-9][a-z0-9_-]{0,63}$", description: "recording name (ivr_prompts.name) played once when the caller enters; \"\" clears it"}
+        comfort_prompt: {type: [string, "null"], pattern: "^[a-z0-9][a-z0-9_-]{0,63}$", description: "recording name played every comfort_interval_seconds while the caller waits; \"\" clears it"}
+        comfort_interval_seconds: {type: integer, minimum: 0, maximum: 3600, default: 30, description: "0 = play the comfort prompt once"}
+        prompt_language: {type: string, default: en, description: "recording language used when the caller's language has none"}
+        recording: {type: string, enum: [policy, "off", opt_out], default: policy, description: "policy = the recording policy decides; off = never record calls from this queue; opt_out = record by policy unless the caller presses opt_out_digit while waiting"}
+        opt_out_digit: {type: string, pattern: "^[0-9]$", default: "3"}
+        # Migration 052, ADR 0005 section 13, docs/acd-queue-followups.md
+        supervisor_extensions: {type: array, maxItems: 20, items: {type: string, pattern: "^[0-9]{2,8}$"}, description: "queue supervisors; notices go to the e-mail of the web user linked to each extension"}
+        notify_emails: {type: array, maxItems: 20, items: {type: string, format: email}}
+        notify_supervisors: {type: boolean, default: true}
+        notify_lost_calls: {type: boolean, default: false, description: "voice callers who hang up while waiting (short abandons excluded)"}
+        notify_sla_breach: {type: boolean, default: false, description: "once per contact that waits past sla_seconds; never when sla_seconds is 0"}
+        notify_callbacks: {type: string, enum: ["off", failed, all], default: "off"}
+        notify_voicemail: {type: string, enum: ["off", notify, attach, attach_delete], default: "off", description: "voicemail left in the overflow box; attach_delete deletes it only after every recipient accepted the mail"}
+        callback_enabled: {type: boolean, default: false}
+        callback_digit: {type: string, pattern: "^[0-9]$", default: "2", description: "must differ from opt_out_digit when recording is opt_out"}
+        callback_prompt: {type: [string, "null"], pattern: "^[a-z0-9][a-z0-9_-]{0,63}$", description: "recording played after the key; \"\" clears it"}
+        callback_max_attempts: {type: integer, minimum: 1, maximum: 10, default: 3}
+        callback_retry_seconds: {type: integer, minimum: 30, maximum: 3600, default: 120}
+        chat_assignment: {type: string, enum: [acd, first_responder], default: acd, description: "first_responder offers a chat or message to every free agent at once; the first to accept gets it"}
     Queue:
       allOf:
         - $ref: "#/components/schemas/QueueInput"
@@ -341,6 +367,10 @@ components:
           properties: {offered: {type: integer}, answered: {type: integer}, abandoned: {type: integer}, short_abandoned: {type: integer}, overflowed: {type: integer}, answered_within_sla: {type: integer}}
         sla_seconds: {type: integer}
         service_level_pct: {type: [number, "null"]}
+        service_level_goal_pct: {type: [number, "null"], description: "The queue's own goal; null = none set"}
+        abandon_limit_pct: {type: [number, "null"], description: "The queue's own abandon limit; null = none set"}
+        abandon_rate_pct: {type: [number, "null"], description: "(abandoned - short_abandoned) / (answered + abandoned - short_abandoned)"}
+        below_target: {type: array, items: {type: string, enum: [service_level, abandon]}, description: "Targets missed now; judged from 10 contacts today"}
         avg_wait_seconds: {type: [number, "null"]}
         avg_talk_seconds: {type: [number, "null"]}
         at: {type: string, format: date-time}
@@ -402,3 +432,13 @@ components:
         contact_id: {type: string}
         queue_id: {type: string}
         position: {type: integer, description: "0 when already offered to an agent"}
+        media:
+          type: object
+          description: "voice contacts only: what pbx-control plays to the waiting caller and the queue's recording rule (ADR 0005 section 12)"
+          properties:
+            intro_prompt: {type: string}
+            comfort_prompt: {type: string}
+            comfort_interval_seconds: {type: integer}
+            languages: {type: array, items: {type: string}, description: "recording languages to try, in order"}
+            recording: {type: string, enum: [policy, "off", opt_out]}
+            opt_out_digit: {type: string, description: "set when recording is opt_out"}

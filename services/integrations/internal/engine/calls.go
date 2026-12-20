@@ -223,6 +223,10 @@ func (e *Engine) onStarted(ctx context.Context, tid string, env events.Envelope,
 	st.lookup = &res
 	sp := st.screenPop()
 	st.mu.Unlock()
+	if len(res.Matches) > 0 {
+		// The customer's record is ready before anyone answers (P3-11 counts these).
+		e.Count(tid, res.Matches[0].ConnectionID, store.ActScreenPop, store.ActorSystem)
+	}
 	e.opt.Bus.Publish(ctx, tid, "integration.contact.matched", st.callID, "call/"+st.callID, sp)
 }
 

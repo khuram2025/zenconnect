@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -98,6 +99,17 @@ func run(log *slog.Logger) error {
 		log.Warn("NATS_URL not set: no events are ingested, reports show only data already in the database")
 	}
 
+	if os.Getenv("REPORTING_CONVERSATIONS") != "off" {
+		cb := &ingest.ConversationBuilder{DB: st, Log: log, Batch: envInt("REPORTING_CONVERSATION_BATCH", 2000)}
+		go cb.Loop(ctx, time.Minute)
+	}
+
+	if os.Getenv("REPORTING_OUTCOME_STORE") != "off" {
+		// Migration 109: stored call outcomes keep long report periods fast.
+		outcomes := &ingest.OutcomeStore{DB: st, Log: log, Batch: envInt("REPORTING_OUTCOME_BATCH", 20000)}
+		go outcomes.Loop(ctx, time.Minute)
+	}
+
 	var mailer schedule.Mailer
 	if h := os.Getenv("SMTP_HOST"); h != "" {
 		mailer = &schedule.SMTPMailer{Host: h, Port: env("SMTP_PORT", "587"), User: os.Getenv("SMTP_USER"),
@@ -113,11 +125,25 @@ func run(log *slog.Logger) error {
 
 	var asker *nlq.Asker
 	if u := os.Getenv("AI_GATEWAY_URL"); u != "" {
+		gw := &nlq.HTTPGateway{BaseURL: u, Client: &http.Client{Timeout: 90 * time.Second}}
+		if k := os.Getenv("AI_GATEWAY_SIGNING_KEY"); k != "" {
+			sign, err := auth.ServiceSigner(k, env("AI_GATEWAY_SIGNING_KID", "reporting"), "reporting", "ai-gateway")
+			if err != nil {
+				return fmt.Errorf("AI_GATEWAY_SIGNING_KEY: %w", err)
+			}
+			gw.Sign = sign
+		}
 		asker = &nlq.Asker{Engine: eng, Store: st, Log: log, Route: env("AI_GATEWAY_ROUTE", "analytics"),
-			Narrate: os.Getenv("ANALYTICS_NARRATE") == "true",
-			GW:      &nlq.HTTPGateway{BaseURL: u, Token: os.Getenv("AI_GATEWAY_TOKEN"), Client: &http.Client{Timeout: 90 * time.Second}}}
+			Narrate: os.Getenv("ANALYTICS_NARRATE") == "true", GW: gw}
+	} else if os.Getenv("REPORTING_NLQ_RULES") != "off" {
+		log.Warn("AI_GATEWAY_URL not set: plain-language analytics answers only the questions its built-in rules cover")
+		asker = &nlq.Asker{Engine: eng, Store: st, Log: log}
 	} else {
 		log.Warn("AI_GATEWAY_URL not set: plain-language analytics is off")
+	}
+	if asker != nil {
+		// Built-in rules first (P2-16): common questions need no model call; REPORTING_NLQ_RULES=off sends all to the model.
+		asker.Rules = os.Getenv("REPORTING_NLQ_RULES") != "off"
 	}
 
 	srv := &server.Server{

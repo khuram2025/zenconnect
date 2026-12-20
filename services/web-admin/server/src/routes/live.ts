@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
+import { callInScope, scopeSnapshot, supervisorScope } from "../auth/scope.js";
 import { CONTROL_ACTIONS } from "../live/hub.js";
 import { Problem, badRequest, forbidden, notFound } from "../lib/problem.js";
 import { isUuid } from "../lib/db.js";
@@ -24,17 +25,24 @@ const Monitor = z.object({ call_uuid: z.string().uuid(), mode: z.enum(["listen",
 export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
   const viewers = ["tenant_admin", "supervisor", "agent"] as const;
 
+  // A supervisor limited to their own queues (migration 115) gets only those queues, their agents and calls.
   api.get<P>("/tenants/:tid/live/snapshot", async (req) => {
     const { tid } = req.params;
-    await requireTenant(req, ctx.db, tid, [...viewers]);
-    return ctx.live.snapshot(tid);
+    const { principal } = await requireTenant(req, ctx.db, tid, [...viewers]);
+    const scope = await supervisorScope(ctx.db, tid, principal);
+    const snap = await ctx.live.snapshot(tid);
+    return scope ? scopeSnapshot(snap, scope) : snap;
   });
 
-  // Server-sent events: a snapshot first, then every live event for the tenant.
+  // Server-sent events: a snapshot first, then every live event for the tenant. For a supervisor limited to
+  // their own queues: events about their calls only, and a fresh cut-down snapshot (at most one a second)
+  // whenever anything changes, so agent and queue figures stay current without showing other queues.
   api.get<P>("/tenants/:tid/live/stream", async (req, reply) => {
     const { tid } = req.params;
-    await requireTenant(req, ctx.db, tid, [...viewers]);
-    const snap = await ctx.live.snapshot(tid);
+    const { principal } = await requireTenant(req, ctx.db, tid, [...viewers]);
+    const scope = await supervisorScope(ctx.db, tid, principal);
+    const full = await ctx.live.snapshot(tid);
+    const snap = scope ? scopeSnapshot(full, scope) : full;
     reply.hijack();
     const res = reply.raw;
     res.writeHead(200, {
@@ -44,11 +52,24 @@ export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
       "X-Accel-Buffering": "no",
     });
     res.write(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
-    const off = ctx.live.listen(tid, (env) => res.write(`data: ${JSON.stringify(env)}\n\n`));
+    let pending: NodeJS.Timeout | null = null;
+    let closed = false;
+    const off = ctx.live.listen(tid, (env) => {
+      if (!scope) return void res.write(`data: ${JSON.stringify(env)}\n\n`);
+      const uuid = (env.data as { call_uuid?: unknown } | undefined)?.call_uuid;
+      const call = typeof uuid === "string" ? ctx.live.callDetail(tid, uuid)?.call : null;
+      if (call && callInScope(scope, call)) res.write(`data: ${JSON.stringify(env)}\n\n`);
+      pending ??= setTimeout(async () => {
+        pending = null;
+        if (!closed) res.write(`event: snapshot\ndata: ${JSON.stringify(scopeSnapshot(await ctx.live.snapshot(tid), scope))}\n\n`);
+      }, 1000);
+    });
     const ping = setInterval(() => res.write(`: ping\n\n`), 15_000);
     req.raw.on("close", () => {
+      closed = true;
       off();
       clearInterval(ping);
+      if (pending) clearTimeout(pending);
     });
   });
 
@@ -58,6 +79,8 @@ export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
     if (!isUuid(uuid)) throw notFound("Call");
     const d = ctx.live.callDetail(tid, uuid);
     if (!d) throw notFound("Call");
+    const scope = await supervisorScope(ctx.db, tid, principal);
+    if (scope && !callInScope(scope, d.call)) throw notFound("Call");
     // Agents may read only calls on their own extension.
     if (!roles.includes("supervisor") && !roles.includes("tenant_admin")) {
       const ext = await ownExtension(ctx, tid, principal.sip_subscriber_id);
@@ -146,19 +169,22 @@ export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
     const b = parse(Monitor, req.body);
     const call = ctx.live.callDetail(tid, b.call_uuid)?.call;
     if (!call || call.state === "ended") throw notFound("Call");
+    // Supervisors limited to their own queues listen only to those calls (migration 115).
+    const scope = await supervisorScope(ctx.db, tid, principal);
+    if (scope && !callInScope(scope, call)) throw notFound("Call");
     const ev = makeEvent({
       tenantId: tid,
-      domain: ctx.live.simulated ? "ai" : "pbx",
-      event: ctx.live.simulated ? "alert_raised" : `cmd.monitor`,
+      domain: ctx.live.simulatedFor(tid) ? "ai" : "pbx",
+      event: ctx.live.simulatedFor(tid) ? "alert_raised" : `cmd.monitor`,
       correlationId: b.call_uuid,
-      data: ctx.live.simulated
+      data: ctx.live.simulatedFor(tid)
         ? { severity: "info", call_uuid: b.call_uuid, agent_extension: call.agent_extension, message: `${principal.display_name} started ${b.mode === "listen" ? "listening to" : b.mode === "whisper" ? "whispering on" : "barging into"} the call with ${call.caller_name ?? call.caller_id_number}` }
         : { call_uuid: b.call_uuid, mode: b.mode, supervisor_user_id: principal.id },
     });
-    if (ctx.live.simulated) ctx.bus.publishLocal(ev.subject, ev.envelope);
+    if (ctx.live.simulatedFor(tid)) ctx.bus.publishLocal(ev.subject, ev.envelope);
     else await ctx.bus.publish(ev.subject, ev.envelope);
     reply.status(202);
-    return { accepted: true, mode: b.mode, simulated: ctx.live.simulated };
+    return { accepted: true, mode: b.mode, simulated: ctx.live.simulatedFor(tid) };
   });
 }
 

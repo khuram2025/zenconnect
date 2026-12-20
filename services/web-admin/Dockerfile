@@ -13,6 +13,7 @@ WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json ./
+RUN mkdir -p /app/mobile && chown node:node /app/mobile
 USER node
 EXPOSE 8090
 HEALTHCHECK --interval=15s --timeout=3s CMD wget -qO- http://127.0.0.1:8090/healthz || exit 1

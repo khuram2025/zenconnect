@@ -115,24 +115,36 @@ export interface StackSeries { key: string; label: string; values: Array<number 
  * Stacked columns (or grouped, with stacked=false): parts of one total per time bucket. The hover card
  * lists every part and the total.
  */
-export function Columns({ labels, longLabels, series, height = 220, unit, stacked = true, totalLabel = "Total" }: {
-  labels: string[]; longLabels?: string[]; series: StackSeries[]; height?: number; unit?: string; stacked?: boolean; totalLabel?: string;
+/** A grey bar drawn behind each column, such as a forecast (P1-05). */
+export interface GhostSeries { key: string; label: string; values: Array<number | null> }
+export const GHOST_COLOR = "hsl(var(--muted-fg) / 0.28)";
+
+export function Columns({ labels, longLabels, series, height = 220, unit, stacked = true, totalLabel = "Total", ghost, marker }: {
+  labels: string[]; longLabels?: string[]; series: StackSeries[]; height?: number; unit?: string; stacked?: boolean; totalLabel?: string; ghost?: GhostSeries;
+  /** A dashed vertical line after column `after` (e.g. "Now" on today's hours). */
+  marker?: { after: number; label: string };
 }) {
   const [hover, setHover] = useState<number | null>(null);
   const n = Math.max(1, labels.length);
   const totals = labels.map((_, j) => series.reduce((a, s) => a + (s.values[j] ?? 0), 0));
-  const max = niceMax(stacked ? Math.max(0, ...totals) : Math.max(0, ...series.flatMap((s) => s.values.map((v) => v ?? 0))), unit);
+  const top = stacked ? Math.max(0, ...totals) : Math.max(0, ...series.flatMap((s) => s.values.map((v) => v ?? 0)));
+  const max = niceMax(Math.max(top, ...(ghost?.values.map((v) => v ?? 0) ?? [])), unit);
   const { ref, every } = useLabelStep(n);
+  const legend = ghost ? [...series, { key: ghost.key, label: ghost.label, color: GHOST_COLOR }] : series;
   return (
     <figure ref={ref} className="w-full">
-      <Legend items={series} className="mb-3" />
+      <Legend items={legend} className="mb-3" />
       <div className="relative ml-11" style={{ height }}>
         <Grid max={max} unit={unit} />
         <div className="absolute inset-0 flex items-end">
           {labels.map((_, j) => (
-            <div key={j} className={cn("flex h-full min-w-0 flex-1 items-end justify-center px-[2px]", !stacked && "gap-[2px]")}>
+            <div key={j} className={cn("relative flex h-full min-w-0 flex-1 items-end justify-center px-[2px]", !stacked && "gap-[2px]")}>
+              {ghost && (ghost.values[j] ?? 0) > 0 && (
+                <div data-ghost className="absolute bottom-0 left-1/2 w-[calc(100%-2px)] max-w-[34px] -translate-x-1/2 rounded-t-[4px] transition-opacity"
+                  style={{ height: `${((ghost.values[j] ?? 0) / max) * 100}%`, background: GHOST_COLOR, opacity: hover === null || hover === j ? 1 : 0.45 }} />
+              )}
               {stacked ? (
-                <div className="flex w-full max-w-[24px] flex-col-reverse gap-[2px] transition-opacity" style={{ height: `${(totals[j]! / max) * 100}%`, opacity: hover === null || hover === j ? 1 : 0.45 }}>
+                <div className="relative flex w-full max-w-[24px] flex-col-reverse gap-[2px] transition-opacity" style={{ height: `${(totals[j]! / max) * 100}%`, opacity: hover === null || hover === j ? 1 : 0.45 }}>
                   {series.map((s, i) => {
                     const v = s.values[j] ?? 0;
                     if (v <= 0) return null;
@@ -147,6 +159,11 @@ export function Columns({ labels, longLabels, series, height = 220, unit, stacke
             </div>
           ))}
         </div>
+        {marker && marker.after >= 0 && marker.after < n && (
+          <div data-marker className="pointer-events-none absolute -top-2 bottom-0 border-l border-dashed border-fg/70" style={{ left: `${((marker.after + 1) / n) * 100}%` }}>
+            <span className="absolute left-1 top-0 whitespace-nowrap text-[10.5px] font-medium text-fg">{marker.label}</span>
+          </div>
+        )}
         <div className="absolute inset-0 flex" onMouseLeave={() => setHover(null)}>
           {labels.map((l, j) => (
             <div key={j} className="relative h-full flex-1" onMouseEnter={() => setHover(j)}>
@@ -157,6 +174,7 @@ export function Columns({ labels, longLabels, series, height = 220, unit, stacke
                   rows={[
                     ...[...series].reverse().map((s) => ({ key: s.key, color: s.color, label: s.label, value: formatValue(s.values[j], unit) })),
                     ...(stacked && series.length > 1 ? [{ key: "_t", label: totalLabel, value: formatValue(totals[j], unit), strong: true }] : []),
+                    ...(ghost && ghost.values[j] != null ? [{ key: ghost.key, color: GHOST_COLOR, label: ghost.label, value: formatValue(ghost.values[j], unit) }] : []),
                   ]}
                 />
               )}
@@ -339,7 +357,7 @@ export function Heatmap({ rows, cols, value, unit, rowLabel = (r) => r, colLabel
               const v = value(r, c);
               const on = hover?.[0] === r && hover?.[1] === c;
               return (
-                <div key={c} className={cn("relative h-6 rounded-[3px]", on && "ring-2 ring-fg/60")} style={{ background: heat(v, max, pctScale) }}
+                <div key={c} role="img" className={cn("relative h-6 rounded-[3px]", on && "ring-2 ring-fg/60")} style={{ background: heat(v, max, pctScale) }}
                   onMouseEnter={() => setHover([r, c])} onMouseLeave={() => setHover(null)} aria-label={`${rowLabel(r)} ${colLabel(c)}: ${v === null ? "no calls" : formatValue(v, unit)}`}>
                   {on && (
                     <div className={cn("pointer-events-none absolute bottom-full z-20 mb-1 whitespace-nowrap rounded-lg border border-border bg-card px-2.5 py-1.5 text-[12px] shadow-pop", cols.indexOf(c) > cols.length / 2 ? "right-0" : "left-0")}>
@@ -410,7 +428,7 @@ export function SegmentedBar({ parts, unit }: { parts: Part[]; unit?: string }) 
             <div key={p.key} className="relative flex min-w-[3px] items-center overflow-visible rounded-[4px] px-2 text-[11.5px] font-semibold text-white transition-opacity"
               style={{ flexGrow: p.value, flexBasis: 0, background: p.color, opacity: hover === null || hover === p.key ? 1 : 0.5 }}
               onMouseEnter={() => setHover(p.key)} onMouseLeave={() => setHover(null)}>
-              {share >= 0.09 && <span className="tabular [text-shadow:0_0_2px_rgb(0_0_0/0.25)]">{Math.round(share * 100)}%</span>}
+              {share >= 0.09 && <span className="rounded-[3px] bg-card/90 px-1 leading-4 text-fg tabular">{Math.round(share * 100)}%</span>}
               {hover === p.key && (
                 <div className="pointer-events-none absolute bottom-full left-0 z-20 mb-1 whitespace-nowrap rounded-lg border border-border bg-card px-2.5 py-1.5 text-[12px] font-normal text-fg shadow-pop">
                   {p.label}: <span className="font-semibold tabular">{formatValue(p.value, unit)}</span> <span className="text-muted-fg">({(share * 100).toFixed(1)}%)</span>

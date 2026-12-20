@@ -105,7 +105,16 @@ type Person struct {
 	Favorite    bool     `json:"favorite"`
 }
 
-const personCols = `u.id::text, u.display_name, u.email::text, s.username, u.roles, p.title, p.department`
+// Keep explicit Team labels. Otherwise read the current PBX memberships without
+// copying them into editable profiles or multiplying rows before pagination.
+const directoryDepartments = `(
+    SELECT m.tenant_id, m.user_id, string_agg(dep.name, ', ' ORDER BY lower(dep.name), dep.id) AS names
+      FROM department_members m
+      JOIN departments dep ON dep.tenant_id = m.tenant_id AND dep.id = m.department_id
+     GROUP BY m.tenant_id, m.user_id
+) org`
+
+const personCols = `u.id::text, u.display_name, u.email::text, s.username, u.roles, p.title, COALESCE(NULLIF(btrim(p.department), ''), org.names)`
 
 // People lists the tenant's enabled people, favourites of viewer first, then by name.
 func (t *Tx) People(ctx context.Context, viewer, q string, limit int) ([]Person, error) {
@@ -114,10 +123,11 @@ func (t *Tx) People(ctx context.Context, viewer, q string, limit int) ([]Person,
 		FROM web_users u
 		LEFT JOIN sip_subscribers s ON s.id = u.sip_subscriber_id
 		LEFT JOIN collab_profiles p ON p.tenant_id = u.tenant_id AND p.user_id = u.id
+		LEFT JOIN `+directoryDepartments+` ON org.tenant_id = u.tenant_id AND org.user_id = u.id
 		LEFT JOIN collab_favorites f ON f.tenant_id = u.tenant_id AND f.user_id = $1::uuid AND f.target_user_id = u.id
-		WHERE NOT u.disabled
+		WHERE NOT u.disabled AND NOT EXISTS (SELECT 1 FROM extension_settings x WHERE x.subscriber_id = s.id AND x.hidden)
 		  AND ($2 = '' OR u.display_name ILIKE '%' || $2 || '%' OR u.email::text ILIKE '%' || $2 || '%'
-		       OR s.username LIKE $2 || '%' OR p.department ILIKE '%' || $2 || '%' OR p.title ILIKE '%' || $2 || '%')
+		       OR s.username LIKE $2 || '%' OR COALESCE(NULLIF(btrim(p.department), ''), org.names) ILIKE '%' || $2 || '%' OR p.title ILIKE '%' || $2 || '%')
 		ORDER BY fav DESC, lower(u.display_name), u.id
 		LIMIT $3`, viewer, q, limit)
 	if err != nil {
@@ -130,7 +140,7 @@ func (t *Tx) People(ctx context.Context, viewer, q string, limit int) ([]Person,
 	})
 }
 
-// Entry is one line of the tenant directory: every extension (with the person who has it, if any)
+// Entry is one line of the tenant directory: each visible extension (with the person who has it, if any)
 // and every person without an extension.
 type Entry struct {
 	UserID     *string  `json:"user_id"`
@@ -152,6 +162,7 @@ func (t *Tx) Directory(ctx context.Context, viewer, q string, limit int) ([]Entr
 		  SELECT s.username AS extension, s.display_name AS ext_name, u.id AS uid, u.display_name, u.email::text AS email, u.roles
 		    FROM sip_subscribers s
 		    LEFT JOIN web_users u ON u.sip_subscriber_id = s.id AND NOT u.disabled
+		   WHERE NOT EXISTS (SELECT 1 FROM extension_settings x WHERE x.subscriber_id = s.id AND x.hidden)
 		  UNION ALL
 		  SELECT NULL, NULL, u.id, u.display_name, u.email::text, u.roles
 		    FROM web_users u
@@ -159,12 +170,13 @@ func (t *Tx) Directory(ctx context.Context, viewer, q string, limit int) ([]Entr
 		)
 		SELECT d.uid::text, d.extension, COALESCE(d.display_name, d.ext_name, 'Extension ' || d.extension),
 		       CASE WHEN d.display_name IS NOT NULL AND d.ext_name IS NOT NULL AND d.ext_name <> d.display_name THEN d.ext_name END,
-		       d.email, COALESCE(d.roles, '{}'), p.title, p.department, (f.target_user_id IS NOT NULL) AS fav
+		       d.email, COALESCE(d.roles, '{}'), p.title, COALESCE(NULLIF(btrim(p.department), ''), org.names), (f.target_user_id IS NOT NULL) AS fav
 		  FROM d
 		  LEFT JOIN collab_profiles p ON p.user_id = d.uid
+		  LEFT JOIN `+directoryDepartments+` ON org.user_id = d.uid
 		  LEFT JOIN collab_favorites f ON f.user_id = $1::uuid AND f.target_user_id = d.uid
 		 WHERE $2 = '' OR d.extension LIKE $2 || '%' OR d.display_name ILIKE '%' || $2 || '%' OR d.ext_name ILIKE '%' || $2 || '%'
-		    OR d.email ILIKE '%' || $2 || '%' OR p.department ILIKE '%' || $2 || '%' OR p.title ILIKE '%' || $2 || '%'
+		    OR d.email ILIKE '%' || $2 || '%' OR COALESCE(NULLIF(btrim(p.department), ''), org.names) ILIKE '%' || $2 || '%' OR p.title ILIKE '%' || $2 || '%'
 		 ORDER BY fav DESC, lower(COALESCE(d.display_name, d.ext_name, d.extension)), d.extension NULLS LAST, d.uid
 		 LIMIT $3`, viewer, likeSafe(q), limit+1)
 	if err != nil {
@@ -190,6 +202,7 @@ func (t *Tx) PersonByID(ctx context.Context, viewer, id string) (Person, error) 
 		FROM web_users u
 		LEFT JOIN sip_subscribers s ON s.id = u.sip_subscriber_id
 		LEFT JOIN collab_profiles p ON p.tenant_id = u.tenant_id AND p.user_id = u.id
+		LEFT JOIN `+directoryDepartments+` ON org.tenant_id = u.tenant_id AND org.user_id = u.id
 		WHERE u.id = $2::uuid AND NOT u.disabled`, viewer, id).
 		Scan(&p.UserID, &p.DisplayName, &p.Email, &p.Extension, &p.Roles, &p.Title, &p.Department, &p.Favorite)
 	return p, mapErr(err)

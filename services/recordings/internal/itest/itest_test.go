@@ -329,13 +329,27 @@ func uuid() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
+func (e *env) user(tid, role string) string {
+	e.t.Helper()
+	id := uuid()
+	_, err := e.admin.Exec(e.ctx, `INSERT INTO web_users (tenant_id,id,email,display_name,password_hash,roles)
+		VALUES ($1,$2,$3,'Synthetic user','$argon2id$fixture',ARRAY[$4]::text[])`, tid, id, id+"@example.test", role)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return id
+}
+
 func TestRecordingsEndToEnd(t *testing.T) {
 	e := setup(t)
+	t.Run("StorageRefusal", func(t *testing.T) { checkStorageRefusal(t, e) })
 	A := e.a.id
-	admin := e.token(A, "user-admin", "", "tenant_admin")
-	sup := e.token(A, "user-sup", "", "supervisor")
-	agent1 := e.token(A, "user-1001", "1001", "agent")
-	agent2 := e.token(A, "user-1002", "1002", "agent")
+	adminID := e.user(A, "tenant_admin")
+	agentID := e.user(A, "agent")
+	admin := e.token(A, adminID, "", "tenant_admin")
+	sup := e.token(A, e.user(A, "supervisor"), "", "supervisor")
+	agent1 := e.token(A, agentID, "1001", "agent")
+	agent2 := e.token(A, e.user(A, "agent"), "1002", "agent")
 
 	// --- default policy: every external call answered by a person is recorded
 	code, pol := e.do("GET", "/api/v1/tenants/"+A+"/recording-policy", sup, nil)
@@ -349,6 +363,29 @@ func TestRecordingsEndToEnd(t *testing.T) {
 		t.Fatalf("started event: %v", started)
 	}
 	e.waitStatus(sup, A, direct, "recording")
+
+	// Existing bearer tokens must respect new restrictions immediately, even for tenant admins.
+	base := "/api/v1/tenants/" + A
+	liveURL := base + "/calls/" + direct + "/recording"
+	if _, err := e.admin.Exec(e.ctx, `UPDATE web_users SET recording_playback_allowed=false,
+		recording_controls_allowed=false, recording_delete_allowed=false WHERE id=$1`, adminID); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"GET", "DELETE"} {
+		if status, _ := e.do(method, base+"/recordings/"+uuid(), admin, nil); status != 403 {
+			t.Fatalf("restricted admin %s: %d", method, status)
+		}
+	}
+	if status, r := e.do("GET", liveURL, admin, nil); status != 200 || r["recording"] != nil || r["controls"].(map[string]any)["stop"] != false {
+		t.Fatalf("restricted live state: %d %v", status, r)
+	}
+	if status, _ := e.do("POST", liveURL, admin, map[string]any{"action": "stop"}); status != 403 {
+		t.Fatalf("restricted admin stop: %d", status)
+	}
+	if _, err := e.admin.Exec(e.ctx, `UPDATE web_users SET recording_playback_allowed=true,
+		recording_controls_allowed=true, recording_delete_allowed=true WHERE id=$1`, adminID); err != nil {
+		t.Fatal(err)
+	}
 
 	// --- a queue call: answered by the queue first (not recorded), then bridged to an agent
 	queued := uuid()
@@ -410,7 +447,7 @@ func TestRecordingsEndToEnd(t *testing.T) {
 
 	// --- on-demand start of the internal call by its agent
 	code, body = e.do("POST", "/api/v1/tenants/"+A+"/calls/"+internal+"/recording", agent1, map[string]any{"action": "start"})
-	if code != 200 || body["reason"] != "on_demand" || body["started_by"] != "user-1001" {
+	if code != 200 || body["reason"] != "on_demand" || body["started_by"] != agentID {
 		t.Fatalf("on-demand start: %d %v", code, body)
 	}
 
@@ -480,7 +517,7 @@ func TestRecordingsEndToEnd(t *testing.T) {
 	}
 
 	// --- tenants are isolated
-	bAdmin := e.token(e.b.id, "b-admin", "", "tenant_admin")
+	bAdmin := e.token(e.b.id, e.user(e.b.id, "tenant_admin"), "", "tenant_admin")
 	if code, body := e.do("GET", "/api/v1/tenants/"+e.b.id+"/recordings", bAdmin, nil); code != 200 || len(body["items"].([]any)) != 0 {
 		t.Fatalf("tenant B sees A's recordings: %d %v", code, body)
 	}
@@ -603,4 +640,55 @@ func TestRecordingsEndToEnd(t *testing.T) {
 		t.Fatalf("start with policy off: %d", code)
 	}
 
+}
+
+func checkStorageRefusal(t *testing.T, e *env) {
+	t.Cleanup(func() { e.eng.Capacity = nil })
+	tid := e.a.id
+	admin := e.token(tid, e.user(tid, "tenant_admin"), "", "tenant_admin")
+	agent := e.token(tid, e.user(tid, "agent"), "1001", "agent")
+	e.eng.Capacity = &engine.Capacity{QuotaBytes: 5}
+	dir := filepath.Join(e.dir, e.a.domain)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "active.wav")
+	t.Cleanup(func() { _ = os.Remove(p) })
+	if err := os.WriteFile(p, []byte("12345"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/tenants/" + tid + "/recording-storage"
+	if code, body := e.do("GET", path, admin, nil); code != 200 || body["status"] != "quota_reached" {
+		t.Fatalf("admin storage: %d %v", code, body)
+	}
+	if code, _ := e.do("GET", path, agent, nil); code != 403 {
+		t.Fatalf("agent storage: %d", code)
+	}
+	if code, _ := e.do("GET", "/api/v1/tenants/"+e.b.id+"/recording-storage", admin, nil); code != 403 {
+		t.Fatalf("cross-tenant storage: %d", code)
+	}
+	cid, ext := uuid(), "1001"
+	ok := e.eng.HandleCall(e.ctx, events.CallEvent{TenantID: tid, Name: "answered", Data: events.CallData{
+		CallID: cid, Direction: "inbound", AnsweredBy: &ext, Extensions: []string{ext},
+	}})
+	if !ok {
+		t.Fatal("storage refusal must not redeliver the answer event")
+	}
+	if _, live := e.eng.LiveCall(tid, cid); !live {
+		t.Fatal("call lost")
+	}
+	if code, _ := e.do("POST", "/api/v1/tenants/"+tid+"/calls/"+cid+"/recording", admin, map[string]any{"action": "start"}); code != 507 {
+		t.Fatalf("start: %d", code)
+	}
+	if len(e.pbx.actions(cid)) != 0 {
+		t.Fatal("unexpected PBX command")
+	}
+	var n int
+	err := e.admin.QueryRow(e.ctx, "SELECT count(*) FROM rec_events WHERE tenant_id=$1 AND call_id=$2 AND action='start_failed' AND detail->>'code'='quota_reached'", tid, cid).Scan(&n)
+	if err != nil || n != 2 {
+		t.Fatalf("audit rows %d: %v", n, err)
+	}
+	if data, err := os.ReadFile(p); err != nil || string(data) != "12345" {
+		t.Fatal("existing recording changed")
+	}
 }

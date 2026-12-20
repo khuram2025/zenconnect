@@ -83,6 +83,7 @@ func (s *Server) Handler() http.Handler {
 	h("POST "+t+"/conversations/{id}/typing", s.typing)
 	h("GET "+t+"/conversations/{id}/messages", s.listMessages)
 	h("POST "+t+"/conversations/{id}/messages", s.postMessage)
+	h("GET "+t+"/conversations/{id}/messages/{mid}", s.getMessage)
 	h("PATCH "+t+"/conversations/{id}/messages/{mid}", s.editMessage)
 	h("DELETE "+t+"/conversations/{id}/messages/{mid}", s.deleteMessage)
 	h("PUT "+t+"/conversations/{id}/messages/{mid}/reactions/{emoji}", s.putReaction)
@@ -90,6 +91,24 @@ func (s *Server) Handler() http.Handler {
 	h("POST "+t+"/conversations/{id}/files", s.uploadFile)
 	h("GET "+t+"/conversations/{id}/files/{fid}", s.getFile)
 	h("GET "+t+"/search", s.search)
+
+	h("GET "+t+"/teams", s.listTeams)
+	h("POST "+t+"/teams", s.createTeam)
+	h("GET "+t+"/teams/{team_id}", s.getTeam)
+	h("PATCH "+t+"/teams/{team_id}", s.patchTeam)
+	h("DELETE "+t+"/teams/{team_id}", s.deleteTeam)
+	h("POST "+t+"/teams/{team_id}/join", s.joinTeam)
+	h("POST "+t+"/teams/{team_id}/members", s.addTeamMembers)
+	h("PATCH "+t+"/teams/{team_id}/members/{user_id}", s.patchTeamMember)
+	h("DELETE "+t+"/teams/{team_id}/members/{user_id}", s.removeTeamMember)
+	h("POST "+t+"/teams/{team_id}/channels", s.createChannel)
+	h("DELETE "+t+"/conversations/{id}", s.deleteConversation)
+	h("GET "+t+"/conversations/{id}/files", s.listFiles)
+	h("PUT "+t+"/conversations/{id}/messages/{mid}/saved", s.putSaved)
+	h("DELETE "+t+"/conversations/{id}/messages/{mid}/saved", s.deleteSaved)
+	h("GET "+t+"/saved", s.listSaved)
+	h("GET "+t+"/activity", s.listActivity)
+	h("POST "+t+"/activity/seen", s.seeActivity)
 	return securityHeaders(mux)
 }
 
@@ -174,7 +193,7 @@ func (s *Server) authed(h http.HandlerFunc) http.HandlerFunc {
 			problem(w, 403, "forbidden", "Missing role", "")
 			return
 		}
-		for _, k := range []string{"id", "mid", "fid", "user_id"} {
+		for _, k := range []string{"id", "mid", "fid", "user_id", "team_id"} {
 			if v := r.PathValue(k); v != "" && !uuidRe.MatchString(v) {
 				problem(w, 404, "not_found", "Not found", "")
 				return
@@ -222,6 +241,10 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		problem(w, 404, "not_found", "Not found", "")
 	case errors.Is(err, store.ErrBadReply):
 		invalid(w, "reply_to", "The message you are replying to is not in this conversation.")
+	case errors.Is(err, store.ErrBadThread):
+		invalid(w, "thread_root", "You can reply only to a post in this channel.")
+	case errors.Is(err, store.ErrLastOwner):
+		problem(w, 409, "last_owner", "The team needs an owner", "Make someone else an owner first.")
 	case errors.Is(err, store.ErrBadFiles):
 		invalid(w, "file_ids", "A file is unknown, already sent, or was not uploaded by you to this conversation.")
 	case errors.Is(err, store.ErrTooMany):

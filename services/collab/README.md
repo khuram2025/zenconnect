@@ -40,6 +40,10 @@ an embedded server.
 - Chat: direct, group and announcement conversations; mentions, replies, edits,
   deletes, reactions, read receipts, typing, unread and mention counts, pin,
   mute, close; files and images up to 10 MB; search; call cards.
+- Teams and channels (migrations 133-134, ADR 0015): public and private teams
+  with owners, a General channel each, more channels; posts with a subject and
+  importance, replies in threads; Activity (mentions, replies, reactions) and
+  Saved messages; meeting cards.
 
 ## Not yet
 

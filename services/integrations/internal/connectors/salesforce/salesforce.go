@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,12 +33,13 @@ const id = "salesforce"
 
 // Manifest describes the connector.
 var Manifest = connector.Manifest{
-	ID:          id,
-	Name:        "Salesforce",
-	Category:    "crm",
-	Description: "Screen-pop of Contacts, Leads and Accounts by caller number, and every call logged as a completed Task on the matched record.",
+	ID:       id,
+	Name:     "Salesforce",
+	Category: "crm",
+	Description: "Screen-pop of Contacts, Leads and Accounts by caller number, every call logged as a completed Task on the matched record, " +
+		"and Contact and Lead list views as campaign audiences.",
 	Capabilities: []connector.Capability{
-		connector.CapContactLookup, connector.CapCallLogging, connector.CapClickToDial,
+		connector.CapContactLookup, connector.CapCallLogging, connector.CapClickToDial, connector.CapAudiences,
 	},
 	Fields: []connector.Field{
 		{Name: "instance_url", Label: "My Domain URL", Type: connector.FieldURL, Required: true, HTTPSOnly: true,
@@ -56,6 +58,13 @@ var Manifest = connector.Manifest{
 		{Name: "api_version", Label: "API version", Type: connector.FieldString, Default: "v62.0"},
 		{Name: "log_calls", Label: "Log calls as Tasks", Type: connector.FieldBool, Default: true},
 		{Name: "log_internal_calls", Label: "Also log internal calls", Type: connector.FieldBool, Default: false},
+		{Name: "profile", Label: "Show account facts on the customer card", Type: connector.FieldBool, Default: false,
+			Help: "Segment, value, open cases and recent orders of the caller's account (one more query per lookup)."},
+		{Name: "segment_field", Label: "Account field for the segment", Type: connector.FieldString, Default: "Type",
+			Help: "API name, e.g. Type or Customer_Tier__c"},
+		{Name: "value_field", Label: "Account field for the customer's value (optional)", Type: connector.FieldString,
+			Help: "API name of a currency or number field, e.g. Lifetime_Value__c"},
+		{Name: "currency", Label: "Currency of the value (optional)", Type: connector.FieldString, Help: "ISO code, e.g. SAR"},
 	},
 	UserLinks: "Salesforce user id (starts with 005); becomes the Task owner",
 	Egress:    []string{"<your-domain>.my.salesforce.com:443", "login.salesforce.com:443 (JWT bearer only)"},
@@ -296,7 +305,133 @@ func (c *Conn) LookupContacts(ctx context.Context, p connector.Phone) ([]connect
 	}
 	// Contacts first, then leads, then accounts; stable within a type.
 	sort.SliceStable(out, func(i, j int) bool { return rank[titleCase(out[i].Type)] < rank[titleCase(out[j].Type)] })
+	if c.cfg.Bool("profile") && len(out) > 0 {
+		// The first contact's account (or the first account found): one query for its facts (P3-12).
+		acct := ""
+		for _, r := range res.SearchRecords {
+			if r.Attributes.Type == "Contact" && validID(r.AccountID) {
+				acct = r.AccountID
+				break
+			}
+		}
+		if acct == "" {
+			for _, r := range res.SearchRecords {
+				if r.Attributes.Type == "Account" && validID(r.ID) {
+					acct = r.ID
+					break
+				}
+			}
+		}
+		if acct != "" {
+			prof, err := c.profile(ctx, acct, base)
+			if err != nil {
+				// The matches still pop; only the card's account facts are missing.
+				if c.deps.Log != nil {
+					c.deps.Log.Warn("salesforce profile query failed", "connection", c.cfg.ConnectionID, "err", err)
+				}
+			} else {
+				// On the first match of that account only (the contact, else the account), so the card shows it once.
+				for i := range out {
+					if out[i].ExternalID == acct || (out[i].Type == "contact" && accountOf(res.SearchRecords, out[i].ExternalID) == acct) {
+						out[i].Profile = prof
+						break
+					}
+				}
+			}
+		}
+	}
 	return out, nil
+}
+
+func accountOf(recs []record, id string) string {
+	for _, r := range recs {
+		if r.ID == id {
+			return r.AccountID
+		}
+	}
+	return ""
+}
+
+var fieldRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,79}$`)
+
+// profile reads an account's segment, value, open cases and recent orders in one SOQL query with two
+// sub-queries. Field names come from the connection's settings and are checked as API names.
+func (c *Conn) profile(ctx context.Context, accountID, base string) (*connector.Profile, error) {
+	seg, val := c.cfg.String("segment_field"), c.cfg.String("value_field")
+	if seg == "" {
+		seg = "Type"
+	}
+	fields := []string{"Id"}
+	for _, f := range []string{seg, val} {
+		if f == "" {
+			continue
+		}
+		if !fieldRe.MatchString(f) {
+			return nil, connector.Errf(connector.KindInvalid, "account field %q is not an API name", f)
+		}
+		if f != "Id" {
+			fields = append(fields, f)
+		}
+	}
+	n := strconv.Itoa(connector.ProfileItems)
+	q := "SELECT " + strings.Join(fields, ", ") +
+		", (SELECT Id, CaseNumber, Subject, Status, CreatedDate FROM Cases WHERE IsClosed = false ORDER BY CreatedDate DESC LIMIT " + n + ")" +
+		", (SELECT Id, OrderNumber, Status, TotalAmount, EffectiveDate FROM Orders ORDER BY EffectiveDate DESC LIMIT " + n + ")" +
+		" FROM Account WHERE Id = '" + accountID + "'"
+	var res struct {
+		Records []map[string]json.RawMessage `json:"records"`
+	}
+	if err := c.api(ctx, "GET", "/query/", url.Values{"q": {q}}, nil, &res); err != nil {
+		return nil, err
+	}
+	if len(res.Records) == 0 {
+		return nil, connector.ErrRecordNotFound
+	}
+	a := res.Records[0]
+	p := &connector.Profile{OpenCases: []connector.ProfileItem{}, RecentOrders: []connector.ProfileItem{}}
+	var segment string
+	if json.Unmarshal(a[seg], &segment) == nil {
+		p.Segment = segment
+	}
+	if val != "" {
+		var v float64
+		if json.Unmarshal(a[val], &v) == nil {
+			p.LifetimeValue = &connector.Money{Amount: v, Currency: c.cfg.String("currency")}
+		}
+	}
+	type child struct {
+		Records []struct {
+			ID            string   `json:"Id"`
+			CaseNumber    string   `json:"CaseNumber"`
+			Subject       string   `json:"Subject"`
+			Status        string   `json:"Status"`
+			CreatedDate   string   `json:"CreatedDate"`
+			OrderNumber   string   `json:"OrderNumber"`
+			TotalAmount   *float64 `json:"TotalAmount"`
+			EffectiveDate string   `json:"EffectiveDate"`
+		} `json:"records"`
+	}
+	var cases, orders child
+	_ = json.Unmarshal(a["Cases"], &cases) // null when there are none
+	_ = json.Unmarshal(a["Orders"], &orders)
+	for _, r := range cases.Records {
+		it := connector.ProfileItem{ID: firstNonEmpty(r.CaseNumber, r.ID), Title: r.Subject, Status: r.Status, URL: base + "/lightning/r/Case/" + r.ID + "/view"}
+		if t, err := time.Parse("2006-01-02T15:04:05.000-0700", r.CreatedDate); err == nil {
+			it.At = &t
+		}
+		p.OpenCases = append(p.OpenCases, it)
+	}
+	for _, r := range orders.Records {
+		it := connector.ProfileItem{ID: firstNonEmpty(r.OrderNumber, r.ID), Status: r.Status, URL: base + "/lightning/r/Order/" + r.ID + "/view"}
+		if r.TotalAmount != nil {
+			it.Amount = &connector.Money{Amount: *r.TotalAmount, Currency: c.cfg.String("currency")}
+		}
+		if t, err := time.Parse("2006-01-02", r.EffectiveDate); err == nil {
+			it.At = &t
+		}
+		p.RecentOrders = append(p.RecentOrders, it)
+	}
+	return p, nil
 }
 
 func titleCase(s string) string {

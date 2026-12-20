@@ -15,7 +15,7 @@ import { cn } from "@/lib/cn";
 import { ApiError, api, del, errorText, patch, post } from "@/lib/api";
 import { duration, relative } from "@/lib/format";
 import {
-  LOBBY_LABEL, RECURRENCE_LABEL, inviteText, joinPath, meetingsKey, parseCode, useMeetNow, useMeetings, useMeetingsInstalled,
+  LOBBY_LABEL, RECURRENCE_LABEL, inviteText, openMeeting, meetingsKey, parseCode, useMeetNow, useMeetings, useMeetingsInstalled,
   type LobbyRule, type Meeting, type Recurrence,
 } from "@/lib/meetings";
 
@@ -33,7 +33,7 @@ export function MeetView({ tid }: { tid: string }) {
   const [code, setCode] = useState("");
   const qc = useQueryClient();
 
-  const join = (m: Pick<Meeting, "code">) => window.open(joinPath(m.code), "_blank");
+  const join = (m: Pick<Meeting, "code">) => openMeeting(m.code);
   const joinCode = async () => {
     const c = parseCode(code);
     if (!c) {

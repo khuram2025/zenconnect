@@ -156,7 +156,7 @@ async function main() {
     await eventually("Bob's phone rings", () => popup.isVisible());
     ok(!(await popup.textContent())?.includes("video"), "an audio call rings as a normal call");
     await popup.getByTestId("popup-answer").click();
-    await eventually("Alice is talking to Bob", () => alice.getByTestId("current-call").getByText("In call").isVisible());
+    await eventually("Alice is talking to Bob", () => alice.getByTestId("in-call").getByText("In call").isVisible());
     ok(!(await alice.getByTestId("video-call").isVisible()), "no video window on an audio call");
 
     // 2. Alice switches to video: a re-INVITE adds her camera; Bob sees it and is offered his own.
@@ -164,26 +164,24 @@ async function main() {
     await eventually("Alice's call window shows her own camera", () => videoPlaying(alice, "video-local"));
     await eventually("Bob's call window opens with Alice's video", async () => (await windowState(bob, "data-remote")) === "on" && videoPlaying(bob, "video-remote"));
     ok(relay.log.filter((l) => l.startsWith("INVITE")).some((l) => l.endsWith("+video")), "the switch went out as a re-INVITE with video");
-    ok(await bob.getByTestId("video-turn-on").isVisible(), "Bob is offered to turn on his camera");
+    ok(await bob.getByTestId("call-video").isVisible(), "Bob is offered to turn on his camera");
     await shot(bob, "v1-bob-sees-alice");
 
     // 3. Bob turns his camera on: video both ways.
-    await bob.getByTestId("video-turn-on").click();
+    await bob.getByTestId("call-video").click();
     await eventually("Alice sees Bob's video", async () => (await windowState(alice, "data-remote")) === "on" && videoPlaying(alice, "video-remote"));
     await eventually("Bob sees his own camera", () => videoPlaying(bob, "video-local"));
     await shot(alice, "v2-video-both-ways");
 
     // 4. Bob turns his camera off again: Alice's window shows that.
-    await bob.getByTestId("video-call").hover();
-    await bob.getByTestId("video-cam").click();
+    await bob.getByTestId("call-video").click();
     await eventually("Alice sees Bob's camera go off", async () => (await windowState(alice, "data-remote")) === "off", 15_000);
     ok(await alice.getByTestId("video-call").getByText("camera is off").isVisible(), "Alice's window says Bob's camera is off");
-    await alice.getByTestId("video-call").hover();
-    await alice.getByTestId("video-hangup").click();
+    await alice.getByTestId("phone-hangup").click();
     await eventually("the call ends for both", async () => !(await alice.getByTestId("video-call").isVisible()) && !(await bob.getByTestId("video-call").isVisible()));
 
     // 5. Video from People rings as a video call; answering with video shows both cameras.
-    await alice.getByTestId("phone-tab-people").click();
+    ok(alice.context().pages().length===1,"Video uses the existing workspace tab");
     const card = await phoneReady(alice, "Bob Callee");
     await card.getByTestId("person-video").click();
     await eventually("Bob's phone rings with a video call", async () => (await popup.isVisible()) && !!(await popup.textContent())?.includes("Incoming video call"));
@@ -191,8 +189,7 @@ async function main() {
     await popup.getByTestId("popup-answer-video").click();
     await eventually("both see each other on a video call", async () => (await videoPlaying(alice, "video-remote")) && (await videoPlaying(bob, "video-remote")));
     await shot(alice, "v4-video-call");
-    await alice.getByTestId("video-call").hover();
-    await alice.getByTestId("video-hangup").click();
+    await alice.getByTestId("phone-hangup").click();
     await eventually("the video call ends", async () => !(await bob.getByTestId("video-call").isVisible()));
     console.log(`\nall ${step} checks passed`);
   } catch (e) {

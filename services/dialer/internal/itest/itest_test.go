@@ -358,11 +358,25 @@ func TestEndToEnd(t *testing.T) {
 		"queue_id": "00000000-0000-4000-8000-0000000000b2", "queue_number": "8051", "caller_id_number": "+441130000000",
 		"default_country": "GB", "dnc_lists": []string{"tps"}}, 201)
 	pid := pc["id"].(string)
-	e.do("POST", "/campaigns/"+pid+"/lists", admin, "", map[string]any{"name": "vips", "records": []map[string]any{
-		{"phone": "+447700900100", "fields": map[string]any{"name": "Dana", "tier": "gold"}}}}, 201)
+	e.do("POST", "/campaigns/"+pid+"/start", sup, "", nil, 409)
+	e.do("PATCH", "/campaigns/"+pid, admin, "", map[string]any{"start_at": "tomorrow"}, 422)
+	// The launch preview counts do-not-call numbers; the import leaves them out (P4-10).
+	cnt := e.do("POST", "/dnc/count", sup, "", map[string]any{"phones": []string{"07700900003", "+447700900100", "+447700900100", "nope"},
+		"lists": []string{"tps"}, "default_country": "GB"}, 200)
+	if cnt["duplicates"].(float64) != 1 || cnt["checked"].(float64) != 2 || cnt["invalid"].(float64) != 1 || cnt["do_not_call"].(float64) != 1 {
+		t.Fatalf("dnc count %v", cnt)
+	}
+	e.do("POST", "/dnc/count", sup, "", map[string]any{"phones": []string{}, "lists": []string{"Bad List"}}, 422)
+	vi := e.do("POST", "/campaigns/"+pid+"/lists", admin, "", map[string]any{"name": "vips", "source": "integration", "records": []map[string]any{
+		{"phone": "+447700900100", "timezone": "UTC", "fields": map[string]any{"name": "Dana", "tier": "gold"}}, {"phone": "07700 900003"}}}, 201)
+	if vi["added"].(float64) != 1 || vi["do_not_call"].(float64) != 1 || vi["list"].(map[string]any)["rejected"].(float64) != 1 {
+		t.Fatalf("import with a do-not-call number %v", vi)
+	}
 	e.do("POST", "/campaigns/"+pid+"/start", sup, "", nil, 200)
 	nx := e.do("POST", "/campaigns/"+pid+"/preview/next", ag, "", map[string]any{}, 200)
 	paid := nx["attempt"].(map[string]any)["id"].(string)
+	e.do("GET", "/campaigns/"+pid+"/preview/"+paid, ag, "", nil, 200)
+	e.do("GET", "/campaigns/"+pid+"/preview/"+paid, e.token("agent", "1002"), "", nil, 403)
 	if nx["record"].(map[string]any)["fields"].(map[string]any)["name"] != "Dana" {
 		t.Fatalf("preview %v", nx)
 	}

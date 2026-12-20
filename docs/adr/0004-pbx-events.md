@@ -412,7 +412,11 @@ Data: `{call_id, path, duration_sec, channels}`.
      stream_id, reason, outcome, next, hangup_cause}`.
   4. With no reply, or `ok: false`, it runs `fallback` (from the reply, else
      from the target), or else plays "not available" and hangs up. The reply
-     to the transfer is `{ok: false, code: "ai_unavailable"}`.
+     to the transfer is `{ok: false, code: "ai_unavailable", fallback?, fallback_target?}`.
+     It first publishes `call.ai_unavailable {call_id, agent_id, reason, message, fallback}`
+     (`reason` is the runtime's code, such as `ai_off` or `ai_unavailable` from the AI off
+     switch of ADR 0024, or `no_reply` when no voice runtime answered; `fallback` is
+     `"<type>:<value>"` or null).
 
 **`call.cmd.bridge` gains `auto_answer: true`.** The agent INVITE then
 carries `Call-Info: <sip:SIP_IP>;answer-after=0` and

@@ -8,7 +8,7 @@ RUN apt-get update \
       kamailio-websocket-modules openssl tini ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && for m in htable pike path tls sanity tmx nathelper db_postgres auth auth_db rtpengine sdpops \
-             xhttp websocket topoh textopsx; do \
+             sipdump xhttp websocket topoh textopsx; do \
       test -f /usr/lib/x86_64-linux-gnu/kamailio/modules/$m.so || { echo "missing module $m"; exit 1; }; \
     done
 

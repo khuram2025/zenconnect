@@ -46,7 +46,7 @@ export function PreviewDialer({ tid, ext }: { tid: string; ext: string }) {
   const campaigns = useQuery({
     queryKey: ["agent-preview", tid],
     queryFn: () => api<{ items: PreviewCampaign[] }>(`/tenants/${tid}/agent/preview_campaigns`),
-    refetchInterval: 30_000,
+    refetchInterval: 10_000,
     retry: false,
   });
   const items = campaigns.data?.items ?? [];
@@ -54,7 +54,9 @@ export function PreviewDialer({ tid, ext }: { tid: string; ext: string }) {
   const [card, setCard] = useState<Preview | null>(null);
   const [dialled, setDialled] = useState<Preview | null>(null);
   const [now, setNow] = useState(Date.now());
-  const campaign = items.find((c) => c.id === (card?.attempt.campaign_id ?? dialled?.attempt.campaign_id ?? chosen)) ?? items[0];
+  const [reserved,setReserved]=useState<PreviewCampaign>();
+  const activeId=card?.attempt.campaign_id??dialled?.attempt.campaign_id;
+  const campaign = activeId ? items.find(c=>c.id===activeId)??(reserved?.id===activeId?reserved:undefined) : items.find(c=>c.id===chosen)??items[0];
   // The dialer checks this against the token's ext claim (absent when an admin practises as an agent).
   const body = { extension: ext };
 
@@ -64,12 +66,12 @@ export function PreviewDialer({ tid, ext }: { tid: string; ext: string }) {
     return () => clearInterval(t);
   }, [card]);
   useEffect(() => {
-    if (!chosen && items[0]) setChosen(items[0].id);
+    if (!items.some(c=>c.id===chosen) && items[0]) setChosen(items[0].id);
   }, [items, chosen]);
 
   const next = useMutation({
     mutationFn: (id: string) => svc<Preview>("dialer", `tenants/${tid}/campaigns/${id}/preview/next`, { method: "POST", body }),
-    onSuccess: (r) => { setCard(r); setNow(Date.now()); },
+    onSuccess: (r) => { setReserved(items.find(c=>c.id===r.attempt.campaign_id)); setCard(r); setNow(Date.now()); },
     onError: (e) => {
       if (e instanceof ApiError && e.code === "no_records") toast.info("No contacts are due in this campaign right now.");
       else toast.error(errorText(e));
@@ -94,12 +96,27 @@ export function PreviewDialer({ tid, ext }: { tid: string; ext: string }) {
     },
   });
 
-  if (campaigns.isLoading || campaigns.error || (!items.length && !card && !dialled)) return null;
+  const auto=useQuery({
+    queryKey:["preview-result",tid,ext,card?.attempt.id],
+    enabled: !!card && !!campaign?.preview_auto_dial && !!card.attempt.preview_until && now>=Date.parse(card.attempt.preview_until),
+    queryFn:()=>svc<{dialed_at?:string;outcome?:string;ended_at?:string}>("dialer",`tenants/${tid}/campaigns/${card!.attempt.campaign_id}/preview/${card!.attempt.id}?extension=${encodeURIComponent(ext)}`),
+    refetchInterval:2500,retry:1,
+  });
+  useEffect(()=>{
+    if(!card||!auto.data||act.isPending)return;
+    if(auto.data.outcome==="blocked"||auto.data.outcome==="skipped"){setCard(null);toast.info("The automatic call was skipped.");}
+    else if (auto.data.outcome === "no_route" || auto.data.outcome === "failed" || auto.data.outcome === "lost") {
+      setCard(null);
+      toast.error(auto.data.outcome === "no_route" ? "No outbound route for this number." : "The automatic call failed.");
+    }
+    else if(auto.data.dialed_at){setDialled(card);setCard(null);}
+  },[card,auto.data,act.isPending]);
+  if(!items.length && !card && !dialled)return null;
 
   const left = card?.attempt.preview_until ? Math.max(0, Math.round((Date.parse(card.attempt.preview_until) - now) / 1000)) : null;
   const fields = card ? Object.entries(card.record.fields ?? {}).filter(([, v]) => v !== null && v !== "" && typeof v !== "object")
     .sort(([a], [b]) => (FIELD_ORDER.indexOf(a) + 1 || 99) - (FIELD_ORDER.indexOf(b) + 1 || 99)) : [];
-  const name = card ? String(card.record.fields?.name ?? [card.record.fields?.first_name, card.record.fields?.last_name].filter(Boolean).join(" ") ?? "") : "";
+  const name = card ? String(card.record.fields?.name ?? card.record.fields?.Name ?? [card.record.fields?.first_name, card.record.fields?.last_name].filter(Boolean).join(" ") ?? "") : "";
 
   return (
     <Card data-testid="preview-dialer">
@@ -147,14 +164,14 @@ export function PreviewDialer({ tid, ext }: { tid: string; ext: string }) {
               </div>
             )}
             <div className="grid grid-cols-[1fr_auto] gap-2">
-              <Button loading={act.isPending && act.variables?.what === "dial"} disabled={left === 0 && !campaign?.preview_auto_dial} onClick={() => act.mutate({ what: "dial", c: card })} data-testid="preview-dial">
+              <Button loading={act.isPending && act.variables?.what === "dial"} disabled={act.isPending || left === 0} onClick={() => act.mutate({ what: "dial", c: card })} data-testid="preview-dial">
                 <Phone className="h-4 w-4" />Call now
               </Button>
-              <Button variant="secondary" loading={act.isPending && act.variables?.what === "skip"} onClick={() => act.mutate({ what: "skip", c: card })} aria-label="Skip this contact">
+              <Button variant="secondary" disabled={act.isPending||left===0} loading={act.isPending && act.variables?.what === "skip"} onClick={() => act.mutate({ what: "skip", c: card })} aria-label="Skip this contact">
                 <SkipForward className="h-4 w-4" />Skip
               </Button>
             </div>
-            {left === 0 && !campaign?.preview_auto_dial && <Button variant="ghost" size="sm" className="w-full" onClick={() => setCard(null)}>Back</Button>}
+            {left === 0 && (!campaign?.preview_auto_dial||auto.isError) && <Button variant="ghost" size="sm" className="w-full" onClick={() => setCard(null)}>Back</Button>}
           </div>
         )}
       </div>
@@ -191,8 +208,8 @@ function DispositionForm({ tid, c, campaign, body, onDone }: { tid: string; c: P
       {d?.dnc && <p className="text-[12px] text-warning">The number is added to your do-not-call list.</p>}
       <Textarea value={note} onChange={(e) => setNote(e.target.value)} placeholder="Note (optional)" className="min-h-[56px]" />
       <div className="grid grid-cols-[1fr_auto] gap-2">
-        <Button disabled={!code || (d?.callback && !when)} loading={save.isPending} onClick={() => save.mutate()}>Save outcome</Button>
-        <Button variant="ghost" onClick={onDone}>Later</Button>
+        <Button disabled={!code || (d?.callback && !(Date.parse(when)>Date.now()))} loading={save.isPending} onClick={() => save.mutate()}>Save outcome</Button>
+        <Button variant="ghost" disabled={save.isPending} onClick={onDone}>Close without saving</Button>
       </div>
     </div>
   );

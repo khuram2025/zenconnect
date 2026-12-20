@@ -34,7 +34,7 @@ export const isPlatform = (me: Me | null | undefined) => !!me?.user.roles.includ
 /** Roles the user effectively has in a tenant (platform admins hold all tenant roles). */
 export function rolesIn(me: Me | null | undefined): Set<Role> {
   if (!me) return new Set();
-  if (isPlatform(me)) return new Set<Role>(["platform_admin", "tenant_admin", "supervisor", "agent", "developer"]);
+  if (isPlatform(me)) return new Set<Role>(["platform_admin", "tenant_admin", "supervisor", "agent", "developer", "quality", "integration_admin", "auditor"]);
   return new Set(me.user.roles);
 }
 
@@ -45,7 +45,7 @@ export function rolesIn(me: Me | null | undefined): Set<Role> {
  */
 export const RESERVED_SLUGS = new Set([
   "account", "admin", "api", "app", "assets", "auth", "favicon", "healthz", "help", "login", "logout",
-  "platform", "readyz", "settings", "setup", "static", "svc", "t",
+  "platform", "readyz", "settings", "setup", "static", "svc", "t", "design-system",
 ]);
 
 /**
@@ -53,9 +53,9 @@ export const RESERVED_SLUGS = new Set([
  * not take one of these short names either (server/src/routes/platform.ts keeps the same list).
  */
 export const COMPANY_SECTIONS = [
-  "overview", "extensions", "lines", "users", "queues", "ivr", "receptionist", "hours", "integrations", "ai",
+  "overview", "assistant", "extensions", "lines", "email", "users", "queues", "ivr", "receptionist", "hours", "integrations", "ai",
   "phones", "calls", "audit", "wallboard", "reports", "inbox", "campaigns", "channels", "agent", "team", "phone",
-  "call-rules", "departments",
+  "call-rules", "departments", "analytics", "quality", "intelligence", "meet", "recording", "dial-codes", "ai-agents", "system",
 ] as const;
 for (const s of COMPANY_SECTIONS) RESERVED_SLUGS.add(s);
 
@@ -123,5 +123,8 @@ export function tenantHome(me: Me, tid: string): string {
   const t = me.tenants.find((x) => x.id === tid) ?? tid;
   if (r.has("tenant_admin") || r.has("developer")) return tenantPath(t, "overview");
   if (r.has("supervisor")) return tenantPath(t, "wallboard");
+  if (r.has("quality")) return tenantPath(t, "quality");
+  if (r.has("integration_admin")) return tenantPath(t, "integrations");
+  if (r.has("auditor")) return tenantPath(t, "audit/security");
   return userHome(me, tid);
 }

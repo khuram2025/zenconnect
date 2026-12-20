@@ -94,9 +94,8 @@ spec schema. The model never sees the database and never writes SQL.
   tenant's `tid`, a 60-second lifetime and an `act: {sub: <user id>}` claim
   for the gateway's audit) in `X-AI-Gateway-Token`, minted only for callers who
   are supervisors or tenant admins of that tenant. Reporting uses it for that
-  one request and never stores or logs it. This is an interim: reporting
-  should get its own service credential when ADR 0003's per-service keys
-  exist. `AI_GATEWAY_TOKEN` is a dev fallback.
+  one request and never stores or logs it. Without it, reporting signs its
+  own 60 s token (ADR 0025).
 - Every question is recorded in `rpt_questions` (who, what, query, outcome).
 
 ### 5. API
@@ -117,6 +116,21 @@ two instances never run one twice. Files are kept as runs for download and
 e-mailed through the customer's SMTP relay (STARTTLS required). Recipients must
 be active users of the tenant or in the tenant's allowed recipient domains.
 Each finished run publishes `zc.<tid>.report.run_completed`.
+
+### 7. Office hours (migration 110, 2026-12-16)
+
+Calls and conversations have an `office_hours` dimension (open, closed,
+holiday, no_schedule) and the calls source has `calls_outside_hours` and
+`calls_answered_outside_hours` (inbound calls that started outside office
+hours, and those answered by a person or an AI agent). Office hours are one
+of the company's shared business-hours schedules (`ivr_schedules`), read with
+the IVR's rules (pbx-control `schedule_state`: holidays first, open only within
+a holiday's hours, then weekly windows; a bad time zone is UTC). The live
+override is ignored: it is not history. The schedule is the report setting
+`office_hours_schedule_id`, else the company's only schedule, else the one
+named "Business hours" or "Office hours"; without one, outside-hours metrics
+count nothing. `rpt_office_hours()` prepares the schedule once per report and
+`rpt_office_hours_state()` checks each call (about 2 microseconds).
 
 ## Consequences
 

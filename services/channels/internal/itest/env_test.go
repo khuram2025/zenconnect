@@ -45,6 +45,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/telegram"
 	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/webchat"
 	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/whatsapp"
+	"github.com/khuram2025/zenconnect/services/channels/internal/agents"
 	"github.com/khuram2025/zenconnect/services/channels/internal/auth"
 	"github.com/khuram2025/zenconnect/services/channels/internal/bot"
 	"github.com/khuram2025/zenconnect/services/channels/internal/core"
@@ -82,6 +83,9 @@ type env struct {
 	hub   *webchat.Hub
 	prov  *fakeProv // Messenger/Instagram Graph, Telegram, Twilio and Telnyx stand-in (029)
 	smsA  *sms.Adapter
+	reg   *agents.Registry // AI agents (ADR 0026 bucket, followed from the embedded JetStream)
+	integ *fakeInteg       // integrations tool catalogue and invoke stand-in
+	inbox *server.InboxHub
 }
 
 func newEnv(t *testing.T) *env {
@@ -133,6 +137,8 @@ func newEnv(t *testing.T) *env {
 	e.smtp = newSMTPSink(t)
 	e.imap = newIMAP(t)
 	e.ai = newFakeAI(t)
+	e.integ = newFakeInteg(t)
+	e.reg = &agents.Registry{Log: log}
 
 	wa := &whatsapp.Adapter{Client: &whatsapp.Client{}}
 	e.prov = newFakeProv(t)
@@ -143,11 +149,20 @@ func newEnv(t *testing.T) *env {
 		Store: st, Bus: e.bus, Box: box, Log: log, ACDTimeout: time.Second,
 		Adapters: map[string]core.Adapter{model.ChannelChat: webchat.Adapter{}, model.ChannelWhatsApp: wa, model.ChannelEmail: &email.Sender{},
 			model.ChannelMessenger: fb, model.ChannelInstagram: fb, model.ChannelTelegram: tg, model.ChannelSMS: e.smsA},
-		Bot: &bot.Client{BaseURL: e.ai.srv.URL, Token: func(context.Context, string) (string, error) { return "svc-token", nil }},
+		Bot: &bot.Client{BaseURL: e.ai.srv.URL, Token: func(context.Context, string) (string, error) { return "svc-token", nil },
+			IntegrationsURL: e.integ.srv.URL, IntegrationsToken: func(context.Context, string) (string, error) { return "svc-integrations", nil }},
+		Agents: e.reg,
+	}
+	if err := e.reg.Follow(ctx, e.bus.JetStream()); err != nil {
+		t.Fatal(err)
 	}
 	e.svc.Background(ctx)
 	e.hub = &webchat.Hub{}
 	if err := e.bus.Watch(ctx, e.hub.Feed); err != nil {
+		t.Fatal(err)
+	}
+	e.inbox = &server.InboxHub{}
+	if err := e.bus.Watch(ctx, e.inbox.Feed); err != nil {
 		t.Fatal(err)
 	}
 	go func() { _ = e.bus.Serve(ctx, e.svc.HandleCommand) }()
@@ -156,7 +171,7 @@ func newEnv(t *testing.T) *env {
 	e.priv = priv
 	keys, _ := auth.ParseJWKS(auth.JWKSFor(pub, "k1"))
 	srv := &server.Server{
-		Svc: e.svc, Log: log, PublicURL: "https://zc.example",
+		Svc: e.svc, Log: log, PublicURL: "https://zc.example", Inbox: e.inbox,
 		Verifier: &auth.Verifier{Keys: auth.StaticKeys(keys), Issuer: "zenconnect", Audience: "channels"},
 		Webchat:  &webchat.Handler{Svc: e.svc, Tokens: webchat.NewTokens(nil), Hub: e.hub, Log: log},
 		WhatsApp: &whatsapp.Handler{Svc: e.svc, Log: log},
@@ -644,6 +659,49 @@ func newFakeAI(t *testing.T) *fakeAI {
 	return f
 }
 
+// ---------------------------------------------------------------------------
+// Fake integrations (tool catalogue + invoke, ADR 0023)
+// ---------------------------------------------------------------------------
+
+type fakeInteg struct {
+	srv     *httptest.Server
+	mu      sync.Mutex
+	invokes []map[string]any
+}
+
+func newFakeInteg(t *testing.T) *fakeInteg {
+	f := &fakeInteg{}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/integrations/tools"):
+			_, _ = io.WriteString(w, `{"items":[{"name":"create_booking","kind":"write","capability":"booking"},
+			  {"name":"crm_lookup_contact","kind":"read","capability":"contact_lookup"}]}`)
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/invoke"):
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			req["_auth"] = r.Header.Get("Authorization")
+			req["_path"] = r.URL.Path
+			f.mu.Lock()
+			f.invokes = append(f.invokes, req)
+			n := len(f.invokes)
+			f.mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"result":{"booking_id":"INST-7741","slot":"Thu 13:00","status":"confirmed"},"grant_id":"grant-%d","run_id":"run-%d","replayed":false}`, n, n)
+		default:
+			w.WriteHeader(404)
+			_, _ = io.WriteString(w, `{"code":"not_found"}`)
+		}
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeInteg) calls() []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]map[string]any(nil), f.invokes...)
+}
+
 func (f *fakeAI) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -665,7 +723,12 @@ func (e *env) stream(path string) (<-chan map[string]any, func()) {
 		b, _ := io.ReadAll(res.Body)
 		e.t.Fatalf("stream: %d %s", res.StatusCode, b)
 	}
-	ch := make(chan map[string]any, 32)
+	return readSSE(res), cancel
+}
+
+// readSSE decodes the data lines of an event stream.
+func readSSE(res *http.Response) <-chan map[string]any {
+	ch := make(chan map[string]any, 256)
 	go func() {
 		defer res.Body.Close()
 		sc := bufio.NewScanner(res.Body)
@@ -674,12 +737,15 @@ func (e *env) stream(path string) (<-chan map[string]any, func()) {
 			if d, ok := strings.CutPrefix(line, "data: "); ok {
 				var m map[string]any
 				if json.Unmarshal([]byte(d), &m) == nil {
-					ch <- m
+					select {
+					case ch <- m:
+					default:
+					}
 				}
 			}
 		}
 	}()
-	return ch, cancel
+	return ch
 }
 
 func next(t *testing.T, ch <-chan map[string]any, typ string) map[string]any {

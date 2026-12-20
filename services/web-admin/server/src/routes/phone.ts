@@ -25,6 +25,8 @@ import { serviceUrl } from "./services.js";
 type P = { Params: { tid: string; id: string }; Querystring: { q?: string; limit?: string; download?: string } };
 
 const MEMBERS: Role[] = ["tenant_admin", "supervisor", "agent", "developer"];
+/** How long one company's list of signed-in phones is reused (GET agent/phones). */
+export const PHONES_TTL_MS = 5000;
 const CALL_CENTER: Role[] = ["agent", "supervisor", "tenant_admin"];
 
 const VmAction = z.object({ action: z.enum(["read", "unread"]) });
@@ -96,7 +98,8 @@ export async function phoneRoutes(api: FastifyInstance, ctx: Ctx) {
         `SELECT s.username AS extension, s.display_name AS name, u.display_name AS person, s.id::text AS id, u.id::text AS user_id
            FROM sip_subscribers s
            LEFT JOIN web_users u ON u.sip_subscriber_id = s.id AND NOT u.disabled
-          WHERE $1 = '' OR s.username LIKE $1 || '%' OR s.display_name ILIKE '%' || $1 || '%' OR u.display_name ILIKE '%' || $1 || '%'
+          WHERE NOT EXISTS (SELECT 1 FROM extension_settings x WHERE x.subscriber_id = s.id AND x.hidden)
+            AND ($1 = '' OR s.username LIKE $1 || '%' OR s.display_name ILIKE '%' || $1 || '%' OR u.display_name ILIKE '%' || $1 || '%')
           ORDER BY s.username
           LIMIT $2`,
         [q.replace(/[%_\\]/g, ""), limit + 1],
@@ -114,6 +117,47 @@ export async function phoneRoutes(api: FastifyInstance, ctx: Ctx) {
       })),
       truncated: r.rows.length > limit,
     };
+  });
+
+  // ---- phones online -----------------------------------------------------------------------------
+  // Which colleagues have a phone signed in (desk phone, softphone or app), so the dialer can say
+  // "phone online/offline" before a call. Extensions only, the same people the directory lists (hidden
+  // staff left out). pbx-control answers from the phone system's registrations; the answer is kept for
+  // a few seconds per company so a room of open dialers asks the phone system once.
+  const phonesCache = new Map<string, { at: number; online: string[] }>();
+  api.get<P>("/tenants/:tid/agent/phones", async (req, reply) => {
+    const { tid } = req.params;
+    await requireTenant(req, ctx.db, tid, MEMBERS);
+    reply.header("Cache-Control", "no-store");
+    const hit = phonesCache.get(tid);
+    if (hit && Date.now() - hit.at < PHONES_TTL_MS) return { online: hit.online, checked_at: new Date(hit.at).toISOString() };
+    if (!ctx.bus.hasNats) throw new Problem(503, "phone_system_unavailable", "Phone system not connected", "This console is not connected to the phone system.");
+    const ev = makeEvent({ tenantId: tid, domain: "pbx", event: "cmd.registrations", data: {} });
+    let res: Record<string, unknown>;
+    try {
+      res = await ctx.bus.request(ev.subject, ev.envelope, 4000);
+    } catch {
+      throw new Problem(503, "phone_system_unavailable", "Phone system did not answer", "The phone system did not answer. Try again in a moment.");
+    }
+    // A company whose extensions the phone system has not been given yet has no phone signed in.
+    if (res.ok !== true && res.code === "unknown_tenant") res = { ok: true, extensions: [] };
+    if (res.ok !== true || !Array.isArray(res.extensions)) {
+      throw new Problem(502, "phone_system_failed", "Phone system error", "The phone system could not list signed-in phones.");
+    }
+    const registered = (res.extensions as unknown[]).filter((x): x is string => typeof x === "string" && /^[0-9]{2,8}$/.test(x));
+    const r = await ctx.db.tenant(tid, (c) =>
+      c.query<{ extension: string }>(
+        `SELECT s.username AS extension FROM sip_subscribers s
+          WHERE s.username = ANY($1::text[])
+            AND NOT EXISTS (SELECT 1 FROM extension_settings x WHERE x.subscriber_id = s.id AND x.hidden)
+          ORDER BY s.username`,
+        [registered],
+      ),
+    );
+    const at = Date.now();
+    const online = r.rows.map((x) => x.extension);
+    phonesCache.set(tid, { at, online });
+    return { online, checked_at: new Date(at).toISOString() };
   });
 
   // ---- voicemail ---------------------------------------------------------------------------------

@@ -127,6 +127,11 @@ func FromTarget(t Target, onError func(error)) (Recognizer, error) {
 		loc = Local
 	}
 	switch t.Provider {
+	case "openrouter":
+		if base != routerBase || t.APIKey == "" || t.Model != "openai/whisper-large-v3" || loc != Cloud {
+			return nil, errors.New("invalid OpenRouter speech target")
+		}
+		return &openRouter{key: t.APIKey, model: t.Model}, nil
 	case "deepgram":
 		u := ""
 		if base != "" {

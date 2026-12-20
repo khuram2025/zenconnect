@@ -129,8 +129,32 @@ type Store interface {
 	// PurgeCallLogs deletes finished jobs older than keep, across tenants.
 	PurgeCallLogs(ctx context.Context, keep time.Duration) (int64, error)
 
+	// AppendAudit writes one row to the shared audit_log (migration 003,
+	// append-only): actor_user_id is empty for service actions.
+	AppendAudit(ctx context.Context, tenantID string, e AuditEntry) error
+
+	// ActionRuns: write actions keyed by idempotency key, with what undo needs (migration 072).
+	ActionRuns
+	Activity
+	// CustomActions: no-code REST actions and the egress allow-list (migration 083).
+	CustomActions
+	// WriteQueue: writes kept while a system is down (migration 084).
+	WriteQueue
+	// Webhooks: outbound webhook subscriptions and deliveries (migration 085).
+	Webhooks
+	// Reminders: scheduled messages channels sends (migration 105).
+	Reminders
+
 	Ping(ctx context.Context) error
 	Close()
+}
+
+// AuditEntry is one audit_log row.
+type AuditEntry struct {
+	ActorUserID string // web user id, or "" for a service
+	Action      string
+	Target      string
+	Detail      map[string]any
 }
 
 // connCursor encodes (created_at, id) for connection paging.

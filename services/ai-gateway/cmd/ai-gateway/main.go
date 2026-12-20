@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -18,7 +19,10 @@ import (
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/catalog"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/config"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/events"
+	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/features"
+	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/grant"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/meter"
+	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/permissions"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/providers"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/router"
 	"github.com/khuram2025/zenconnect/services/ai-gateway/internal/secrets"
@@ -75,20 +79,34 @@ func run(log *slog.Logger) error {
 	} else {
 		keys = &auth.RemoteJWKS{URL: env("AUTH_JWKS_URL", "http://127.0.0.1:8090/api/v1/auth/jwks.json")}
 	}
-	// Internal callers that sign their own service tokens (conv-intel, ...).
-	if dir := os.Getenv("AUTH_JWKS_DIR"); dir != "" {
-		callers, err := auth.LoadJWKSDir(dir, nil)
+	_, remote := keys.(*auth.RemoteJWKS)
+	// Keys in the shared JWKS that belong to one service (ADR 0025), e.g. voice-agent=service:voice-agent.
+	if b := os.Getenv("AUTH_BOUND_KEYS"); b != "" {
+		subjects, err := auth.ParseBoundKeys(b)
 		if err != nil {
-			return err
+			return fmt.Errorf("AUTH_BOUND_KEYS: %w", err)
 		}
-		if static, ok := keys.(auth.StaticKeys); ok {
-			if keys, err = auth.LoadJWKSDir(dir, static); err != nil {
+		keys = auth.Bound{KeySource: keys, Subjects: subjects}
+	}
+	// Internal callers that sign their own service tokens, one <service>.json per service; each key
+	// signs only for service:<service>. Re-read on change, so key rotation needs no restart.
+	if dir := os.Getenv("AUTH_JWKS_DIR"); dir != "" {
+		callers := &auth.CallerDir{Dir: dir, OnError: func(err error) { log.Error("caller keys: reload failed, keeping the last good set", "err", err) }}
+		if err := callers.Load(); err != nil {
+			return fmt.Errorf("AUTH_JWKS_DIR: %w", err)
+		}
+		if !remote {
+			dup, err := auth.Overlap(ctx, keys, callers)
+			if err != nil {
 				return err
 			}
-		} else {
-			keys = auth.Merged{keys, callers}
+			if len(dup) > 0 {
+				return fmt.Errorf("AUTH_JWKS_DIR: key ids %v are also in the shared JWKS", dup)
+			}
 		}
-		log.Info("caller keys loaded", "dir", dir, "keys", len(callers))
+		n, _ := callers.Keys(ctx)
+		keys = auth.Merged{keys, callers}
+		log.Info("caller keys loaded", "dir", dir, "keys", len(n))
 	}
 
 	var pub events.Publisher = &events.LogPublisher{Log: log}
@@ -154,6 +172,25 @@ func run(log *slog.Logger) error {
 		prices[k] = p
 	}
 	m := meter.New(prices)
+	// Durable usage and daily budgets (P2-19, migration 095): flushed about once a second and on shutdown.
+	if svc != nil {
+		m.UseStore(settings.UsageStore{Store: svc.Store}, func(tid string, h meter.Hit) {
+			pub.Publish(context.Background(), tid, "budget."+h.Kind, "", "budget/"+h.Budget.Scope+"/"+h.Budget.ScopeID, map[string]any{
+				"day": h.Day, "scope": h.Budget.Scope, "scope_id": h.Budget.ScopeID, "daily_usd": h.Budget.DailyUSD,
+				"spent_usd": h.Budget.SpentUSD, "action": h.Budget.Action, "warn_pct": h.Budget.WarnPct, "stopped": h.Budget.Stopped,
+			})
+			log.Warn("AI budget "+h.Kind, "tenant_id", tid, "scope", h.Budget.Scope, "scope_id", h.Budget.ScopeID, "spent_usd", h.Budget.SpentUSD, "daily_usd", h.Budget.DailyUSD)
+		}, func(what string, err error) {
+			if err != nil {
+				log.Warn("AI usage store: "+what, "err", err)
+			}
+		})
+		flushed := make(chan struct{})
+		go func() { m.Run(ctx, time.Second); close(flushed) }()
+		defer func() { <-flushed }()
+	} else {
+		log.Warn("DATABASE_URL not set: AI usage is kept in memory only and daily budgets are off")
+	}
 	go func() {
 		t := time.NewTicker(10 * time.Minute)
 		defer t.Stop()
@@ -167,7 +204,44 @@ func run(log *slog.Logger) error {
 		}
 	}()
 
-	srv := &server.Server{
+	// Action grants (ADR 0023): the gateway's own key; its public half goes to integrations only.
+	var grants *grant.Signer
+	switch kid := env("AI_GATEWAY_GRANT_KID", "ai-gateway"); {
+	case os.Getenv("AI_GATEWAY_GRANT_KEY") != "":
+		if grants, err = grant.SignerFromHex(os.Getenv("AI_GATEWAY_GRANT_KEY"), kid); err != nil {
+			return fmt.Errorf("AI_GATEWAY_GRANT_KEY: %w", err)
+		}
+	case os.Getenv("AI_GATEWAY_GRANT_KEY_FILE") != "":
+		if grants, err = grant.LoadSigner(os.Getenv("AI_GATEWAY_GRANT_KEY_FILE"), kid); err != nil {
+			return err
+		}
+	}
+	if grants != nil {
+		log.Info("action grants on", "kid", grants.Kid)
+	} else {
+		log.Warn("AI_GATEWAY_GRANT_KEY not set: no action grants, so integrations refuses AI write actions")
+	}
+
+	// AI off switches (ADR 0024): the appliance's own list works with no database.
+	off, unknown := features.Parse(os.Getenv("AI_GATEWAY_FEATURES_OFF"))
+	if len(unknown) > 0 {
+		return fmt.Errorf("AI_GATEWAY_FEATURES_OFF: unknown feature(s) %s", strings.Join(unknown, ", "))
+	}
+	sw := &features.Switches{Appliance: off}
+	if svc != nil {
+		sw.Source = settings.FeatureSource{Store: svc.Store}
+	}
+	if len(off) > 0 {
+		log.Warn("AI features turned off for the whole appliance", "features", strings.Join(off, ","))
+	}
+
+	// Company AI action permissions (P3-03): cached 30 s, so a change applies within a minute everywhere.
+	perms := &permissions.Set{}
+	if svc != nil {
+		perms.Source = server.PermissionSource{Store: svc.Store}
+	}
+
+	srv := &server.Server{Grants: grants, Features: sw, Permissions: perms,
 		Cfg: cfg, Router: router.New(provs, missing, cfg.Providers), Meter: m, Events: pub, Log: log, Ready: ready, Settings: svc,
 		Verifier: &auth.Verifier{Keys: keys, Issuer: env("AUTH_ISSUER", "zenconnect"), Audience: env("AUTH_AUDIENCE", "ai-gateway")},
 	}

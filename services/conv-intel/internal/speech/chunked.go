@@ -14,6 +14,8 @@ type transcribeFunc func(ctx context.Context, audio []int16, rate int, langs []s
 // chunkStream is a Stream for providers that transcribe whole utterances:
 // a Segmenter cuts the audio and transcribe runs per utterance.
 type chunkStream struct {
+	batchLines  func(context.Context, SegEvent, int, []string) ([]Result, error)
+	batchErr    error // read only after done closes
 	name        string
 	cfg         Config
 	tr          transcribeFunc
@@ -37,8 +39,11 @@ type op struct {
 var errClosed = errors.New("stream closed")
 
 func newChunkStream(ctx context.Context, name string, cfg Config, tr transcribeFunc, partialText bool) *chunkStream {
+	return startChunkStream(ctx, name, cfg, tr, partialText, nil)
+}
+func startChunkStream(ctx context.Context, name string, cfg Config, tr transcribeFunc, partialText bool, lines func(context.Context, SegEvent, int, []string) ([]Result, error)) *chunkStream {
 	ctx, cancel := context.WithCancel(ctx)
-	s := &chunkStream{name: name, cfg: cfg, tr: tr, partialText: partialText, ctx: ctx, cancel: cancel,
+	s := &chunkStream{batchLines: lines, name: name, cfg: cfg, tr: tr, partialText: partialText, ctx: ctx, cancel: cancel,
 		ops: make(chan op, 512), out: make(chan Result, 64), done: make(chan struct{})}
 	go s.loop()
 	return s
@@ -75,6 +80,13 @@ func (s *chunkStream) Close() error {
 	err := s.send(op{kind: "close"})
 	if err == nil {
 		<-s.done
+		if s.cfg.Batch {
+			s.closeOnce.Do(s.cancel)
+			return s.batchErr
+		}
+	} else if s.cfg.Batch {
+		s.closeOnce.Do(s.cancel)
+		return err
 	}
 	s.closeOnce.Do(s.cancel)
 	return nil
@@ -84,6 +96,11 @@ func (s *chunkStream) loop() {
 	defer close(s.done)
 	defer close(s.out)
 	seg := NewSegmenter(s.cfg.SampleRate)
+	if s.batchLines != nil {
+		// Keep conversational context on each recording leg. Avoid copying partials.
+		seg.EndSilenceMS, seg.MaxUtterMS, seg.PartialEvery = 12000, 48000, 0
+		seg.PreRollMS = 320
+	}
 	langs := s.cfg.LanguageHints
 	emit := func(r Result) {
 		r.Provider = s.name
@@ -93,8 +110,30 @@ func (s *chunkStream) loop() {
 		}
 	}
 	final := func(ev SegEvent, fromFinalize bool) {
+		if s.batchErr != nil {
+			return
+		}
+		if s.batchLines != nil {
+			lines, err := s.batchLines(s.ctx, ev, s.cfg.SampleRate, langs)
+			if err != nil {
+				s.batchErr = err
+				return
+			}
+			if len(lines) == 0 && fromFinalize {
+				emit(Result{Final: true, StartMS: ev.EndMS, EndMS: ev.EndMS, FromFinalize: true})
+			}
+			for i, r := range lines {
+				r.FromFinalize = fromFinalize && i == len(lines)-1
+				emit(r)
+			}
+			return
+		}
 		text, lang, conf, err := s.tr(s.ctx, ev.Audio, s.cfg.SampleRate, langs, false)
 		if err != nil {
+			if s.cfg.Batch {
+				s.batchErr = err
+				return
+			}
 			text, conf = "", 0
 		}
 		if lang == "" {
@@ -111,6 +150,12 @@ func (s *chunkStream) loop() {
 		}
 		switch o.kind {
 		case "write":
+			// Prefer a pause near the end of a long window over cutting the next word.
+			if s.batchLines != nil && seg.InSpeech() && seg.ms(seg.pos-seg.uttStart) >= 40000 && seg.SilenceMS() >= 750 {
+				if ev, ok := seg.Flush(); ok {
+					final(ev, false)
+				}
+			}
 			for _, ev := range seg.Feed(o.pcm) {
 				switch ev.Kind {
 				case "tick":

@@ -23,6 +23,9 @@ type Policy struct {
 	// Selected mode: record calls that touch one of these queues or extensions.
 	QueueIDs   []string `json:"queue_ids"`
 	Extensions []string `json:"extensions"`
+	// In selected mode, nil keeps the usual queue and extension matching.
+	// An explicit list limits internal calls to those involving a listed extension.
+	InternalExtensions []string `json:"internal_extensions"`
 	// Always mode: never record calls of these extensions automatically
 	// (a person with the right can still start one).
 	ExcludeExtensions []string `json:"exclude_extensions"`
@@ -97,6 +100,16 @@ func (p *Policy) Validate() error {
 	}
 	p.QueueIDs = check("queue_ids", p.QueueIDs, queueRe)
 	p.Extensions = check("extensions", p.Extensions, extRe)
+	if p.InternalExtensions != nil {
+		p.InternalExtensions = check("internal_extensions", p.InternalExtensions, extRe)
+		if p.Mode == ModeSelected {
+			for _, ext := range p.InternalExtensions {
+				if !slices.Contains(p.Extensions, ext) {
+					errs = append(errs, fmt.Errorf("internal extension %s must also be selected", ext))
+				}
+			}
+		}
+	}
 	p.ExcludeExtensions = check("exclude_extensions", p.ExcludeExtensions, extRe)
 	if p.Mode == ModeSelected && len(p.QueueIDs) == 0 && len(p.Extensions) == 0 {
 		errs = append(errs, fmt.Errorf("selected mode needs at least one queue or extension"))
@@ -131,6 +144,14 @@ func (p Policy) Decide(c Call) Decision {
 		return Decision{false, "direction " + c.Direction + " not recorded"}
 	}
 	if p.Mode == ModeSelected {
+		if c.Direction == "internal" && p.InternalExtensions != nil {
+			for _, ext := range c.Extensions {
+				if slices.Contains(p.InternalExtensions, ext) && slices.Contains(p.Extensions, ext) {
+					return Decision{true, ""}
+				}
+			}
+			return Decision{false, "internal call outside selected extensions"}
+		}
 		if c.QueueID != "" && slices.Contains(p.QueueIDs, c.QueueID) {
 			return Decision{true, ""}
 		}

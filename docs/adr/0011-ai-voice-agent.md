@@ -93,20 +93,33 @@ Events, in the CloudEvents envelope of ADR 0003:
 |-------|------|
 | `voice.started` | the stream connected and the agent is about to speak |
 | `voice.utterance` | each final caller or agent sentence (`role`, `text`, `language`, `interrupted`) |
-| `voice.approval_requested` | a tool needs a supervisor's approval |
+| `voice.approval_requested` | a tool needs a supervisor's approval (`approval_id, tool, arguments, approver_roles, reasons, requested_at, timeout_s`) |
+| `voice.approval_decided` | a supervisor approved or refused it (`approval_id, tool, approved, by, role, waited_ms`; P3-04) |
+| `voice.approval_expired` | nobody decided within 90 s: the action does not run and the caller goes to a person (handoff reason `policy`; P3-04) |
 | `voice.handoff_requested` | the brief for the human agent (section 5) |
 | `voice.taken_over` | a supervisor took the call |
 | `voice.tool_denied`, `voice.tool_failed`, `voice.provider_failed` | for reporting and alerts |
+| `voice.tool_called` | a tool finished: `tool`, `ms`, `turn` (no arguments or results: they can hold customer data) |
+| `voice.turn_latency` | the first reply audio of a caller turn was queued: `turn`, `endpoint_ms` (caller silence before the turn was judged over), `stt_final_ms` (end of turn to final text), `model_first_text_ms`, `tts_ms`, `eot_to_first_audio_ms` |
 | `voice.ended` | once per session, with the reporting payload |
 
 `voice.ended` data: `channel`, `agent_id`, `agent_name`, `flow_id`, `language`,
 `languages_used`, `intent`, `started_at`, `ended_at`, `duration_sec`, `turns`, `outcome`
 (`contained | handoff | abandoned | error`), `flow_outcome`, `handoff_reason`,
-`handoff_queue`, `contact_id`, `tools_called`, `barge_ins`, `ai_profile`, `outputs`.
+`handoff_queue`, `contact_id`, `tools_called`, `barge_ins`, `ai_profile`, `outputs`, `latency_ms` (the
+`voice.turn_latency` data of each turn).
 
 Commands, request/reply, queue group `voice-agent`:
 `zc.<tid>.voice.cmd.{session_open,takeover,whisper,approve,end}`. The same actions are on
 REST under `/api/v1/tenants/{tid}/voice/sessions/{sid}/…` for supervisors.
+
+conv-intel consumes `voice.started`, `voice.utterance`, `voice.tool_failed`, `voice.tool_denied`,
+`voice.provider_failed` and `voice.ended` (durable consumer `conv-intel-voice`, migration 100): each session
+becomes a conversation with call id `ai:<session_id>` (redacted lines, no live copilot or compliance timers),
+its facts (outcome, handoff reason, disclosure, tool and provider problems) are kept with it, and the post-call
+job scores it with the AI agents' scorecards (`applies_to = ai_agents`, starter "AI agent conversation"). A call
+handed to a person keeps its own conversation for the person's part, scored with the people's scorecards.
+Test calls (P2-04) publish nothing and are not scored.
 
 `voice` carries personal data (transcripts, caller numbers) and is added to ADR 0003's
 list of domains with retention limits.
@@ -121,6 +134,15 @@ emergency words. It:
    `brief` (two sentences for the agent's screen or whisper), `summary`, `sentiment`,
    `intent`, `identity`, `tried`, `reason`, `language`. The gateway writes the brief when
    it can; otherwise it is built from rules, so a handoff never waits on the model.
+   Since P2-06 it also carries `actions` (each tool the AI tried: `tool`, `label`, `outcome`
+   one of done, simulated, not allowed, caller said no, not approved, failed; names only,
+   never arguments or results), `agent {id, name}`, `turns` and `handed_over_at`.
+   web-admin keeps the brief with the live call and shows it on the agent desktop while the
+   call rings (`GET /tenants/{tid}/live/calls/{call_id}` -> `brief`), so the agent reads it
+   before answering and does not ask a verified caller to identify again. The live stream
+   carries only `{call_id}` for this event; the brief itself follows the call detail's access
+   rule (supervisors, or the agent the call is offered to). Waiting time is the ACD's
+   `enqueued_at`, which is the moment of the handover.
 2. sends `zc.<tid>.call.cmd.transfer` with `target {type:"queue", value}` and
    `enqueue {queue_name, language, required_skills, intent, priority}` for the ACD
    (ADR 0005). `required_skills` comes from the agent's per-language skills.
@@ -164,6 +186,64 @@ Model text is normalised before TTS per sentence, in the language of that senten
 script: money with currency names and Arabic number-noun agreement, dates, times, phone
 numbers digit by digit, IBANs, e-mail addresses, order references and percentages. Agents
 can add a pronunciation lexicon and choose day-first or month-first dates.
+
+### 10. Durable sessions (build plan P2-07)
+
+A runtime can die mid-call (crash, out of memory, `docker kill`). The caller
+must reach a person within 3 s, and the person must still get a brief.
+
+- **Caller.** The media WebSocket closes when the process dies. The media
+  gateway pings every `WS_PING_INTERVAL_S` (0.5 s) with a `WS_PING_TIMEOUT_S`
+  (1.25 s) timeout and waits at most `WS_CLOSE_TIMEOUT_S` (0.25 s) for the
+  close handshake, so a hung process is noticed within about 2 s. (With the
+  library's default 10 s close wait a frozen runtime took about 12.6 s, and
+  with 1 s / 1.5 s / 0.5 s about 4 s, on ZCC; the target is the caller with
+  a person within 3 s.)
+  pbx-control sees a close without an end frame (`call.ai_ended` reason
+  `no_end_frame`) and runs the fallbacks from `session_open`: the agent's
+  handover queue, then the route's. This depends on no runtime being alive.
+- **Brief and record.** Each runtime writes a checkpoint of each live session
+  to the NATS KV bucket `zc_voice_sessions` (key `s.<tid>.<session>`, TTL 6 h)
+  whenever the conversation changes. It also writes a heartbeat `i.<instance>`
+  every second.
+- **Claiming.** Every runtime follows the bucket. A session whose runtime has
+  not beaten for `VOICE_AGENT_DURABLE_STALE_S` (3 s), or that marked itself
+  gone, is claimed by deleting its key at the revision seen. Only one claimer
+  wins. The claimer publishes `voice.handoff_requested` (brief from the
+  checkpoint, reason `runtime_lost`, `recovered: true`) and `voice.ended`
+  (outcome `handoff`). With one runtime (the appliance), the restarted process
+  claims at start.
+- **Payments.** While a card number may be spoken, the checkpoint holds no
+  caller words.
+- **Clean exit.** A clean stop drains for `VOICE_AGENT_DRAIN_SECONDS` (default
+  5) and hands callers over itself.
+- **Switch.** `VOICE_AGENT_DURABLE=0` turns checkpoints off.
+
+`tests/phase2o_test.sh` kills and freezes the runtime mid-call on the
+appliance.
+
+### 11. Language detection and switching (build plan P5-07)
+
+The caller's language is decided per finished caller turn, before the reply, by `voice_agent/language.py`:
+
+- **Two signals.** The recognizer's language label and the words. Arabic letters decide against any label (a
+  recognizer only writes them when it decoded Arabic); so does a sentence of four or more clear words. Arabizi
+  (Arabic in Latin letters, "abi a3ref") counts as Arabic. Words both groups say ("ok", "thank you", "yalla",
+  "inshallah", "salam alaikum") carry no language, and the label on them alone is too weak to switch.
+- **When to switch.** At once on a clear utterance (two or more words, evidence 0.9 or more), so the reply to
+  it is already in the new language; on the first telling utterance of a call that came without a language
+  (greetings do not settle it); or after two weaker utterances in a row. A call with a known language (IVR
+  choice, campaign, transfer) needs clear evidence from the start. Only the agent's `languages` count.
+- **Effects.** The system prompt, the voice and number reading, the recognizer's language hints and the
+  handoff's language skill follow `lang`; test calls show a `language` step in the debug trace. Console test
+  calls type text without a label, so the words decide.
+- **Messaging.** `services/channels` runs a port (`core/language.go`) over the customer's messages for the AI
+  agent's answer language and stores the conversation's language when it changes, so a handover routes with the
+  right `lang_<code>` skill. Both implementations are checked against `tests/data/language/calls.jsonl` (500
+  synthetic calls with noisy labels, `tests/tools/gen_language_calls.py`): right by the second utterance 99.6%,
+  switches followed in the same turn 100%, no wrong switches; the Go port decides identically on every utterance
+  and its word lists are checked against the Python ones. Real-audio accuracy waits for the recognition bake-off
+  (P5-01/P5-02); the label noise in the test calls (10% wrong, 5% missing) is an assumption until then.
 
 ## Consequences
 

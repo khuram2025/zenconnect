@@ -1,28 +1,33 @@
-import { useMemo, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
-import { CalendarRange, Headset, LayoutDashboard, ListOrdered, PhoneCall } from "lucide-react";
+import { CalendarRange, Headset, Sparkles, LayoutDashboard, ListOrdered, MessagesSquare, PhoneCall } from "lucide-react";
 import { cn } from "@/lib/cn";
-import { useTenantId } from "@/lib/session";
+import { rolesIn, useMe, useTenantId } from "@/lib/session";
 import { ServiceGate } from "@/lib/svc";
 import { PERIODS, QUICK, rangeText, type PeriodSel, type TimePeriod } from "@/lib/analytics";
 import { Select } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { Dialog } from "@/components/ui/dialog";
+import { AskContactCenter } from "@/components/AskContactCenter";
 import { OverviewSection } from "@/components/analytics/OverviewSection";
 import { QueuesSection } from "@/components/analytics/QueuesSection";
 import { AgentsSection } from "@/components/analytics/AgentsSection";
 import { AllCallsSection } from "@/components/analytics/AllCallsSection";
+import { ConversationsSection } from "@/components/analytics/ConversationsSection";
 
-export type Section = "overview" | "queues" | "agents" | "calls";
+export type Section = "overview" | "conversations" | "queues" | "agents" | "calls";
 
 const SECTIONS: Array<{ id: Section; label: string; icon: ReactNode; hint: string }> = [
   { id: "overview", label: "Overview", icon: <LayoutDashboard />, hint: "Every call across the company: volume, results, busiest times, people and lines" },
+  { id: "conversations", label: "Conversations", icon: <MessagesSquare />, hint: "Customer conversations: AI and agent resolution, satisfaction and first-contact resolution" },
   { id: "queues", label: "Queues", icon: <ListOrdered />, hint: "Service level, waiting and abandoned calls, per queue" },
   { id: "agents", label: "Agents", icon: <Headset />, hint: "Handled contacts, handle time, occupancy and every extension's calls" },
   { id: "calls", label: "All calls", icon: <PhoneCall />, hint: "Every call with filters, search, recordings and export" },
 ];
 
 /**
- * Analytics (supervisors and tenant admins): ?section=overview|queues|agents|calls and
+ * Analytics (supervisors and tenant admins): ?section=overview|conversations|queues|agents|calls and
  * ?time_period=today|yesterday|7d|30d|90d|6m|12m|wtd|mtd|lm|ytd|custom (&from=&to= as YYYY-MM-DD),
  * plus drill-downs (&queue=, &agent=, &extension=) so any view can be bookmarked or shared.
  */
@@ -46,6 +51,10 @@ export function AnalyticsPage() {
   const go = (s: Section, extra: Record<string, string | null> = {}) => nav({ section: s, queue: null, agent: null, extension: null, ...extra });
 
   const current = SECTIONS.find((s) => s.id === section)!;
+  const { data: me } = useMe();
+  const roles = rolesIn(me);
+  const canAsk = roles.has("supervisor") || roles.has("tenant_admin");
+  const [asking, setAsking] = useState(false);
   return (
     <div className="mx-auto max-w-[1400px] px-6 py-8">
       <div className="mb-5 flex flex-wrap items-end justify-between gap-4">
@@ -53,8 +62,17 @@ export function AnalyticsPage() {
           <h1 className="text-[22px] font-semibold tracking-tight">Analytics</h1>
           <p className="mt-1 text-[13.5px] text-muted-fg">{current.hint}.</p>
         </div>
-        <PeriodPicker sel={sel} onChange={(tp, from, to) => nav({ time_period: tp, from: from ?? null, to: to ?? null })} />
+        <div className="flex flex-wrap items-start gap-2">
+          {canAsk && <Button variant="secondary" onClick={() => setAsking(true)}><Sparkles className="h-4 w-4 text-ai" />Ask AI</Button>}
+          <PeriodPicker sel={sel} onChange={(tp, from, to) => nav({ time_period: tp, from: from ?? null, to: to ?? null })} />
+        </div>
       </div>
+      {canAsk && (
+        <Dialog open={asking} onOpenChange={setAsking} wide title="Ask your contact center"
+          description="Numbers come from the reports, reasons from the conversations. Every answer shows its sources.">
+          <AskContactCenter compact autoFocus className="border-0 bg-transparent p-0" />
+        </Dialog>
+      )}
 
       <nav className="mb-5 flex gap-1 overflow-x-auto border-b border-border scroll-thin" role="tablist" aria-label="Analytics sections">
         {SECTIONS.map((s) => (
@@ -71,6 +89,7 @@ export function AnalyticsPage() {
       ) : (
         <ServiceGate service="reporting">
           {section === "overview" && <OverviewSection tid={tid} sel={sel} go={go} />}
+          {section === "conversations" && <ConversationsSection tid={tid} sel={sel} />}
           {section === "queues" && <QueuesSection tid={tid} sel={sel} queue={params.get("queue")} setQueue={(q) => nav({ queue: q })} go={go} />}
           {section === "agents" && <AgentsSection tid={tid} sel={sel} agent={params.get("agent")} setAgent={(a) => nav({ agent: a })} go={go} />}
         </ServiceGate>
@@ -98,7 +117,9 @@ function PeriodPicker({ sel, onChange }: { sel: PeriodSel; onChange: (tp: TimePe
           })}
         </div>
         <div className="w-40">
+          <label htmlFor="analytics-more-periods" className="sr-only">More periods</label>
           <Select
+            id="analytics-more-periods"
             value={QUICK.includes(sel.tp) ? "" : sel.tp}
             placeholder="More periods"
             onValueChange={(v) => {

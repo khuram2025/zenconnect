@@ -325,6 +325,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+p+"/conversations/{cid}/stream", h.wrap(h.stream, true))
 	mux.HandleFunc("POST "+p+"/conversations/{cid}/typing", h.wrap(h.typing, true))
 	mux.HandleFunc("POST "+p+"/conversations/{cid}/close", h.wrap(h.close, true))
+	h.registerLinks(mux)
 }
 
 func (h *Handler) script(w http.ResponseWriter, _ *http.Request) {
@@ -352,6 +353,16 @@ type reqCtx struct {
 	acct      model.Account
 	cfg       Config
 	visitorID string
+	link      *model.ChatLink // chat link page (053); nil for the embeddable widget
+}
+
+// scope is what a visitor token is bound to: the widget's account, or one chat link. A
+// widget token never works on a link page and the other way round.
+func (rc reqCtx) scope() string {
+	if rc.link != nil {
+		return "link:" + rc.link.ID
+	}
+	return rc.acct.ID
 }
 
 func (h *Handler) clientIP(r *http.Request) string {
@@ -409,21 +420,24 @@ func (h *Handler) wrap(fn func(http.ResponseWriter, *http.Request, reqCtx), need
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 		}
-		rc := reqCtx{acct: acct, cfg: cfg}
-		if needToken {
-			tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if tok == "" {
-				tok = r.URL.Query().Get("token") // EventSource cannot set headers
-			}
-			vid, ok := h.Tokens.Verify(tok, acct.TenantID, acct.ID)
-			if !ok {
-				jsonErr(w, 401, "unauthorized", "Start a new chat session")
-				return
-			}
-			rc.visitorID = vid
-		}
-		fn(w, r, rc)
+		h.finish(w, r, reqCtx{acct: acct, cfg: cfg}, fn, needToken)
 	}
+}
+
+func (h *Handler) finish(w http.ResponseWriter, r *http.Request, rc reqCtx, fn func(http.ResponseWriter, *http.Request, reqCtx), needToken bool) {
+	if needToken {
+		tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if tok == "" {
+			tok = r.URL.Query().Get("token") // EventSource cannot set headers
+		}
+		vid, ok := h.Tokens.Verify(tok, rc.acct.TenantID, rc.scope())
+		if !ok {
+			jsonErr(w, 401, "unauthorized", "Start a new chat session")
+			return
+		}
+		rc.visitorID = vid
+	}
+	fn(w, r, rc)
 }
 
 func originAllowed(list []string, origin string) bool {
@@ -456,6 +470,14 @@ func decode(r *http.Request, v any) error {
 }
 
 func (h *Handler) config(w http.ResponseWriter, _ *http.Request, rc reqCtx) {
+	if l := rc.link; l != nil {
+		writeJSON(w, 200, map[string]any{
+			"title": l.Title, "subtitle": l.Subtitle, "color": l.Color, "greeting_text": l.GreetingText,
+			"language": l.Language, "ask_name": true, "ask_email": true, "require_name": true, "require_email": true,
+			"enabled": rc.acct.Enabled,
+		})
+		return
+	}
 	c := rc.cfg
 	writeJSON(w, 200, map[string]any{
 		"title": c.Title, "subtitle": c.Subtitle, "color": c.Color, "position": c.Position,
@@ -475,7 +497,7 @@ func (h *Handler) session(w http.ResponseWriter, r *http.Request, rc reqCtx) {
 			return
 		}
 	}
-	vid, ok := h.Tokens.Verify(body.Token, rc.acct.TenantID, rc.acct.ID)
+	vid, ok := h.Tokens.Verify(body.Token, rc.acct.TenantID, rc.scope())
 	if !ok {
 		vid = newVisitorID()
 	}
@@ -490,13 +512,13 @@ func (h *Handler) session(w http.ResponseWriter, r *http.Request, rc reqCtx) {
 		if err != nil {
 			return err
 		}
-		if c.Status != model.StatusClosed {
+		if c.Status != model.StatusClosed && (rc.link == nil || c.LinkID == rc.link.ID) {
 			convID, status = c.ID, visitorStatus(c.Status)
 		}
 		return nil
 	})
 	writeJSON(w, 200, map[string]any{
-		"token": h.Tokens.Issue(rc.acct.TenantID, rc.acct.ID, vid), "visitor_id": vid,
+		"token": h.Tokens.Issue(rc.acct.TenantID, rc.scope(), vid), "visitor_id": vid,
 		"conversation_id": nullable(convID), "status": nullable(status),
 	})
 }
@@ -536,6 +558,18 @@ func (h *Handler) postMessage(w http.ResponseWriter, r *http.Request, rc reqCtx)
 		jsonErr(w, 400, "invalid", "A message of 1 to 4000 characters is required")
 		return
 	}
+	if rc.link != nil && body.ConversationID == "" {
+		// A chat link always asks who is writing before the first message.
+		n := strings.TrimSpace(body.Name)
+		if n == "" || len([]rune(n)) > 100 || strings.ContainsAny(n, "<>\r\n\t") {
+			jsonErr(w, 400, "name_required", "Please enter your name")
+			return
+		}
+		if !emailRe.MatchString(strings.TrimSpace(body.Email)) {
+			jsonErr(w, 400, "email_required", "Please enter a valid e-mail address")
+			return
+		}
+	}
 	if len(body.Name) > 100 {
 		body.Name = body.Name[:100]
 	}
@@ -549,6 +583,11 @@ func (h *Handler) postMessage(w http.ResponseWriter, r *http.Request, rc reqCtx)
 		if d := core.DetectLanguage(body.Text); d != "" {
 			in.Language = d // what they write beats the browser setting
 		}
+	}
+	if rc.link != nil {
+		in.QueueName, in.LinkID = rc.link.QueueName, rc.link.ID
+		g := rc.link.GreetingText
+		in.Greeting = &g
 	}
 	if e := strings.ToLower(strings.TrimSpace(body.Email)); e != "" && emailRe.MatchString(e) {
 		// Unverified: attached only if no other customer holds it (never merges).
@@ -587,6 +626,9 @@ func (h *Handler) ownConversation(ctx context.Context, rc reqCtx, convID string,
 		}
 		cust, err := tx.CustomerByIdentity(ctx, model.Identity{Kind: model.IdentVisitor, Value: rc.visitorID})
 		if err != nil || c.CustomerID != cust || c.AccountID != rc.acct.ID {
+			return store.ErrNotFound
+		}
+		if rc.link != nil && c.LinkID != rc.link.ID {
 			return store.ErrNotFound
 		}
 		if fn != nil {

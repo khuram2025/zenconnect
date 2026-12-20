@@ -9,6 +9,7 @@ import type { Page } from "@/lib/types";
 import { svc, ServiceGate } from "@/lib/svc";
 import { relative } from "@/lib/format";
 import { cn } from "@/lib/cn";
+import { useRegistryAgents } from "@/lib/aiAgentRegistry";
 import { ConfirmDelete, fe } from "@/components/admin";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -19,6 +20,8 @@ import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { CopyField, EmptyState, PageHeader, Skeleton } from "@/components/ui/misc";
+import { ChatLinksSection } from "./ChatLinks";
+import { REMINDER_KINDS, RemindersSection } from "./Reminders";
 
 // ---- channels service shapes (services/channels/openapi.yaml) ----
 export type Channel = DigitalChannel;
@@ -158,6 +161,8 @@ const MESSAGES: Spec[] = [
 ];
 const BOT: Spec[] = [
   { key: "bot.enabled", label: "An AI agent answers first", type: "bool", hint: "It hands over to a person when asked, or when it can't help." },
+  { key: "bot.agent_id", label: "AI agent", type: "select", hint: "A published agent from AI agents brings its tools, languages and hand-over rules. Built-in uses the instructions below." },
+  { key: "bot.email_auto_send", label: "Send the AI agent's email replies without a person", type: "bool", hint: "Off: every AI email reply waits as a draft until a person approves it in the Inbox." },
   { key: "bot.max_turns", label: "Hand over after (customer messages)", type: "number", placeholder: "6", half: true },
   { key: "bot.route", label: "AI gateway route", placeholder: "chat", half: true },
   { key: "bot.system_prompt", label: "Instructions for the AI agent", type: "textarea", placeholder: "You answer questions about our products. Be brief." },
@@ -300,6 +305,8 @@ export function ChannelsPage() {
             })}
           </div>
         )}
+        {!accounts.isLoading && !accounts.error && items.some((a) => a.kind === "chat") && <ChatLinksSection tid={tid} isAdmin={isAdmin} accounts={items} />}
+        {!accounts.isLoading && !accounts.error && items.some((a) => (REMINDER_KINDS as readonly string[]).includes(a.kind)) && <RemindersSection tid={tid} isAdmin={isAdmin} accounts={items} />}
         {editing && <AccountDialog tid={tid} kind={editing.kind} account={editing.account} onClose={(saved) => { setEditing(null); if (saved && !editing.account && saved.kind !== "email") setSetup(saved); }} />}
         {setup && <SetupDialog account={setup} onClose={() => setSetup(null)} />}
         <ConfirmDelete
@@ -353,6 +360,10 @@ function AccountDialog({ tid, kind, account, onClose }: { tid: string; kind: Cha
   const queues = useQuery({ queryKey: ["acd", tid, "queues"], queryFn: () => svc<Page<AcdQueue>>("acd", `tenants/${tid}/queues?limit=200`) });
   const queueOptions = (queues.data?.items ?? []).filter((q) => !q.channels || q.channels.includes(kind)).map((q) => ({ value: q.name, label: q.display_name || q.name }));
   const all = [...KIND_FIELDS[kind].fields, ...ROUTING, ...MESSAGES, ...BOT];
+  // Published registry agents (ADR 0026); "auto" saves as no agent (the built-in assistant).
+  const registry = useRegistryAgents(tid);
+  const agentOptions = [{ value: "auto", label: "Built-in assistant" },
+    ...(registry.data?.items ?? []).filter((a) => a.status === "published" || a.published_version !== null).map((a) => ({ value: a.agent_id, label: a.name }))];
   const [name, setName] = useState(account?.name ?? (kind === "chat" ? "Website chat" : kind === "email" ? "Support mailbox" : C.label));
   const [queue, setQueue] = useState((account && (get(account.config, "queue_name") as string)) ?? "");
   const [vals, setVals] = useState<Record<string, unknown>>(() => {
@@ -457,7 +468,7 @@ function AccountDialog({ tid, kind, account, onClose }: { tid: string; kind: Cha
         {section(KIND_FIELDS[kind].title, KIND_FIELDS[kind].fields.filter((f) => kind !== "sms" || !SMS_ONLY[f.key] || SMS_ONLY[f.key] === vals.provider))}
         {section("Routing", ROUTING)}
         {section("Automatic messages", MESSAGES)}
-        {section("AI agent", BOT)}
+        {section("AI agent", BOT.filter((f) => kind === "email" || f.key !== "bot.email_auto_send").map((f) => (f.key === "bot.agent_id" ? { ...f, options: agentOptions } : f)))}
       </form>
     </Dialog>
   );

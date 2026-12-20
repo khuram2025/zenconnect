@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Chat</title>
+<link rel="stylesheet" href="/l/_/link.css">
+<script src="/l/_/link.js" defer></script>
+</head>
+<body>
+<main class="card" id="card" aria-live="polite">
+  <header class="head" id="head">
+    <h1 id="title">Chat</h1>
+    <p id="subtitle"></p>
+  </header>
+  <p class="greeting" id="greeting" hidden></p>
+  <form class="start" id="start" novalidate hidden>
+    <label><span id="l-name">Your name</span><input id="name" name="name" autocomplete="name" maxlength="100" required></label>
+    <label><span id="l-email">E-mail</span><input id="email" name="email" type="email" autocomplete="email" maxlength="254" required></label>
+    <label><span id="l-msg">How can we help?</span><textarea id="first" name="message" rows="3" maxlength="4000" required></textarea></label>
+    <p class="err" id="start-err" role="alert"></p>
+    <button type="submit" id="start-btn">Start chat</button>
+    <p class="note" id="note">We use your name and e-mail only to answer this chat.</p>
+  </form>
+  <section class="chat" id="chat" hidden>
+    <p class="status" id="status"></p>
+    <ol class="log" id="log"></ol>
+    <form class="compose" id="compose">
+      <textarea id="text" rows="2" maxlength="4000" aria-label="Message"></textarea>
+      <button type="submit" id="send">Send</button>
+    </form>
+    <button type="button" class="end" id="end">End chat</button>
+  </section>
+  <p class="gone" id="gone" hidden>This chat is not available.</p>
+</main>
+</body>
+</html>

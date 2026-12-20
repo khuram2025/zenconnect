@@ -1,0 +1,22 @@
+name: zenconnect
+description: ZenConnect mobile business phone
+publish_to: none
+version: 1.1.0+2
+environment:
+  sdk: ">=3.6.0 <4.0.0"
+dependencies:
+  flutter:
+    sdk: flutter
+  http: 1.2.2
+  flutter_secure_storage: 9.2.4
+  mobile_scanner: 5.2.3
+  sip_ua: 1.1.0
+  flutter_webrtc: ^1.2.0
+  permission_handler: ^11.3.1
+  logger: ^2.4.0
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+flutter:
+  uses-material-design: true

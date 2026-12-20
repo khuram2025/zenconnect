@@ -398,6 +398,21 @@ after a `cancel_offer`.
 Queue statistics stay per queue across channels; a per-channel breakdown is
 later work.
 
+### 12. Queue targets (build plan P1-10, migration 073)
+
+- `acd_queues.service_level_goal_pct` (numeric 5,2, nullable, above 0 and at most 100) is the share to answer
+  within `sla_seconds`, which stays the threshold. `acd_queues.abandon_limit_pct` (nullable, 0-100) is the most
+  callers who may hang up waiting, short abandons left out. `null` = no target; consoles show 80% as a labelled
+  reference, never as the queue's goal (owner decision 2026-12-09).
+- `queue.stats_updated` carries both, `abandon_rate_pct` and `below_target` (`service_level`, `abandon`). A
+  queue is judged once it has 10 contacts today (answered + abandoned - short abandons).
+- When the set of missed targets changes, the ACD publishes `zc.<tid>.queue.below_target` (some missed) or
+  `zc.<tid>.queue.on_target` (none), stored in JetStream: `queue_id`, `name`, `display_name`, `below_target`,
+  `previous`, `service_level_pct`, `service_level_goal_pct`, `sla_seconds`, `abandon_rate_pct`,
+  `abandon_limit_pct`, `supervisor_extensions`, `at`. The console flags the queue on the wallboard and in
+  Analytics and shows supervisors a banner. E-mail for these events is later work (pbx-control's
+  `queue_notify` is per contact).
+
 ## Consequences
 
 - Routing logic is plain Go code with a fake clock, so the plan's acceptance

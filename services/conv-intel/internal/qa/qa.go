@@ -15,6 +15,7 @@ package qa
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/kbtext"
 	"math"
 	"regexp"
 	"sort"
@@ -43,7 +44,7 @@ type Section struct {
 type Criterion struct {
 	ID        string  `json:"id"`
 	Label     string  `json:"label"`
-	Method    string  `json:"method"`         // phrase, phrase_absent, silence, talk_ratio, sentiment_end, ai
+	Method    string  `json:"method"`         // phrase, phrase_absent, silence, talk_ratio, sentiment_end, fact, ai
 	Type      string  `json:"type,omitempty"` // yes_no (default) or scale (ai only)
 	ScaleMax  int     `json:"scale_max,omitempty"`
 	Weight    float64 `json:"weight"`
@@ -57,6 +58,9 @@ type Criterion struct {
 	MaxSilenceSeconds int      `json:"max_silence_seconds,omitempty"`
 	MaxAgentTalkPct   float64  `json:"max_agent_talk_pct,omitempty"`
 	MinSentiment      *float64 `json:"min_sentiment,omitempty"`
+
+	// Fact (method fact, AI agents' scorecards): a check on what the AI session reported, see Facts.
+	Fact string `json:"fact,omitempty"`
 
 	Question string `json:"question,omitempty"`
 	Guidance string `json:"guidance,omitempty"`
@@ -153,12 +157,16 @@ func (s *Scorecard) Validate() error {
 				if c.MinSentiment == nil || *c.MinSentiment < -1 || *c.MinSentiment > 1 {
 					add("%s.min_sentiment: -1 to 1", cp)
 				}
+			case "fact":
+				if !knownFacts[c.Fact] {
+					add("%s.fact: one of %s", cp, strings.Join(FactNames, ", "))
+				}
 			case "ai":
 				if strings.TrimSpace(c.Question) == "" || len(c.Question) > 500 {
 					add("%s.question: 1-500 characters", cp)
 				}
 			default:
-				add("%s.method: phrase, phrase_absent, silence, talk_ratio, sentiment_end or ai", cp)
+				add("%s.method: phrase, phrase_absent, silence, talk_ratio, sentiment_end, fact or ai", cp)
 			}
 		}
 	}
@@ -187,7 +195,38 @@ type Input struct {
 	Segments          []Segment
 	Channel           string   // voice (default), chat or email; timing rules apply to voice only
 	CustomerSentiment *float64 // last value of the customer's sentiment, if any
+	AI                *Facts   // what the AI agent's session reported (AI-handled conversations only)
 }
+
+// Facts are what an AI agent's session reported about itself (voice.ended and the tool events of the
+// voice runtime, or the messaging AI agent's session). Unknown values make fact criteria not applicable.
+type Facts struct {
+	Outcome          string `json:"outcome,omitempty"` // contained, handoff, abandoned, error
+	HandoffReason    string `json:"handoff_reason,omitempty"`
+	Disclosed        *bool  `json:"disclosed,omitempty"`
+	Turns            int    `json:"turns,omitempty"`
+	ToolsCalled      int    `json:"tools_called,omitempty"`
+	ToolsFailed      int    `json:"tools_failed,omitempty"`
+	ToolsDenied      int    `json:"tools_denied,omitempty"`
+	ProviderFailures int    `json:"provider_failures,omitempty"`
+}
+
+// FactNames are the checks a fact criterion can make:
+//   - disclosed: the AI agent told the customer it is an AI;
+//   - contained: the AI agent finished the conversation itself (na when the customer asked for a person);
+//   - ended_well: contained or handed to a person, not abandoned or failed;
+//   - handoff_explained: a handover carried its reason for the person (na without a handover);
+//   - no_tool_errors: no tool call or model/speech provider failed;
+//   - no_tool_denied: the AI agent never tried an action its permissions refuse.
+var FactNames = []string{"disclosed", "contained", "ended_well", "handoff_explained", "no_tool_errors", "no_tool_denied"}
+
+var knownFacts = func() map[string]bool {
+	m := map[string]bool{}
+	for _, n := range FactNames {
+		m[n] = true
+	}
+	return m
+}()
 
 // Evidence points at the transcript.
 type Evidence struct {
@@ -226,20 +265,14 @@ type Result struct {
 
 func f(v float64) *float64 { return &v }
 
+// normalize folds text for phrase rules: kbtext.Normalize (Arabic letter variants, diacritics, tatweel,
+// digits, the article after و ف ب ك ل; P5-10), then words separated by single spaces; [ and ] are kept
+// for placeholders.
 func normalize(s string) string {
 	var b strings.Builder
 	space := true
-	for _, r := range strings.ToLower(s) {
-		switch {
-		case r == 'أ' || r == 'إ' || r == 'آ':
-			r = 'ا'
-		case r == 'ة':
-			r = 'ه'
-		case r == 'ى':
-			r = 'ي'
-		case r == 'ـ' || (r >= 0x064B && r <= 0x065F):
-			continue
-		case r == '’':
+	for _, r := range kbtext.Normalize(s) {
+		if r == '’' {
 			r = '\''
 		}
 		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '\'' || r == '[' || r == ']' {
@@ -372,6 +405,8 @@ func rule(c Criterion, segs []Segment, in Input) Answer {
 			return no(c.ID, nil, fmt.Sprintf("agent talked %.0f%% of the time", pct))
 		}
 		return yes(c.ID, nil, fmt.Sprintf("agent talked %.0f%% of the time", pct))
+	case "fact":
+		return factRule(c, in.AI)
 	case "sentiment_end":
 		if in.CustomerSentiment == nil {
 			return na(c.ID, "no customer sentiment")
@@ -382,6 +417,73 @@ func rule(c Criterion, segs []Segment, in Input) Answer {
 		return no(c.ID, nil, fmt.Sprintf("customer sentiment ended at %.2f", *in.CustomerSentiment))
 	}
 	return Answer{CriterionID: c.ID, Value: "na", Source: "missing", NeedsReview: true, Reason: "unknown method"}
+}
+
+func factRule(c Criterion, f *Facts) Answer {
+	if f == nil {
+		return na(c.ID, "not an AI-handled conversation")
+	}
+	switch c.Fact {
+	case "disclosed":
+		if f.Disclosed == nil {
+			return na(c.ID, "disclosure not reported")
+		}
+		if *f.Disclosed {
+			return yes(c.ID, nil, "the AI agent said it is an AI")
+		}
+		return no(c.ID, nil, "the AI agent did not say it is an AI")
+	case "contained":
+		switch f.Outcome {
+		case "contained", "resolved":
+			return yes(c.ID, nil, "finished by the AI agent")
+		case "handoff":
+			if f.HandoffReason == "caller_request" || f.HandoffReason == "customer_request" {
+				return na(c.ID, "the customer asked for a person")
+			}
+			return no(c.ID, nil, "handed to a person"+reasonSuffix(f.HandoffReason))
+		case "abandoned", "error":
+			return no(c.ID, nil, "the conversation "+map[string]string{"abandoned": "was abandoned", "error": "failed"}[f.Outcome])
+		}
+		return na(c.ID, "outcome not reported")
+	case "ended_well":
+		switch f.Outcome {
+		case "contained", "resolved":
+			return yes(c.ID, nil, "finished by the AI agent")
+		case "handoff":
+			return yes(c.ID, nil, "handed to a person"+reasonSuffix(f.HandoffReason))
+		case "abandoned":
+			return no(c.ID, nil, "the customer left before the end")
+		case "error":
+			return no(c.ID, nil, "the session failed")
+		}
+		return na(c.ID, "outcome not reported")
+	case "handoff_explained":
+		if f.Outcome != "handoff" {
+			return na(c.ID, "no handover")
+		}
+		if f.HandoffReason != "" {
+			return yes(c.ID, nil, "handover reason: "+f.HandoffReason)
+		}
+		return no(c.ID, nil, "handed over without a reason")
+	case "no_tool_errors":
+		if n := f.ToolsFailed + f.ProviderFailures; n > 0 {
+			return no(c.ID, nil, fmt.Sprintf("%d tool or provider failure(s)", n))
+		}
+		return yes(c.ID, nil, fmt.Sprintf("%d tool call(s), none failed", f.ToolsCalled))
+	case "no_tool_denied":
+		if f.ToolsDenied > 0 {
+			return no(c.ID, nil, fmt.Sprintf("%d action(s) refused by the AI permissions", f.ToolsDenied))
+		}
+		return yes(c.ID, nil, "no refused actions")
+	}
+	return Answer{CriterionID: c.ID, Value: "na", Source: "missing", NeedsReview: true, Reason: "unknown fact"}
+}
+
+func reasonSuffix(r string) string {
+	if r == "" {
+		return ""
+	}
+	return " (" + strings.ReplaceAll(r, "_", " ") + ")"
 }
 
 // Missing answers AI criteria that could not be scored (no model): they

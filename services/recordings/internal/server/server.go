@@ -33,6 +33,43 @@ type Server struct {
 }
 
 type ctxKey struct{}
+type permissionKey struct{}
+type scopeKey struct{}
+
+// supScope is what a supervisor limited to their own queues may see (migration 115, ADR 0035 s15).
+type supScope struct{ queues, exts []string }
+
+// sees reports whether a recording is in the scope: through one of the queues, or with one of the extensions.
+func (sc *supScope) sees(queue string, agent *string, exts []string) bool {
+	if queue != "" && slices.Contains(sc.queues, queue) || agent != nil && slices.Contains(sc.exts, *agent) {
+		return true
+	}
+	for _, e := range exts {
+		if slices.Contains(sc.exts, e) {
+			return true
+		}
+	}
+	return false
+}
+
+func (sc *supScope) seesRecording(r store.Recording) bool {
+	q := ""
+	if r.QueueID != nil {
+		q = *r.QueueID
+	}
+	return sc.sees(q, r.AgentExtension, r.Extensions)
+}
+
+// limitable: a supervisor (not an administrator) signed in as a person, who may be limited to their own queues.
+func limitable(c *auth.Claims) bool {
+	return !c.IsService() && c.HasRole("supervisor") && !c.HasRole("tenant_admin") && !c.HasRole("platform_admin") &&
+		uuidRe.MatchString(strings.ToLower(c.Subject))
+}
+
+func scopeFrom(ctx context.Context) *supScope {
+	sc, _ := ctx.Value(scopeKey{}).(*supScope)
+	return sc
+}
 
 // Handler returns the HTTP handler.
 func (s *Server) Handler() http.Handler {
@@ -43,16 +80,27 @@ func (s *Server) Handler() http.Handler {
 
 	const t = "/api/v1/tenants/{tenant_id}"
 	people := roles("agent", "supervisor", "tenant_admin")
-	sup := roles("supervisor", "tenant_admin")
 	admin := roles("tenant_admin")
+	// Quality reviewers (migration 116) list and play every recording and its history; they cannot pause or
+	// resume a live recording, hold or delete.
+	readers := roles("agent", "supervisor", "quality", "tenant_admin")
+	review := roles("supervisor", "quality", "tenant_admin")
 
-	mux.HandleFunc("GET "+t+"/recording-policy", s.authed(people, s.getPolicy))
+	mux.HandleFunc("GET "+t+"/recording-storage", s.authed(admin, func(w http.ResponseWriter, r *http.Request) {
+		state, err := s.Engine.Storage(r.Context(), r.PathValue("tenant_id"))
+		if err != nil {
+			s.fail(w, engine.ErrCapacity)
+			return
+		}
+		writeJSON(w, 200, state)
+	}))
+	mux.HandleFunc("GET "+t+"/recording-policy", s.authed(readers, s.getPolicy))
 	mux.HandleFunc("PUT "+t+"/recording-policy", s.authed(admin, s.putPolicy))
 
-	mux.HandleFunc("GET "+t+"/recordings", s.authed(people, s.list))
-	mux.HandleFunc("GET "+t+"/recordings/{id}", s.authed(people, s.get))
-	mux.HandleFunc("GET "+t+"/recordings/{id}/events", s.authed(sup, s.events))
-	mux.HandleFunc("POST "+t+"/recordings/{id}/verify", s.authed(sup, s.verify))
+	mux.HandleFunc("GET "+t+"/recordings", s.authed(readers, s.list))
+	mux.HandleFunc("GET "+t+"/recordings/{id}", s.authed(readers, s.get))
+	mux.HandleFunc("GET "+t+"/recordings/{id}/events", s.authed(review, s.events))
+	mux.HandleFunc("POST "+t+"/recordings/{id}/verify", s.authed(review, s.verify))
 	mux.HandleFunc("PUT "+t+"/recordings/{id}/legal-hold", s.authed(admin, s.setHold))
 	mux.HandleFunc("DELETE "+t+"/recordings/{id}/legal-hold", s.authed(admin, s.clearHold))
 	mux.HandleFunc("DELETE "+t+"/recordings/{id}", s.authed(admin, s.delete))
@@ -125,14 +173,46 @@ func (s *Server) authed(allow access, h http.HandlerFunc) http.HandlerFunc {
 			problem(w, 404, "not_found", "Not found", "")
 			return
 		}
-		h(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, c)))
+		ctx := context.WithValue(r.Context(), ctxKey{}, c)
+		// The console issues UUID subjects. Keep service and platform credentials
+		// separate from tenant accounts. Re-read user limits even for existing JWTs.
+		if !c.IsService() && !c.HasRole("platform_admin") {
+			if !uuidRe.MatchString(strings.ToLower(c.Subject)) {
+				problem(w, 403, "forbidden", "A tenant user account is required", "")
+				return
+			}
+			a, err := s.Store.RecordingAccess(ctx, tid, c.Subject)
+			if err != nil {
+				s.fail(w, err)
+				return
+			}
+			if strings.Contains(r.Pattern, "/recordings") {
+				deleting := r.Method == http.MethodDelete && strings.HasSuffix(r.Pattern, "/{id}")
+				if (deleting && !a.Delete) || (!deleting && !a.Playback) {
+					problem(w, 403, "forbidden", "Recording access is disabled for this user", "")
+					return
+				}
+			}
+			ctx = context.WithValue(ctx, permissionKey{}, a)
+			if limitable(c) {
+				limited, qs, es, err := s.Store.SupervisorScope(ctx, tid, c.Subject)
+				if err != nil {
+					s.fail(w, err)
+					return
+				}
+				if limited {
+					ctx = context.WithValue(ctx, scopeKey{}, &supScope{queues: qs, exts: es})
+				}
+			}
+		}
+		h(w, r.WithContext(ctx))
 	}
 }
 
 // agentOnly reports whether the caller is limited to their own calls (an
 // agent without a supervisor or admin role).
 func agentOnly(c *auth.Claims) bool {
-	return !c.IsService() && !c.HasRole("platform_admin") && !c.HasRole("tenant_admin") && !c.HasRole("supervisor")
+	return !c.IsService() && !c.HasRole("platform_admin") && !c.HasRole("tenant_admin") && !c.HasRole("supervisor") && !c.HasRole("quality")
 }
 
 // ownExt is the agent's own extension ("" when they have none).
@@ -245,6 +325,9 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if sc := scopeFrom(r.Context()); sc != nil {
+		f.Scoped, f.ScopeQueues, f.ScopeExts = true, sc.queues, sc.exts
+	}
 	tid := r.PathValue("tenant_id")
 	items, err := s.Store.List(r.Context(), tid, f)
 	if err != nil {
@@ -297,6 +380,10 @@ func (s *Server) loadVisible(w http.ResponseWriter, r *http.Request) (store.Reco
 		problem(w, 404, "not_found", "Recording not found", "")
 		return rec, false
 	}
+	if sc := scopeFrom(r.Context()); sc != nil && !sc.seesRecording(rec) {
+		problem(w, 404, "not_found", "Recording not found", "")
+		return rec, false
+	}
 	return rec, true
 }
 
@@ -323,6 +410,9 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.loadVisible(w, r); !ok {
+		return
+	}
 	out, err := s.Engine.Verify(r.Context(), r.PathValue("tenant_id"), r.PathValue("id"))
 	if err != nil {
 		s.fail(w, err)
@@ -390,12 +480,26 @@ func (s *Server) allowed(ctx context.Context, c *auth.Claims, tid, callID string
 	if p.Mode == policy.ModeOff {
 		return controls{}, true, nil
 	}
+	a, restricted := ctx.Value(permissionKey{}).(store.UserAccess)
+	if sc := scopeFrom(ctx); sc != nil {
+		// A limited supervisor controls only live calls of their queues and agents.
+		call, live := s.Engine.LiveCall(tid, callID)
+		if !live || !sc.sees(call.QueueID, &call.Agent, call.Extensions) {
+			return controls{}, false, nil
+		}
+	}
 	if !agentOnly(c) {
+		if restricted && !a.Controls {
+			return controls{}, true, nil
+		}
 		return controls{true, true, true, true}, true, nil
 	}
 	call, live := s.Engine.LiveCall(tid, callID)
 	if ext := ownExt(c); !live || ext == "" || (call.Agent != ext && !slices.Contains(call.Extensions, ext)) {
 		return controls{}, false, nil
+	}
+	if restricted && !a.Controls {
+		return controls{}, true, nil
 	}
 	return controls{p.AgentMay(policy.Start), p.AgentMay(policy.Pause), p.AgentMay(policy.Resume), p.AgentMay(policy.Stop)}, true, nil
 }
@@ -419,6 +523,9 @@ func (s *Server) callState(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ctl = controls{}
+	}
+	if a, ok := r.Context().Value(permissionKey{}).(store.UserAccess); ok && !a.Playback {
+		st.Recording = nil
 	}
 	writeJSON(w, 200, map[string]any{"live": st.Live, "state": st.State, "recording": st.Recording, "controls": ctl})
 }
@@ -476,6 +583,8 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 		problem(w, 409, "payment_pause", "Recording is held by a payment pause", "It resumes by itself when the payment step ends.")
 	case errors.Is(err, engine.ErrNoPhoneSystem):
 		problem(w, 503, "phone_system_unavailable", "Phone system not connected", "")
+	case errors.Is(err, engine.ErrCapacity):
+		problem(w, 507, "recording_capacity", "Recording storage unavailable", "Check recording storage in the admin console.")
 	case errors.Is(err, engine.ErrCommand):
 		problem(w, 502, "phone_system_refused", "The phone system did not carry this out", err.Error())
 	default:

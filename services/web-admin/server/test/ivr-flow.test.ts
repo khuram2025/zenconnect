@@ -49,3 +49,13 @@ describe("IVR step editor helpers (web/src/lib/ivr-flow.ts)", () => {
     expect(g.get("__flow")).toHaveLength(1);
   });
 });
+
+it("traces silence and invalid input and keeps both timeout aliases consistent on rename",()=>{
+ const n=menu().nodes.find(n=>n.id==="menu") as CollectNode;
+ n.on_timeout="arabic"; n.on_invalid="retry";
+ expect(portsOf(n).find(p=>p.label==="No key pressed")?.target).toBe("arabic");
+ expect(portsOf(n).find(p=>p.label==="Invalid input")?.target).toBe("retry");
+ n.on_no_input="arabic";
+ expect(portsOf(n).filter(p=>p.target==="arabic")).toHaveLength(1);
+ expect(retarget([n],"arabic","changed")[0]).toMatchObject({on_timeout:"changed",on_no_input:"changed",on_invalid:"retry"});
+});

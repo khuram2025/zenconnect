@@ -1107,6 +1107,12 @@ func (s *Service) Targets(ctx context.Context, tid, task string) ([]config.Targe
 		return nil, true, err
 	}
 	chain, _ := s.chain(r.ts, r.ps, r.creds, task)
+	if task == "admin-assistant" {
+		if len(chain) == 0 || chain[0].cred.Provider != "openrouter" || chain[0].Model != "deepseek/deepseek-v4.1-flash-1214" || (chain[0].source != "company" && chain[0].source != "site") {
+			return nil, false, nil
+		}
+		chain = chain[:1]
+	}
 	var out []config.Target
 	for _, c := range chain {
 		in, err := s.instance(c.cred)

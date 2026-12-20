@@ -1,0 +1,438 @@
+// Package alerts holds the documented alert rules (docs/ops/alerts.md) and the engine that turns a
+// condition that holds long enough into a firing alert, resolves it when it clears, records both, and
+// hands them to the notifier.
+package alerts
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/khuram2025/zenconnect/services/ops/internal/probe"
+)
+
+// Thresholds the rules use. Defaults in DefaultThresholds; services/ops reads overrides from its env.
+type Thresholds struct {
+	DiskLowPct          float64       // free below this: warning
+	DiskCriticalPct     float64       // free below this: critical
+	CertWarn            time.Duration // certificate expires within this: warning
+	PGConnPct           float64       // connections at or above this share of max: warning
+	NATSStoragePct      float64       // JetStream storage at or above this share of its reservation
+	QueueWaiting        int           // contacts waiting at or above this: warning
+	QueueLongestWait    int           // seconds; longest wait at or above this: warning
+	QueueStatsMaxAge    time.Duration // queue stats older than this are ignored (the queue went quiet)
+	BackupMaxAge        time.Duration // no successful backup for this long: warning
+	RestoreTestMaxAge   time.Duration // no successful restore drill for this long: warning
+	LicenceWarnDays     int
+	MonitorSourceErrors bool
+}
+
+func DefaultThresholds() Thresholds {
+	return Thresholds{
+		DiskLowPct: 15, DiskCriticalPct: 5, CertWarn: 30 * 24 * time.Hour, PGConnPct: 80, NATSStoragePct: 80,
+		QueueWaiting: 10, QueueLongestWait: 300, QueueStatsMaxAge: 5 * time.Minute,
+		BackupMaxAge: 26 * time.Hour, RestoreTestMaxAge: 35 * 24 * time.Hour, LicenceWarnDays: 30, MonitorSourceErrors: true,
+	}
+}
+
+// Condition is a rule holding for one subject.
+type Condition struct {
+	TenantID string // "" = the site
+	Subject  string
+	Summary  string
+	Value    string
+}
+
+// Rule is one documented alert.
+type Rule struct {
+	ID       string                                            `json:"id"`
+	Severity string                                            `json:"severity"`
+	Area     string                                            `json:"area"`
+	Title    string                                            `json:"title"`
+	When     string                                            `json:"when"`   // the condition in words
+	For      time.Duration                                     `json:"-"`      // how long it must hold before firing
+	ForText  string                                            `json:"for"`    // same, for the docs and the console
+	Action   string                                            `json:"action"` // what to do (runbook)
+	Eval     func(s *probe.Snapshot, t Thresholds) []Condition `json:"-"`
+}
+
+func site(subject, summary, value string) Condition {
+	return Condition{Subject: subject, Summary: summary, Value: value}
+}
+
+func pct(v float64) string { return fmt.Sprintf("%.1f%%", v) }
+
+func days(d time.Duration) int { return int(math.Floor(d.Hours() / 24)) }
+
+func dataService(s probe.ServiceStatus) bool { return s.Group == "data" }
+
+// Rules returns the catalogue. Order is the order of docs/ops/alerts.md.
+func Rules() []Rule {
+	return []Rule{
+		{ID: "service_down", Severity: "critical", Area: "Services", Title: "A service is down",
+			When: "A ZenConnect service fails its health check (HTTP /healthz, or it is missing from the event bus).", For: time.Minute,
+			Action: "Open System status to see which service. `docker compose ps` on the appliance shows if it restarts; its logs are under System > Logs. Restart it with `docker compose up -d <service>`; if it keeps failing, make a support bundle.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				var out []Condition
+				for _, x := range s.Services {
+					if x.State == probe.Down && !dataService(x) && (!x.Optional || x.SeenUp) {
+						out = append(out, site(x.Name, x.Label+" is down: "+nz(x.Detail, "no answer"), x.State))
+					}
+				}
+				return out
+			}},
+		{ID: "service_degraded", Severity: "warning", Area: "Services", Title: "A service is degraded",
+			When: "A service answers but reports that a dependency is not ready (/readyz not ok).", For: 2 * time.Minute,
+			Action: "Check the dependency it names (database, event bus, another service) on System status.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				var out []Condition
+				for _, x := range s.Services {
+					if x.State == probe.Degraded {
+						out = append(out, site(x.Name, x.Label+" is degraded: "+nz(x.Detail, "not ready"), x.State))
+					}
+				}
+				return out
+			}},
+		{ID: "postgres_down", Severity: "critical", Area: "Data", Title: "The database is down",
+			When: "PostgreSQL does not answer.", For: 30 * time.Second,
+			Action: "Everything stops working without the database. Check the postgres container and the disk; restore from the latest backup only if the data directory is damaged (docs/runbooks/backup-restore.md).",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				if !s.Postgres.Up {
+					return []Condition{site("postgres", "PostgreSQL is not answering", "down")}
+				}
+				return nil
+			}},
+		{ID: "postgres_connections_high", Severity: "warning", Area: "Data", Title: "Database connections nearly used up",
+			When: "Open connections reach 80% of max_connections.", For: 5 * time.Minute,
+			Action: "A service may be leaking connections. Find it in System status (connections by service) and restart it; raise max_connections only on a larger appliance.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				p := s.Postgres
+				if p.Up && p.MaxConnections > 0 && float64(p.Connections)*100/float64(p.MaxConnections) >= t.PGConnPct {
+					v := fmt.Sprintf("%d of %d", p.Connections, p.MaxConnections)
+					return []Condition{site("postgres", "Database connections at "+v, v)}
+				}
+				return nil
+			}},
+		{ID: "nats_down", Severity: "critical", Area: "Data", Title: "The event bus is down",
+			When: "NATS does not answer its health check.", For: 30 * time.Second,
+			Action: "Live screens, queues and AI agents depend on the bus. Check the nats container and its disk volume.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				if !s.NATS.Up {
+					return []Condition{site("nats", "The event bus (NATS) is not answering", "down")}
+				}
+				return nil
+			}},
+		{ID: "nats_storage_high", Severity: "warning", Area: "Data", Title: "Event storage nearly full",
+			When: "JetStream storage reaches 80% of what it reserved.", For: 10 * time.Minute,
+			Action: "Old events are kept by stream limits; check which stream grows on the NATS monitoring page and free disk space.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				n := s.NATS
+				if n.Up && n.StorageReserved > 0 && float64(n.StorageUsed)*100/float64(n.StorageReserved) >= t.NATSStoragePct {
+					v := pct(float64(n.StorageUsed) * 100 / float64(n.StorageReserved))
+					return []Condition{site("jetstream", "Event storage at "+v, v)}
+				}
+				return nil
+			}},
+		{ID: "valkey_down", Severity: "critical", Area: "Data", Title: "The session store is down",
+			When: "Valkey does not answer PING.", For: 30 * time.Second,
+			Action: "Nobody can sign in to the console while it is down. Check the valkey container.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				for _, x := range s.Services {
+					if x.Name == "valkey" && x.State == probe.Down {
+						return []Condition{site("valkey", "Valkey is not answering: "+nz(x.Detail, "no answer"), "down")}
+					}
+				}
+				return nil
+			}},
+		{ID: "disk_space_low", Severity: "warning", Area: "Host", Title: "Disk space low",
+			When: "Less than 15% of a disk is free.", For: 5 * time.Minute,
+			Action: "Recordings and backups use most space. Check the recording retention, move old backups to other storage, or add disk.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				var out []Condition
+				for _, d := range s.Disks {
+					if f := d.FreePct(); f < t.DiskLowPct && f >= t.DiskCriticalPct {
+						out = append(out, site(d.Name, fmt.Sprintf("Disk %s has %s free", d.Name, pct(f)), pct(f)))
+					}
+				}
+				return out
+			}},
+		{ID: "disk_space_critical", Severity: "critical", Area: "Host", Title: "Disk nearly full",
+			When: "Less than 5% of a disk is free.", For: time.Minute,
+			Action: "The database and recordings stop writing when the disk fills. Free space now (old backups first), then fix the cause.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				var out []Condition
+				for _, d := range s.Disks {
+					if f := d.FreePct(); f < t.DiskCriticalPct {
+						out = append(out, site(d.Name, fmt.Sprintf("Disk %s has only %s free", d.Name, pct(f)), pct(f)))
+					}
+				}
+				return out
+			}},
+		{ID: "certificate_expiring", Severity: "warning", Area: "Host", Title: "A certificate expires soon",
+			When:   "A certificate the appliance serves expires within 30 days.",
+			Action: "Renew it (deploy/compose/certs.sh for the built-in ones, or install the company's certificate) and restart the edge.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				var out []Condition
+				for _, c := range s.Certs {
+					left := c.NotAfter.Sub(s.At)
+					if c.Error == "" && left > 0 && left <= t.CertWarn {
+						out = append(out, site(c.Name, fmt.Sprintf("Certificate %s expires in %d days", c.Name, days(left)), fmt.Sprintf("%d days", days(left))))
+					}
+				}
+				return out
+			}},
+		{ID: "certificate_expired", Severity: "critical", Area: "Host", Title: "A certificate has expired",
+			When:   "A certificate the appliance serves is past its expiry date.",
+			Action: "Phones, browsers and trunks refuse expired certificates. Renew it now.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				var out []Condition
+				for _, c := range s.Certs {
+					if c.Error == "" && !c.NotAfter.After(s.At) {
+						out = append(out, site(c.Name, "Certificate "+c.Name+" expired on "+c.NotAfter.UTC().Format("2006-01-02"), "expired"))
+					}
+				}
+				return out
+			}},
+		{ID: "certificate_unreadable", Severity: "warning", Area: "Host", Title: "A certificate cannot be read",
+			When:   "A certificate file is missing or not a valid certificate.",
+			Action: "Check the file in the certs directory; regenerate it with certs.sh.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				var out []Condition
+				for _, c := range s.Certs {
+					if c.Error != "" {
+						out = append(out, site(c.Name, "Certificate "+c.Name+" cannot be read: "+c.Error, "error"))
+					}
+				}
+				return out
+			}},
+		{ID: "trunk_down", Severity: "critical", Area: "Telephony", Title: "A SIP trunk is down",
+			When: "A trunk's registration or keep-alive fails (state down or failed).", For: 2 * time.Minute,
+			Action: "Calls over this trunk fail or move to the next one in the fallback order. Check Lines > Trunk health for the carrier's answer (e.g. 403 = credentials).",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				var out []Condition
+				for _, tr := range s.Trunks {
+					if tr.State == "down" || tr.State == "failed" {
+						out = append(out, Condition{TenantID: tr.TenantID, Subject: "trunk/" + tr.ID,
+							Summary: "Trunk " + tr.Name + " is " + tr.State + nzp(": ", tr.Detail), Value: tr.State})
+					}
+				}
+				return out
+			}},
+		{ID: "queue_below_target", Severity: "warning", Area: "Contact center", Title: "A queue misses its target",
+			When:   "A queue's service level is below its goal, or its abandon rate above its limit (judged by the queue router from 10 contacts a day).",
+			Action: "See the wallboard: add agents to the queue or move skills. The alert clears when the queue is on target again.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				var out []Condition
+				for _, q := range s.Queues {
+					if len(q.BelowTarget) > 0 && s.At.Sub(q.At) <= t.QueueStatsMaxAge {
+						out = append(out, Condition{TenantID: q.TenantID, Subject: "queue/" + q.ID,
+							Summary: "Queue " + q.Name + " is below target (" + strings.ReplaceAll(strings.Join(q.BelowTarget, ", "), "_", " ") + ")", Value: strings.Join(q.BelowTarget, ",")})
+					}
+				}
+				return out
+			}},
+		{ID: "queue_waiting_high", Severity: "warning", Area: "Contact center", Title: "Many contacts waiting",
+			When: "10 or more contacts wait in a queue, or the longest has waited 5 minutes.", For: 2 * time.Minute,
+			Action: "Open the wallboard. Bring agents back from away, or turn on overflow or callbacks for the queue.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				var out []Condition
+				for _, q := range s.Queues {
+					if s.At.Sub(q.At) <= t.QueueStatsMaxAge && (q.Waiting >= t.QueueWaiting || q.LongestWait >= t.QueueLongestWait) {
+						v := fmt.Sprintf("%d waiting, longest %d s", q.Waiting, q.LongestWait)
+						out = append(out, Condition{TenantID: q.TenantID, Subject: "queue/" + q.ID, Summary: "Queue " + q.Name + ": " + v, Value: v})
+					}
+				}
+				return out
+			}},
+		{ID: "queue_no_agents", Severity: "critical", Area: "Contact center", Title: "Contacts waiting with no agent signed in",
+			When: "A queue has contacts waiting and no agent logged in to it.", For: 2 * time.Minute,
+			Action: "Nobody can answer these contacts. Sign agents in, or set the queue's overflow when no agents.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				var out []Condition
+				for _, q := range s.Queues {
+					if s.At.Sub(q.At) <= t.QueueStatsMaxAge && q.Waiting > 0 && q.AgentsLoggedIn == 0 {
+						v := fmt.Sprintf("%d waiting", q.Waiting)
+						out = append(out, Condition{TenantID: q.TenantID, Subject: "queue/" + q.ID, Summary: "Queue " + q.Name + " has " + v + " and no agent logged in", Value: v})
+					}
+				}
+				return out
+			}},
+		{ID: "ai_provider_failing", Severity: "warning", Area: "AI", Title: "An AI provider is failing",
+			When:   "An AI provider key fails its test (AI settings).",
+			Action: "AI features fall back to the next model in the list. Check the key and the provider's status in AI settings.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				var out []Condition
+				for _, p := range s.AIProviders {
+					if p.Status == "failed" {
+						out = append(out, Condition{TenantID: p.TenantID, Subject: "ai/" + p.ID,
+							Summary: "AI provider " + p.Name + " (" + p.Provider + ") is failing" + nzp(": ", p.Detail), Value: p.Status})
+					}
+				}
+				return out
+			}},
+		{ID: "connector_down", Severity: "warning", Area: "Integrations", Title: "A connected system is unreachable",
+			When: "A connection's health check fails (unreachable, error or sign-in refused).", For: 2 * time.Minute,
+			Action: "Screen pops and AI actions on that system stop. Open Integrations for the reason; renew credentials if sign-in was refused.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				var out []Condition
+				for _, c := range s.Connectors {
+					if c.Status == "unreachable" || c.Status == "error" || c.Status == "auth_failed" {
+						out = append(out, Condition{TenantID: c.TenantID, Subject: "connection/" + c.ID,
+							Summary: c.Name + " (" + c.Kind + ") is " + strings.ReplaceAll(c.Status, "_", " ") + nzp(": ", c.Detail), Value: c.Status})
+					}
+				}
+				return out
+			}},
+		{ID: "backup_failed", Severity: "critical", Area: "Backups", Title: "The last backup failed",
+			When:   "The latest scheduled backup did not finish.",
+			Action: "See System > Backups for the error (often disk space or the backup target not mounted). Run `zenctl backup --scheduled` by hand once fixed.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				if b := s.Backups.LastBackup; b != nil && !b.OK {
+					return []Condition{site("backup", "Backup failed: "+nz(b.Error, "unknown error"), "failed")}
+				}
+				return nil
+			}},
+		{ID: "backup_overdue", Severity: "warning", Area: "Backups", Title: "No recent backup",
+			When:   "No backup has succeeded for 26 hours (backups run daily).",
+			Action: "Check that the backup timer runs (`systemctl list-timers zenconnect-backup`) and that the target is mounted.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				b := s.Backups
+				if !b.Configured {
+					return nil
+				}
+				if b.LastSuccess == nil {
+					return []Condition{site("backup", "No backup has succeeded yet", "never")}
+				}
+				if age := s.At.Sub(*b.LastSuccess); age > t.BackupMaxAge {
+					return []Condition{site("backup", fmt.Sprintf("Last good backup was %d hours ago", int(age.Hours())), fmt.Sprintf("%dh", int(age.Hours())))}
+				}
+				return nil
+			}},
+		{ID: "backups_not_configured", Severity: "info", Area: "Backups", Title: "Scheduled backups are not set up",
+			When:   "No scheduled backup has ever reported to this appliance.",
+			Action: "Set up the backup policy and timers (docs/runbooks/backup-restore.md, section 1).",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				if !s.Backups.Configured {
+					return []Condition{site("backup", "Scheduled backups have not run on this appliance", "none")}
+				}
+				return nil
+			}},
+		{ID: "restore_test_failed", Severity: "critical", Area: "Backups", Title: "The restore drill failed",
+			When:   "The latest monthly restore drill could not restore and check the newest backup.",
+			Action: "A backup that does not restore is no backup. See the drill's report on System > Backups, fix it, and run `zenctl restore-test` again.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				if r := s.Backups.LastRestoreTest; r != nil && !r.OK {
+					return []Condition{site("restore_test", "Restore drill failed: "+nz(r.Error, "unknown error"), "failed")}
+				}
+				return nil
+			}},
+		{ID: "restore_test_overdue", Severity: "warning", Area: "Backups", Title: "No restore drill this month",
+			When:   "Backups run but no restore drill has passed for 35 days.",
+			Action: "Check the monthly timer (`systemctl list-timers zenconnect-restore-test`) or run `zenctl restore-test`.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				b := s.Backups
+				if !b.Configured || b.LastSuccess == nil {
+					return nil
+				}
+				if b.LastRestoreOK == nil {
+					return []Condition{site("restore_test", "No restore drill has passed yet", "never")}
+				}
+				if age := s.At.Sub(*b.LastRestoreOK); age > t.RestoreTestMaxAge {
+					return []Condition{site("restore_test", fmt.Sprintf("Last restore drill passed %d days ago", days(age)), fmt.Sprintf("%dd", days(age)))}
+				}
+				return nil
+			}},
+		{ID: "licence_expiring", Severity: "warning", Area: "Licence", Title: "The licence expires soon, or a limit is near",
+			When:   "The licence expires within 30 days, or 90% of a licensed limit is in use.",
+			Action: "Ask your supplier for a renewed licence and install it in System > Licence.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				if s.Licence.State == "warning" {
+					return []Condition{site("licence", nz(s.Licence.Message, "The licence needs attention"), s.Licence.State)}
+				}
+				return nil
+			}},
+		{ID: "licence_breach", Severity: "critical", Area: "Licence", Title: "The licence has expired or a limit is exceeded",
+			When:   "The licence is past its expiry date, over a limit, or issued for other hardware. Calls continue; after 30 days nothing more can be added.",
+			Action: "Install a new licence in System > Licence. Calls and chats are never cut by the licence.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				if s.Licence.State == "grace" || s.Licence.State == "restricted" {
+					return []Condition{site("licence", nz(s.Licence.Message, "The licence is not valid"), s.Licence.State)}
+				}
+				return nil
+			}},
+		{ID: "licence_missing", Severity: "info", Area: "Licence", Title: "No licence installed",
+			When:   "No licence file is installed (evaluation).",
+			Action: "Install the licence file from your supplier in System > Licence.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				if s.Licence.State == "unlicensed" {
+					return []Condition{site("licence", "No licence is installed", "unlicensed")}
+				}
+				return nil
+			}},
+		{ID: "audit_chain_broken", Severity: "critical", Area: "Security", Title: "The audit log was changed",
+			When:   "The latest audit-chain check found a changed, removed or inserted entry.",
+			Action: "Treat as a security incident: the check names the first bad entry (Audit log page). Keep the database as it is and compare with the published chain heads.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				var out []Condition
+				for _, a := range s.AuditChecks {
+					if !a.OK {
+						out = append(out, Condition{TenantID: a.TenantID, Subject: "audit_chain", Summary: "Audit check failed: " + nz(a.Problem, "chain broken"), Value: "failed"})
+					}
+				}
+				return out
+			}},
+		{ID: "monitoring_source_error", Severity: "warning", Area: "Monitoring", Title: "Monitoring cannot read a source",
+			When: "The monitor itself cannot read one of its sources (a table, a status file, the bus).", For: 5 * time.Minute,
+			Action: "The status shown may be incomplete. The error names the source; check the ops service's logs.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				if !t.MonitorSourceErrors {
+					return nil
+				}
+				var out []Condition
+				for _, e := range s.CollectErrors {
+					src, _, _ := strings.Cut(e, ":")
+					out = append(out, site("source/"+src, "Cannot read "+e, "error"))
+				}
+				return out
+			}},
+	}
+}
+
+func nz(s, d string) string {
+	if strings.TrimSpace(s) == "" {
+		return d
+	}
+	return s
+}
+
+func nzp(prefix, s string) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	return prefix + s
+}
+
+// Catalogue returns the rules with ForText filled (for the API and the docs check).
+func Catalogue() []Rule {
+	rs := Rules()
+	for i := range rs {
+		if rs[i].For > 0 {
+			rs[i].ForText = human(rs[i].For)
+		} else {
+			rs[i].ForText = "at once"
+		}
+	}
+	return rs
+}
+
+func human(d time.Duration) string {
+	switch {
+	case d%time.Minute != 0:
+		return fmt.Sprintf("%d seconds", int(d.Seconds()))
+	case d == time.Minute:
+		return "1 minute"
+	default:
+		return fmt.Sprintf("%d minutes", int(d.Minutes()))
+	}
+}

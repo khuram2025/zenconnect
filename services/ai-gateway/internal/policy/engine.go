@@ -79,6 +79,19 @@ type CallContext struct {
 	CallerConfirmed bool           `json:"caller_confirmed,omitempty"`
 	Approvals       []Approval     `json:"approvals,omitempty"`
 	Facts           map[string]any `json:"facts,omitempty"`
+	// AgentID is the AI agent on the conversation, for a company's per-agent
+	// permissions (P3-03). Set by the runtime, never from model output.
+	AgentID string `json:"agent_id,omitempty"`
+	// OnBehalfOf is the person who started a copilot action (P2-11): the
+	// action runs under their permission as well as the copilot's. Honoured
+	// only from the copilot's own service token (service:conv-intel).
+	OnBehalfOf *Person `json:"on_behalf_of,omitempty"`
+}
+
+// Person is a signed-in user as the copilot verified them.
+type Person struct {
+	UserID string   `json:"user_id"`
+	Roles  []string `json:"roles"`
 }
 
 // Approval records a human approval.
@@ -107,6 +120,36 @@ type Decision struct {
 	// When the decision is allow, the runtime executes the tool with exactly
 	// these bytes, not with the model's original text.
 	Arguments json.RawMessage `json:"arguments,omitempty"`
+}
+
+// ToolSummary describes one tool of the policy file for people (the console's
+// permissions screen and report).
+type ToolSummary struct {
+	Name   string        `json:"name"`
+	Effect string        `json:"effect"`
+	Rules  []RuleSummary `json:"rules"`
+}
+
+// RuleSummary is one rule of a tool, without its conditions.
+type RuleSummary struct {
+	Name          string   `json:"name"`
+	Effect        string   `json:"effect"`
+	ApproverRoles []string `json:"approver_roles,omitempty"`
+	Reason        string   `json:"reason,omitempty"`
+}
+
+// Tools lists the policy's tools by name.
+func (e *Engine) Tools() []ToolSummary {
+	out := make([]ToolSummary, 0, len(e.cfg.Tools))
+	for name, tc := range e.cfg.Tools {
+		t := ToolSummary{Name: name, Effect: tc.Effect, Rules: []RuleSummary{}}
+		for _, r := range tc.Rules {
+			t.Rules = append(t.Rules, RuleSummary{Name: r.Name, Effect: r.Effect, ApproverRoles: r.ApproverRoles, Reason: r.Reason})
+		}
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 // Engine is a compiled policy. It is immutable and safe for concurrent use.
@@ -173,6 +216,14 @@ func (e *Engine) Knows(tool string) bool {
 
 // Evaluate decides one proposed tool call.
 func (e *Engine) Evaluate(tool, callID string, rawArgs json.RawMessage, cc CallContext, u Usage) Decision {
+	return e.EvaluateWith(tool, callID, rawArgs, cc, u, nil)
+}
+
+// EvaluateWith is Evaluate with extra rules after the tool's own (a company's
+// permissions, build plan P3-03). Rules only raise the effect or deny, so
+// extra rules can make a call stricter but never looser than the policy file.
+// An extra rule whose conditions do not compile denies the call.
+func (e *Engine) EvaluateWith(tool, callID string, rawArgs json.RawMessage, cc CallContext, u Usage, extra []Rule) Decision {
 	d := Decision{Tool: tool, CallID: callID}
 	deny := func(reason string) Decision {
 		d.Decision, d.Required = Deny, EffDeny
@@ -223,7 +274,24 @@ func (e *Engine) Evaluate(tool, callID string, rawArgs json.RawMessage, cc CallC
 	}
 	required := tc.Effect
 	approvers := map[string]bool{}
-	for _, r := range tc.Rules {
+	rules := tc.Rules
+	if len(extra) > 0 {
+		rules = append(append([]Rule{}, tc.Rules...), extra...)
+		for i := range extra {
+			for _, c := range []*Cond{extra[i].When, extra[i].Require} {
+				if c == nil {
+					continue
+				}
+				if err := c.compile(); err != nil {
+					return deny("company permission rule " + extra[i].Name + " is not valid")
+				}
+			}
+			if _, ok := rank[extra[i].Effect]; !ok && extra[i].Effect != "" {
+				return deny("company permission rule " + extra[i].Name + " has an unknown effect")
+			}
+		}
+	}
+	for _, r := range rules {
 		if r.When != nil && !r.When.eval(doc) {
 			continue
 		}
@@ -261,6 +329,9 @@ func (e *Engine) Evaluate(tool, callID string, rawArgs json.RawMessage, cc CallC
 			d.ApproverRoles = append(d.ApproverRoles, role)
 		}
 		sort.Strings(d.ApproverRoles)
+		if len(d.Reasons) == 0 {
+			d.Reasons = []string{"this tool needs approval by " + strings.Join(d.ApproverRoles, " or ")}
+		}
 		d.Decision = NeedsApproval
 		for _, a := range cc.Approvals {
 			if approvers[a.Role] && strings.TrimSpace(a.By) != "" {
@@ -268,6 +339,9 @@ func (e *Engine) Evaluate(tool, callID string, rawArgs json.RawMessage, cc CallC
 			}
 		}
 	case EffConfirm:
+		if len(d.Reasons) == 0 {
+			d.Reasons = []string{"this tool needs the caller's confirmation"}
+		}
 		d.Decision = NeedsConfirmation
 		if cc.CallerConfirmed {
 			d.Decision = Allow

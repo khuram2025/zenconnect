@@ -38,13 +38,14 @@ type tenant struct {
 }
 
 type env struct {
-	t    *testing.T
-	srv  *httptest.Server
-	priv ed25519.PrivateKey
-	bus  *events.MemBus
-	eng  *presence.Engine
-	st   *store.Store
-	a, b tenant
+	adminURL string
+	t        *testing.T
+	srv      *httptest.Server
+	priv     ed25519.PrivateKey
+	bus      *events.MemBus
+	eng      *presence.Engine
+	st       *store.Store
+	a, b     tenant
 }
 
 func seed(t *testing.T, ctx context.Context, admin *pgx.Conn, slug string) tenant {
@@ -96,7 +97,7 @@ func start(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	defer admin.Close(ctx)
-	e := &env{t: t}
+	e := &env{t: t, adminURL: db.AdminURL}
 	e.a = seed(t, ctx, admin, "acme")
 	e.b = seed(t, ctx, admin, "globex")
 
@@ -376,6 +377,52 @@ func TestPresenceAndPeople(t *testing.T) {
 	bs.wait(t, "presence.changed", func(d map[string]any) bool {
 		return d["user_id"] == e.a.users["alice"] && d["availability"] == "offline" && len(d["clients"].([]any)) == 0
 	})
+}
+
+func TestDepartmentAndHiddenDirectory(t *testing.T) {
+	e := start(t)
+	ctx := context.Background()
+	db, err := pgx.Connect(ctx, e.adminURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close(ctx)
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`WITH d AS (INSERT INTO departments (tenant_id, name) VALUES ($1,'Support'),($1,'Billing') RETURNING tenant_id,id)
+		INSERT INTO department_members (tenant_id,department_id,user_id) SELECT tenant_id,id,$2 FROM d`, e.a.id, e.a.users["bob"])
+	exec(`INSERT INTO extension_settings (tenant_id,subscriber_id,hidden)
+		SELECT tenant_id,id,true FROM sip_subscribers WHERE tenant_id=$1 AND username IN ('1009','1100')`, e.a.id)
+	query := func(tn tenant, path, term string, want int) []any {
+		t.Helper()
+		r := e.ok(e.do(e.token(tn, "alice"), "GET", tp(tn)+"/"+path+"?q="+url.QueryEscape(term), nil), 200)
+		items := r.body["items"].([]any)
+		if len(items) != want {
+			t.Fatalf("%s q=%s returned %d, want %d", path, term, len(items), want)
+		}
+		return items
+	}
+	for _, path := range []string{"people", "directory"} {
+		query(e.a, path, "", 3)
+		query(e.a, path, "sam", 0)
+		query(e.a, path, "1009", 0)
+		query(e.a, path, "1100", 0)
+		query(e.b, path, "1009", 1)
+		query(e.b, path, "Support", 0)
+		users := query(e.a, path, "support", 1)
+		if users[0].(map[string]any)["department"] != "Billing, Support" {
+			t.Fatal("missing or duplicate departments")
+		}
+	}
+	exec(`INSERT INTO collab_profiles (tenant_id,user_id,department) VALUES ($1,$2,'Custom team')`, e.a.id, e.a.users["bob"])
+	for _, path := range []string{"people", "directory"} {
+		query(e.a, path, "custom team", 1)
+		query(e.a, path, "support", 0)
+	}
 }
 
 func TestDirectory(t *testing.T) {

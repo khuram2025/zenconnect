@@ -48,13 +48,27 @@ type RunOptions struct {
 	Wait   time.Duration // how long to wait for a free slot (default 5 s)
 }
 
-// Plan validates spec with the tenant's settings.
+type scopeKey struct{}
+
+// WithScope marks ctx as a supervisor's limited to their own queues (migration 115): every plan made with it
+// keeps to those queues and agents.
+func WithScope(ctx context.Context, s *semantic.Scope) context.Context {
+	return context.WithValue(ctx, scopeKey{}, s)
+}
+
+// ScopeFrom is the scope set by WithScope, or nil for the whole company.
+func ScopeFrom(ctx context.Context) *semantic.Scope {
+	s, _ := ctx.Value(scopeKey{}).(*semantic.Scope)
+	return s
+}
+
+// Plan validates spec with the tenant's settings (and the caller's scope, if any).
 func (e *Engine) Plan(ctx context.Context, tenantID string, spec semantic.Spec, export bool) (*semantic.Plan, error) {
 	st, err := e.Store.Settings(ctx, tenantID)
 	if err != nil {
 		return nil, err
 	}
-	return e.Catalog.Validate(spec, semantic.Options{TimeZone: st.TimeZone, WeekStart: st.WeekStart, Now: e.Now(), Export: export})
+	return e.Catalog.Validate(spec, semantic.Options{TimeZone: st.TimeZone, WeekStart: st.WeekStart, Now: e.Now(), Export: export, Scope: ScopeFrom(ctx)})
 }
 
 // Run validates, compiles and executes spec for one tenant.

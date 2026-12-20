@@ -36,6 +36,23 @@ func OpenPostgres(ctx context.Context, dsn string) (*Postgres, error) {
 func (p *Postgres) Close()                         { p.pool.Close() }
 func (p *Postgres) Ping(ctx context.Context) error { return p.pool.Ping(ctx) }
 
+// AppendAudit inserts into audit_log under the tenant's RLS policy.
+func (p *Postgres) AppendAudit(ctx context.Context, tid string, e AuditEntry) error {
+	detail, err := json.Marshal(e.Detail)
+	if err != nil {
+		return err
+	}
+	var actor *string
+	if e.ActorUserID != "" {
+		actor = &e.ActorUserID
+	}
+	return p.inTenant(ctx, tid, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO audit_log (tenant_id, actor_user_id, action, target, detail)
+			VALUES ($1, $2, $3, $4, $5)`, tid, actor, e.Action, e.Target, detail)
+		return err
+	})
+}
+
 // inTenant runs fn in a transaction scoped to tenantID with a
 // transaction-local app.tenant_id, so pooled connections never leak it.
 func (p *Postgres) inTenant(ctx context.Context, tenantID string, fn func(pgx.Tx) error) error {
