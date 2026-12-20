@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import { ArrowLeft, Copy, KeyRound, PhoneForwarded, Save } from "lucide-react";
+import { ArrowLeft, Copy, KeyRound, PhoneForwarded, QrCode, Save } from "lucide-react";
 import { api, ApiError, errorText, patch } from "@/lib/api";
 import { rolesIn, tenantPath, useMe, useTenantId } from "@/lib/session";
 import { COMPANY_ROLES, ROLE_LABEL, type Extension, type Page, type Role, type WebUser } from "@/lib/types";
@@ -22,6 +22,7 @@ import { Avatar, CopyField, EmptyState, Skeleton } from "@/components/ui/misc";
 import { VoicemailGreetings } from "@/components/VoicemailGreetings";
 import { CallCenterTab } from "@/components/CallCenterTab";
 import { CopySettingsDialog } from "@/components/CopySettingsDialog";
+import { UserPhoneQr } from "@/components/UserPhoneQr";
 import { MobileAppTab } from "@/components/MobileSetup";
 import { SetPasswordDialog } from "@/components/SetPasswordDialog";
 import { OfficeHoursCard, TestRulesCard, type HoursSettings } from "@/components/CallRulesExtras";
@@ -87,6 +88,7 @@ export function UserEditorPage() {
   const user = useQuery({ queryKey: ["user", tid, userId], queryFn: () => api<WebUser>(`/tenants/${tid}/users/${userId}`) });
   const exts = useQuery({ queryKey: ["extensions", tid], queryFn: () => api<Page<Extension>>(`/tenants/${tid}/extensions`) });
   const extId = user.data?.sip_subscriber_id ?? null;
+  const [pairing, setPairing] = useState<string|null>(null);
   const [copying, setCopying] = useState(false);
   const settings = useQuery({
     queryKey: ["ext-settings", tid, extId],
@@ -137,7 +139,7 @@ export function UserEditorPage() {
     setBusy(false);
   }
 
-  if (user.isLoading || !u) {
+  if (user.isLoading || !u || u.id!==userId || !user.data) {
     return (
       <div className="mx-auto max-w-5xl space-y-4 px-6 py-8">
         {user.isError ? <EmptyState title="User not found" description="They may have been deleted." action={<Button onClick={() => nav(tenantPath(tid, "users"))}>Back to users</Button>} /> : <><Skeleton className="h-16" /><Skeleton className="h-96" /></>}
@@ -155,13 +157,22 @@ export function UserEditorPage() {
     { id: "options", label: "Options" },
   ];
   const fieldErr = (f: string) => err?.fieldError(f);
+  const line=user.data.extension;
+  const reason=dirty||busy ? "Save changes before pairing." :
+    u.disabled ? "Enable sign-in before pairing." :
+    !line||!extId ? "Link an extension on the General tab first." :
+    !u.roles.some(r=>r==="agent"||r==="supervisor"||r==="tenant_admin") ? "Assign a calling role before pairing." :
+    settings.isLoading ? "Checking app access…" :
+    settings.data?.apps_allowed===false ? "Enable app access on the Options tab first." : "";
+  const pairButton=(label:string)=><Button type="button" variant="secondary" disabled={!!reason} title={reason||"Connect the selected user's web phone"}
+    onClick={()=>setPairing(userId)}><QrCode size={16}/>{label}</Button>;
 
   return (
     <div className="mx-auto max-w-5xl px-6 py-8">
       <Link to={tenantPath(tid, "users")} className="mb-4 inline-flex items-center gap-1.5 text-[13px] text-muted-fg hover:text-fg"><ArrowLeft className="h-4 w-4" />Users</Link>
       <div className="mb-6 flex flex-wrap items-center gap-4">
         <Avatar name={u.display_name} size={52} />
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-[1_1_240px]">
           <h1 className="truncate text-xl font-semibold tracking-tight">{u.display_name}</h1>
           <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[13px] text-muted-fg">
             <span>{u.email}</span>
@@ -171,6 +182,7 @@ export function UserEditorPage() {
             <span>Last sign-in {relative(u.last_login_at)}</span>
           </div>
         </div>
+        {canEdit && pairButton("PWA QR")}
         {canEdit && extId && (
           <Button variant="secondary" onClick={() => setCopying(true)} disabled={dirty} title={dirty ? "Save changes first" : undefined}>
             <Copy className="h-4 w-4" />Copy to others
@@ -180,6 +192,8 @@ export function UserEditorPage() {
         {canEdit && <Button variant="secondary" onClick={() => setSettingPw(true)}><KeyRound className="h-4 w-4" />Set password</Button>}
         {canEdit && <Button onClick={save} disabled={!dirty || busy}><Save className="h-4 w-4" />{busy ? "Saving…" : dirty ? "Save changes" : "Saved"}</Button>}
       </div>
+      {canEdit && pairing===userId && line && !reason && <UserPhoneQr key={tid+userId+line} tid={tid} uid={userId} extension={line}
+        name={u.display_name} close={()=>setPairing(null)}/>}
       {canEdit && <SetPasswordDialog user={settingPw ? { ...u, extension: user.data?.extension ?? null } : null} tid={tid} onClose={() => setSettingPw(false)} />}
       {canEdit && extId && (
         <CopySettingsDialog tid={tid} fromId={extId} fromLabel={`${u.display_name} (${user.data?.extension ?? ""})`}
@@ -193,8 +207,18 @@ export function UserEditorPage() {
           <GeneralTab u={u} setU={setU} exts={exts.data?.items ?? []} selfId={me?.user.id} fieldErr={fieldErr} tid={tid} />
         )}
         {tab === "mobile" && (
-          <MobileAppTab tid={tid} userId={userId} name={u.display_name} extension={user.data?.extension ?? null} appsAllowed={s?.apps_allowed ?? null}
+          <>
+          {canEdit && <section className="flex flex-wrap items-center gap-4 rounded-2xl border border-border bg-card p-5">
+            <img src="/phone/app/192.png" className="h-12 w-12 rounded-xl" alt=""/>
+            <div className="min-w-0 flex-[1_1_240px]">
+              <h2 className="font-semibold">Web phone (PWA)</h2>
+              <p className="mt-1 text-[13px] text-muted-fg">{reason||`Pair extension ${line} on Android or iPhone with a single-use QR code. No APK required.`}</p>
+            </div>
+            {pairButton("Show PWA QR")}
+          </section>}
+          <MobileAppTab key={userId} tid={tid} userId={userId} name={u.display_name} extension={user.data?.extension ?? null} appsAllowed={s?.apps_allowed ?? null}
             canEdit={canEdit} company={me?.tenants.find((t) => t.id === tid)?.name ?? ""} />
+          </>
         )}
         {tab !== "general" && tab !== "mobile" && !extId && (
           <Card><EmptyState icon={<PhoneForwarded />} title="No extension yet" description="Give this user an extension on the General tab to set call handling, voicemail and phones." action={<Button variant="secondary" onClick={() => setTab("general")}>Go to General</Button>} /></Card>

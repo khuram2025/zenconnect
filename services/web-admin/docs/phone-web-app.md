@@ -10,6 +10,12 @@ The web phone lives at /phone/app/ on the same HTTPS origin as the console. Each
 4. On Android, choose Install app or Add to Home screen in Chrome. On iPhone, open the page in Safari and use Share → Add to Home Screen.
 5. Open the installed icon. If the installed app has a separate sign-in, create another code on the computer and use **Scan QR code** in the app. On iPhone, request notifications inside the installed app.
 
+## Provision a phone for a user
+
+In **Users**, open the saved profile and choose **PWA QR** beside the user's name, or **Mobile app → Show PWA QR**. Verify the name and extension before showing the QR to the user. The phone connects to that user's extension. The separate **Native app set-up code** is for the native client.
+
+The code works once for up to five minutes. **Hide & cancel QR** revokes it. Keep the dialog open until the user taps **Connect phone**. After pairing, check the device list under **Mobile app**. Use **Sign out** there to revoke a device. Save profile changes before pairing. A calling role, an active account, a linked extension and app access are required.
+
 ## Calls while the app is closed
 
 In the installed phone, open **Details → Enable call alerts** and approve notifications. Select **Send test alert**. Confirm that a notification arrives. On iPhone use iOS 16.4 or later and open the Home Screen icon first. In system settings, enable lock-screen notifications and sounds for the app. Review Focus or Do Not Disturb and battery restrictions if alerts are delayed.

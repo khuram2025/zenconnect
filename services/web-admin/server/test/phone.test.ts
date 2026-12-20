@@ -57,6 +57,50 @@ suite("phone features for native clients and the console", () => {
     await dbi?.drop();
   });
 
+  it("lets an administrator provision only an eligible user's current line in their company",async()=>{
+    const users=`/tenants/${acme}/users`;
+    const pass=randomBytes(24).toString("base64url")+"Aa1!";
+    const email="provisioner@acme.test";
+    const who=await root.post(users,{email,display_name:"Provisioner",password:pass,roles:["tenant_admin"]});
+    expect(who.status).toBe(201);
+    const admin=client(h.app);
+    expect((await admin.login(email,pass)).status).toBe(200);
+    const uid=(await alice.get("/auth/me")).body.user.id;
+    const path=users+"/"+uid+"/phone-pair";
+    const args={extension:"1001"};
+    const issue=async()=>({code:(await admin.post(path,args)).body.code});
+    const headers={"x-zen-phone":"1"};
+    const connect=(ticket:object)=>client(h.app).post("/phone-app/connect",ticket,headers);
+    expect((await alice.post(path,args)).status).toBe(403);
+    expect((await admin.post(path.replace(acme,globex),args)).status).toBe(404);
+    expect((await admin.post(path.replace(uid,who.body.id),args)).status).toBe(409);
+    expect((await admin.post(path,{extension:"1002"})).status).toBe(409);
+    const discarded=await issue();
+    expect((await admin.post("/phone-app/pair-status",discarded)).body.pending).toBe(true);
+    await admin.post("/phone-app/cancel",discarded);
+    expect((await connect(discarded)).status).toBe(401);
+    const ticket=await issue();
+    const handset=client(h.app);
+    expect((await handset.post("/phone-app/connect",ticket,headers)).body.extension).toBe("1001");
+    expect((await admin.post("/phone-app/pair-status",ticket)).body.pending).toBe(false);
+    expect((await connect(ticket)).status).toBe(401);
+    expect((await handset.get(`/tenants/${acme}/agent/sip`,headers)).body.extension).toBe("1001");
+    expect((await handset.get(users,headers)).status).toBe(401);
+    expect((await handset.post(path,args,headers)).status).toBe(401);
+    const stale=await issue();
+    expect((await root.patch(users+"/"+who.body.id,{roles:["agent"]})).status).toBe(200);
+    expect((await connect(stale)).status).toBe(401);
+    const blocked=(await root.post(path,args)).body;
+    await root.patch(users+"/"+uid,{disabled:true});
+    try{
+      expect((await root.post(path,args)).status).toBe(403);
+      expect((await connect({code:blocked.code})).status).toBe(401);
+    }finally{
+      await root.patch(users+"/"+uid,{disabled:false});
+      await alice.login("alice@acme.test","Phone-Passw0rd!");
+    }
+  });
+
   it("pairs a web phone once, limits it to the owner's line, and revokes it", async () => {
     const base = `/tenants/${acme}`;
     const phone = client(h.app);

@@ -169,7 +169,7 @@ export function MobileAppTab({ tid, userId, name, extension, appsAllowed, canEdi
   return (
     <div className="grid gap-4 xl:grid-cols-[315px_minmax(0,1fr)]">
       <Card>
-        <CardHeader title="Set-up code" description={`Scan it with the ZenConnect app on ${first}'s phone.`} />
+        <CardHeader title="Native app set-up code" description={`Scan it with the ZenConnect app on ${first}'s phone.`} />
         <CardBody className="space-y-4">
           {!extension && <p className="rounded-lg bg-muted px-3 py-2 text-[12.5px]">{first} has no extension: link one on the General tab before setting up the app.</p>}
           {appsAllowed === false && <p className="rounded-lg bg-muted px-3 py-2 text-[12.5px]">"May use the apps" is off on the Options tab, so calls from the app will be refused.</p>}

@@ -3,7 +3,7 @@ import type { Ctx } from "../app.js";
 import type { SessionData } from "../auth/sessions.js";
 import { requireTenant, requireUser } from "../auth/principal.js";
 import { audit } from "../lib/audit.js";
-import { Problem } from "../lib/problem.js";
+import { Problem, notFound } from "../lib/problem.js";
 import { parse, z } from "../lib/validate.js";
 import { bindDeviceSession, deviceSignedOut } from "./mobile.js";
 
@@ -32,6 +32,7 @@ export async function phoneUser(ctx: Ctx, b: Binding, epoch?: number) {
        FROM web_users u JOIN sip_subscribers s ON s.id=u.sip_subscriber_id AND s.tenant_id=u.tenant_id
        LEFT JOIN extension_settings e ON e.subscriber_id=s.id
       WHERE u.id=$1 AND u.tenant_id=$2 AND s.id=$3 AND NOT u.disabled AND coalesce(e.apps_allowed,true)
+        AND u.roles && ARRAY['agent','supervisor','tenant_admin']::text[]
         AND (u.locked_until IS NULL OR u.locked_until <= now()) AND ($4::bigint IS NULL OR u.session_epoch=$4)`,
     [b.uid,b.tid,b.subscriber,epoch ?? null])).rows[0]);
 }
@@ -53,11 +54,42 @@ export async function phoneAppRoutes(api: FastifyInstance, ctx: Ctx) {
     return { code:ticket, seconds:PAIR, extension:user.extension };
   });
 
+  // Admin-issued tickets carry the selected user's line and session epoch.
+  // The console administrator's identity is only used for authorization and audit.
+  api.post<{Params:{tid:string;id:string}}>("/tenants/:tid/users/:id/phone-pair",limit,async(req,reply)=>{
+    const {tid,id}=req.params;
+    const {principal}=await requireTenant(req,ctx.db,tid,["tenant_admin"]);
+    const expected=parse(z.object({extension:z.string().min(1).max(32)}),req.body);
+    const uid=parse(z.uuid(),id);
+    const target=await ctx.db.tenant(tid,async c=>(await c.query(
+      "SELECT sip_subscriber_id FROM web_users WHERE tenant_id=$1 AND id=$2",[tid,uid])).rows[0]);
+    if(!target) throw notFound("User");
+    if(!target.sip_subscriber_id) throw new Problem(409,"no_extension","Link an extension before pairing.");
+    const now=Date.now();
+    const phone:Binding={kind:"pair",uid,tid,subscriber:String(target.sip_subscriber_id),
+      expires:now+PAIR*1000,issuedBy:principal.id,extension:expected.extension};
+    const user=await phoneUser(ctx,phone);
+    if(!user) throw new Problem(403,"phone_disabled","Check sign-in, calling role and app access for this user.");
+    if(user.extension!==expected.extension) throw new Problem(409,"line_changed","The extension changed. Refresh the user page.");
+    await ctx.db.tenant(tid,c=>audit(c,tid,principal.id,"admin.phone_pair_created",`web_user/${uid}`,{seconds:PAIR}));
+    const ticket=await ctx.sessions.create({user_id:"",phone,ttl:PAIR,epoch:user.session_epoch,created_at:now});
+    reply.header("Cache-Control","no-store");
+    return {code:ticket,seconds:PAIR,extension:user.extension};
+  });
+
+  api.post("/phone-app/pair-status",async(req,reply)=>{
+    const p=requireUser(req);
+    const {code:ticket}=parse(z.object({code}),req.body);
+    const b=(await ctx.sessions.get(ticket))?.phone;
+    reply.header("Cache-Control","no-store");
+    return {pending:b?.kind==="pair" && b.issuedBy===p.id && b.expires>Date.now()};
+  });
+
   api.post("/phone-app/cancel", async (req,reply) => {
     const p = requireUser(req);
     const body = parse(z.object({code}),req.body);
     const s = await ctx.sessions.get(body.code);
-    if (s?.phone?.kind === "pair" && s.phone.uid === p.id) await ctx.sessions.destroy(body.code);
+    if (s?.phone?.kind === "pair" && (s.phone.issuedBy ?? s.phone.uid) === p.id) await ctx.sessions.destroy(body.code);
     return reply.code(204).send();
   });
 
@@ -70,18 +102,23 @@ export async function phoneAppRoutes(api: FastifyInstance, ctx: Ctx) {
     if (s?.phone?.kind !== "pair" || s.phone.expires <= Date.now()) throw invalid();
     const b = s.phone;
     const u = await phoneUser(ctx,b,s.epoch);
-    if (!u) throw invalid();
+    if (!u || (b.extension && u.extension!==b.extension)) throw invalid();
+    if(b.issuedBy){
+      const issuer=await ctx.db.platform(async c=>(await c.query("SELECT * FROM auth_load_session($1)",[b.issuedBy])).rows[0]);
+      if(!issuer || issuer.disabled || !(issuer.tenant_id===b.tid && issuer.roles.includes("tenant_admin") ||
+        issuer.tenant_id===null && issuer.roles.includes("platform_admin"))) throw invalid();
+    }
     const name = /iPhone|iPad/i.test(req.headers["user-agent"] ?? "") ? "ZenConnect · iOS web app"
       : /Android/i.test(req.headers["user-agent"] ?? "") ? "ZenConnect · Android web app" : "ZenConnect · Web app";
     const id: string = await ctx.db.tenant(b.tid,async c => {
       const device = (await c.query(`INSERT INTO mobile_devices(tenant_id,user_id,name,platform,set_up_by)
          VALUES ($1,$2,$3,'web','qr') RETURNING id`,[b.tid,b.uid,name])).rows[0].id;
-      await audit(c,b.tid,b.uid,"auth.mobile_signed_in",`web_user/${b.uid}`,{device,platform:"web",via:"qr"});
+      await audit(c,b.tid,b.uid,"auth.mobile_signed_in",`web_user/${b.uid}`,{device,platform:"web",via:"qr",issued_by:b.issuedBy??b.uid});
       return device;
     });
     const now = Date.now();
     const token = await ctx.sessions.create({user_id:"",device_id:id,client:"phone-pwa",epoch:s.epoch,
-      created_at:now,ttl:LIFE,phone:{...b,kind:"device",expires:now+LIFE*1000}});
+      created_at:now,ttl:LIFE,phone:{tid:b.tid,uid:b.uid,subscriber:b.subscriber,kind:"device",expires:now+LIFE*1000}});
     try { await bindDeviceSession(ctx,b.tid,id,token); }
     catch(e) { await ctx.sessions.destroy(token); throw e; }
     const prior=req.cookies.zc_phone;
