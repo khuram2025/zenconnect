@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-FLUTTER_VERSION=3.27.4
+FLUTTER_VERSION=3.47.4
 if ! command -v flutter >/dev/null 2>&1; then
   dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/flutter-$FLUTTER_VERSION"
   [ -x "$dir/bin/flutter" ] || git clone --quiet --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$dir"

@@ -4,12 +4,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:zenconnect/main.dart';
 import 'package:zenconnect/phone.dart';
 
+import 'fakes.dart';
+
 class AndroidPhone extends Phone {
   @override
   bool get android => true;
 }
 
 void main() {
+  setUp(resetPrefs);
   testWidgets('Keep registration eligible while detached only with consent',
       (tester) async {
     final p = AndroidPhone();
@@ -37,7 +40,9 @@ void main() {
       ..loading = false
       ..tid = 'test'
       ..name = 'Test'
-      ..extension = '2000';
+      ..extension = '2000'
+      ..line = 'Ready'
+      ..ready = true;
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(
@@ -55,16 +60,16 @@ void main() {
     await tester.pumpWidget(ZenApp(phone: p));
     expect(tester.getBottomRight(find.text('Call')).dy,
         lessThan(tester.getTopLeft(find.byType(NavigationBar)).dy));
-    await tester.tap(find.text('Set up background calls'));
+    await tester.tap(find.text('Set up ringing when the app is closed'));
     await tester.pumpAndSettle();
-    expect(find.text('Background calls'), findsOneWidget);
+    expect(find.text('Ring when the app is closed'), findsOneWidget);
     await p.settings();
     await tester.pumpAndSettle();
     expect(find.text('Allow full-screen alerts to wake the phone'),
         findsOneWidget);
-    await tester.drag(find.byType(ListView), const Offset(0, -480));
-    await tester.pumpAndSettle();
-    expect(find.text('Calls while idle'), findsOneWidget);
-    expect(find.text('Sign out'), findsOneWidget);
+    for (final label in ['Calls while idle', 'Sign out']) {
+      await tester.scrollUntilVisible(find.text(label), 120,
+          scrollable: find.byType(Scrollable).first);
+    }
   });
 }
