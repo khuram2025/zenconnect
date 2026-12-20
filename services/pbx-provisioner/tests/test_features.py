@@ -237,7 +237,7 @@ class ThreeCX(unittest.TestCase):
         self.assertNotIn("valet_parking_timeout", self.x)
 
     def test_hotdesk_legs(self):
-        self.assertIn("user/1001@acme.local${zc_pk}${zc_hd}", self.x)
+        self.assertIn("${sofia_contact(*/1001@acme.local)}${zc_pk}${zc_hd}", self.x)
         x = render.dialplan_xml(tenant("3cx", overrides={"hotdesk": None}, handled=True))
         self.assertNotIn("${zc_hd}", x)
         self.assertNotIn("zc_hotdesk", x)

@@ -31,6 +31,8 @@ export interface SessionData {
   via?: "sso";
   /** The phone app's own record (mobile_devices, migration 125), for phone app sessions. */
   device_id?: string;
+  // No regular user_id on these records. Only the phone allowlist can resolve them.
+  phone?: { kind: "pair" | "device"; uid: string; tid: string; subscriber: string; expires: number };
 }
 
 export interface SessionStore {

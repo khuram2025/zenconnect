@@ -1,3 +1,4 @@
+import { isPhoneApp } from "./phone-app";
 // Fetch wrapper for the web-admin API: same-origin cookie session, CSRF header,
 // RFC 9457 problem responses turned into ApiError.
 
@@ -46,6 +47,7 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
     headers: {
       Accept: "application/json",
       "X-Requested-With": "zenconnect",
+      ...(isPhoneApp ? {"X-Zen-Phone":"1"} : {}),
       ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
     },
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,

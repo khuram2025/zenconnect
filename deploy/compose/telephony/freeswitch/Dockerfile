@@ -34,6 +34,9 @@ RUN cd /etc/freeswitch \
  && P=sip_profiles/internal.xml \
  && sed -i -E 's|<param name="apply-inbound-acl" value="domains"/>|<param name="apply-inbound-acl" value="zen_edge"/>|' $P \
  && sed -i -E 's|<!--<param name="apply-register-acl" value="domains"/>-->|<param name="apply-register-acl" value="zen_edge"/>|' $P \
+ # Keep each device's Contact so an extension rings on the desktop and the web phone.
+ && sed -i -E 's|<!-- *(<param name="multiple-registrations" value="contact"/>) *-->|\1|' $P \
+ && grep -qE '^ +<param name="multiple-registrations" value="contact"/>' $P \
  # Multi-tenant: keep the domain from the request (no forced single domain).
  && sed -i -E '/name="force-(register|subscription|register-db)-domain"/d' $P \
  # Media stays on loopback; RTPEngine relays it to the outside.

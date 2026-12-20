@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { PhoneDetails, PhoneDetailsLink } from "@/components/phone/PhoneDetails";
 import { WorkspaceHome } from "./WorkspaceHome";
 import { Link, Navigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -38,8 +39,8 @@ export interface AgentProfile {
   queues_unavailable?: boolean;
 }
 
-type Tab = "people" | "calls" | "meet" | "voicemail" | "settings";
-const TABS: Tab[] = ["people", "calls", "meet", "voicemail", "settings"];
+type Tab = "details" | "people" | "calls" | "meet" | "voicemail" | "settings";
+const TABS: Tab[] = ["details","people", "calls", "meet", "voicemail", "settings"];
 
 /** A short, honest sentence for a failed request, with the access-denied case named. */
 function problemText(e: unknown): { title: string; text: string; denied: boolean } {
@@ -103,15 +104,19 @@ export function PhonePage() {
   if (asked === "home" && me) return <WorkspaceHome me={me} tid={tid} ready={ready} onCall={call} onHistory={onHistory} speedDial={hasExt && <QuickDial tid={tid} ready={ready} onCall={call} onPeople={()=>setTab("people")}/>}/>;
 
   if (tab==="meet") return <Navigate replace to={tenantPath(tid,"meet")}/>;
-  const title = { people:"People", calls:"My calls", voicemail:"Voicemail", settings:"Phone settings" }[tab];
+  const title = { details:"Phone details", people:"People", calls:"My calls", voicemail:"Voicemail", settings:"Phone settings" }[tab];
   return (
     <div className="mx-auto max-w-[1400px] px-3 py-5 sm:px-6 sm:py-6">
-      <h1 className="mb-4 text-2xl font-semibold tracking-tight">{title}</h1>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
+        {hasExt && tab!=="details" && <PhoneDetailsLink tid={tid}/>}
+      </div>
       {reason === "no_extension" && !hasExt && (
         <Card className="mb-5" data-testid="phone-setup"><LinkExtension tid={tid}/></Card>
       )}
       <div className={cn("grid items-start gap-5", tab==="settings" && "xl:grid-cols-[minmax(0,1fr)_320px]")}>
         <Card className="min-w-0 p-3 sm:p-5" id={"phone-panel-"+tab}>
+          {tab === "details" && sp && me?.user.extension && <PhoneDetails key={me.user.id} tid={tid} uid={me.user.id} extension={me.user.extension} name={me.user.display_name} sp={sp}/>}
           {tab === "people" && <PeopleView key={params.get("find") ?? ""} initialSearch={params.get("find") ?? ""} tid={tid} ready={ready} onCall={call} onHistory={onHistory} />}
           {tab === "calls" && <CallHistoryView key={params.get("filter") ?? "default"} initialFilter={params.get("filter")} tid={tid} ready={ready} onCall={call} focusNumber={focusNumber} onFocusConsumed={consumeFocus} />}
           {tab === "voicemail" && <VoicemailPanel tid={tid} sp={sp} hasExtension={hasExt} q={vm} />}

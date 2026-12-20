@@ -1,3 +1,4 @@
+import { isPhoneApp, phoneWorker } from "./phone-app";
 import { publicPilot, pilotPrefix } from "./pilot";
 import { saudiDial, dialDigits } from "./saudi-dial";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -95,7 +96,7 @@ export interface CallLogEntry {
 
 interface SipLogin { internal?: Array<{extension:string;name:string}>; ice_servers?: RTCIceServer[]; extension: string; sip_domain: string; ha1: string; display_name: string; wss_url: string | null }
 
-const PREF_KEY = "zc.softphone.enabled";
+const PREF_KEY = isPhoneApp ? "zc.app.enabled" : "zc.softphone.enabled";
 const store = {
   get<T>(k: string, d: T): T {
     try {
@@ -144,10 +145,17 @@ function tone(c: Cadence) {
     }
   };
   return {
+    unlock() {
+      try {
+        if (!ctx || ctx.state === "closed") ctx = new AudioContext();
+        return ctx.resume();
+      } catch { return Promise.reject(new Error("Audio unavailable")); }
+    },
     start() {
       if (timer) return;
       try {
-        ctx = new AudioContext();
+        if (!ctx || ctx.state === "closed") ctx = new AudioContext();
+        void ctx.resume().catch(() => {});
         burst();
         timer = setInterval(burst, c.period * 1000);
       } catch {
@@ -261,8 +269,19 @@ export function useSoftphone(tid: string, available: boolean) {
   }, []);
   const ring = useRef(tone(RING));
   const ringback = useRef(tone(RINGBACK));
+  useEffect(() => {
+    // Prime the same context we will ring on. Mobile browsers require a user gesture.
+    const prime = () => { if (available && enabled) void ring.current.unlock().catch(() => {}); };
+    document.addEventListener("pointerup",prime);
+    document.addEventListener("keydown",prime);
+    return () => {
+      document.removeEventListener("pointerup",prime);
+      document.removeEventListener("keydown",prime);
+      ring.current.stop();
+    };
+  },[available,enabled]);
   const [attempt, setAttempt] = useState(0);
-  const logKey = login ? `zc.calls.${tid}.${login.extension}` : null;
+  const logKey = login && !isPhoneApp ? `zc.calls.${tid}.${login.extension}` : null;
 
   if (!audio.current && typeof document !== "undefined") {
     audio.current = document.createElement("audio");
@@ -342,11 +361,28 @@ export function useSoftphone(tid: string, available: boolean) {
         // A native host (desktop app) shows its own alert and ring window instead.
         if (typeof document !== "undefined" && document.hidden && !hostHandlesAlerts() && "Notification" in window && Notification.permission === "granted") {
           try {
+            if (isPhoneApp && "serviceWorker" in navigator) {
+              let ended=false;
+              const tag="zc-incoming";
+              const dismiss = () => {
+                ended=true;
+                void navigator.serviceWorker.getRegistration().then(reg=>reg?.getNotifications({tag}))
+                  .then(list=>list?.forEach(n=>n.close())).catch(()=>{});
+              };
+              for (const event of ["ended", "failed", "confirmed"] as const) s.on(event,dismiss);
+              void phoneWorker().then(()=>navigator.serviceWorker.ready).then(async reg=>{
+                if (ended || !document.hidden) return;
+                await reg.showNotification("Incoming call", {body:"Open ZenConnect to answer",tag,
+                  icon:"/phone/app/192.png",requireInteraction:true});
+                if(ended) dismiss();
+              }).catch(()=>{});
+            } else {
             const n = new Notification("Incoming call", { body: peerName ? `${peerName} (${peer})` : peer, tag: "zc-call", requireInteraction: true });
             n.onclick = () => { window.focus(); n.close(); };
             s.on("ended", () => n.close());
             s.on("failed", () => n.close());
             s.on("confirmed", () => n.close());
+            }
           } catch {
             /* notifications unavailable */
           }
@@ -573,7 +609,7 @@ export function useSoftphone(tid: string, available: boolean) {
         register: true,
         register_expires: 300,
         session_timers: false,
-        user_agent: "ZenConnect-Console",
+        user_agent: isPhoneApp ? "ZenConnect-Phone" : "ZenConnect-Console",
         connection_recovery_min_interval: 2,
         connection_recovery_max_interval: 30,
       });
@@ -694,6 +730,23 @@ export function useSoftphone(tid: string, available: boolean) {
     quality,
     playBlocked,
     resumeAudio,
+    async unregisterPhone(){
+      const current=ua.current;
+      if (!current?.isRegistered() || session.current) return;
+      // Let the REGISTER with zero expiry reach the switch before leaving the page.
+      await new Promise<void>(resolve=>{
+        const timer=window.setTimeout(resolve,1800);
+        current.once("unregistered",()=>{clearTimeout(timer);resolve();});
+        current.unregister();
+      });
+    },
+    unlockRinger: () => ring.current.unlock(),
+    testRinger() {
+      if(session.current) return;
+      const preview=tone(RING);
+      preview.start();
+      window.setTimeout(()=>preview.stop(),1400);
+    },
     log,
     missed,
     lastEnded,

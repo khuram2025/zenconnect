@@ -138,7 +138,8 @@ const TestResult = z.object({
 });
 
 const DEVICE_COLS = `id, name, platform, app_version, os_version, set_up_by, created_at, last_seen_at, signed_out_at,
-                     (session_hash IS NOT NULL AND signed_out_at IS NULL) AS signed_in, last_test, last_test_at`;
+                     (session_hash IS NOT NULL AND signed_out_at IS NULL AND
+                      (platform <> 'web' OR created_at > now() - interval '30 days')) AS signed_in, last_test, last_test_at`;
 
 export async function mobileRoutes(api: FastifyInstance, ctx: Ctx) {
   /** Administrators act for anyone in the company; anyone else only for themselves. */

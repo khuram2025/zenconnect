@@ -27,6 +27,7 @@ import { bulkUserRoutes } from "./routes/users-bulk.js";
 import { trunkRoutes } from "./routes/trunks.js";
 import { trunkHealthRoutes } from "./routes/trunk-health.js";
 import { userRoutes } from "./routes/users.js";
+import { phoneAppRoutes, phoneRequest, phoneUser } from "./routes/phone-app.js";
 import { mobileRoutes } from "./routes/mobile.js";
 import { serviceRoutes } from "./routes/services.js";
 import { recordingRoutes } from "./routes/recordings.js";
@@ -140,7 +141,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     if (lastTouch.size > 10_000) lastTouch.clear();
     ctx.db.tenant(tid, (c) => c.query("UPDATE mobile_devices SET last_seen_at = now() WHERE id = $1", [deviceId])).catch(() => lastTouch.delete(deviceId));
   };
-  app.addHook("onRequest", async (req) => {
+  app.addHook("onRequest", async (req,reply) => {
     if (!req.url.startsWith("/api/")) return;
     // The public API (/api/public, ADR 0028) authenticates with API keys only, in its own plugin.
     if (req.url.startsWith("/api/public/")) return;
@@ -153,12 +154,16 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     if (!bearer && !["GET", "HEAD", "OPTIONS"].includes(req.method) && req.headers["x-requested-with"] !== "zenconnect") {
       throw new Problem(403, "csrf", "Missing X-Requested-With header");
     }
-    const token = bearer ?? req.cookies[SESSION_COOKIE];
+    const phone = req.headers["x-zen-phone"] === "1";
+    if (phone) reply.header("Cache-Control","no-store");
+    const token = phone ? req.cookies.zc_phone : bearer ?? req.cookies[SESSION_COOKIE];
     if (!token) return;
     const s = await ctx.sessions.get(token);
     // A sign-in still waiting for its second step (ADR 0035) is nobody yet.
-    if (!s || s.mfa_pending || s.sso || s.sso_result || !s.user_id) return;
-    const r = await ctx.db.platform((c) => c.query("SELECT * FROM auth_load_session($1)", [s.user_id]));
+    if (!s || s.mfa_pending || s.sso || s.sso_result) return;
+    const uid = phone ? phoneRequest(req,s) : s.user_id;
+    if (!uid || (!phone && s.phone)) return;
+    const r = await ctx.db.platform((c) => c.query("SELECT * FROM auth_load_session($1)", [uid]));
     const u = r.rows[0];
     // Signed out everywhere (or the password changed) since this session began; or a console session past the
     // company's longest lifetime (migration 113). Phone apps keep their own lifetime.
@@ -168,6 +173,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
       await ctx.sessions.destroy(token);
       return;
     }
+    if (phone && s.phone && (s.phone.tid !== u.tenant_id || !(await phoneUser(ctx, s.phone, s.epoch)))) return;
     req.sessionToken = token;
     // The phone app's record shows when each phone was last used (migration 125), at most every 5 minutes.
     if (s.device_id && u.tenant_id) touchDevice(s.device_id, u.tenant_id);
@@ -249,6 +255,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     await adminAssistant(api, ctx);
     await apiKeyRoutes(api, { ...ctx, apiKeys });
     await mobileRoutes(api, ctx);
+    await phoneAppRoutes(api, ctx);
     await mailRoutes(api, ctx);
   }, { prefix: "/api/v1" });
 

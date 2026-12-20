@@ -1,4 +1,4 @@
-import {Mail as MailSettingsIcon} from "lucide-react";
+import {QrCode, Mail as MailSettingsIcon} from "lucide-react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { DemoDataPill } from "../components/ds/StatusPill";
 import { publicPilot } from "@/lib/pilot";
@@ -46,6 +46,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: tenantPath(tid, `phone`), label: "People", icon: BookUser, roles: ["agent", "supervisor", "tenant_admin", "developer"], group: "Workspace", shortcut: "G P", user: true },
       { to: tenantPath(tid, "phone?tab=calls"), label: "My calls", badge: "missed", icon: History, roles: staff, group: "Workspace", user: true },
       { to: tenantPath(tid, "phone?tab=voicemail"), label: "Voicemail", badge: "voicemail", icon: Voicemail, roles: staff, group: "Workspace", user: true },
+      { to: tenantPath(tid, "phone?tab=details"), label: "Phone details & QR", icon: QrCode, roles: staff, group: "Personal", user: true },
       { to: tenantPath(tid, "phone?tab=settings"), label: "Phone settings", icon: Settings, roles: staff, group: "Personal", user: true },
       { to: tenantPath(tid, `wallboard`), label: "Live wallboard", icon: Activity, roles: ["supervisor", "tenant_admin"], user: true, group: "Contact center", shortcut: "G W" },
       // Build plan P0-03: AI agents (with the live count) and Integrations sit in the Contact center group, as in the deck.

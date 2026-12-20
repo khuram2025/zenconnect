@@ -1,0 +1,35 @@
+{
+  "id": "/phone/app/",
+  "name": "ZenConnect Phone",
+  "short_name": "ZenConnect",
+  "description": "Work calls, colleagues and recent activity on your extension.",
+  "start_url": "/phone/app/",
+  "scope": "/phone/app/",
+  "display": "standalone",
+  "theme_color": "#142747",
+  "background_color": "#f4f7fc",
+  "icons": [
+    {
+      "src": "192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "1024.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "My calls",
+      "url": "/phone/app/?view=calls"
+    },
+    {
+      "name": "People",
+      "url": "/phone/app/?view=people"
+    }
+  ]
+}

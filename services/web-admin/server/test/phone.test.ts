@@ -50,6 +50,35 @@ suite("phone features for native clients and the console", () => {
     await dbi?.drop();
   });
 
+  it("pairs a web phone once, limits it to the owner's line, and revokes it", async () => {
+    const base = `/tenants/${acme}`;
+    const phone = client(h.app);
+    const headers = {"x-zen-phone":"1"};
+    const pair = () => alice.post(base+"/me/phone-pair");
+    const qr = await pair();
+    expect(qr.status).toBe(200);
+    expect(qr.body).toMatchObject({extension:"1001",seconds:300});
+    expect((await phone.post("/phone-app/connect",{code:qr.body.code},headers)).status).toBe(200);
+    expect((await client(h.app).post("/phone-app/connect",{code:qr.body.code},headers)).status).toBe(401);
+    expect((await phone.get("/phone-app/session",headers)).body.extension).toBe("1001");
+    expect((await phone.get(base+"/agent/sip",headers)).body.extension).toBe("1001");
+    expect((await phone.get(base+"/me/calls",headers)).status).toBe(200);
+    expect((await phone.get(base+"/directory",headers)).status).toBe(200);
+    expect((await phone.get(base+"/agent/sip")).status).toBe(401);
+    expect((await phone.get("/auth/me",headers)).status).toBe(401);
+    expect((await phone.get(`/tenants/${globex}/directory`,headers)).status).toBe(401);
+    expect((await phone.post(base+"/me/phone-pair",{},headers)).status).toBe(401);
+    const uid=(await alice.get("/auth/me")).body.user.id;
+    const devices=base+`/users/${uid}/mobile-devices`;
+    const d=(await alice.get(devices)).body.devices[0];
+    expect(d).toMatchObject({platform:"web",signed_in:true});
+    expect((await alice.post(devices+"/"+d.id+"/sign-out")).status).toBe(204);
+    expect((await phone.get("/phone-app/session",headers)).status).toBe(401);
+    const pending = (await pair()).body.code;
+    await alice.post("/phone-app/cancel",{code:pending});
+    expect((await phone.post("/phone-app/connect",{code:pending},headers)).status).toBe(401);
+  });
+
   it("signs in with company + extension + web password, under the same rules as e-mail", async () => {
     // By tenant slug and by SIP domain (any case): the linked user of that tenant's extension.
     const bySlug = await token({ tenant: "acme", extension: "1001", password: "Phone-Passw0rd!" });

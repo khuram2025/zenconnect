@@ -1,0 +1,74 @@
+.zp-root {
+  min-height: 100dvh;
+  background: var(--background, #e9eff8);
+  -webkit-tap-highlight-color: transparent;
+  color: #172b4d;
+}
+.zp-root button { touch-action: manipulation; }
+.zp-root button:disabled { opacity:.42; cursor:not-allowed; }
+.zp-root button:active:not(:disabled) { transform:scale(.98); }
+.zp-phone,.zp-welcome {
+  max-width: 540px; margin: auto; min-height:100dvh;
+  box-shadow:0 4px 36px #1427470d; background:#f6f8fd;
+}
+.zp-welcome {
+  padding: max(44px,env(safe-area-inset-top)) 26px 32px;
+  display:flex;flex-direction:column;justify-content:center;
+  font-size:15px;line-height:1.6;
+}
+.zp-phone {height:100dvh; display:grid;grid-template-rows:auto minmax(0,1fr) auto;}
+.zp-top {
+  display:flex;align-items:center;gap:12px;padding:calc(18px + env(safe-area-inset-top)) 20px 18px;
+  color:white;background:linear-gradient(115deg,#102343,#20477d);
+  box-shadow:0 4px 20px #1439740e;
+}
+.zp-main {overflow-y:auto;overscroll-behavior:contain;padding:20px 18px calc(18px + env(safe-area-inset-bottom));min-width:0;}
+.zp-main h2 {font-weight:680;font-size:23px;letter-spacing:-.035em;margin-bottom:18px;}
+.zp-install,.zp-arm {border-radius:16px;padding:15px;background:#e3edff;color:#214d9e;font-size:13px;line-height:1.55;margin-top:20px;}
+.zp-arm {display:flex;align-items:center;justify-content:center;gap:9px;width:100%;margin-top:0;padding:12px;font-weight:600;}
+.zp-dial {max-width:342px;margin:0 auto;}
+.zp-dial input {
+  text-align:center;width:100%;background:transparent;border-radius:12px;
+  font-size:clamp(22px,6.2vw,30px);letter-spacing:.02em;font-variant-numeric:tabular-nums;
+  padding:8px 38px;margin:clamp(10px,3vh,30px) 0;
+}
+.zp-dial input::placeholder {font-size:18px;color:#6a7c96;letter-spacing:0;}
+.zp-dial .grid {gap:clamp(7px,1.5vh,14px) 14px;}
+.zp-dial .grid button {
+  border-radius:22px;height:clamp(52px,8.4dvh,76px);font-size:25px;
+  box-shadow:0 2px 5px #32599209;font-weight:540;
+}
+.zp-dial .grid button span:last-child:not(:first-child) {font-size:10px;letter-spacing:.15em;}
+.zp-call,.zp-video,.zp-icon {display:flex;align-items:center;justify-content:center;border-radius:999px;gap:10px;}
+.zp-call {height:56px;width:68%;background:#087c55;color:white;font-size:17px;font-weight:650;}
+.zp-video,.zp-icon {height:56px;width:56px;background:#e1ebff;color:#1c55bf;}
+.zp-icon {width:42px;height:42px;flex-shrink:0;}
+.zp-row {display:flex;align-items:center;gap:11px;min-height:72px;padding:10px 0;border-bottom:1px solid #94a3b835;}
+.zp-row b,.zp-row small {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.zp-row b {font-weight:600;font-size:15px;}
+.zp-row small {font-size:12px;opacity:.72;margin-top:4px;text-transform:capitalize;}
+.zp-tabs {
+  display:grid;grid-template-columns:repeat(4,1fr);background:white;padding:8px 10px calc(env(safe-area-inset-bottom) + 9px);
+  border-top:1px solid #94a3b835;box-shadow:0 -5px 24px #12386506;
+}
+.zp-tabs button {display:flex;flex-direction:column;align-items:center;gap:5px;padding:8px 0;font-size:11.5px;font-weight:600;border-radius:17px;color:#556983;}
+.zp-tabs [aria-current] {background:#e7efff;color:#1652bf;}
+.zp-active {border-radius:26px;padding:18px 14px;background:white;box-shadow:0 10px 32px #1427470b;}
+.zp-active[role=alertdialog] {margin-top:10dvh;padding-top:26px;padding-bottom:26px;}
+.zp-active [data-testid=popup-answer],.zp-active [data-testid=popup-answer]+button{min-height:48px;}
+.dark .zp-root {background:#091426;color:#e2eaf9;}
+.dark :is(.zp-welcome,.zp-phone){background:#101c31;}
+.dark :is(.zp-tabs,.zp-active){background:#172742;}
+.dark .zp-tabs button {color:#d1dff4;}
+.dark :is(.zp-install,.zp-arm,.zp-video,.zp-icon,.zp-tabs [aria-current]) {background:#1d365c;color:#b0cfff;}
+@media(max-height:710px){
+  .zp-main{padding-top:10px;}
+  .zp-dial input {margin:5px 0;}
+  .zp-dial .grid {row-gap:6px;}
+  .zp-top {padding-block:calc(env(safe-area-inset-top) + 10px) 10px;}
+}
+.zp-active [data-expanded=true] .zc-video-frame {height:max(220px,calc(100dvh - 420px));aspect-ratio:auto;}
+.zp-active [data-expanded=true] .zc-video-frame > video {object-fit:contain;}
+.zp-active [data-testid=in-call] button {padding-inline:6px;}
+.zp-active [data-testid=in-call] {min-width:0;}
+.zp-root .zp-active [data-testid=phone-hangup]{bottom:env(safe-area-inset-bottom);}

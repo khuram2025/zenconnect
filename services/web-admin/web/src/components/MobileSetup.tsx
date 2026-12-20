@@ -28,7 +28,7 @@ export interface SetupCode {
 interface MobileDevice {
   id: string;
   name: string;
-  platform: "android" | "ios";
+  platform: "android" | "ios" | "web";
   app_version: string | null;
   os_version: string | null;
   set_up_by: "qr" | "code" | "password";
@@ -49,11 +49,11 @@ export function scoreWords(score: number): { text: string; tone: "success" | "wa
   return { text: "Poor", tone: "danger" };
 }
 
-function Qr({ text, size = 200, label }: { text: string; size?: number; label: string }) {
+export function Qr({ text, size = 200, label }: { text: string; size?: number; label: string }) {
   const q = useMemo(() => qrPath(text), [text]);
   if (!q) return null;
   return (
-    <svg role="img" aria-label={label} viewBox={`-2 -2 ${q.size + 4} ${q.size + 4}`} shapeRendering="crispEdges" style={{ width: size, height: size }} className="rounded-lg border border-border bg-white">
+    <svg role="img" aria-label={label} viewBox={`-4 -4 ${q.size + 8} ${q.size + 8}`} shapeRendering="crispEdges" style={{ width: size, height: size }} className="rounded-lg border border-border bg-white">
       <path d={q.d} fill="#000" />
     </svg>
   );
@@ -241,7 +241,7 @@ export function MobileAppTab({ tid, userId, name, extension, appsAllowed, canEdi
                       <div className="min-w-0 flex-1">
                         <div className="font-medium">{d.name}</div>
                         <div className="text-[12px] text-muted-fg">
-                          {d.platform === "ios" ? "iPhone" : "Android"}{d.os_version ? ` · ${d.os_version}` : ""}{d.app_version ? ` · app ${d.app_version}` : ""} · {SET_UP_BY[d.set_up_by]} {relative(d.created_at)}
+                          {d.platform === "web" ? "Web app" : d.platform === "ios" ? "iPhone" : "Android"}{d.os_version ? ` · ${d.os_version}` : ""}{d.app_version ? ` · app ${d.app_version}` : ""} · {SET_UP_BY[d.set_up_by]} {relative(d.created_at)}
                         </div>
                       </div>
                       {sc && <span title={d.last_test_at ? `Tested ${relative(d.last_test_at)}` : undefined}><Badge tone={sc.tone}>Test call {sc.text} · {d.last_test!.score.toFixed(1)}</Badge></span>}

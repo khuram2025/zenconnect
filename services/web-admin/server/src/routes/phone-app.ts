@@ -1,0 +1,110 @@
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { Ctx } from "../app.js";
+import type { SessionData } from "../auth/sessions.js";
+import { requireTenant, requireUser } from "../auth/principal.js";
+import { audit } from "../lib/audit.js";
+import { Problem } from "../lib/problem.js";
+import { parse, z } from "../lib/validate.js";
+import { bindDeviceSession, deviceSignedOut } from "./mobile.js";
+
+type Binding = NonNullable<SessionData["phone"]>;
+const PAIR = 300;
+const LIFE = 30 * 86400;
+const invalid = () => new Problem(401, "phone_pairing", "Code expired or already used. Generate a new QR code on your computer.");
+const allowed = new Set(["/agent/sip", "/directory", "/me/calls", "/me/voicemail"].map(path => "/api/v1/tenants/:tid" + path));
+
+// The cookie is inert on ordinary console requests, including bearer and WebSocket sign-ins.
+export function phoneRequest(req: FastifyRequest, s: SessionData) {
+  const b = s.phone;
+  if (b?.kind !== "device" || !s.device_id || b.expires <= Date.now()) return;
+  const path = req.routeOptions.url;
+  if (path === "/api/v1/phone-app/session" && ["GET","DELETE"].includes(req.method)) return b.uid;
+  if (req.method === "GET" && path && allowed.has(path) && (req.params as {tid?: string}).tid === b.tid) return b.uid;
+}
+
+export async function phoneUser(ctx: Ctx, b: Binding, epoch?: number) {
+  return ctx.db.tenant(b.tid, async c => (await c.query(
+    `SELECT u.display_name AS name, u.tenant_id AS tid, s.username AS extension, u.session_epoch
+       FROM web_users u JOIN sip_subscribers s ON s.id=u.sip_subscriber_id AND s.tenant_id=u.tenant_id
+       LEFT JOIN extension_settings e ON e.subscriber_id=s.id
+      WHERE u.id=$1 AND u.tenant_id=$2 AND s.id=$3 AND NOT u.disabled AND coalesce(e.apps_allowed,true)
+        AND (u.locked_until IS NULL OR u.locked_until <= now()) AND ($4::bigint IS NULL OR u.session_epoch=$4)`,
+    [b.uid,b.tid,b.subscriber,epoch ?? null])).rows[0]);
+}
+
+const code = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+const limit = { config: { rateLimit: { max: 12, timeWindow: "1 minute" } } };
+export async function phoneAppRoutes(api: FastifyInstance, ctx: Ctx) {
+  api.post<{Params:{tid:string}}>("/tenants/:tid/me/phone-pair", limit, async (req, reply) => {
+    const tid = req.params.tid;
+    const { principal: p } = await requireTenant(req, ctx.db, tid, ["agent","supervisor","tenant_admin"]);
+    if (p.tenant_id !== tid || !p.sip_subscriber_id) throw new Problem(403,"phone_disabled","Connect your own extension first.");
+    const now = Date.now();
+    const phone: Binding = { kind:"pair",uid:p.id,tid,subscriber:String(p.sip_subscriber_id),expires:now+PAIR*1000 };
+    const user = await phoneUser(ctx,phone);
+    if (!user) throw new Problem(403,"phone_disabled","Mobile access is disabled for this extension.");
+    const ticket = await ctx.sessions.create({ user_id:"",phone,ttl:PAIR,epoch:user.session_epoch,created_at:now });
+    reply.header("Cache-Control","no-store");
+    return { code:ticket, seconds:PAIR, extension:user.extension };
+  });
+
+  api.post("/phone-app/cancel", async (req,reply) => {
+    const p = requireUser(req);
+    const body = parse(z.object({code}),req.body);
+    const s = await ctx.sessions.get(body.code);
+    if (s?.phone?.kind === "pair" && s.phone.uid === p.id) await ctx.sessions.destroy(body.code);
+    return reply.code(204).send();
+  });
+
+  const cookie = { httpOnly:true,secure:ctx.cfg.cookieSecure,sameSite:"strict" as const,path:"/api/v1" };
+  api.post("/phone-app/connect", limit, async (req,reply) => {
+    const body = parse(z.object({code}),req.body);
+    const ticket = await ctx.sessions.get(body.code);
+    if (ticket?.phone?.kind !== "pair" || ticket.phone.expires <= Date.now()) throw invalid();
+    const s = await ctx.sessions.take(body.code);
+    if (s?.phone?.kind !== "pair" || s.phone.expires <= Date.now()) throw invalid();
+    const b = s.phone;
+    const u = await phoneUser(ctx,b,s.epoch);
+    if (!u) throw invalid();
+    const name = /iPhone|iPad/i.test(req.headers["user-agent"] ?? "") ? "ZenConnect · iOS web app"
+      : /Android/i.test(req.headers["user-agent"] ?? "") ? "ZenConnect · Android web app" : "ZenConnect · Web app";
+    const id: string = await ctx.db.tenant(b.tid,async c => {
+      const device = (await c.query(`INSERT INTO mobile_devices(tenant_id,user_id,name,platform,set_up_by)
+         VALUES ($1,$2,$3,'web','qr') RETURNING id`,[b.tid,b.uid,name])).rows[0].id;
+      await audit(c,b.tid,b.uid,"auth.mobile_signed_in",`web_user/${b.uid}`,{device,platform:"web",via:"qr"});
+      return device;
+    });
+    const now = Date.now();
+    const token = await ctx.sessions.create({user_id:"",device_id:id,client:"phone-pwa",epoch:s.epoch,
+      created_at:now,ttl:LIFE,phone:{...b,kind:"device",expires:now+LIFE*1000}});
+    try { await bindDeviceSession(ctx,b.tid,id,token); }
+    catch(e) { await ctx.sessions.destroy(token); throw e; }
+    const prior=req.cookies.zc_phone;
+    if (prior) {
+      const old=await ctx.sessions.get(prior);
+      if (old?.phone?.kind==="device" && old.device_id) {
+        await ctx.sessions.destroy(prior);
+        await deviceSignedOut(ctx,old.phone.tid,old.device_id);
+      }
+    }
+    reply.header("Cache-Control","no-store").setCookie("zc_phone",token,{...cookie,maxAge:LIFE});
+    return {tid:u.tid,name:u.name,extension:u.extension};
+  });
+  api.get("/phone-app/session", async (req,reply) => {
+    const s=req.sessionToken && await ctx.sessions.get(req.sessionToken);
+    if (!s || s.phone?.kind!=="device") throw new Problem(401,"pair_required","Scan a phone QR code to connect.");
+    const u=await phoneUser(ctx,s.phone,s.epoch);
+    if (!u) throw invalid();
+    reply.header("Cache-Control","no-store");
+    return {tid:u.tid,name:u.name,extension:u.extension};
+  });
+  api.delete("/phone-app/session",async (req,reply) => {
+    const token=req.cookies.zc_phone;
+    const s=token && await ctx.sessions.get(token);
+    if (token && s && s.phone?.kind==="device" && s.device_id) {
+      await ctx.sessions.destroy(token);
+      await deviceSignedOut(ctx,s.phone.tid,s.device_id);
+    }
+    return reply.clearCookie("zc_phone",cookie).code(204).send();
+  });
+}

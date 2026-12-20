@@ -83,6 +83,15 @@ def shared_voicemail(t, xml):
     return result
 
 
+def direct_contacts(ext, domain):
+    """Expand the contacts before the pickup legs. A nested user/ originate inside
+    a parallel bridge rings only its first contact. Preserve dialed_user/domain
+    for call history and the bridge events used by pbx-control."""
+    return (f"{{^^:sip_invite_domain={domain}:presence_id={ext}@{domain}:"
+            f"dialed_user={ext}:dialed_domain={domain}}}"
+            f"${{sofia_contact(*/{ext}@{domain})}}")
+
+
 def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
     dom, tid = t["sip_domain"], t["id"]
     local_stats = '<action application="set" data="session_in_hangup_hook=true"/><action application="set" data="api_hangup_hook=lua internal-quality.lua"/>' if tid and tid in os.getenv("ZC_DIRECT_CALL_TENANTS", "").split(",") else ""
@@ -336,7 +345,7 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
         <action application="export" data="dialed_extension=$1"/>
         <action application="bind_meta_app" data="4 b s execute_extension::zen_att_xfer XML {dom}"/>
         <action application="set" data="call_timeout=30"/>{rec}
-        <action application="bridge" data="user/$1@{dom}{pk}{features.directed_leg(t, '$1')}"/>
+        <action application="bridge" data="{direct_contacts('$1', dom)}{pk}{features.directed_leg(t, '$1')}"/>
         <action application="answer"/>
         <action application="sleep" data="500"/>
         <action application="voicemail" data="default {dom} $1"/>
@@ -1350,9 +1359,9 @@ def ext_handling_xml(t, e, present, rec_path, sts=None):
         <action application="set" data="zc_xcase=busy"/>
         <action application="transfer" data="zxd_{sid} XML {dom}"/>
       </condition>""")
-        bridge = f"limit_execute\" data=\"hash zc_busy {busy_key} -1 bridge user/{ext}@{dom}{pk}"
+        bridge = f"limit_execute\" data=\"hash zc_busy {busy_key} -1 bridge {direct_contacts(ext, dom)}{pk}"
     else:
-        bridge = f"bridge\" data=\"user/{ext}@{dom}{pk}"
+        bridge = f"bridge\" data=\"{direct_contacts(ext, dom)}{pk}"
     out.append(f"""
       <condition>
         <action application="set" data="call_timeout={ring_s}"/>{rec}

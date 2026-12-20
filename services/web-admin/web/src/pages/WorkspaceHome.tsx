@@ -7,6 +7,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, ChartColumn, Clock3, Inbox, MessageCircle, Phone, PhoneIncoming, PhoneMissed, Search, Users } from "lucide-react";
+import { PhoneDetailsLink } from "@/components/phone/PhoneDetails";
 import { Avatar, PageHeader, Skeleton } from "@/components/ui/misc";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -227,7 +228,7 @@ export function WorkspaceHome(props:Props & {speedDial?:React.ReactNode}){
   const hour=new Date().getHours();
   const greeting=hour<12?"Good morning":hour<18?"Good afternoon":"Good evening";
   return <div className="zc-home mx-auto max-w-[1650px] px-3 py-5 sm:px-6 sm:py-6">
-    <PageHeader title={greeting+", "+me.user.display_name.trim().split(/\s+/)[0]} description={new Date().toLocaleDateString("en-GB",{weekday:"long",month:"long",day:"numeric",year:"numeric"})}
+    <PageHeader actions={me.user.extension && <PhoneDetailsLink tid={tid}/>} title={greeting+", "+me.user.display_name.trim().split(/\s+/)[0]} description={new Date().toLocaleDateString("en-GB",{weekday:"long",month:"long",day:"numeric",year:"numeric"})}
     />
     {manager && <div className="zc-viewtabs">{[["My day",Users],["Supervision",Activity],["Management",ChartColumn]].map(([name,Icon])=>{
       const I=Icon as typeof Users;

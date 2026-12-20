@@ -133,14 +133,14 @@ class Dialplan(unittest.TestCase):
         t = tenant()
         t["extensions"][1].update(sid="s-1001", settings={"ring_seconds": 20, "call_waiting": False})
         x = render.dialplan_xml(t)
-        self.assertIn("bridge user/1001@acme.local${zc_pk}", x)  # migration 023 per-extension rules keep *8 pickup
+        self.assertIn("dialed_user=1001:dialed_domain=acme.local}${sofia_contact(*/1001@acme.local)}${zc_pk}", x)  # migration 023 per-extension rules keep *8 pickup
 
     def test_features_and_pickup(self):
         p = self.ext("zc_group_pickup")
         self.assertIn(f"zcd{SALES.replace('-', '')[:12]}@{DOM}", ET.tostring(p, encoding="unicode"))
         op = self.ext("zc_operator")
         self.assertEqual(op.find(".//action[@application='transfer']").get("data"), f"1000 XML {DOM}")
-        self.assertIn(f"user/$1@{DOM}${{zc_pk}}", self.xml)
+        self.assertIn(f"${{sofia_contact(*/$1@{DOM})}}${{zc_pk}}", self.xml)
         # features come before the local extensions; pickup legs too
         names = [x.get("name") for x in self.root.iter("extension")]
         self.assertLess(names.index("zc_pickup_reset"), names.index("local_extension"))
