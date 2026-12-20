@@ -1,20 +1,22 @@
 import type { ReactNode } from "react";
-import { ArrowDownLeft, ArrowUpRight, Bot, Flag, PhoneMissed, Repeat2, Smile, Meh, Frown } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, Bot, Flag, PhoneMissed, Repeat2 } from "lucide-react";
 import { AvatarChip, StatusPill } from "@/components/ds";
 import { cn } from "@/lib/cn";
-import { MOOD, OUTCOME, scoreTone, type CallRow, type CallScore, type Mood } from "@/lib/callIntel";
+import { TONE_EMOJI, MOOD, OUTCOME, scoreTone, type CallRow, type CallScore, type Mood } from "@/lib/callIntel";
 
 /** The small pieces the calls list and the call record share, so a call looks the same in both. */
 
-const MOOD_ICON = { positive: Smile, neutral: Meh, negative: Frown } as const;
-
-export function MoodPill({ mood, className }: { mood: Mood | null; className?: string }) {
-  if (!mood) return <span className="text-muted-fg" aria-label="No mood">–</span>;
-  const I = MOOD_ICON[mood];
-  return <StatusPill tone={MOOD[mood].tone} icon={<I />} className={className}>{MOOD[mood].label}</StatusPill>;
+export function MoodPill({ mood, estimated, className }: { mood: Mood | null; estimated?: boolean; className?: string }) {
+  if (!mood) return <span className="text-xs text-muted-fg" title="Insufficient evidence to assess conversation tone">Unrated</span>;
+  return (
+    <StatusPill tone={MOOD[mood].tone} className={className}
+      title={estimated ? "Estimated from the caller’s wording" : "Conversation tone"}>
+      <span className="text-sm leading-none" aria-hidden>{TONE_EMOJI[mood]}</span>
+      {MOOD[mood].label}{estimated && <span className="font-normal"> (est.)</span>}
+    </StatusPill>
+  );
 }
 
-/** The quality score out of 100. Colour follows pass and fail; the flag says a person should look. */
 export function ScorePill({ score, className }: { score: CallScore | null; className?: string }) {
   if (!score) return <span className="text-muted-fg" aria-label="Not scored">–</span>;
   const why = score.auto_fail ? "Failed on a must-pass question" : score.passed ? "Passed" : "Below the pass mark";

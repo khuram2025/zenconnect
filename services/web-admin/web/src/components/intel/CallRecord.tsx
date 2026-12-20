@@ -107,7 +107,7 @@ function Loaded({ d, tid, embedded, previous, next, onOpen }: { d: CallRecordDat
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
               <h1 className="min-w-0 truncate text-[20px] font-semibold leading-tight tracking-tight" data-testid="ci-title">{name}</h1>
               <OutcomePill call={call} />
-              {call.mood && <MoodPill mood={call.mood} />}
+              {call.mood && <MoodPill mood={call.mood} estimated={call.tone_estimated} />}
               {call.score && <ScorePill score={call.score} />}
             </div>
             <p className="mt-1 text-[12.5px] text-muted-fg">

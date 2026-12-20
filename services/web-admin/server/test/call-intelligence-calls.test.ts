@@ -370,4 +370,31 @@ suite("call intelligence: calls", () => {
     expect(keys(await list("quinn"))).toHaveLength(6);
     expect((await c.admin!.put(`/tenants/${acme}/access-policy`, { supervisors_see: "company" })).status).toBe(200);
   });
+
+  it("uses AI-only tone and topic consistently and protects confirmed summaries", async () => {
+    const ai = `SELECT i.id FROM insight_conversations i JOIN rpt_ai_sessions a ON i.call_id='ai:'||a.session_id WHERE a.call_id=$1`;
+    await q(`UPDATE insight_summaries SET fields='{"tone_end":"Negative","topic":"Holiday hours"}' WHERE conversation_id IN (${ai})`, [uuid.aiOnly]);
+    expect(keys(await list("admin","mood=negative&topic=Holiday%20hours"))).toEqual(["aiOnly"]);
+    expect((await c.admin!.get(`${base()}/calls/summary`)).body).toMatchObject({negative:2, positive:1, with_mood:4});
+    const detail = async () => (await c.admin!.get(`${base()}/calls/${uuid.aiOnly}`)).body;
+    expect((await detail()).call).toMatchObject({mood:"negative", topic:"Holiday hours", tone_estimated:false});
+    await q(`UPDATE insight_conversations SET customer_sentiment=NULL WHERE id IN (${ai})`, [uuid.aiOnly]);
+    await q(`UPDATE insight_summaries SET fields='{"tone_end":"unknown"}',method='extractive',summary='Old note' WHERE conversation_id IN (${ai})`, [uuid.aiOnly]);
+    const d = await detail();
+    expect(d.call.mood).toBeNull();
+    expect(keys(await list("admin","mood=unrated"))).toContain("aiOnly");
+    expect(d.summary.summary).toContain("When do you open?");
+    expect(d.call.summary).toBe(d.summary.summary);
+    expect(d.parts[0].summary.summary).toBe(d.summary.summary);
+    expect(d.call).not.toHaveProperty("brief_turns");
+    await q(`UPDATE insight_segments SET text='I am very frustrated' WHERE conversation_id IN (${ai}) AND speaker='customer'`, [uuid.aiOnly]);
+    expect((await detail()).call).toMatchObject({mood:"negative",tone_estimated:true});
+    await q(`UPDATE insight_summaries SET status='confirmed', confirmed_at=now() WHERE conversation_id IN (${ai})`, [uuid.aiOnly]);
+    expect((await detail()).call.summary).toBe("Old note");
+    await q(`UPDATE insight_call_insights SET method='rules',action_items='[{"owner":"agent","text":"Should I call you tomorrow?"}]'
+             WHERE conversation_id IN (SELECT id FROM insight_conversations WHERE call_id=$1)`, [uuid.person]);
+    const p = (await c.admin!.get(`${base()}/calls/${uuid.person}`)).body;
+    expect(p.insights.action_items).toEqual([]);
+    expect(p.call.follow_up).toBe(false);
+  });
 });

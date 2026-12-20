@@ -14,15 +14,15 @@ function save(name:string,data:string,type:string){
 }
 export function exportRows(rows:CallRow[]){
  const cell=(v:unknown)=>{const s=String(v??"");return '"'+(/^[\s]*[=+@-]/.test(s)?"'":"")+s.replaceAll('"','""')+'"'};
- const table=[["Recording ID","Call UUID","Started","From","To","Direction","Duration (s)","Talk (s)","Language","Reason","Summary","Mood","Quality","Evaluation","Status","Follow-up","Outcome"],
- ...rows.map(c=>[c.id,c.call_id,c.started_at,c.from.number,c.to.number,c.direction,c.duration_seconds,c.talk_seconds,languageName(c.language),c.topic,c.summary,c.mood,c.score?.pct,c.qa_method,phase(c),c.follow_up,c.outcome])];
+ const table=[["Recording ID","Call UUID","Started","From","To","Direction","Duration (s)","Talk (s)","Language","Reason","Call summary","Conversation tone","Tone estimated","Quality","Evaluation","Status","Follow-up","Outcome"],
+ ...rows.map(c=>[c.id,c.call_id,c.started_at,c.from.number,c.to.number,c.direction,c.duration_seconds,c.talk_seconds,languageName(c.language),c.topic,c.summary,c.mood,c.tone_estimated?"Yes":c.mood?"No":"",c.score?.pct,c.qa_method,phase(c),c.follow_up,c.outcome])];
  save("call-intelligence.csv","\uFEFF"+table.map(r=>r.map(cell).join(",")).join("\r\n"),"text/csv;charset=utf-8")
 }
 export function ReviewTools({d,tid}:{d:CallRecordData;tid:string}){
  const c=d.call,q=useQueryClient(),me=useMe().data?.user;
  const [busy,setBusy]=useState(false);
  async function run(){
- if(!window.confirm("Analyse this recording with OpenRouter? This uses paid credits and sends the transcript, plus audio if transcription is needed. Draft notes and automatic scores may be replaced."))return;
+ if(!window.confirm("Analyse this recording with OpenRouter? This uses paid credits and sends the transcript, plus audio if transcription is needed. Draft summaries and automatic scores may be replaced."))return;
  setBusy(true);
  try{await post("/tenants/"+tid+"/call-intelligence/calls/"+c.call_id+"/analyse",{confirm:true});
  await q.invalidateQueries({queryKey:["ci-call",tid,c.call_id]});void q.invalidateQueries({queryKey:["ci-calls",tid]});toast.success("Queued for analysis")}
@@ -32,7 +32,7 @@ export function ReviewTools({d,tid}:{d:CallRecordData;tid:string}){
  const locked=d.summary?.edited||d.summary?.status==="confirmed"||d.quality.some(e=>e.status!=="auto");
  return <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-card px-4 py-3 text-xs" aria-live="polite">
  <span className="font-semibold">{phase(c)}</span>
- {[["Recording",d.recording.available?"Available":"Unavailable"],["Transcript",c.has_transcript?"Ready":pending?"Processing":"Unavailable"],["Summary",c.summary?c.summary_method==="model"?"AI":"Extracted":pending?"Processing":"Unavailable"],["QA",c.qa_method==="ai"?"AI":c.qa_method??"Unscored"]].map(([k,v])=><span key={k} className="rounded-md bg-muted px-2 py-1">{k} · <span className="capitalize">{v}</span></span>)}
+ {[["Recording",d.recording.available?"Available":"Unavailable"],["Transcript",c.has_transcript?"Ready":pending?"Processing":"Unavailable"],["Summary",c.summary?c.summary_method==="model"?"AI":c.summary_method==="human"?"Agent":"From transcript":pending?"Processing":"Unavailable"],["QA",c.qa_method==="ai"?"AI":c.qa_method??"Unscored"]].map(([k,v])=><span key={k} className="rounded-md bg-muted px-2 py-1">{k} · <span className="capitalize">{v}</span></span>)}
  <span className="ml-auto text-muted-fg">#{c.id}</span>
  <Button variant="secondary" size="sm" onClick={()=>save("review-"+c.id+".json",JSON.stringify({participants:parties(c),...d},null,2),"application/json")}>Export review</Button>
  {d.can_analyse&&me?.recording_playback_allowed&&!locked&&!pending&&<Button size="sm" disabled={busy} onClick={()=>void run()}>{c.processing==="failed"?"Retry analysis":c.has_transcript?"Reanalyse":"Process recording"}</Button>}

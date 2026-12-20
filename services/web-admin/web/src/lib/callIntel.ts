@@ -21,7 +21,7 @@ export interface CallRow {
   ai_agent: { id: string | null; name: string | null; outcome: string | null } | null;
   queue: { id: string; name: string | null } | null;
   language: string | null; topic: string | null; summary: string | null; disposition: string | null;
-  sentiment: number | null; mood: Mood | null; score: CallScore | null; csat: number | null;
+  sentiment: number | null; mood: Mood | null; tone_estimated?: boolean; score: CallScore | null; csat: number | null;
   recorded: boolean; has_transcript: boolean;
 }
 export interface CallsPage { items: CallRow[]; next_cursor: string | null }
@@ -100,6 +100,11 @@ export const OUTCOME: Record<Outcome, { label: string; tone: PillTone }> = {
   busy: { label: "Busy", tone: "warning" },
   failed: { label: "Failed", tone: "danger" },
 };
+export const TONE_EMOJI = { positive: "🙂", neutral: "😐", negative: "🙁" } as const;
+export function asMood(value: string): Mood | null {
+  const tone = value.trim().toLowerCase();
+  return tone === "positive" || tone === "neutral" || tone === "negative" ? tone : null;
+}
 export const MOOD: Record<Mood, { label: string; tone: PillTone }> = {
   positive: { label: "Positive", tone: "success" },
   neutral: { label: "Neutral", tone: "neutral" },
@@ -154,7 +159,7 @@ export function periodStart(p: Period, now = new Date()): string {
 }
 
 export interface CallFilters {
-  period: Period; q: string; handled: "" | HandledBy; direction: "" | Direction; mood: "" | Mood;
+  period: Period; q: string; handled: "" | HandledBy; direction: "" | Direction; mood: "" | Mood | "unrated";
   quality: "" | "passed" | "below" | "review" | "auto_fail" | "unscored"; queue: string; extension: string; ai_agent: string;
   topic: string; language: string; has:string;
 }

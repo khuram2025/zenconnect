@@ -9,13 +9,13 @@ import { dateTime, phone, shortDuration } from "@/lib/format";
 import { tenantPath } from "@/lib/session";
 import { useServiceAvailable } from "@/lib/svc";
 import {
-  MOOD, clock, dispositionLabel, languageName, scoreTone, when,
+  asMood, TONE_EMOJI, clock, dispositionLabel, languageName, scoreTone, when,
   type Answer, type CallRecordData, type Evaluation, type Evidence, type Step,
 } from "@/lib/callIntel";
 import { AvatarChip, SegmentedControl, StatusPill } from "@/components/ds";
 import { Avatar } from "@/components/ui/misc";
 import { Customer360Card } from "@/components/Customer360Card";
-import { ScorePill } from "./bits";
+import { MoodPill, ScorePill } from "./bits";
 
 /** A card of the call record: an icon, a title, an optional note on the right, then the content. */
 export function Panel({ icon, title, aside, children, tone, testId }: {
@@ -38,7 +38,7 @@ const Sub = ({ children }: { children: ReactNode }) => <div role="heading" aria-
 const Fact = ({ label, children }: { label: string; children: ReactNode }) => (
   <div className="min-w-0 rounded-lg bg-muted/60 px-2.5 py-2">
     <dt className="text-[11px] text-muted-fg">{label}</dt>
-    <dd className="mt-0.5 min-w-0 truncate text-[12.5px] font-medium">{children}</dd>
+    <dd className="mt-0.5 min-w-0 break-words text-[12.5px] font-medium">{children}</dd>
   </div>
 );
 
@@ -52,36 +52,48 @@ export function SummaryPanel({ d }: { d: CallRecordData }) {
   const { call, summary, insights, ai_session: ai } = d;
   const aiPart = d.parts.find((p) => p.kind === "ai");
   const person = d.parts.find((p) => p.kind === "person");
-  const text = call.placeholder ? null:summary?.summary??null;
+  const text = summary?.summary?.trim() || call.summary?.trim() || null;
   const field=(key:string)=>typeof summary?.fields?.[key]==="string"?String(summary.fields[key]):"";
+  const startTone = asMood(field("tone_start"));
+  const endTone = asMood(field("tone_end"));
   const bilingual=text?.match(/^English:\s*([\s\S]+?)\s*العربية\s*:\s*([\s\S]+)$/);
   const internal=call.direction==="internal";
   const facts=[["Decision","decision"],["Resolution","resolution"],["Commitments","commitment"],["Escalation","escalation"],["Next step","follow_up"],["Coaching","coaching"]] as const;
   const items = insights?.action_items ?? [];
-  const status = summary?.status === "confirmed" ? "Confirmed by the agent" : call.placeholder?"Legacy":summary?.method==="model"?"AI draft":summary?"Extracted notes":null;
+  const local = summary?.method === "extractive" && summary.status === "draft";
+  const status = summary?.status === "confirmed" ? "Confirmed by the agent" : !text ? null
+    : local ? "From transcript" : summary?.method === "model" ? "AI draft" : "Draft";
+  const languages = [...new Set(d.parts.flatMap(p => p.segments.map(s => s.lang?.split("-")[0])).filter(Boolean))];
   const speech = insights ? insights.agent_talk_ms + insights.customer_talk_ms : 0;
   const agentPct = speech > 0 ? Math.round((insights!.agent_talk_ms * 100) / speech) : null;
 
   return (
-    <Panel testId="ci-summary" tone="ai" icon={<Sparkles />} title={call.summary_method==="extractive"?"Call notes":"AI summary"}
+    <Panel testId="ci-summary" tone="ai" icon={<Sparkles />} title="Call summary"
       aside={status && <StatusPill tone={summary?.status === "confirmed" ? "success" : "ai"}>{status}</StatusPill>}>
-      {bilingual ? <div className="space-y-3 text-sm leading-relaxed" data-testid="ci-summary-text"><p lang="en">{bilingual[1]}</p><p lang="ar" dir="rtl" className="border-t border-border pt-3 text-right text-[15px] leading-7">{bilingual[2]}</p></div>:text ? <p className="text-[13.5px] leading-relaxed" data-testid="ci-summary-text">{text}</p>
+      {bilingual ? <div className="space-y-3 break-words text-sm leading-relaxed" data-testid="ci-summary-text"><p lang="en">{bilingual[1]}</p><p lang="ar" dir="rtl" className="border-t border-border pt-3 text-right text-[15px] leading-7">{bilingual[2]}</p></div>:text ? <p dir="auto" className="whitespace-pre-line break-words text-sm leading-relaxed" data-testid="ci-summary-text">{text}</p>
         : <p className="text-[12.5px] text-muted-fg">{call.handled_by === "none" ? "Nobody spoke to the customer, so there is nothing to summarise." : call.processing==="failed"?"Summary processing failed.":call.processing==="pending"?"Preparing the summary…":call.placeholder?"Speech markers are excluded from analysis.":"No summary is available."}</p>}
 
-      <dl className="mt-3 grid grid-cols-2 gap-2">
-        <Fact label="Subject">{call.topic ?? "Not found"}</Fact>
-        <Fact label="Result">{dispositionLabel(summary?.disposition ?? call.disposition) ?? "–"}</Fact>
-        <Fact label={internal?"Conversation tone":"Customer mood"}>
-          {field("tone_end")?<span className="capitalize">{field("tone_start")} → {field("tone_end")}</span>:call.mood ? <span className="inline-flex items-center gap-1.5">
-            <span className={cn("h-2 w-2 shrink-0 rounded-full", call.mood === "positive" ? "bg-success" : call.mood === "negative" ? "bg-danger" : "bg-muted-fg/60")} aria-hidden />
-            {MOOD[call.mood].label}
-            {call.sentiment !== null && <span className="tabular text-[11.5px] font-normal text-muted-fg" title="From -1 (negative) to +1 (positive), from what the customer said">{call.sentiment > 0 ? "+" : ""}{call.sentiment.toFixed(2)}</span>}
-          </span> : "–"}
-        </Fact>
-        <Fact label="Language">{languageName(call.language) ?? "–"}</Fact>
+      <dl className="mt-4 grid grid-cols-2 gap-2">
+        <div className="col-span-2">
+          <Fact label="Conversation tone">
+            <span className="mt-1 flex flex-wrap items-center gap-2" data-testid="ci-tone">
+              {startTone && endTone && startTone !== endTone && <>
+                <span className="sr-only">Start</span><MoodPill mood={startTone} />
+                <span aria-hidden className="text-muted-fg">→</span><span className="sr-only">End</span>
+              </>}
+              <MoodPill mood={call.mood ?? endTone} estimated={call.tone_estimated} />
+              {!endTone && call.sentiment != null && <span className="tabular text-xs font-normal text-muted-fg" title="Sentiment ranges from −1 to +1">
+                {call.sentiment > 0 ? "+" : ""}{call.sentiment.toFixed(2)}
+              </span>}
+            </span>
+          </Fact>
+        </div>
+        {call.topic && !local && <Fact label="Subject">{call.topic}</Fact>}
+        {(!local && call.disposition) && <Fact label="Result">{dispositionLabel(summary?.disposition ?? call.disposition)}</Fact>}
+        <Fact label="Language">{languages.length ? languages.map(l => languageName(l!)).join(" · ") : languageName(call.language) ?? "–"}</Fact>
       </dl>
 
-      {facts.map(([label,key])=>field(key)?<div key={key} className="mt-3 text-[13px] leading-5"><Sub>{label}</Sub><p dir="auto">{field(key)}</p></div>:null)}
+      {!local && facts.map(([label,key])=>field(key) && !text?.includes(field(key))?<div key={key} className="mt-3 text-[13px] leading-5"><Sub>{label}</Sub><p dir="auto">{field(key)}</p></div>:null)}
       {items.length > 0 && (
         <div className="mt-4" data-testid="ci-followups">
           <Sub>Follow-ups</Sub>
@@ -112,7 +124,7 @@ export function SummaryPanel({ d }: { d: CallRecordData }) {
                 {ai.turns !== null && <> · {ai.turns} turns</>}
               </span>
             </div>
-            {person && aiPart?.summary?.summary && <p className="mt-2 leading-relaxed">{aiPart.summary.summary}</p>}
+            {person && aiPart?.summary?.summary && aiPart.summary.summary !== text && <p className="mt-2 leading-relaxed">{aiPart.summary.summary}</p>}
             {aiPart?.summary?.note && (
               <p className="mt-2 flex items-start gap-1.5 text-muted-fg"><Wrench className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden /><span>{aiPart.summary.note}{ai.tools_called ? ` (${ai.tools_called} ${ai.tools_called === 1 ? "lookup" : "lookups"})` : ""}</span></p>
             )}
@@ -343,8 +355,7 @@ export function CustomerPanel({ d, tid, embedded }: { d: CallRecordData; tid: st
 
 function MoodDot({ mood }: { mood: CallRecordData["call"]["mood"] }) {
   if (!mood) return null;
-  const cls = mood === "positive" ? "bg-success" : mood === "negative" ? "bg-danger" : "bg-muted-fg/50";
-  return <span className={cn("h-2 w-2 shrink-0 rounded-full", cls)} title={`${mood[0]!.toUpperCase()}${mood.slice(1)} mood`}><span className="sr-only">{mood} mood</span></span>;
+  return <span title={`${mood} tone`}><span aria-hidden>{TONE_EMOJI[mood]}</span><span className="sr-only">{mood} tone</span></span>;
 }
 
 // --------------------------------------------------------------------------------------------- journey

@@ -225,11 +225,11 @@ try {
     check((await text(page, '[data-testid="tile-calls"]')).includes("9,323") && (await text(page, '[data-testid="tile-calls"]')).includes("5,479 answered by people"), "tile: calls", await text(page, '[data-testid="tile-calls"]'));
     check((await text(page, '[data-testid="tile-ai"]')).includes("3,047") && (await text(page, '[data-testid="tile-ai"]')).includes("33% of calls"), "tile: resolved by AI", await text(page, '[data-testid="tile-ai"]'));
     check((await text(page, '[data-testid="tile-score"]')).includes("89.8") && (await text(page, '[data-testid="tile-score"]')).includes("1,342 below the pass mark"), "tile: quality score");
-    check((await text(page, '[data-testid="tile-mood"]')).includes("640") && (await text(page, '[data-testid="tile-mood"]')).includes("51% of customers were positive"), "tile: negative mood", await text(page, '[data-testid="tile-mood"]'));
+    check((await text(page, '[data-testid="tile-mood"]')).includes("640") && (await text(page, '[data-testid="tile-mood"]')).includes("8,888 calls with tone data"), "tile: negative tone", await text(page, '[data-testid="tile-mood"]'));
     check((await text(page, '[data-testid="tile-review"]')).includes("275"), "tile: to review");
     check((await text(page, '[data-testid="ci-count"]')).includes("9,323 calls · last 7 days"), "count of the period", await text(page, '[data-testid="ci-count"]'));
     const first = await text(page, '[data-testid="ci-row"]');
-    check(["Fatima Mansour", "+971 555 555 306", "Layla Haddad", "after AI agent Noor", "Delivery delay", "Order arrived late", "Positive", "91", "Answered"].every((s) => first.includes(s)), "row: customer, who handled it, reason, summary, mood, score, outcome", first);
+    check(["Fatima Mansour", "+971 555 555 306", "Layla Haddad", "after AI agent Noor", "Delivery delay", "Order arrived late", "🙂", "Positive", "91", "Answered"].every((s) => first.includes(s)), "row: customer, who handled it, reason, summary, mood, score, outcome", first);
     const rows = await page.getByTestId("ci-row").allInnerTexts();
     check(rows.length === 4 && rows[1]!.includes("Rayan") && rows[1]!.includes("Resolved by AI") && rows[3]!.includes("Nobody spoke to the customer") && rows[3]!.includes("Abandoned"), "rows: AI-only and abandoned calls read as such", rows.map((r) => r.replace(/\s+/g, " ")));
     const sp = new URLSearchParams(lastAsk("call-intelligence/calls?").split("?")[1]);
@@ -256,8 +256,8 @@ try {
     await page.getByRole("button", { name: "Clear filters" }).click();
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="ci-row"]').length >= 4);
     check(!new URL(page.url()).search.includes("topic"), "Clear filters resets", page.url());
-    await page.getByRole("combobox", { name: "Mood" }).click();
-    await page.getByRole("option", { name: "Negative" }).click();
+    await page.getByRole("combobox", { name: "Tone" }).click();
+    await page.getByRole("option", { name: "🙁 Negative" }).click();
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="ci-row"]').length === 1);
     check(lastAsk("calls?").includes("mood=negative"), "the mood select reaches the API");
     await page.getByRole("button", { name: "Clear filters" }).click();
@@ -310,7 +310,7 @@ try {
     const h = await text(page, '[data-testid="ci-head"]');
     check(["Fatima Mansour", "Answered", "Positive", "+971 555 555 306", "Incoming call", "Layla Haddad", "after AI agent Noor", "Delivery delay", "Arabic priority line", "3m 30s", "2m 46s talking", "7s", "4 out of 5"].every((s) => h.includes(s)), "record header: who, outcome, mood, handled by, reason, queue, length, wait, survey", h);
     const sum = await text(page, '[data-testid="ci-summary"]');
-    check(sum.includes("Order arrived late. Agent confirmed the new delivery date") && sum.includes("Confirmed by the agent") && sum.includes("Resolved") && sum.includes("Arabic") && sum.includes("+0.31"), "AI summary with result, mood and language", sum);
+    check(sum.includes("Call summary") && sum.includes("Conversation tone") && sum.includes("🙂") && sum.includes("Order arrived late. Agent confirmed the new delivery date") && sum.includes("Confirmed by the agent") && sum.includes("Resolved") && sum.includes("Arabic") && sum.includes("+0.31"), "AI summary with result, mood and language", sum);
     check((await text(page, '[data-testid="ci-followups"]')).includes("Send the tracking link by SMS") && (await text(page, '[data-testid="ci-followups"]')).includes("Due tomorrow"), "follow-ups with owner and due date");
     const aiPart = await text(page, '[data-testid="ci-ai-part"]');
     check(/before the handover/i.test(aiPart) && aiPart.includes("handed it to a person") && aiPart.includes("Looked up order NW-436930") && aiPart.includes("3 lookups"), "the AI agent's part before the handover", aiPart);

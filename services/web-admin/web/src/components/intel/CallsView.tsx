@@ -2,10 +2,10 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useInfiniteQuery, useQuery, keepPreviousData } from "@tanstack/react-query";
 import {
-  AlertTriangle, Bot, ClipboardCheck, FileText, Frown, Gauge, Loader2, Lock, Mic, PhoneCall, RefreshCw, Search, Sparkles, X,
+  AlertTriangle, Bot, ClipboardCheck, FileText, Gauge, Loader2, Lock, Mic, PhoneCall, RefreshCw, Search, Sparkles, X,
 } from "lucide-react";
 import {exportRows} from "./ReviewTools";
-import {phase,party} from "@/lib/callIntel";
+import {phase,party,TONE_EMOJI,MOOD} from "@/lib/callIntel";
 import { api, ApiError, errorText } from "@/lib/api";
 import { tenantPath, useTenantId } from "@/lib/session";
 import { duration } from "@/lib/format";
@@ -30,7 +30,8 @@ const HANDLED = [
   { value: "all", label: "People or AI" }, { value: "person", label: "People" }, { value: "ai", label: "AI agents" },
   { value: "ai_then_person", label: "AI agent, then a person" }, { value: "none", label: "Nobody (not answered)" },
 ];
-const MOODS = [{ value: "all", label: "Any mood" }, { value: "positive", label: "Positive" }, { value: "neutral", label: "Neutral" }, { value: "negative", label: "Negative" }];
+const MOODS = [{ value: "all", label: "Any tone" }, ...(["positive", "neutral", "negative"] as const)
+  .map(value => ({ value, label: `${TONE_EMOJI[value]} ${MOOD[value].label}` })), { value: "unrated", label: "Unrated" }];
 const QUALITY = [
   { value: "all", label: "Any quality" }, { value: "passed", label: "Passed" }, { value: "below", label: "Below the pass mark" },
   { value: "review", label: "Flagged for review" }, { value: "auto_fail", label: "Failed a must-pass question" }, { value: "unscored", label: "Not scored" },
@@ -127,7 +128,7 @@ export function CallsView({ viewSwitch }: { viewSwitch?: ReactNode }) {
             {P.scored.toLocaleString()} of {P.conversations.toLocaleString()} AI-scored
           </StatusPill>)}
       </span>}
-      description="Explore recordings, bilingual notes and evidence behind each quality score."
+      description="Explore recordings, call summaries and evidence behind each quality score."
       actions={<>
         {viewSwitch}
         <SegmentedControl label="Period" value={f.period} onChange={(v: Period) => set({ period: v })}
@@ -168,8 +169,8 @@ export function CallsView({ viewSwitch }: { viewSwitch?: ReactNode }) {
           value={P?.avg_score_pct === null || P?.avg_score_pct === undefined ? "–" : <>{P.avg_score_pct.toFixed(1)}<span className="ml-1 text-[13px] font-medium text-muted-fg">/ 100</span></>}
           hint={P ? `${num(P.below_pass)} below pass · all calls` : undefined}
           onClick={() => toggle("quality", "below")} active={f.quality === "below"} />
-        <StatTile testId="tile-mood" label="Negative mood" icon={<Frown />} tone="danger" loading={period.isLoading} value={P?.with_mood?num(P.negative):"No data"}
-          hint={P && P.with_mood > 0 ? `${num(P.with_mood)} calls with tone data` : "No tone measured"}
+        <StatTile testId="tile-mood" label="Negative tone" icon={<span className="text-base">{TONE_EMOJI.negative}</span>} tone="danger" loading={period.isLoading} value={P?.with_mood?num(P.negative):"No data"}
+          hint={P && P.with_mood > 0 ? `${num(P.with_mood)} ${P.with_mood === 1 ? "call" : "calls"} with tone data` : "No tone measured"}
           onClick={() => toggle("mood", "negative")} active={f.mood === "negative"} />
         <StatTile testId="tile-review" label="To review" icon={<ClipboardCheck />} tone="warning" loading={period.isLoading} value={num(P?.needs_review)}
           hint="flagged for a person to check"
@@ -207,7 +208,7 @@ export function CallsView({ viewSwitch }: { viewSwitch?: ReactNode }) {
             onValueChange={(v) => set({ ai_agent: v.startsWith("ai:") ? v.slice(3) : "", extension: v.startsWith("ext:") ? v.slice(4) : "" })} /></Labelled>
           <Labelled id="ci-f-queue" label="Queue"><Select id="ci-f-queue" value={f.queue || "all"} options={queueOpts}
             onValueChange={(v) => set({ queue: v === "all" ? "" : v })} /></Labelled>
-          <Labelled id="ci-f-mood" label="Mood"><Select id="ci-f-mood" value={f.mood || "all"} options={MOODS}
+          <Labelled id="ci-f-mood" label="Tone"><Select id="ci-f-mood" value={f.mood || "all"} options={MOODS}
             onValueChange={(v) => set({ mood: v === "all" ? "" : v as CallFilters["mood"] })} /></Labelled>
           <Labelled id="ci-f-quality" label="Quality"><Select id="ci-f-quality" value={f.quality || "all"} options={QUALITY}
             onValueChange={(v) => set({ quality: v === "all" ? "" : v as CallFilters["quality"] })} /></Labelled>
@@ -277,7 +278,7 @@ function CallsTable({ rows, open, tid, dim }: { rows: CallRow[]; open: (c: CallR
             <th scope="col" className={th}>From → To</th>
             <th scope="col" className={th}>When · Length</th>
             <th scope="col" className={cn(th,"w-full")}>Topic & summary</th>
-            <th scope="col" className={th}>Tone</th>
+            <th scope="col" className={cn(th, "hidden md:table-cell")}>Tone</th>
             <th scope="col" className={th}>Quality</th>
             <th scope="col" className={th}>Analysis</th>
             <th scope="col" className={th}>Outcome</th>
@@ -299,19 +300,22 @@ function CallsTable({ rows, open, tid, dim }: { rows: CallRow[]; open: (c: CallR
                       <span className="block truncate text-[11.5px] leading-tight text-muted-fg">
                         {c.direction} · #{c.id}
                       </span>
-                      {c.topic && <span className="mt-0.5 block truncate text-[11.5px] leading-tight md:hidden">{c.topic}</span>}
+                      <span className="mt-1 block md:hidden">
+                        <MoodPill mood={c.mood} estimated={c.tone_estimated} />
+                        {c.topic && <span className="mt-1 block truncate text-[11.5px] leading-tight">{c.topic}</span>}
+                      </span>
                     </span>
                   </span>
                 </td>
                 <td className={cn(td,"whitespace-nowrap tabular")}><div>{when(c.started_at)}</div><span className="text-xs text-muted-fg">{duration(c.duration_seconds)} · {languageName(c.language)??"–"}</span></td>
                 <td className={cn(td,"min-w-[175px] max-w-[310px]")}>
-                  <div className="truncate font-medium">{c.topic||phase(c)}</div>
-                  {c.summary&&<div className="truncate text-xs text-muted-fg" title={c.summary}>{c.summary}</div>}
+                  <div className="truncate font-medium">{c.topic || (c.summary ? "Call summary" : phase(c))}</div>
+                  {c.summary&&<div dir="auto" className="line-clamp-2 break-words text-xs leading-5 text-muted-fg" title={c.summary}>{c.summary.replace(/^English:\s*/i, "").split(/\s+العربية\s*:/)[0]}</div>}
                   {c.follow_up&&<span className="text-xs text-warning">Follow-up needed</span>}
                 </td>
-                <td className={td}><MoodPill mood={c.mood}/></td>
+                <td className={cn(td, "hidden md:table-cell")}><MoodPill mood={c.mood} estimated={c.tone_estimated}/></td>
                 <td className={td}>{c.score?<ScorePill score={c.score}/>:<span className="text-xs text-muted-fg">{c.qa_method==="partial"?"Incomplete":c.qa_method==="insufficient"?"Insufficient speech":c.handled_by==="none"?"Ineligible":"Unscored"}</span>}<div className="text-[11px] text-muted-fg">{c.score && (c.direction==="internal"?"Internal · ":"")}{c.score&&c.qa_method?.toUpperCase()}</div></td>
-                <td className={cn(td,"whitespace-nowrap")}><div className="flex items-center gap-1 text-xs">{c.recorded&&<Mic aria-label="Recorded" className="h-3 w-3"/>}{c.has_transcript&&<FileText aria-label="Has a transcript" className="h-3 w-3"/>}{c.summary_method==="model"&&<Sparkles aria-label="AI summary" className="h-3 w-3 text-ai"/>}<span className={c.processing==="failed"?"text-danger":c.has_transcript?"text-success":"text-muted-fg"}>{phase(c)}</span></div>{c.summary&&<div className="text-[11px] text-muted-fg">{c.summary_method==="model"?"AI summary":"Extracted notes"}</div>}</td>
+                <td className={cn(td,"whitespace-nowrap")}><div className="flex items-center gap-1 text-xs">{c.recorded&&<Mic aria-label="Recorded" className="h-3 w-3"/>}{c.has_transcript&&<FileText aria-label="Has a transcript" className="h-3 w-3"/>}{c.summary_method==="model"&&<Sparkles aria-label="AI summary" className="h-3 w-3 text-ai"/>}<span className={c.processing==="failed"?"text-danger":c.has_transcript?"text-success":"text-muted-fg"}>{phase(c)}</span></div>{c.summary&&<div className="text-[11px] text-muted-fg">{c.summary_method==="model"?"AI summary":c.summary_method==="human"?"Agent summary":"From transcript"}</div>}</td>
                 <td className={td}><OutcomePill call={c}/></td>
                 <td className={td}><button className="text-xs font-semibold text-primary hover:underline" onClick={ev=>{ev.stopPropagation();open(c)}}>Review</button></td>
               </tr>

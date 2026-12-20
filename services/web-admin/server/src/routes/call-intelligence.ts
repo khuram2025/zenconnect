@@ -1,3 +1,4 @@
+import { transcriptBrief, type Turn } from "../lib/call-brief.js";
 import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../app.js";
 import { REVIEWERS, requireTenant } from "../auth/principal.js";
@@ -42,7 +43,7 @@ export type Mood = "positive" | "neutral" | "negative";
 const DIRECTIONS = ["inbound", "outbound", "internal"] as const;
 const OUTCOMES = ["answered", "resolved_by_ai", "abandoned", "missed", "no_answer", "busy", "failed"] as const;
 const HANDLED = ["person", "ai", "ai_then_person", "none"] as const;
-const MOODS = ["positive", "neutral", "negative"] as const;
+const MOODS = ["positive", "neutral", "negative", "unrated"] as const;
 const QUALITY = ["passed", "below", "review", "auto_fail", "unscored"] as const;
 const HAS = ["transcript", "recording", "summary","no_summary","unprocessed","pending","failed","follow_up","partial","no_transcript","ai_summary","silent"] as const;
 const ISO = /^\d{4}-\d{2}-\d{2}(T[\d:.]+(Z|[+-]\d{2}:?\d{2})?)?$/;
@@ -59,6 +60,16 @@ export const moodOf = (v: number | null | undefined): Mood | null => (v === null
  * that needs them. `inner` are conditions on the call record (alias c); `tail` orders and limits the call
  * records themselves, which is how an unfiltered page reads only its own rows.
  */
+// A rule match on a question alone is not a commitment to follow up.
+const actionItemsSql = (alias: "ins" | "ains" | "i") => `
+  CASE WHEN ${alias}.method = 'rules' THEN
+    jsonb_path_query_array(${alias}.action_items, '$[*] ? (!(@.text like_regex "[?؟][[:space:]]*$"))')
+  ELSE ${alias}.action_items END`;
+const followUpSql = (summary: "sm" | "asm", insight: "ins" | "ains") => `(
+  coalesce(${actionItemsSql(insight)}, '[]'::jsonb) <> '[]'::jsonb
+  OR (coalesce(${summary}.disposition, '')='follow_up'
+      AND (${summary}.method <> 'extractive' OR ${summary}.status = 'confirmed')))`;
+
 export const callsSql = (inner: string[], tail = "") => `
   WITH k AS MATERIALIZED (
     SELECT c.id, c.call_uuid, c.call_uuid::text AS call_key, c.caller_id_number, c.caller_extension, c.destination_number AS raw_destination,
@@ -87,7 +98,7 @@ export const callsSql = (inner: string[], tail = "") => `
                                        k.end_stamp, k.billsec) WHERE oc.call_uuid IS NULL) o ON true
       LEFT JOIN LATERAL (
         SELECT a.session_id, a.agent_id, a.agent_name, a.outcome, a.intent, a.language, a.handoff_reason, a.duration_sec
-          FROM rpt_ai_sessions a WHERE a.call_id = k.call_key ORDER BY a.started_at LIMIT 1) ai ON true
+          FROM rpt_ai_sessions a WHERE a.call_id = k.call_key AND a.tenant_id = k.tenant_id ORDER BY a.started_at LIMIT 1) ai ON true
   ), k3 AS MATERIALIZED (
     SELECT k2.*,
            coalesce(k2.rdir, CASE
@@ -104,7 +115,10 @@ export const callsSql = (inner: string[], tail = "") => `
          CASE WHEN k.direction = 'internal' THEN NULL WHEN k.direction = 'outbound' THEN coalesce(k.dialled, k.destination)
               ELSE k.caller_id_number END AS outside_number,
          ic.id AS conv_id, coalesce(ic.post_call_status,aic.post_call_status) AS post_call_status,  coalesce(sm.method,asm.method) AS summary_method,
-         ic.post_call_attempts AS attempts,
+         coalesce(ic.post_call_attempts,aic.post_call_attempts) AS attempts,
+         coalesce(sm.conversation_id,asm.conversation_id) AS summary_id,
+         coalesce(sm.method,asm.method)='extractive' AND coalesce(sm.status,asm.status)='draft'
+           AND (CASE WHEN sm.conversation_id IS NULL THEN asm.edited ELSE sm.edited END) IS NULL AS local_draft,
          CASE WHEN coalesce(ev.id,aev.id) IS NULL THEN 'unscored'
 
               WHEN coalesce(ev.answers,aev.answers) @> '[{"source":"missing"}]'::jsonb THEN 'partial'
@@ -113,13 +127,19 @@ export const callsSql = (inner: string[], tail = "") => `
               WHEN coalesce(ev.status,aev.status) IN ('reviewed','resolved') THEN 'reviewed'
               ELSE 'ai' END AS qa_method,
          EXISTS(SELECT 1 FROM rec_recordings r WHERE r.call_id=k.call_uuid::text AND r.status='ready' AND r.deleted_at IS NULL) AS indexed,
-         (coalesce(ins.action_items,'[]'::jsonb)<>'[]'::jsonb OR sm.disposition='follow_up') AS follow_up,
-         (EXISTS(SELECT FROM insight_segments g WHERE g.conversation_id IN (ic.id,aic.id) AND g.text ILIKE '(speech,%')) AS placeholder, aic.id AS ai_conv_id,
+         (${followUpSql("sm","ins")} OR ${followUpSql("asm","ains")}) AS follow_up,
+         (EXISTS(SELECT FROM insight_segments g WHERE g.conversation_id IN (ic.id,aic.id) AND g.text ILIKE '(speech,%')
+          AND NOT EXISTS(SELECT FROM insight_segments g WHERE g.conversation_id IN (ic.id,aic.id)
+                         AND g.text NOT ILIKE '(speech,%' AND btrim(g.text)<>'')) AS placeholder, aic.id AS ai_conv_id,
          coalesce(ic.language, aic.language, k.ai_language) AS language,
          coalesce(ic.customer_sentiment, aic.customer_sentiment) AS sentiment,
-         coalesce(sm.summary, asm.summary) AS summary, coalesce(sm.disposition, asm.disposition) AS disposition,
+         coalesce(rating.mood, cues.mood) AS effective_mood,
+         rating.mood IS NULL AND cues.mood IS NOT NULL AS tone_estimated,
+         coalesce(sm.summary, asm.summary) AS summary, CASE WHEN sm.conversation_id IS NOT NULL THEN sm.disposition ELSE asm.disposition END AS disposition,
          coalesce(sm.status, asm.status) AS summary_status,
-         coalesce(nullif(ins.reason, ''), nullif(sm.reason, ''), k.ai_intent) AS topic,
+         left(coalesce(nullif(sm.fields->>'topic',''), CASE WHEN ins.method='rules' AND sm.method='extractive' THEN NULL ELSE nullif(ins.reason,'') END, nullif(nullif(sm.reason,''),'other'),
+                       nullif(asm.fields->>'topic',''), CASE WHEN ains.method='rules' AND asm.method='extractive' THEN NULL ELSE nullif(ains.reason,'') END, nullif(nullif(asm.reason,''),'other'),
+                       nullif(k.ai_intent,'')),120) AS topic,
          coalesce(ev.id, aev.id) AS evaluation_id, coalesce(ev.score_pct, aev.score_pct) AS score_pct, coalesce(ev.passed, aev.passed) AS passed,
          coalesce(ev.needs_review, aev.needs_review) AS needs_review, coalesce(ev.auto_fail, aev.auto_fail) AS auto_fail,
          k.ai_session, k.ai_agent_id, k.ai_agent_name, k.ai_outcome, k.ai_intent, k.handoff_reason, k.ai_seconds,
@@ -138,11 +158,34 @@ export const callsSql = (inner: string[], tail = "") => `
          EXISTS (SELECT 1 FROM insight_segments g WHERE g.conversation_id = ic.id)
            OR EXISTS (SELECT 1 FROM insight_segments g WHERE g.conversation_id = aic.id) AS has_transcript
     FROM k3 k
-    LEFT JOIN insight_conversations ic ON ic.call_id = k.call_key
-    LEFT JOIN insight_conversations aic ON aic.call_id = k.ai_key
+    LEFT JOIN insight_conversations ic ON ic.call_id = k.call_key AND ic.tenant_id = k.tenant_id
+    LEFT JOIN insight_conversations aic ON aic.call_id = k.ai_key AND aic.tenant_id = k.tenant_id
     LEFT JOIN insight_summaries sm ON sm.conversation_id = ic.id
     LEFT JOIN insight_summaries asm ON asm.conversation_id = aic.id
     LEFT JOIN insight_call_insights ins ON ins.conversation_id = ic.id
+    LEFT JOIN insight_call_insights ains ON ains.conversation_id = aic.id
+    -- Use the same validated tone in detail, pagination, filters and totals. Prefer the final leg.
+    LEFT JOIN LATERAL (
+      SELECT mood FROM (VALUES
+        (1, lower(btrim(sm.fields->>'tone_end'))), (2, lower(btrim(sm.fields->>'customer_sentiment'))),
+        (3, CASE WHEN ic.customer_sentiment <= -0.25 THEN 'negative' WHEN ic.customer_sentiment >= 0.25 THEN 'positive'
+                 WHEN ic.customer_sentiment IS NOT NULL THEN 'neutral' END),
+        (4, lower(btrim(asm.fields->>'tone_end'))), (5, lower(btrim(asm.fields->>'customer_sentiment'))),
+        (6, CASE WHEN aic.customer_sentiment <= -0.25 THEN 'negative' WHEN aic.customer_sentiment >= 0.25 THEN 'positive'
+                 WHEN aic.customer_sentiment IS NOT NULL THEN 'neutral' END)
+      ) t(priority,mood) WHERE mood IN ('negative','neutral','positive') ORDER BY priority LIMIT 1
+    ) rating ON true
+    -- For local drafts only, look for explicit, unambiguous customer expressions. Never score the agent.
+    LEFT JOIN LATERAL (
+      SELECT CASE WHEN pos AND NOT neg THEN 'positive' WHEN neg AND NOT pos THEN 'negative' END AS mood
+      FROM (
+        SELECT bool_or(text ~* '(thank you (so|very) much|i (really )?appreciate|i am (very )?(happy|satisfied)|شكرا جزيلا|ممتن جدا|أنا راض)') AS pos,
+               bool_or(text ~* '(i (am |feel )?(very |really )?(upset|frustrated|disappointed|angry|not happy|not satisfied)|i''m (very |really )?(upset|frustrated|disappointed|angry|not happy|not satisfied)|أنا (غاضب|مستاء|غير راض)|سيئ جدا)') AS neg
+        FROM insight_segments g WHERE rating.mood IS NULL AND coalesce(sm.method,asm.method)='extractive'
+          AND coalesce(sm.status,asm.status)='draft' AND g.conversation_id=coalesce(sm.conversation_id,asm.conversation_id)
+          AND coalesce(g.voice_side,g.speaker) IN ('caller','customer')
+      ) evidence
+    ) cues ON true
     LEFT JOIN LATERAL (
       SELECT e.id, e.score_pct, e.passed, e.needs_review, e.auto_fail, e.model, e.answers, e.status FROM insight_evaluations e
        WHERE e.conversation_id = ic.id ORDER BY e.evaluated_at DESC LIMIT 1) ev ON true
@@ -152,6 +195,7 @@ export const callsSql = (inner: string[], tail = "") => `
 
 type Analysis = {qa_method?:string; summary_method?:string|null; attempts?:number; indexed?:boolean; follow_up?:boolean; placeholder?:boolean};
 type Row = Analysis & {
+  summary_id: string | null; local_draft: boolean; brief_turns?: Turn[]; effective_mood: Mood | null; tone_estimated: boolean;
   id: string; call_uuid: string; caller_id_number: string | null; caller_extension: string | null; start_stamp: Date; end_stamp: Date | null;
   duration: number | null; hangup_cause: string | null; call_class: string | null; mos: number | null; jitter_ms: number | null;
   loss_pct: number | null; read_codec: string | null; trunk_id: string | null; sk: string; recorded: boolean;
@@ -171,6 +215,12 @@ type Row = Analysis & {
 export const named = (inner: string) => `
   WITH page AS MATERIALIZED (${inner})
   SELECT p.*,
+         CASE WHEN p.local_draft AND NOT p.placeholder AND p.has_transcript THEN (
+           SELECT jsonb_agg(jsonb_build_object('speaker', t.speaker, 'text', t.text) ORDER BY t.seq)
+           FROM (SELECT g.seq, coalesce(g.voice_side,g.speaker) AS speaker, left(g.text,600) AS text
+                 FROM insight_segments g WHERE g.conversation_id=p.summary_id AND g.text NOT ILIKE '(speech,%'
+                 ORDER BY g.seq LIMIT 100) t
+         ) END AS brief_turns,
          (SELECT coalesce(u.display_name, s.display_name) FROM sip_subscribers s
             LEFT JOIN web_users u ON u.sip_subscriber_id = s.id AND NOT u.disabled WHERE s.username = p.agent_ext LIMIT 1) AS agent_name,
          (SELECT coalesce(nullif(q.display_name, ''), q.name) FROM acd_queues q WHERE q.id = p.queue_id) AS queue_name,
@@ -214,7 +264,7 @@ export interface CiCall extends Analysis {
   summary: string | null;
   disposition: string | null;
   sentiment: number | null;
-  mood: Mood | null;
+  mood: Mood | null; tone_estimated: boolean;
   score: { evaluation_id: string; pct: number; passed: boolean; needs_review: boolean; auto_fail: boolean } | null;
   csat: number | null;
   recorded: boolean;
@@ -226,7 +276,11 @@ function toItem(r: Row, summaryMax = 260): CiCall {
   const outside = r.direction === "internal" ? r.destination : r.outside_number;
   const callerName = r.from_name ?? (r.caller_id_name && r.caller_id_name !== r.caller_id_number ? r.caller_id_name : null);
   const name = r.customer_name ?? (inbound ? callerName : r.to_name ?? null);
-  const summary = r.summary && r.summary.length > summaryMax ? `${r.summary.slice(0, summaryMax - 1).trimEnd()}…` : r.summary;
+  const text = r.local_draft
+    ? transcriptBrief(r.brief_turns ?? [], r.direction === "internal")
+      ?? (r.brief_turns?.length ? "Insufficient caller speech to identify the issue." : null)
+    : r.summary;
+  const summary = text && text.length > summaryMax ? `${text.slice(0, summaryMax - 1).trimEnd()}…` : text;
   return {
     id: String(r.id),
     processing:r.post_call_status??"none", attempts:r.attempts??0, indexed:r.indexed, follow_up:r.follow_up,
@@ -248,11 +302,11 @@ function toItem(r: Row, summaryMax = 260): CiCall {
     ai_agent: r.ai_session ? { id: r.ai_agent_id, name: r.ai_agent_name, outcome: r.ai_outcome } : null,
     queue: r.queue_id ? { id: r.queue_id, name: r.queue_name ?? null } : null,
     language: r.language,
-    topic:r.placeholder ? null:r.topic,
-    summary:r.placeholder&&r.summary_method!=="model"?null:summary,
-    disposition: r.disposition,
+    topic:r.placeholder && r.local_draft ? null:r.topic,
+    summary:r.placeholder && r.local_draft ? null : summary,
+    disposition: r.local_draft && r.disposition === "follow_up" && !r.follow_up ? null : r.disposition,
     sentiment: r.sentiment,
-    mood: moodOf(r.sentiment),
+    mood: r.effective_mood, tone_estimated: r.tone_estimated,
     score: !r.placeholder && !['partial','insufficient'].includes(r.qa_method??'') && r.evaluation_id && r.score_pct !== null
       ? { evaluation_id: r.evaluation_id, pct: Math.round(r.score_pct * 10) / 10, passed: !!r.passed, needs_review: !!r.needs_review, auto_fail: !!r.auto_fail }
       : null,
@@ -321,8 +375,7 @@ export function filters(qs: Q["Querystring"], args: unknown[], scope: Supervisor
   }
   const moods = list(qs.mood, MOODS, "mood");
   if (moods.length) {
-    outer.push(`(CASE WHEN z.sentiment IS NULL THEN NULL WHEN z.sentiment <= -0.25 THEN 'negative' WHEN z.sentiment >= 0.25 THEN 'positive'
-                      ELSE 'neutral' END) = ANY (${arg(moods)}::text[])`);
+    outer.push(`coalesce(z.effective_mood, 'unrated') = ANY (${arg(moods)}::text[])`);
   }
   if (qs.topic) {
     const t = qs.topic.trim().slice(0, 120);
@@ -336,7 +389,7 @@ export function filters(qs: Q["Querystring"], args: unknown[], scope: Supervisor
     outer.push({ passed: "z.passed AND z.qa_method IN ('ai','reviewed') AND NOT z.placeholder", below: "z.qa_method IN ('ai','reviewed') AND NOT z.placeholder AND NOT z.passed", review: "z.needs_review", auto_fail: "z.auto_fail",
       unscored: "(z.evaluation_id IS NULL OR z.qa_method IN ('partial','insufficient') OR z.placeholder) AND z.handled_by <> 'none'" }[k]);
   }
-  for (const k of list(qs.has, HAS, "has")) outer.push({transcript:"z.has_transcript AND NOT z.placeholder",recording:"z.recorded",summary:"z.summary IS NOT NULL AND NOT z.placeholder",no_summary:"(z.summary IS NULL OR z.placeholder)",unprocessed:"z.recorded AND coalesce(z.post_call_status,'none')='none'",pending:"z.post_call_status='pending'",failed:"z.post_call_status='failed'",follow_up:"z.follow_up",partial:"(z.qa_method='partial' OR z.placeholder)",no_transcript:"(NOT z.has_transcript OR z.placeholder)",ai_summary:"z.summary_method='model'",silent:"z.post_call_status='done' AND NOT z.has_transcript"}[k]);
+  for (const k of list(qs.has, HAS, "has")) outer.push({transcript:"z.has_transcript AND NOT z.placeholder",recording:"z.recorded",summary:"z.summary IS NOT NULL AND (z.local_draft IS NOT TRUE OR (z.has_transcript AND NOT z.placeholder))",no_summary:"(z.summary IS NULL OR (z.local_draft AND (z.placeholder OR NOT z.has_transcript)))",unprocessed:"z.recorded AND coalesce(z.post_call_status,'none')='none'",pending:"z.post_call_status='pending'",failed:"z.post_call_status='failed'",follow_up:"z.follow_up",partial:"(z.qa_method='partial' OR z.placeholder)",no_transcript:"(NOT z.has_transcript OR z.placeholder)",ai_summary:"z.summary_method='model'",silent:"z.post_call_status='done' AND NOT z.has_transcript"}[k]);
   if (qs.min_talk) {
     const n = Number(qs.min_talk);
     if (!Number.isInteger(n) || n < 0 || n > 86400) throw bad("min_talk is 0 to 86400 seconds");
@@ -524,12 +577,12 @@ export async function callIntelligenceRoutes(api: FastifyInstance, ctx: Ctx) {
                 count(*) FILTER (WHERE outcome NOT IN ('answered','resolved_by_ai'))::int AS not_answered,
                 count(*) FILTER (WHERE handled_by <> 'none')::int AS conversations,
                 count(*) FILTER (WHERE has_transcript AND NOT placeholder)::int AS with_transcript,
-                count(*) FILTER (WHERE summary IS NOT NULL AND NOT placeholder)::int AS with_summary,
+                count(*) FILTER (WHERE summary IS NOT NULL AND (local_draft IS NOT TRUE OR (has_transcript AND NOT placeholder)))::int AS with_summary,
  count(*) FILTER(WHERE summary_method='model')::int AS ai_summaries, count(*) FILTER(WHERE placeholder)::int AS placeholders,
                 count(*) FILTER (WHERE recorded)::int AS recorded,
-                count(sentiment)::int AS with_mood,
-                count(*) FILTER (WHERE sentiment >= 0.25)::int AS positive,
-                count(*) FILTER (WHERE sentiment <= -0.25)::int AS negative,
+                count(effective_mood)::int AS with_mood,
+                count(*) FILTER (WHERE effective_mood = 'positive')::int AS positive,
+                count(*) FILTER (WHERE effective_mood = 'negative')::int AS negative,
                 count(*) FILTER(WHERE qa_method='ai' AND NOT placeholder)::int AS scored,
  count(*) FILTER(WHERE qa_method='reviewed' AND NOT placeholder)::int AS reviewed,
  count(*) FILTER(WHERE qa_method='rules')::int AS rules_only,
@@ -618,7 +671,7 @@ export async function callIntelligenceRoutes(api: FastifyInstance, ctx: Ctx) {
         });
       }
       const person = convs.find((v) => v.call_id === callId) ?? null;
-      const main = person ?? convs[0] ?? null;
+      const main = convs.find(v => v.id === row.summary_id) ?? person ?? convs[0] ?? null;
       // The reason of the AI agent's part: what conversation intelligence recorded for it, else the session's.
       let aiReason = ai?.intent ?? null;
       if (convs.length) {
@@ -626,7 +679,7 @@ export async function callIntelligenceRoutes(api: FastifyInstance, ctx: Ctx) {
           "SELECT conversation_id, summary, disposition, fields FROM insight_summaries WHERE conversation_id = ANY ($1::uuid[])", [convs.map((v) => v.id)]);
         convs.forEach((v, i) => {
           const m = sums.rows.find((x) => x.conversation_id === v.id);
-          if (m) parts[i]!.summary = { summary: m.summary, disposition: m.disposition, note: typeof m.fields?.lookup === "string" ? m.fields.lookup : null };
+          if (m) parts[i]!.summary = { summary: v.id === row.summary_id ? call.summary : m.summary, disposition: v.id === row.summary_id ? call.disposition : m.disposition, note: typeof m.fields?.lookup === "string" ? m.fields.lookup : null };
           if (m && parts[i]!.kind === "ai" && typeof m.fields?.topic === "string" && m.fields.topic) aiReason = m.fields.topic;
         });
       }
@@ -634,12 +687,16 @@ export async function callIntelligenceRoutes(api: FastifyInstance, ctx: Ctx) {
       const summary = main ? one((await c.query(
         `SELECT summary, disposition, reason, fields, method, model, status, confirmed_by, confirmed_at, edited, generated_at
            FROM insight_summaries WHERE conversation_id = $1`, [main.id])).rows) : null;
-      const insights = person ? one((await c.query(
+      if (summary) {
+        summary.summary = call.summary;
+        summary.disposition = call.disposition;
+      }
+      const insights = main ? one((await c.query(
         `SELECT customer_talk_ms::float8 AS customer_talk_ms, agent_talk_ms::float8 AS agent_talk_ms, silence_ms::float8 AS silence_ms,
                 overtalk_ms::float8 AS overtalk_ms, longest_silence_ms::float8 AS longest_silence_ms,
                 longest_agent_monologue_ms::float8 AS longest_agent_monologue_ms, agent_talk_ratio, interruptions, reason, topics,
-                action_items, tracker_hits, method, model, computed_at
-           FROM insight_call_insights WHERE conversation_id = $1`, [person.id])).rows) : null;
+                ${actionItemsSql("i")} AS action_items, tracker_hits, method, model, computed_at
+           FROM insight_call_insights i WHERE conversation_id = $1`, [main.id])).rows) : null;
 
       // Every score of the call's parts, newest first, with the scorecard's own labels for each answer.
       const evals = convs.length ? (await c.query<{
