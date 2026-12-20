@@ -1,4 +1,4 @@
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { Ctx } from "../app.js";
 import type { SessionData } from "../auth/sessions.js";
 import { requireTenant, requireUser } from "../auth/principal.js";
@@ -41,8 +41,7 @@ const code = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const limit = { config: { rateLimit: { max: 12, timeWindow: "1 minute" } } };
 export async function phoneAppRoutes(api: FastifyInstance, ctx: Ctx) {
   phonePushRoutes(api,ctx);
-  api.post<{Params:{tid:string}}>("/tenants/:tid/me/phone-pair", limit, async (req, reply) => {
-    const tid = req.params.tid;
+  async function issueOwnCode(req:FastifyRequest,reply:FastifyReply,tid:string){
     const { principal: p } = await requireTenant(req, ctx.db, tid, ["agent","supervisor","tenant_admin"]);
     if (p.tenant_id !== tid || !p.sip_subscriber_id) throw new Problem(403,"phone_disabled","Connect your own extension first.");
     const now = Date.now();
@@ -51,7 +50,16 @@ export async function phoneAppRoutes(api: FastifyInstance, ctx: Ctx) {
     if (!user) throw new Problem(403,"phone_disabled","Mobile access is disabled for this extension.");
     const ticket = await ctx.sessions.create({ user_id:"",phone,ttl:PAIR,epoch:user.session_epoch,created_at:now });
     reply.header("Cache-Control","no-store");
-    return { code:ticket, seconds:PAIR, extension:user.extension };
+    return { code:ticket, seconds:PAIR, extension:user.extension, name:user.name };
+  }
+  api.post<{Params:{tid:string}}>("/tenants/:tid/me/phone-pair",limit,
+    (req,reply)=>issueOwnCode(req,reply,req.params.tid));
+  // Desktop entry on the PWA welcome screen. Only a signed-in console can
+  // issue a ticket. A paired device must never be able to create another.
+  api.post("/phone-app/my-qr",limit,async(req,reply)=>{
+    const tid=requireUser(req).tenant_id;
+    if(!tid) throw new Problem(403,"phone_disabled","Sign in to your company with an extension first.");
+    return issueOwnCode(req,reply,tid);
   });
 
   // Admin-issued tickets carry the selected user's line and session epoch.
@@ -82,7 +90,7 @@ export async function phoneAppRoutes(api: FastifyInstance, ctx: Ctx) {
     const {code:ticket}=parse(z.object({code}),req.body);
     const b=(await ctx.sessions.get(ticket))?.phone;
     reply.header("Cache-Control","no-store");
-    return {pending:b?.kind==="pair" && b.issuedBy===p.id && b.expires>Date.now()};
+    return {pending:b?.kind==="pair" && (b.issuedBy??b.uid)===p.id && b.expires>Date.now()};
   });
 
   api.post("/phone-app/cancel", async (req,reply) => {

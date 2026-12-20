@@ -50,6 +50,43 @@ try{
   step="admin login";
   const login=await admin.request.post("/api/v1/auth/login",{headers,data:{email:"1101@example.test",password}});
   assert.equal(login.status(),200);
+  step="unpaired browser";
+  await phone.goto("/phone/app/");
+  await phone.getByRole("button",{name:"Show my QR code",exact:true}).click();
+  await phone.getByRole("link",{name:"Open web console"}).waitFor();
+  assert.equal(await phone.getByRole("img",{name:"One-time PWA pairing QR code"}).count(),0);
+  await phone.keyboard.press("Escape");
+  step="desktop code on PWA welcome screen";
+  await admin.goto("/phone/app/");
+  await admin.getByRole("button",{name:"Show my QR code",exact:true}).click();
+  await scan(admin);
+  await admin.getByRole("dialog").getByText(/Extension 1101/).first().waitFor();
+  await admin.getByRole("button",{name:"Hide & cancel QR"}).click();
+  console.log("Computer QR requires console sign-in and displays the correct line");
+  step="camera blocked";
+  await phone.evaluate(()=>{
+    navigator.mediaDevices.getUserMedia=async()=>{throw new DOMException("Blocked","NotAllowedError");};
+  });
+  await phone.getByRole("button",{name:"Scan QR code",exact:true}).click();
+  await phone.getByText(/Camera access is blocked/).waitFor();
+  assert(!await phone.locator("video").isVisible());
+  step="black camera frames";
+  await phone.evaluate(()=>{
+    navigator.mediaDevices.getUserMedia=async()=>{
+      const c=document.createElement("canvas");
+      c.width=c.height=384;
+      const ctx=c.getContext("2d")!;
+      ctx.fillStyle="black";ctx.fillRect(0,0,c.width,c.height);
+      const stream=c.captureStream(5);
+      setTimeout(()=>ctx.fillRect(0,0,c.width,c.height),250);
+      return stream;
+    };
+  });
+  await phone.getByRole("button",{name:"Retry camera"}).click();
+  await phone.getByText(/camera image is dark|stopped sending video/).waitFor();
+  assert(!await phone.locator("video").isVisible());
+  assert(await phone.getByRole("button",{name:"Switch camera"}).isEnabled());
+  console.log("Denied access and black frames show recovery actions without a black preview");
   step="header QR";
   await admin.goto("/users/"+uid,{waitUntil:"domcontentloaded"});
   await admin.getByRole("button",{name:"PWA QR",exact:true}).click();
@@ -67,7 +104,9 @@ try{
   const link=await scan(admin);
   assert(link.startsWith(origin+"/phone/app/#pair=") && link!==cancelled);
   step="target phone connection";
-  await phone.goto(link,{waitUntil:"domcontentloaded"});
+  const image=await admin.getByRole("img",{name:"One-time PWA pairing QR code"}).screenshot();
+  await phone.getByLabel("QR image file").setInputFiles({name:"pair.png",mimeType:"image/png",buffer:image});
+  console.log("QR image supplied locally after camera failure");
   await phone.getByRole("button",{name:"Connect phone"}).click();
   await phone.locator(".zp-top").waitFor();
   const session=await phone.request.get("/api/v1/phone-app/session",{headers:phoneHeaders});

@@ -4,8 +4,8 @@ The web phone lives at /phone/app/ on the same HTTPS origin as the console. Each
 
 ## Connect a phone
 
-1. In the desktop workspace, open **Phone details & QR** and select **Show my QR code**. Leave the page open. Do not share the code.
-2. With your phone camera, scan the code and open the link. Select **Connect phone**.
+1. Sign in to the console on your computer. Open **Phone details & QR** or the unpaired **/phone/app/** welcome page and choose **Show my QR code**. Verify your name and extension, and leave the code open. Keep it private.
+2. With your phone camera, scan the code and open the link. Alternatively, choose **Scan QR code** in the app on the phone. If camera access fails, try **Switch camera** or **Retry camera**. **Choose QR image** reads a saved picture locally. Delete any saved copy after use. Select **Connect phone**.
 3. Tap **Enable microphone & test ring**. In **Details**, check the camera and notifications. If access is blocked, change the site permissions in the browser or device settings.
 4. On Android, choose Install app or Add to Home screen in Chrome. On iPhone, open the page in Safari and use Share → Add to Home Screen.
 5. Open the installed icon. If the installed app has a separate sign-in, create another code on the computer and use **Scan QR code** in the app. On iPhone, request notifications inside the installed app.

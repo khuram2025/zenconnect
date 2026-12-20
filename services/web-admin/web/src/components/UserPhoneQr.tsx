@@ -1,14 +1,27 @@
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Clock3, QrCode, ShieldCheck } from "lucide-react";
-import { errorText, post } from "@/lib/api";
+import { ApiError, errorText, post } from "@/lib/api";
 import { phonePath } from "@/lib/phone-app";
 import { Qr } from "./MobileSetup";
 import { Dialog } from "./ui/dialog";
 import { Button } from "./ui/button";
 
-type Ticket={code:string;extension:string;seconds:number};
-type Props={tid:string;uid:string;extension:string;name:string;close:()=>void};
+type Ticket={code:string;extension:string;seconds:number;name?:string};
+type Props={close:()=>void} & ({tid:string;uid:string;extension:string;name:string} |
+  {tid?:never;uid?:never;extension?:never;name?:never});
+
+// These two requests on the unpaired welcome screen explicitly use the
+// console cookie. The phone cookie cannot authorize credential issuance.
+async function consolePost<T>(route:"my-qr"|"pair-status",body:object={}):Promise<T>{
+  const res=await fetch("/api/v1/phone-app/"+route,{method:"POST",credentials:"same-origin",cache:"no-store",
+    headers:{"Content-Type":"application/json","X-Requested-With":"zenconnect"},body:JSON.stringify(body)});
+  if(!res.ok){
+    if(res.status===401) throw new ApiError(401,"console_required","Sign in to the web console on this computer first.");
+    throw new ApiError(res.status,"pair_failed","Check that your account has an active extension and app access.");
+  }
+  return res.json();
+}
 
 function cancel(code:string){
   // A tab close may happen while a request is in flight. The server also
@@ -24,6 +37,7 @@ export function UserPhoneQr({tid,uid,extension,name,close}:Props){
   const [left,count]=useState(0);
   const [error,report]=useState("");
   const [attempt,retry]=useState(0);
+  const [login,needLogin]=useState(false);
   useEffect(()=>{
     let ended=false;
     let code="";
@@ -40,13 +54,13 @@ export function UserPhoneQr({tid,uid,extension,name,close}:Props){
     window.addEventListener("pagehide",leave);
     async function checkUse(){
       try{
-        const state=await post<{pending:boolean}>("/phone-app/pair-status",{code});
+        const state=await consolePost<{pending:boolean}>("pair-status",{code});
         if(ended)return;
         if(!state.pending){
           code="";
           stop();
           show(null);
-          report("This code is no longer active. Check the phone under Mobile app before creating another code.");
+          report("This QR is no longer active. Check the connected phone before generating a new code.");
           void qc.invalidateQueries({queryKey:["mobile-devices",tid,uid]});
           return;
         }
@@ -56,7 +70,7 @@ export function UserPhoneQr({tid,uid,extension,name,close}:Props){
     async function issue(){
       const start=Date.now();
       try{
-        const t=await post<Ticket>(`/tenants/${tid}/users/${uid}/phone-pair`,{extension});
+        const t=tid ? await post<Ticket>(`/tenants/${tid}/users/${uid}/phone-pair`,{extension}) : await consolePost<Ticket>("my-qr");
         if(ended){cancel(t.code);return;}
         code=t.code;
         const expires=start+t.seconds*1000;
@@ -71,21 +85,22 @@ export function UserPhoneQr({tid,uid,extension,name,close}:Props){
         timer=window.setInterval(tick,1000);
         tick();
         if(!ended) check=window.setTimeout(checkUse,2500);
-      }catch(e){if(!ended)report(errorText(e));}
+      }catch(e){if(!ended){report(errorText(e));needLogin(e instanceof ApiError && e.status===401);}}
     }
     const begin=window.setTimeout(issue,0);
     return ()=>{window.clearTimeout(begin);window.removeEventListener("pagehide",leave);stop();};
   },[tid,uid,extension,attempt,qc]);
 
   return <Dialog open onOpenChange={v=>{if(!v)close();}} wide title="Connect a web phone (PWA)"
-    description={`${name} · Extension ${extension}`}
+    description={ticket||extension?`${name||ticket?.name} · Extension ${extension||ticket?.extension}`:"Use your signed-in console account to pair your own extension."}
     footer={<Button variant="secondary" onClick={close}>{ticket?"Hide & cancel QR":"Close"}</Button>}>
     <div className="grid items-center gap-6 sm:grid-cols-[248px_minmax(0,1fr)]">
       <div className="flex min-h-[275px] flex-col items-center justify-center gap-3 rounded-2xl border border-border bg-muted/40 p-3 text-center">
         {ticket?<><Qr text={location.origin+phonePath+"#pair="+ticket.code} size={220} label="One-time PWA pairing QR code"/>
           <span className="flex items-center gap-1.5 text-xs font-medium tabular-nums"><Clock3 size={14}/> Single use · {Math.floor(left/60)}:{String(left%60).padStart(2,"0")} left</span></>:
           error?<><p role="status" className="text-sm">{error}</p>
-            <Button size="sm" onClick={()=>{report("");retry(a=>a+1);}}><QrCode size={16}/>New PWA QR</Button></>:
+            {login&&<a className="font-semibold text-primary underline" href="/phone?tab=details" target="_blank" rel="noopener noreferrer">Open web console</a>}
+            <Button size="sm" onClick={()=>{report("");needLogin(false);retry(a=>a+1);}}><QrCode size={16}/>New PWA QR</Button></>:
           <p role="status" className="text-sm text-muted-fg">Preparing a secure code…</p>}
       </div>
       <div className="space-y-4 text-sm">
@@ -96,7 +111,7 @@ export function UserPhoneQr({tid,uid,extension,name,close}:Props){
           <li>Install from Chrome on Android or use <b>Share → Add to Home Screen</b> in Safari on iPhone.</li>
           <li>Open the app icon. If asked to pair again, scan a new code inside the app. Allow the microphone and choose <b>Details → Enable call alerts</b>.</li>
         </ol>
-        <p className="flex gap-2 rounded-xl bg-primary/5 p-3 text-xs leading-5"><ShieldCheck size={17} className="mt-0.5 shrink-0 text-primary"/>Show this code only to the owner of extension {extension}. It grants access to their calls and history.</p>
+        {ticket&&<p className="flex gap-2 rounded-xl bg-primary/5 p-3 text-xs leading-5"><ShieldCheck size={17} className="mt-0.5 shrink-0 text-primary"/>Show this code only to the owner of extension {ticket.extension}. It grants access to their calls and history.</p>}
       </div>
     </div>
   </Dialog>;

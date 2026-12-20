@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDownLeft, ArrowUpRight, ChevronLeft, ContactRound, Delete, Download, Grid3x3, History, Phone, QrCode, Settings, Video, Volume2 } from "lucide-react";
 import { toast } from "sonner";
@@ -7,6 +7,8 @@ import { useSoftphone } from "@/lib/softphone";
 import { dialDigits } from "@/lib/saudi-dial";
 import { clearInstall, installEvent, type InstallEvent, phonePath, readPairCode } from "@/lib/phone-app";
 import type { HistoryItem } from "@/lib/call-history";
+import { UserPhoneQr } from "@/components/UserPhoneQr";
+import { ImagePair, PairScanner } from "@/components/phone/PairScanner";
 import { InCall, Keypad } from "@/components/phone/parts";
 import { CallAlerts, PendingCall, useAlerts } from "@/components/phone/CallAlerts";
 import { Permissions } from "@/components/phone/PhoneDetails";
@@ -21,46 +23,6 @@ type View=typeof tabs[number][0];
 const homeIcon=phonePath+"192.png";
 const start=new URLSearchParams(location.search).get("view");
 const msg=(e:unknown)=>e instanceof Error?e.message:errorText(e);
-
-function Scan({onRead,cancel}:{onRead:(v:string)=>void;cancel:()=>void}){
-  const el=useRef<HTMLVideoElement>(null);
-  const [error,setError]=useState("");
-  useEffect(()=>{
-    let stop=false;
-    let stream:MediaStream|undefined, timer=0;
-    function close(){stop=true;clearTimeout(timer);stream?.getTracks().forEach(t=>t.stop());}
-    async function scan(){
-      const v=el.current!;
-      stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:"environment"},width:{ideal:900}}});
-      if(stop){close();return;}
-      v.srcObject=stream; await v.play();
-      const {default:decode}=await import("jsqr");
-      const c=document.createElement("canvas");
-      const ctx=c.getContext("2d",{willReadFrequently:true})!;
-      function read(){
-        if(stop) return;
-        if(v.readyState>=2 && v.videoWidth){
-          const ratio=Math.min(1,900/Math.max(v.videoWidth,v.videoHeight));
-          c.width=Math.floor(v.videoWidth*ratio);c.height=Math.floor(v.videoHeight*ratio);
-          ctx.drawImage(v,0,0,c.width,c.height);
-          const frame=ctx.getImageData(0,0,c.width,c.height);
-          const result=decode(frame.data,c.width,c.height,{inversionAttempts:"dontInvert"});
-          if(result){
-            const code=readPairCode(result.data);
-            if(code){close();onRead(code);return;}
-            setError("Use the web phone QR from Phone details on this server.");
-          }
-        }
-        timer=window.setTimeout(read,180);
-      }
-      read();
-    }
-    void scan().catch(()=>{if(!stop)setError("Allow camera access or use your phone’s camera to open the QR link.");close();});
-    return close;
-  },[onRead]);
-  return <div className="space-y-4"><video ref={el} aria-label="QR scanner" playsInline autoPlay muted className="aspect-square w-full rounded-3xl bg-black object-cover"/>
-    <p role="status">{error||"Point your camera at the QR code on your computer."}</p><Button variant="secondary" onClick={cancel}>Cancel scan</Button></div>;
-}
 
 function Install(){
   const [prompt,offer]=useState<InstallEvent|null>(installEvent);
@@ -82,6 +44,8 @@ export default function PhoneApp({pairing}:{pairing:string}){
   const qc=useQueryClient();
   const [ticket,choose]=useState(pairing);
   const [scanning,scan]=useState(false);
+  const [displayQr,showQr]=useState(false);
+  function display(){scan(false);report("");showQr(true);}
   const [error,report]=useState("");
   const [busy,working]=useState(false);
   const session=useQuery({queryKey:["phone-identity"],queryFn:async()=>{
@@ -116,16 +80,29 @@ export default function PhoneApp({pairing}:{pairing:string}){
       <main className="zp-welcome">
         <img src={homeIcon} width={72} height={72} alt=""/>
         <p className="mt-5 text-sm font-semibold text-primary">ZenConnect Phone</p>
-        <h1 className="mb-2 mt-1 text-3xl font-semibold tracking-tight">{ticket?"Connect this phone":"Your work phone"}</h1>
+        <h1 className="mb-2 mt-1 text-3xl font-semibold tracking-tight">{ticket?"Connect this phone":scanning?"Scan a PWA QR":"Your work phone"}</h1>
         {session.isPending?<p>Checking your device…</p>:session.isError?<Button onClick={()=>void session.refetch()}>Retry connection</Button>:ticket?
-          <div className="space-y-4"><p>{session.data?"This will replace the extension currently linked to this device. ":""}Only connect if you generated this QR code for your own extension.</p>
+          <div className="space-y-4"><p>{session.data?"This will replace the extension currently linked to this device. ":""}Only connect if you or your administrator generated this code for your extension.</p>
             <Button className="w-full" size="lg" disabled={busy} onClick={()=>void connect()}>{busy?"Connecting…":"Connect phone"}</Button>
             <Button className="w-full" variant="secondary" disabled={busy} onClick={()=>{choose("");scan(false);}}>Cancel</Button></div>:
-          scanning?<Scan onRead={choose} cancel={()=>scan(false)}/>:
-          <div className="space-y-5"><p>On your computer, open <strong>Phone details &amp; QR</strong> and select <strong>Show my QR code</strong>.</p>
+          scanning?<PairScanner onRead={choose} cancel={()=>scan(false)} showCode={display}/>:
+          <div className="flex flex-col gap-4">
             {error && <p role="alert" className="text-sm text-danger">{error}</p>}
-            <Button className="w-full" size="lg" onClick={()=>{report("");scan(true);}}><QrCode size={20}/>Scan QR code</Button></div>}
-        <Install/>
+            <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 md:order-2">
+              <h2 className="font-semibold">On your phone</h2>
+              <p className="text-sm text-slate-600">Scan the code displayed on your computer or choose a QR image saved on this phone.</p>
+              <Button className="w-full" size="lg" onClick={()=>{report("");scan(true);}}><QrCode size={20}/>Scan QR code</Button>
+              <ImagePair onRead={choose}/>
+            </div>
+            <div className="space-y-3 rounded-2xl border border-blue-200 bg-blue-50 p-4">
+              <h2 className="font-semibold">On your computer</h2>
+              <p className="text-sm text-slate-700">Display a code for your signed-in extension. No camera needed.</p>
+              <Button className="w-full" variant="secondary" onClick={display}><QrCode size={18}/>Show my QR code</Button>
+              <p className="text-xs text-slate-600">Setting up someone else? Open <a className="font-semibold text-blue-800 underline" href="/users" target="_blank" rel="noopener noreferrer">Users</a>, select their profile and choose <b>PWA QR</b>.</p>
+            </div>
+          </div>}
+        {displayQr&&!ticket&&<UserPhoneQr close={()=>showQr(false)}/>}
+        {!scanning&&!ticket&&<Install/>}
       </main>}
   </div>;
 }

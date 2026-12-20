@@ -64,11 +64,15 @@ async function pair(i:number){
   const desktop=await make(false);
   const login=await desktop.request.post("/api/v1/auth/login",{data:{tenant,...lines[i]},headers});
   assert.equal(login.status(),200);
-  await desktop.goto("/phone?tab=details",{waitUntil:"domcontentloaded"});
-  log("Generate QR "+i);
-  const panel=desktop.getByTestId("phone-qr");
-  await panel.getByText("Show my QR code").click();
-  const shot=await panel.getByRole("img",{name:"One-time phone pairing QR code"}).screenshot();
+  const computer=i===0;
+  await desktop.goto(computer?"/phone/app/":"/phone?tab=details",{waitUntil:"domcontentloaded"});
+  log(computer?"Generate desktop QR from the web app":"Generate QR from Phone details");
+  const panel=computer?desktop.getByRole("dialog"):desktop.getByTestId("phone-qr");
+  await desktop.getByRole("button",{name:"Show my QR code",exact:true}).click();
+  const qr=panel.getByRole("img",{name:computer?"One-time PWA pairing QR code":"One-time phone pairing QR code"});
+  await qr.waitFor();
+  if(computer) await desktop.waitForTimeout(350);
+  const shot=await qr.screenshot();
   const image=PNG.sync.read(shot);
   const value=decode(new Uint8ClampedArray(image.data),image.width,image.height)?.data;
   assert(value?.startsWith(origin+"/phone/app/#pair="));
@@ -102,6 +106,10 @@ async function pair(i:number){
   const secure=(await mobile.context().cookies()).find(c=>c.name==="zc_phone");
   assert(secure?.httpOnly && secure.secure && secure.sameSite==="Strict");
   log("Connected phone "+i);
+  if(computer){
+    await qr.waitFor({state:"hidden"});
+    await desktop.goto("/phone?tab=details",{waitUntil:"domcontentloaded"});
+  }
   if(i===0){await mobile.reload({waitUntil:"domcontentloaded"});await ready(mobile);}
   const meta=await mobile.evaluate(()=>({icon:document.querySelector('link[rel="apple-touch-icon"]')?.getAttribute("href"),
     manifest:document.querySelector('link[rel="manifest"]')?.getAttribute("href")}));
