@@ -1,5 +1,5 @@
 /**
- * Workforce management (ADR 0036). Serves dist/web with a stubbed session and an in-memory schedule, at a fixed
+ * Workforce management (ADR 0163). Serves dist/web with a stubbed session and an in-memory schedule, at a fixed
  * moment (Wednesday 6 January 2027, 12:10 in Riyadh), and checks:
  *   - supervisor: the week with its published, changed, new and removed shifts, time off, and per day whether the
  *     plan covers the forecast; adding shifts from a template; changing and deleting one; copying last week;

@@ -5,7 +5,7 @@ import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, makeApp } from "./hel
 const suite = ADMIN_URL ? describe : describe.skip;
 
 /**
- * Workforce management (ADR 0036, migrations 163 and 164) against a real database: planning, publishing, adherence,
+ * Workforce management (ADR 0163, migrations 163 and 164) against a real database: planning, publishing, adherence,
  * time off and trades, who may do what, and that nothing crosses companies or a limited supervisor's queues.
  * Ann and Bob answer sales; Bob and Cem answer support. Sam supervises, Tess supervises support only.
  */

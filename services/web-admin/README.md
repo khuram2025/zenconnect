@@ -9,7 +9,7 @@ The ZenConnect web app and the platform's sign-in service:
   conversation in progress with its mood, today by the hour with a forecast, everyone on shift, AI
   alerts, and listen / whisper / barge. All queues, Voice, Messaging or AI agents; full screen for a
   wall display.
-- **Workforce** (ADR 0036): supervisors plan a week of shifts against forecast calls, publish it, follow
+- **Workforce** (ADR 0163): supervisors plan a week of shifts against forecast calls, publish it, follow
   adherence and answer time off and shift trades; agents have My schedule. The forecast needs reporting.
 - **Identity** for the other services (ADR 0003 §5): Argon2id passwords, server-side sessions in
   Valkey, and short-lived Ed25519 JWTs with a public JWKS.

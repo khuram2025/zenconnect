@@ -21,7 +21,7 @@ const TABS = [
 ] as const;
 type Tab = (typeof TABS)[number]["id"];
 
-/** Workforce management for supervisors (ADR 0036). */
+/** Workforce management for supervisors (ADR 0163). */
 export function WorkforcePage() {
   const tid = useTenantId();
   const { data: me } = useMe();

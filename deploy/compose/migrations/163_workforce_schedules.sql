@@ -1,4 +1,4 @@
--- 163: workforce management, step 1: planning rules, forecast changes, shift templates and shifts (ADR 0036).
+-- 163: workforce management, step 1: planning rules, forecast changes, shift templates and shifts (ADR 0163).
 --
 -- Owner: services/web-admin (routes/workforce.ts). services/reporting reads wfm_settings and
 -- wfm_forecast_adjustments for the workload forecast.

@@ -59,7 +59,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: tenantPath(tid, `reports`), label: "Reports", icon: BarChart3, roles: ["supervisor", "tenant_admin"], user: true, group: "Contact center", shortcut: "G R" },
       { to: tenantPath(tid, `quality`), label: "Quality", icon: ClipboardCheck, roles: ["agent", "supervisor", "tenant_admin"], group: "Contact center", shortcut: "G S", user: true },
       { to: tenantPath(tid, "schedule"), label: "My schedule", icon: CalendarDays, roles: ["agent"], user: true, group: "Contact center" },
-      { to: tenantPath(tid, "workforce"), label: "Workforce", icon: CalendarRange, roles: ["supervisor", "tenant_admin"], user: true, group: "Contact center" },
+      { to: tenantPath(tid, "workforce"), label: "Workforce", icon: CalendarRange, roles: ["supervisor", "tenant_admin"], user: true, group: "Supervise" },
       { to: tenantPath(tid, `overview`), label: "Overview", icon: LayoutDashboard, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G O" },
       { to: tenantPath(tid, "assistant"), label: "Admin assistant", icon: Sparkles, roles: ["tenant_admin"], group: "Administration" },
       { to: tenantPath(tid, `lines`), label: "Voice & chat", icon: Cable, roles: ["tenant_admin", "supervisor"], group: "Routing", shortcut: "G L" },
@@ -119,7 +119,7 @@ export function AppShell({ me }: { me: Me }) {
     const labels:Record<string,string>={"My calls":"Calls","Team chat":"Chat","Meet":"Meetings","Agent desktop":"Agent workspace","Live wallboard":"Live floor","Phone settings":"Settings","Phone details & QR":"Devices & QR"};
     const rank=(item:NavItem)=>order.includes(item.label)?order.indexOf(item.label):100;
     return nav.filter(n=>n.user && (!admin || n.label!=="AI agents")).sort((a,b)=>rank(a)-rank(b)).map(n=>{
-      const group=["Live wallboard","Campaigns","AI agents","Analytics","Reports","Call intelligence","Workforce"].includes(n.label)?"Supervise":
+      const group=["Live wallboard","Campaigns","AI agents","Analytics","Reports","Call intelligence"].includes(n.label)?"Supervise":
         n.label==="Inbox"?"Contact center":n.group==="Collaborate"?"Workspace":n.group;
       return {...n,group,label:labels[n.label]??n.label};
     });
@@ -137,9 +137,10 @@ export function AppShell({ me }: { me: Me }) {
   function oldPath(p:string){return p.startsWith("/t/")}
   const [visited,setVisited]=useState(false);
   useEffect(()=>{if(full||dock)setVisited(true);if(!canAsk){setDock(false);setVisited(false)}},[full,dock,canAsk]);
-  const restricted=["calls","reports","wallboard","campaigns","analytics","intelligence","ai-agents","integrations","workforce"].includes(section??"");
+  const restricted=["calls","reports","wallboard","campaigns","analytics","intelligence","ai-agents","integrations"].includes(section??"");
   const oldLink=loc.pathname.startsWith("/t/") || (isAppliance(me) && loc.pathname.startsWith("/"+tenant?.slug+"/"));
-  const denied=!oldLink && !current && (restricted || isAdminPath(loc.pathname));
+  const supervisorOnly=restricted || section==="workforce";
+  const denied=!oldLink && !current && (supervisorOnly || isAdminPath(loc.pathname));
   const pilotDesk=publicPilot && tid && ["/phone","/agent"].includes(loc.pathname) && new URLSearchParams(loc.search).get("tab")==="practice";
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
@@ -335,7 +336,7 @@ export function AppShell({ me }: { me: Me }) {
         <div className="flex min-h-0 flex-1">
         <main className="zc-main min-w-0 min-h-0 flex-1 overflow-y-auto scroll-thin" hidden={full}>
           <Suspense fallback={<div className="flex h-64 items-center justify-center text-muted-fg"><span className="h-5 w-5 animate-spin rounded-full border-2 border-current border-t-transparent" /></div>}>
-            {full?null:pilotDesk && tid ? <PilotDesk tid={tid} extension={me.user.extension} name={me.user.display_name}/> : denied ? <div className="p-8" role="status"><h1 className="text-xl font-semibold">{restricted?"Supervisor access required":"Settings access required"}</h1><p className="mt-2 text-muted-fg">Your role does not include this page. Choose another section from the menu.</p></div> : <Outlet />}
+            {full?null:pilotDesk && tid ? <PilotDesk tid={tid} extension={me.user.extension} name={me.user.display_name}/> : denied ? <div className="p-8" role="status"><h1 className="text-xl font-semibold">{supervisorOnly?"Supervisor access required":"Settings access required"}</h1><p className="mt-2 text-muted-fg">Your role does not include this page. Choose another section from the menu.</p></div> : <Outlet />}
           </Suspense>
         </main>
         {canAsk&&tid&&(full||dock||visited)&&<div hidden={!full&&!dock} className={full?"zc-main min-w-0 min-h-0 flex-1 overflow-y-auto scroll-thin":"aa-dock"}><Suspense fallback={<div className="p-4">Opening assistant…</div>}><AssistantDock nav={nav} key={tid+me.user.id} tid={tid} company={tenant?.name??"Company"} page={section} docked={!full} onClose={()=>setDock(false)} onOpen={()=>setDock(window.innerWidth>=1180)}/></Suspense></div>}

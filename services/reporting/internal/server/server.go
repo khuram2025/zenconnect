@@ -111,7 +111,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Intraday forecast (P1-05): the wallboard's grey bars.
 	h("GET "+t+"/forecast/intraday", read, s.intradayForecast)
-	// Workload per half hour and the agents it needs (ADR 0036): the shift plan's demand.
+	// Workload per half hour and the agents it needs (ADR 0163): the shift plan's demand.
 	h("GET "+t+"/forecast/workload", read, s.workloadForecast)
 
 	h("GET "+t+"/settings", read, s.getSettings)

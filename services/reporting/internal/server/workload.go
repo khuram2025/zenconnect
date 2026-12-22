@@ -14,7 +14,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/reporting/internal/store"
 )
 
-// workloadForecast is GET .../reporting/forecast/workload?from=&days=&queue=&time_zone= (ADR 0036): calls per half
+// workloadForecast is GET .../reporting/forecast/workload?from=&days=&queue=&time_zone= (ADR 0163): calls per half
 // hour into each queue, their handling time and the agents they need, for up to 14 days. A supervisor limited to
 // their own queues gets those.
 func (s *Server) workloadForecast(w http.ResponseWriter, r *http.Request) {

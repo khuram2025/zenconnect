@@ -3,7 +3,7 @@ import { svc } from "./svc";
 import { displayZone, parseYmd, partsOf, ymd } from "./zone";
 
 /**
- * Workforce management in the console (ADR 0036): the shapes the API sends, its calls, and the arithmetic the
+ * Workforce management in the console (ADR 0163): the shapes the API sends, its calls, and the arithmetic the
  * screens share. Days and clock times are the company's.
  */
 

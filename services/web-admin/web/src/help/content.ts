@@ -1,12 +1,12 @@
 /**
- * Help content for the console (build plan P6-14): the help on every page and the three guides (administrator,
- * supervisor, agent). One source: the in-app help reads it, and `npm run help-docs` writes docs/guides/*.md from
+ * Help content for the console (build plan P6-14): the help on every page and the guides (administrator,
+ * supervisor, agent, shift planning). One source: the in-app help reads it, and `npm run help-docs` writes docs/guides/*.md from
  * it (a unit test keeps those files in step). Plain data only, no imports, so node scripts can read it too.
  *
  * Words follow the screens: button and field names are quoted exactly as they appear.
  */
 
-export type Audience = "admin" | "supervisor" | "agent";
+export type Audience = "admin" | "supervisor" | "agent" | "shifts";
 
 export interface HelpTask {
   /** Stable id, used as the anchor in the guides (#add-a-user). */
@@ -394,14 +394,20 @@ export const GUIDES: Guide[] = [
   {
     id: "supervisor",
     title: "Supervisor guide",
-    intro: "For supervisors running the floor: watching queues live, helping agents on calls, approving actions, reviewing quality, running campaigns and planning shifts.",
-    tasks: ["watch-live", "follow-live-call", "approve-copilot-action", "review-quality", "read-reports", "run-campaign", "plan-a-week", "follow-adherence", "answer-schedule-requests"],
+    intro: "For supervisors running the floor: watching queues live, helping agents on calls, approving actions, reviewing quality and running campaigns.",
+    tasks: ["watch-live", "follow-live-call", "approve-copilot-action", "review-quality", "read-reports", "run-campaign"],
   },
   {
     id: "agent",
     title: "Agent guide",
     intro: "For agents taking calls and messages: the agent desktop, AI assist, the Inbox and your phone.",
-    tasks: ["take-calls", "use-ai-assist", "answer-messages", "phone-and-voicemail", "team-chat", "my-shifts"],
+    tasks: ["take-calls", "use-ai-assist", "answer-messages", "phone-and-voicemail", "team-chat"],
+  },
+  {
+    id: "shifts",
+    title: "Shift planning guide",
+    intro: "For supervisors who plan shifts and for agents who work them: the forecast, the week's schedule, who keeps to it, time off and shift trades.",
+    tasks: ["plan-a-week", "follow-adherence", "answer-schedule-requests", "my-shifts"],
   },
 ];
 
@@ -457,13 +463,13 @@ export const PAGES: PageHelp[] = [
       "Pick a recording to open its call record: the summary, quality score with evidence, the customer and the call's journey. Switch to \"Waveform and search\" for the waveform, who spoke when and the transcript with \"Find in transcript\" (it opens first after a \"Words said\" search). Keys in that player: Space play or pause, J and L ten seconds back or forward.",
       "The link button copies a link to the open recording; it only opens for people allowed to hear the call.",
     ] },
-  { path: "quality", title: "Quality", menu: "Contact center > Quality", audience: ["supervisor", "agent"], tasks: ["review-quality"],
-    summary: "Scores for every analysed call, topics and reasons for calling, transcript search and coaching. Agents see their own calls and coaching." },
-  { path: "workforce", title: "Workforce", menu: "Supervise > Workforce", audience: ["supervisor"], tasks: ["plan-a-week", "follow-adherence", "answer-schedule-requests"],
+  { path: "workforce", title: "Workforce", menu: "Supervise > Workforce", audience: ["supervisor", "shifts"], tasks: ["plan-a-week", "follow-adherence", "answer-schedule-requests"],
     summary: "Plan shifts against the calls you expect, publish them to your agents, see who keeps to them, and answer time off and shift trades.",
     tips: ["The forecast covers calls only: chats and e-mails are not in the agents needed.", "ZenConnect does not check working-hour laws or leave balances."] },
-  { path: "schedule", title: "My schedule", menu: "Contact center > My schedule", audience: ["agent"], tasks: ["my-shifts"],
+  { path: "schedule", title: "My schedule", menu: "Contact center > My schedule", audience: ["agent", "shifts"], tasks: ["my-shifts"],
     summary: "Your published shifts and breaks, your time off, and trading shifts with colleagues." },
+  { path: "quality", title: "Quality", menu: "Contact center > Quality", audience: ["supervisor", "agent"], tasks: ["review-quality"],
+    summary: "Scores for every analysed call, topics and reasons for calling, transcript search and coaching. Agents see their own calls and coaching." },
   { path: "recording", title: "Recording and AI", menu: "Services > Recording and AI", audience: ["admin"], tasks: ["turn-on-recording"],
     summary: "Which calls are recorded and for how long, and whether calls get transcripts, summaries, scores and trackers." },
   { path: "audit", title: "Audit log", menu: "Services > Audit log", audience: ["admin"], tasks: [],

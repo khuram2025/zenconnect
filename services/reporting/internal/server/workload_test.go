@@ -6,7 +6,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/reporting/internal/fixture"
 )
 
-// Workload forecast (ADR 0036) on 11 weeks of synthetic calls in the second company. The clock is
+// Workload forecast (ADR 0163) on 11 weeks of synthetic calls in the second company. The clock is
 // 2026-11-10 04:00 in Dubai, a Tuesday.
 func TestWorkloadForecast(t *testing.T) {
 	e := setup(t)

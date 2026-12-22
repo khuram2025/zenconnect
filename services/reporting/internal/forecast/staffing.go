@@ -2,7 +2,7 @@ package forecast
 
 import "math"
 
-// Staffing rules for one queue (workforce plan, ADR 0036).
+// Staffing rules for one queue (workforce plan, ADR 0163).
 type Staffing struct {
 	TargetPct       float64 // calls answered within SLASeconds, 50 to 99
 	SLASeconds      float64

@@ -5,7 +5,7 @@ import {
 } from "@/lib/workforce";
 import { setCompanyZone } from "@/lib/zone";
 
-// The arithmetic behind the Workforce screens (ADR 0036).
+// The arithmetic behind the Workforce screens (ADR 0163).
 
 const DAY = "2027-01-04"; // a Monday
 const slot = (i: number) => new Date(Date.UTC(2027, 0, 4, 0, i * 30)).toISOString();

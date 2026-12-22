@@ -1,7 +1,7 @@
 import { z } from "./validate.js";
 
 /**
- * Workforce planning rules without a database (ADR 0036): what a shift may look like, and how closely an agent kept
+ * Workforce planning rules without a database (ADR 0163): what a shift may look like, and how closely an agent kept
  * to one.
  */
 

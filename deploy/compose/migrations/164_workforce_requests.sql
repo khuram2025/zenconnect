@@ -1,4 +1,4 @@
--- 164: workforce management, step 2: time off and shift trades (ADR 0036). Adherence needs no table: it compares
+-- 164: workforce management, step 2: time off and shift trades (ADR 0163). Adherence needs no table: it compares
 -- wfm_published_shifts with acd_agent_state_log when it is asked for.
 --
 -- Owner: services/web-admin (routes/workforce.ts). Depends on 163.

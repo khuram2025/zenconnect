@@ -22,7 +22,7 @@ import {
 } from "@/lib/workforce";
 import { ymd, zoneName } from "@/lib/zone";
 
-/** An agent's own week: published shifts, time off, and trading shifts with colleagues (ADR 0036). */
+/** An agent's own week: published shifts, time off, and trading shifts with colleagues (ADR 0163). */
 export function MySchedulePage() {
   const tid = useTenantId();
   const qc = useQueryClient();

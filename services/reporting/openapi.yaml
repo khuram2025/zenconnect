@@ -512,7 +512,7 @@ paths:
       - { name: queue, in: query, schema: { type: string, format: uuid }, description: "One queue; default every enabled queue the caller may see" }
       - { name: time_zone, in: query, schema: { type: string }, description: "IANA zone; default the company's" }
     get:
-      summary: Calls per half hour into each queue and the agents they need (ADR 0036)
+      summary: Calls per half hour into each queue and the agents they need (ADR 0163)
       description: >-
         The mean of the same half hour on the same weekday in the last 8 weeks (at least 4, else available is false with a
         reason), changed by the supervisors' adjustments for the day. Voice calls only. agents_answering meets the queue's

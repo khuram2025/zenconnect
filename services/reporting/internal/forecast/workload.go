@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// The workload forecast (workforce plan, ADR 0036): voice calls into each queue per half hour for the coming days,
+// The workload forecast (workforce plan, ADR 0163): voice calls into each queue per half hour for the coming days,
 // how long they take, and how many agents that needs. The method is the intraday forecast's: the mean of the same
 // half hour on the same weekday in the last Weeks weeks, so a supervisor can check it by hand.
 

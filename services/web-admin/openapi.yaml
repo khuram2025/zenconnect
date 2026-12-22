@@ -633,7 +633,7 @@ paths:
   /tenants/{tid}/workforce/settings:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
-      summary: "Workforce rules (ADR 0036): sla_target_pct, max_occupancy_pct, shrinkage_pct, adherence_grace_minutes, trades_need_approval. Supervisors and tenant admins."
+      summary: "Workforce rules (ADR 0163): sla_target_pct, max_occupancy_pct, shrinkage_pct, adherence_grace_minutes, trades_need_approval. Supervisors and tenant admins."
       responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
     put:
       summary: "Replace the rules (tenant admins only, audited)."

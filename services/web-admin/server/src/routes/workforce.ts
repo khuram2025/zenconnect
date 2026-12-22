@@ -13,7 +13,7 @@ import {
 } from "../lib/workforce.js";
 
 /**
- * Workforce management (ADR 0036, migrations 163 and 164): shifts, publishing, adherence, time off, shift trades.
+ * Workforce management (ADR 0163, migrations 163 and 164): shifts, publishing, adherence, time off, shift trades.
  *
  * Administrators and supervisors plan (a supervisor limited to their own queues: the agents of those queues).
  * Agents see their own published shifts under /workforce/me, ask for time off and trade shifts. The forecast the

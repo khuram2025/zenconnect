@@ -79,7 +79,10 @@ export function userHome(me: Me, tid: string): string {
 const NOT_COMPANY = new Set(["account", "login", "platform", "setup"]);
 
 /** Sections of a company that belong to the user view; every other one is an admin page. */
-const USER_SECTIONS = new Set(["agent", "phone", "team", "inbox", "meet", "analytics", "intelligence", "wallboard", "quality", "reports", "campaigns", "calls", "ai-agents", "integrations", "workforce", "schedule"]);
+const USER_SECTIONS = new Set(["agent", "phone", "team", "inbox", "meet", "analytics", "intelligence", "wallboard", "quality", "reports", "campaigns", "calls", "ai-agents", "integrations"]);
+
+// Workforce management: the plan for supervisors, an agent's own week.
+for (const s of ["workforce", "schedule"]) USER_SECTIONS.add(s);
 
 /** True for a page that only makes sense in the admin view (so opening one switches to it). */
 export function isAdminPath(path: string): boolean {
