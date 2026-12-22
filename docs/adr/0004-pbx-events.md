@@ -171,6 +171,11 @@ Request fields: `from_extension`, `to_number`,
   tenant's dial plan.
 - The reply comes once the first leg rings:
   `{ok:true, call_id}`.
+- With several registered phones on `from_extension`, all of them ring and the
+  reply has no `call_id`: the call is the channel of the phone that answers.
+  Match its events by `origin.record_id`. `call.started` then comes when a phone
+  answers. If none answers, one `call.started` / `call.ended` pair is published
+  and no `cdrs` row is written.
 - Errors:
   - `unknown_extension`: `from_extension` is not an extension of this tenant;
   - `no_route`: `to_number` is not one of the tenant's extensions (there are

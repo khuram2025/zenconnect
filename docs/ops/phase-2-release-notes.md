@@ -30,6 +30,11 @@ What an operator has to know before installing this release over the December 20
   speech-to-text service, and need one before they can be processed again.
 - **Dark theme.** Labels, badges and buttons that were hard to read have more contrast.
 
+- **Several phones on one extension.** Queue calls, callbacks, calls placed from the desk phone and agent-first
+  campaigns ring all of them. A phone or browser that is gone no longer stops the others, and the call record is
+  that of the phone that answered. If no phone answers a callback, a desk phone call or a campaign call, no call
+  record is written.
+
 ## Alerts
 
 - Email channels that were only recorded until now start sending through the company's mail account. Check the
