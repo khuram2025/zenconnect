@@ -31,6 +31,8 @@ export interface PhoneCall {
   answeredAt: number | null;
   muted: boolean;
   held: boolean;
+  /** JsSIP updates local hold before the re-INVITE completes. */
+  holdPending?: "holding" | "resuming";
   answering?: boolean;
   remoteHeld?: boolean;
   ringingRemote?: boolean;
@@ -865,8 +867,17 @@ export function useSoftphone(tid: string, available: boolean) {
     toggleHold() {
       const s = session.current;
       if (!s) return;
-      if (s.isOnHold().local) s.unhold();
-      else s.hold();
+      if (!call || call.id !== s.id || call.holdPending || !s.isEstablished()) return;
+      const resume = s.isOnHold().local;
+      const pending = (holdPending?: PhoneCall["holdPending"]) => {
+        setCall(c => c?.id === s.id ? { ...c, holdPending } : c);
+      };
+      // Wait for the SIP answer before offering the opposite action. JsSIP
+      // silently rejects a second re-INVITE while the first one is in flight.
+      pending(resume ? "resuming" : "holding");
+      const done = () => pending();
+      const accepted = resume ? s.unhold({}, done) : s.hold({}, done);
+      if (!accepted) done();
     },
     dtmf(tone: string) {
       const s = session.current;

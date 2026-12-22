@@ -7,7 +7,8 @@ import { svc, useServiceAvailable } from "@/lib/svc";
 import type { Page } from "@/lib/types";
 import { relative } from "@/lib/format";
 import { cn } from "@/lib/cn";
-import { STATE, stateOf, type LinesOverview as Overview, type Trunk } from "@/lib/lines";
+import { useTrunkMonitor } from "./TrunkMonitor";
+import { type LinesOverview as Overview, type Trunk } from "@/lib/lines";
 import { SeriesChart, formatValue } from "@/components/charts/SeriesChart";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -67,8 +68,9 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
 
   const list = trunks ?? [];
   const enabled = list.filter((t) => t.enabled);
-  const up = enabled.filter((t) => stateOf(t)==="up").length;
-  const problems = enabled.filter((t) => ["down", "failed"].includes(stateOf(t)));
+  const feed=useTrunkMonitor(tid);
+  const up = enabled.filter(t => feed.read(t).state==="up").length;
+  const problems = enabled.filter((t) => ["down", "degraded"].includes(feed.read(t).state));
   const chs = channels.data?.items ?? [];
   const chProblems = chs.filter((c) => c.enabled && (c.status === "down" || c.status === "degraded"));
   const t = overview.data?.totals;
@@ -140,7 +142,7 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
         ) : (
           <div className="divide-y divide-border">
             {list.map((tr) => {
-              const s = STATE[stateOf(tr)];
+              const s = feed.read(tr);
               return (
                 <button key={tr.id} type="button" onClick={() => onOpenTrunk(tr)} className="flex w-full items-center gap-3 py-2.5 text-left hover:bg-subtle/60" data-testid={`conn-${tr.name}`}>
                   <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", s.dot)} aria-hidden />
@@ -152,7 +154,7 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
                     {liveOf(tr.id) ? `${liveOf(tr.id)!.total}${tr.max_channels ? ` / ${tr.max_channels}` : ""} in use` : tr.max_channels ? `${tr.max_channels} channels` : "No channel limit"}
                     {tr.status?.updated_at && tr.enabled && <span className="block">{relative(tr.status.updated_at)}</span>}
                   </span>
-                  <Badge tone={s.tone}>{stateOf(tr) === "accepting" ? "IP authentication" : s.label}</Badge>
+                  <span className={"text-xs font-semibold "+s.text}>{s.label}</span>
                 </button>
               );
             })}

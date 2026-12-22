@@ -26,6 +26,7 @@ import { cn } from "@/lib/cn";
 import { duration, phone, shortDuration } from "@/lib/format";
 import type { Envelope } from "@server/events/types";
 import type { Softphone } from "@/lib/softphone";
+import { HomePhone } from "@/pages/WorkspaceHome";
 import { usePhone } from "@/lib/phone";
 import { PreviewDialer } from "@/components/PreviewDialer";
 import { AskForHelp, type HelpCall } from "@/components/collab/AskForHelp";
@@ -95,9 +96,11 @@ export function AgentDesktopPage() {
   }
 
   const state = agent?.state ?? "offline";
+  const busy = !!call && (call.state !== "ended" || state === "wrap_up");
+  const showPhone = !busy && sp && !sp.call && !simulated;
 
   return (
-    <div className="zc-agent flex h-full flex-col">
+    <div className="zc-agent flex h-full flex-col" data-busy={busy}>
       <StatusBar
         name={agent?.name ?? me?.user.display_name ?? ""}
         ext={ext}
@@ -113,13 +116,20 @@ export function AgentDesktopPage() {
         onState={(s) => control("set_state", { state: s })}
         helpCall={call ? { call_id: call.call_uuid, number: call.caller_id_number, name: call.caller_name, direction: call.direction, queue: call.queue, started_at: call.started_at } : null}
       />
-      <div className={cn("grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[minmax(280px,32%)_minmax(0,1fr)]",call&&"xl:grid-cols-[272px_minmax(0,1fr)_330px]")}>
-        <div className="flex min-h-0 flex-col gap-4">
+      {live.queues.size > 0 && <div className="studio-queues" aria-label="Live queues">
+        <strong>Queues</strong>
+        {[...live.queues.values()].map(q=><span key={q.name} data-busy={q.waiting>0}>{q.name.replace(/_/g," ")} <b>{q.waiting} waiting</b></span>)}
+      </div>}
+      <div className={cn("studio-agent-body grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[minmax(280px,32%)_minmax(0,1fr)]",busy&&"xl:grid-cols-[272px_minmax(0,1fr)_330px]")}>
+        <div className="studio-queue-list flex min-h-0 flex-col gap-4">
 
           <PreviewDialer tid={tid} ext={ext} />
-          <QueueColumn live={live} now={now} />
+          {showPhone ? <HomePhone tid={tid} extension={ext} /> : <QueueColumn live={live} now={now} />}
         </div>
+        <div className={showPhone ? "studio-standby" : "contents"}>
         <ActiveColumn key={call?.call_uuid ?? "idle"} tid={tid} call={call} state={state} now={now} simulated={simulated} phone={sp} control={control} onEvent={onEvent} agents={[...live.agents.values()].filter((a) => a.extension !== ext)} />
+        {showPhone && <QueueColumn live={live} now={now} />}
+        </div>
       </div>
     </div>
   );
@@ -179,19 +189,11 @@ function StatusBar(p: {
 
 function QueueColumn({ live, now }: { live: NonNullable<ReturnType<typeof useLive>["live"]>; now: number }) {
   const waiting = [...live.calls.values()].filter((c) => c.state === "queued").sort((a, b) => (a.queued_at ?? a.started_at) - (b.queued_at ?? b.started_at));
-  const queues = [...live.queues.values()].sort((a, b) => a.name.localeCompare(b.name));
+
   const avail = [...live.agents.values()].filter((a) => a.state === "available").length;
   return (
-    <Card className="hidden min-h-0 flex-col lg:flex">
+    <Card className="flex min-h-0 flex-col">
       <CardHeader title="Queues" description={`${waiting.length} waiting · ${avail} agent${avail===1?"":"s"} free`} />
-      <CardBody className="space-y-2 pb-2">
-        {queues.map((q) => (
-          <div key={q.name} className="flex items-center justify-between rounded-lg bg-subtle px-3 py-2 text-[13px]">
-            <span className="min-w-0 break-words font-medium">{q.name.replace(/_/g," ")}</span>
-            <span className={cn("rounded-md px-1.5 py-0.5 text-[12px] font-semibold tabular", q.waiting > 2 ? "bg-danger/10 text-danger" : q.waiting ? "bg-warning/10 text-warning" : "text-muted-fg")}>{q.waiting} waiting</span>
-          </div>
-        ))}
-      </CardBody>
       <div className="px-5 pb-1 pt-2 text-[11.5px] font-medium uppercase tracking-wide text-muted-fg">Waiting callers</div>
       <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 scroll-thin focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" tabIndex={0} role="region" aria-label="Waiting callers">
         {waiting.length === 0 && <p className="px-2 py-6 text-center text-[12.5px] text-muted-fg">Nobody is waiting.</p>}
@@ -350,7 +352,7 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
 
   return (
     <>
-      <Card className="flex min-h-0 flex-col overflow-hidden">
+      <Card className="studio-session flex min-h-0 flex-col overflow-hidden">
         {/* Caller header */}
         <div className="flex flex-wrap items-center gap-4 border-b border-border px-5 py-4">
           <div className={cn("rounded-full", call.state === "ringing" && "animate-ring")}>
@@ -426,7 +428,7 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
             )}
             {!wrapping && acts.view?.available && <div className="border-b border-border px-5 py-2.5 xl:hidden"><CopilotActionsPanel view={acts.view} run={acts.run} compact /></div>}
             <div className="flex items-center justify-between px-5 pb-1 pt-3">
-              <span className="text-[11.5px] font-medium uppercase tracking-wide text-muted-fg">{publicPilot?"Local speech assistance":"Live transcript"}</span>
+              <h3 className="text-base font-semibold">{publicPilot?"Local speech assistance":"Live transcript"}</h3>
               <span className="inline-flex items-center gap-3">
                 {!publicPilot && <TranslationToggle state={translation || (segs.some((x) => x.translation) ? "on" : "")} show={showTranslation} onChange={setShowTranslation} />}
                 <span className="inline-flex items-center gap-1 text-[11.5px] text-muted-fg"><Bot className="h-3.5 w-3.5" />Speech to text · {LANG_NAME[call.language] ?? call.language}</span>
@@ -464,8 +466,8 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
         )}
       </Card>
 
-      <div className="hidden min-h-0 flex-col gap-4 overflow-y-auto scroll-thin xl:flex">
-        <Card>
+      <div className="studio-context hidden min-h-0 flex-col gap-4 overflow-y-auto scroll-thin xl:flex">
+        <Card className="studio-customer">
           <CardHeader title="Customer" action={<User className="h-4 w-4 text-muted-fg" />} />
           <CardBody className="space-y-3 text-[13px]">
             <Customer360Card tid={tid} number={call.caller_id_number} />

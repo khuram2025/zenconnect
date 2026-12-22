@@ -96,3 +96,20 @@ def test_refused_definitions_keep_the_previous_version():
     assert cat.agent(TID, "noor").name == "Noor"
     assert cat.agents_for(TID)["noor"][2] == 1
     assert f"{TID}.noor" in reg.errors
+
+
+def test_tenant_switch_and_paused_overlay():
+    cat, reg = registry()
+    key = f"{TID}.builtin.support"
+    assert reg.apply(key, b"disabled")
+    assert cat.agent(TID, "support") is None
+    assert cat.agent(OTHER, "support") is not None
+    assert "support" not in cat.agents_for(TID)
+    assert "support" in cat.agents_for(TID, include_disabled=True)
+    assert reg.apply(key, b"enabled")
+    assert cat.agent(TID, "support") is not None
+    assert reg.apply(f"{TID}.support", value(1, aid="support"))
+    assert reg.apply(f"{TID}.support", json.dumps({"tenant_id": TID, "agent_id": "support", "paused": True}).encode())
+    assert cat.agent(TID, "support") is None
+    assert reg.apply(f"{TID}.support", value(1, aid="support"))
+    assert cat.agent(TID, "support").name == "Noor"

@@ -207,6 +207,10 @@ function Recent({data,tid,canMonitor}:{data?:Overview;tid:string;canMonitor:bool
 
 function Company({data,tid,admin,monitor}:{data?:Overview;tid:string;admin:boolean;monitor:boolean}){
   const setup=useGettingStarted(tid,admin);
+  const mail=useQuery({queryKey:["mail-overview",tid],enabled:admin,retry:false,queryFn:async()=>{
+    const data=await api<{configured:boolean;settings:{enabled:boolean}}>("/tenants/"+tid+"/email");
+    return !data.configured?"Set up SMTP":data.settings.enabled?"Enabled":"Delivery off";
+  }});
   const departments=useQuery({queryKey:["departments",tid],queryFn:()=>api<{items:{id:string}[]}>("/tenants/"+tid+"/departments"),enabled:monitor,staleTime:30000});
   const ring=useQuery({queryKey:["ring-groups",tid,"all"],queryFn:()=>api<{items:{id:string}[]}>("/tenants/"+tid+"/ring-groups"),enabled:monitor,staleTime:30000});
   const paging=useQuery({queryKey:["paging-groups",tid,"all"],queryFn:()=>api<{items:{id:string}[]}>("/tenants/"+tid+"/paging-groups"),enabled:monitor,staleTime:30000});
@@ -228,6 +232,7 @@ function Company({data,tid,admin,monitor}:{data?:Overview;tid:string;admin:boole
       {monitor&&<div className="ov-caption"><Go tid={tid} to="extensions">Extensions</Go>
         {admin?<Link className="ov-link" to={tenantPath(tid,"extensions?new=1")}><Plus size={14}/>Extension</Link>:<Go tid={tid} to="users">Users</Go>}
       </div>}
+      {admin&&<Link className="ov-setup" to={tenantPath(tid,"email")}><span><b>SMTP &amp; email · {mail.data??"Settings"}</b><small>Provisioning, password resets and notifications</small></span><ChevronRight size={16}/></Link>}
       {admin&&next&&<Link className="ov-setup" data-testid="setup-card" to={tenantPath(tid,"overview/getting-started")}>
         <span><b>Finish setup · {setup.done}/{setup.required}</b><small>Next · {next.title}</small></span><ChevronRight size={16}/>
       </Link>}

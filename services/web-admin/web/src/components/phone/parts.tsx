@@ -199,9 +199,9 @@ export function InCall({ sp, now, compactKeys }: { sp: Softphone; now: number; c
         <>
           {talking && <div className="grid grid-cols-3 gap-1.5">
             <CtlButton active={c.muted} disabled={!talking} onClick={sp.toggleMute} icon={c.muted ? <MicOff /> : <Mic />} label={c.muted ? "Unmute" : "Mute"} />
-            <CtlButton active={c.video.local} disabled={!talking || busy || c.video.screen} onClick={async () => { setBusy(true); try { await toggleCamera(sp); } finally { setBusy(false); } }}
+            <CtlButton active={c.video.local} disabled={!talking || busy || !!c.holdPending || c.video.screen} onClick={async () => { setBusy(true); try { await toggleCamera(sp); } finally { setBusy(false); } }}
               icon={c.video.local ? <Video /> : <VideoOff />} label={c.video.screen?"Sharing":c.video.local ? "Stop video" : "Start video"} testid="call-video" />
-            <CtlButton active={c.held} disabled={!talking} onClick={sp.toggleHold} icon={c.held ? <Play /> : <Pause />} label={c.held ? "Resume" : "Hold"} />
+            <CtlButton active={c.held} disabled={!talking || !!c.holdPending || busy} onClick={sp.toggleHold} icon={c.held ? <Play /> : <Pause />} label={c.holdPending === "holding" ? "Holding…" : c.holdPending === "resuming" ? "Resuming…" : c.held ? "Resume" : "Hold"} />
             <CtlButton active={panel === "keys"} disabled={!talking} onClick={() => setPanel((p) => (p === "keys" ? "none" : "keys"))} icon={<Grid3x3 />} label="Keypad" />
             <CtlButton active={panel === "transfer"} disabled={!talking} onClick={() => setPanel((p) => (p === "transfer" ? "none" : "transfer"))} icon={<ArrowRightLeft />} label="Transfer" />
             <CtlButton active={false} disabled={!talking || !tid} onClick={() => void moveToMeeting(sp)} icon={<Users />} label="Meeting" />

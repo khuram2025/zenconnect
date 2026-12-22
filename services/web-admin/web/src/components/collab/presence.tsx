@@ -142,6 +142,7 @@ export function StatusButton({ name }: { name: string }) {
   return (
     <Popover.Root>
       <Popover.Trigger
+        data-availability={p?.availability??"unknown"}
         className="flex h-9 items-center gap-2 rounded-lg border border-border bg-card px-2 text-[13px] text-fg shadow-sm transition-colors hover:bg-muted data-[state=open]:bg-muted"
       >
         <span aria-hidden="true"><PresenceAvatar userId={c.myId} name={name} size={24} presence={p} /></span>

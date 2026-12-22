@@ -156,7 +156,7 @@ JSSIP_ALLOW = "INVITE,ACK,CANCEL,BYE,UPDATE,MESSAGE,OPTIONS,REFER,INFO,NOTIFY"
 GW_STATES = {"REGED": "up", "TRYING": "registering", "REGISTER": "registering", "UNREGED": "down",
              "UNREGISTER": "down", "DOWN": "down", "FAILED": "failed", "FAIL_WAIT": "failed", "EXPIRED": "failed", "NOREG": "unknown"}
 # trunk_events (028): kind -> severity; limit/CPS/failed-call events at most once a minute per trunk and kind
-TRUNK_EVENT_SEVERITY = {"up": "info", "registering": "info", "down": "warning", "register_failed": "error",
+TRUNK_EVENT_SEVERITY = {"check_run": "warning", "up": "info", "registering": "info", "down": "warning", "register_failed": "error",
                         "auth_rejected": "error", "options_timeout": "warning", "limit_hit": "warning",
                         "cps_hit": "warning", "call_failed": "warning"}
 TRUNK_EVENT_QUIET_S = 60
@@ -266,10 +266,11 @@ class TrunkEvents:
         if not self.on:
             return 0
         self._run("DELETE FROM zc_call_signals WHERE at < now() - interval '7 days'", ())
+        self._run("DELETE FROM trunk_samples WHERE at < now() - interval '7 days'", ())
         return self._run(f"DELETE FROM trunk_events WHERE at < now() - interval '{TRUNK_EVENT_KEEP_DAYS} days'", ())
 
 
-def sip_options(host, port, transport, verify, timeout, source=None, addr=None, trace=None, trunk=None):
+def sip_options(host, port, transport, verify, timeout, source=None, addr=None, trace=None, trunk=None, monitor=False):
     """One OPTIONS to the carrier (blocking, run in a thread): (rtt_ms, status line) or (None, error).
     source: local address to send from (a trunk bound to a carrier interface, 050); addr: the address to
     connect to instead of resolving host (static peers; host still names the TLS certificate and URI)."""
@@ -340,6 +341,13 @@ def sip_options(host, port, transport, verify, timeout, source=None, addr=None, 
     line = data.split(b"\r\n", 1)[0].decode(errors="replace")
     if not line.startswith("SIP/2.0 "):
         return None, "not a SIP reply"
+    if monitor:
+        headers = data.split(b"\r\n\r\n", 1)[0].decode(errors="replace")
+        if not (re.match(r"^SIP/2.0 [2-6]\d\d\b", line)
+                and re.search(r"(?im)^(?:Call-ID|i):[ \t]*" + re.escape(callid) + r"[ \t]*\r?$", headers)
+                and re.search(r"(?im)^CSeq:[ \t]*1[ \t]+OPTIONS[ \t]*\r?$", headers)):
+            return None, "no matching SIP response"
+        return rtt, line[8:11]
     return rtt, safe_phrase(line[8:].strip()) or "response redacted"
 
 
@@ -1157,6 +1165,15 @@ class Control:
                    else f"local address {tr['local_bind']} is not a carrier interface on this appliance")
             return {"ok": False, "dns": {"ok": False, "addresses": [], "static": True}, "options_rtt_ms": None,
                     "register": None, "message": f"{why}: nothing was sent"}
+        if tr.get("local_bind"):
+            from trunkmonitor import bound_interface
+            try:
+                _, _, error = await asyncio.to_thread(bound_interface, tr["local_bind"], tr["peer_addresses"][0])
+            except Exception:
+                error = "Unable to verify carrier route"
+            if error:
+                return {"ok": False, "dns": {"ok": bool(tr.get("peer_addresses")), "addresses": tr.get("peer_addresses") or [], "static": True},
+                        "options_rtt_ms": None, "register": None, "message": error + " No traffic sent."}
         try:
             return await asyncio.wait_for(self._trunk_check(trunk_id, tr), TRUNK_CHECK_S)
         except asyncio.TimeoutError:
@@ -2853,9 +2870,13 @@ async def main():
     asyncio.create_task(ctl.xs.run(STATE))
     asyncio.create_task(ctl.fc.run(STATE))
     asyncio.create_task(ctl.vmr.loop(STATE))
+    asyncio.create_task(ctl.mailer.refresh_policies())
     asyncio.create_task(ctl.mailer.run())
     log.info("serving call.cmd.*, pbx.cmd.device_check_sync, pbx.cmd.vm_list|vm_update and pbx.cmd.registrations; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
     asyncio.create_task(ctl.trunk_usage_loop())
+    if ctl.trunk_events.on:
+        from trunkmonitor import Monitor
+        asyncio.create_task(Monitor(ctl, sip_options).run())
     asyncio.create_task(ctl.trunk_tidy_loop())
     await ctl.esl.run()
 

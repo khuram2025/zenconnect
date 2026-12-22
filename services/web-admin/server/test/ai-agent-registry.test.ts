@@ -52,9 +52,13 @@ suite("AI agent registry (P2-01)", () => {
     await dbi?.drop();
   });
 
+  const sessions = new Map<string,ReturnType<typeof client>>();
   const as = async (email: string) => {
+    const session=sessions.get(email);
+    if (session) return session;
     const c = client(h.app);
     expect((await c.login(email, PW)).status).toBe(200);
+    sessions.set(email,c);
     return c;
   };
   const kv = () => h.bus.kvLocal.get(KV_BUCKET) ?? new Map<string, string>();
@@ -153,6 +157,27 @@ suite("AI agent registry (P2-01)", () => {
     expect([403, 404]).toContain((await other.get(`/tenants/${acme}/ai-agents`)).status);
     expect((await other.get(`/tenants/${globex}/ai-agents/noor`)).status).toBe(404);
     expect((await other.get(`/tenants/${globex}/ai-agents`)).body.items).toEqual([]);
+  });
+
+  it("only admins can disable and restore the exact live version while preserving drafts", async () => {
+    const admin=await as("admin@acme.test");
+    const sup=await as("sup@acme.test");
+    const base=`/tenants/${acme}/ai-agents`;
+    const path=base+"/tempagent";
+    await admin.post(base,{agent_id:"tempagent",definition:def()});
+    expect((await admin.post(path+"/publish",{})).status).toBe(200);
+    expect((await admin.put(path+"/draft",{definition:def({name:"Pending edits"})})).status).toBe(200);
+    const off={enabled:false,version:1};
+    expect((await sup.post(path+"/availability",off)).status).toBe(403);
+    expect((await admin.post(path+"/availability",{...off,version:2})).status).toBe(409);
+    expect((await admin.post(path+"/availability",off)).status).toBe(200);
+    expect(JSON.parse(kv().get(acme+".tempagent")!).paused).toBe(true);
+    expect((await admin.get(path)).body).toMatchObject({paused_version:1,draft_version:2,published_version:null});
+    expect((await admin.post(path+"/availability",{enabled:true,version:2})).status).toBe(409);
+    expect((await admin.post(path+"/availability",{enabled:true,version:1})).status).toBe(200);
+    expect(JSON.parse(kv().get(acme+".tempagent")!).version).toBe(1);
+    expect((await admin.get(path)).body).toMatchObject({published_version:1,paused_version:null,draft_version:2});
+    await admin.post(path+"/archive",{});
   });
 
   it("archives: the agent leaves the bucket, and an edit brings it back as a draft", async () => {

@@ -17,12 +17,18 @@ suite("AI agents live count (P0-03)", () => {
   let stub: Server;
   const seen: Array<{ url: string; auth: string }> = [];
   let acme = "";
+  let builtins = false;
 
   beforeAll(async () => {
     stub = createServer((req, res) => {
       seen.push({ url: req.url ?? "", auth: String(req.headers.authorization ?? "") });
       res.setHeader("content-type", "application/json");
-      if (req.url?.endsWith("/voice/agents")) {
+      if (req.url?.split("?")[0]?.endsWith("/voice/agents")) {
+        if (builtins) {
+          const enabled=real.bus.kvLocal.get("zc_ai_agents")?.get(acme+".builtin.support")!=="disabled";
+          res.end(JSON.stringify({items:[{id:"support",name:"Support",source:"file",enabled}]}));
+          return;
+        }
         res.end(JSON.stringify({ items: [{ id: "noor", name: "Noor", languages: ["ar", "en"] }, { id: "sami", name: "Sami", languages: ["en"] }] }));
       } else if (req.url?.endsWith("/voice/sessions")) {
         res.end(JSON.stringify({ items: [{ agent_id: "noor" }, { agent_id: "noor" }, { agent_id: "sami" }] }));
@@ -41,7 +47,7 @@ suite("AI agents live count (P0-03)", () => {
     const root = client(real.app);
     expect((await root.login(creds.email, creds.password)).status).toBe(200);
     acme = (await root.post("/platform/tenants", { name: "Acme", slug: "acme", sip_domain: "acme.test" })).body.id;
-    for (const [email, roles] of [["sup@acme.test", ["supervisor"]], ["agent@acme.test", ["agent"]]] as const) {
+    for (const [email, roles] of [["admin@acme.test", ["tenant_admin"]],["sup@acme.test", ["supervisor"]], ["agent@acme.test", ["agent"]]] as const) {
       expect((await root.post(`/tenants/${acme}/users`, { email, display_name: email, roles, password: "Ai-Agents-Passw0rd!" })).status).toBe(201);
     }
     // Seeded history: two AI sessions in progress at this moment a week ago (one known only by its
@@ -77,6 +83,19 @@ suite("AI agents live count (P0-03)", () => {
       agents: [{ id: "noor", name: "Noor", languages: ["ar", "en"], live: 2 }, { id: "sami", name: "Sami", languages: ["en"], live: 1 }],
     });
     expect(seen.some((s) => s.url === `/api/v1/tenants/${acme}/voice/sessions` && /^Bearer ey/.test(s.auth))).toBe(true);
+  });
+
+  it("verifies built-in availability with the voice service and restricts switches to admins", async()=>{
+    builtins=true;
+    try {
+      const sup=await as(real,"sup@acme.test"), admin=await as(real,"admin@acme.test");
+      const base="/tenants/"+acme+"/ai-agents/";
+      const toggle=base+"support/builtin-availability";
+      expect((await sup.post(toggle,{enabled:false})).status).toBe(403);
+      expect((await admin.post(base+"unknown/builtin-availability",{enabled:false})).status).toBe(404);
+      expect((await admin.post(toggle,{enabled:false})).body).toEqual({enabled:false,synced:true});
+      expect((await admin.post(toggle,{enabled:true})).body).toEqual({enabled:true,synced:true});
+    } finally { builtins=false; }
   });
 
   it("refuses agents (the menu item is for supervisors and admins)", async () => {

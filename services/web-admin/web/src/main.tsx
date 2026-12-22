@@ -11,6 +11,7 @@ import { App } from "./App";
 import "./styles.css";
 import "./ds.css";
 import "./enterprise.css";
+import "./studio.css";
 // Arabic in the same font on every computer (transcripts, names, the Arabic UI to come); loaded only for Arabic glyphs.
 import "@fontsource-variable/noto-sans-arabic";
 import "@fontsource-variable/jetbrains-mono";

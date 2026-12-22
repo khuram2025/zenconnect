@@ -102,10 +102,10 @@ export function WallboardPage() {
   const nouns = m.noun;
   const noBoard = boardQ.isError && !board;
   return (
-    <div className={cn("flex flex-col gap-3 px-5 pb-5 pt-4", full.on && "fixed inset-0 z-40 overflow-y-auto bg-bg px-6 pt-5")} data-testid="wallboard" data-view={view}>
+    <div className={cn("studio-floor flex flex-col gap-3 px-5 pb-5 pt-4", full.on && "fixed inset-0 z-40 overflow-y-auto bg-bg px-6 pt-5")} data-testid="wallboard" data-view={view}>
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2">
-        <h1 className="text-[20px] font-semibold tracking-[-0.2px]">Live wallboard</h1>
-        <p className="text-[12.5px] text-muted-fg">Queues, agents and AI alerts in real time. Today since midnight.</p>
+        <h1 className="text-[20px] font-semibold tracking-[-0.2px]">Live floor</h1>
+        <p className="text-[12.5px] text-muted-fg">Queues and agents today</p>
         <LivePill status={status} lag={lag} simulated={simulated} />
         <div className="ml-auto flex flex-wrap items-center gap-2">
           {full.on && <span className="font-mono text-[13px] tabular text-muted-fg" aria-label="Time now">{time(now)}</span>}
@@ -125,7 +125,7 @@ export function WallboardPage() {
       </div>
 
       <ApprovalsPanel tid={tid} className="!mb-0" />
-      {m.below.length > 0 && <TargetBanner items={m.below} />}
+
       {noBoard && (
         <p role="status" className="rounded-[12px] border border-warning/30 bg-warning/5 px-3.5 py-2 text-[12.5px] text-muted-fg">
           Today's counts are not available right now ({errorText(boardQ.error)}). What is live on this page keeps updating.
@@ -134,14 +134,15 @@ export function WallboardPage() {
 
       <Tiles m={m} board={board} now={now} loading={boardQ.isLoading && !board} cols={tileCols} />
 
+      {m.below.length > 0 && <TargetBanner items={m.below} />}
       <div ref={bodyRef} className="grid min-h-0 gap-3" style={{ gridTemplateColumns: wide ? "minmax(0,1.25fr) minmax(0,1fr)" : "minmax(0,1fr)" }}>
         <div className="flex min-w-0 flex-col gap-3">
           <QueuesCard m={m} now={now} loading={boardQ.isLoading && !board} />
           <HourlyCard m={m} board={board} loading={boardQ.isLoading && !board} unavailable={noBoard} />
         </div>
         <div className="flex min-w-0 flex-col gap-3">
-          <ConversationsCard tid={tid} m={m} now={now} onOpen={setOpenCall} fill={wide} />
           <ShiftCard m={m} now={now} onOpen={setOpenCall} />
+          <ConversationsCard tid={tid} m={m} now={now} onOpen={setOpenCall} fill={wide} />
         </div>
       </div>
 
@@ -622,23 +623,18 @@ function ShiftCard({ m, now, onOpen }: { m: WallModel; now: number; onOpen: (uui
       }
     >
       {m.agents.length === 0 ? <p className="py-5 text-center text-[12.5px] text-muted-fg">No agents signed in.</p> : (
-        <ul className="mt-2.5 grid gap-1" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(31px, 1fr))" }}>
-          {m.agents.map((a) => <li key={a.extension}><ShiftChip a={a} now={now} onOpen={onOpen} /></li>)}
-        </ul>
+        <div className="studio-roster scroll-thin">
+          <table aria-label="Agents on shift"><thead><tr><th>Agent</th><th>Status</th><th>Time</th><th><span className="sr-only">Actions</span></th></tr></thead>
+            <tbody>{m.agents.map(a=><tr key={a.extension}>
+              <td><div className="flex items-center gap-2"><Avatar name={a.name} size={30}/><div><b dir="auto">{a.name}</b><small>Ext {a.extension}</small></div></div></td>
+              <td><span className={cn("inline-flex items-center rounded-md border px-2 py-1 text-xs font-medium",SHIFT_STYLE[a.group].chip)}>{a.state==="ringing"?"Ringing":SHIFT_LABEL[a.group]}</span></td>
+              <td className="tabular">{duration(Math.max(0,now-a.since)/1000)}</td>
+              <td>{a.callId&&<button type="button" className="zc-link" aria-label={"Open call with "+a.name} onClick={()=>onOpen(a.callId!)}>Monitor</button>}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
       )}
     </Panel>
-  );
-}
-
-function ShiftChip({ a, now, onOpen }: { a: ShiftAgent; now: number; onOpen: (uuid: string) => void }) {
-  const label = `${a.name} · Ext ${a.extension} · ${a.state === "ringing" ? "Ringing" : SHIFT_LABEL[a.group]} ${duration((now - a.since) / 1000)}`;
-  const cls = cn("grid h-[26px] w-full place-items-center rounded-md border text-[10px] font-semibold", SHIFT_STYLE[a.group].chip, a.state === "ringing" && "animate-pulse");
-  return (
-    <Tip label={label}>
-      {a.callId
-        ? <button type="button" className={cn(cls, "hover:brightness-95")} aria-label={`${label}. Open the call.`} onClick={() => onOpen(a.callId!)}>{initialsOf(a.name)}</button>
-        : <span className={cls} tabIndex={0} aria-label={label}>{initialsOf(a.name)}</span>}
-    </Tip>
   );
 }
 

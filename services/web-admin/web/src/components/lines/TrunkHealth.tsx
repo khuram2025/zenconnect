@@ -9,7 +9,8 @@ import { KIND_LABEL } from "@server/lib/trunk-templates";
 import { api, errorText, post } from "@/lib/api";
 import { relative } from "@/lib/format";
 import { cn } from "@/lib/cn";
-import { STATE, stateOf, type Trunk } from "@/lib/lines";
+import { useTrunkMonitor, ConnectionCard } from "./TrunkMonitor";
+import { type Trunk } from "@/lib/lines";
 import { SeriesChart, formatValue } from "@/components/charts/SeriesChart";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -67,7 +68,8 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
     onError: (e) => toast.error(errorText(e)),
   });
 
-  const s = STATE[stateOf(trunk)];
+  const feed=useTrunkMonitor(tid);
+  const s=feed.read(trunk);
   const h = health.data;
   const t = h?.totals;
   const labels = (h?.series ?? []).map((p) => {
@@ -83,7 +85,7 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="truncate text-[18px] font-semibold">{trunk.name}</h2>
-            <Badge tone={s.tone}>{stateOf(trunk) === "accepting" ? "IP authentication" : s.label}</Badge>
+            <strong className={s.text}>{s.label}</strong>
             <Badge>{KIND_LABEL[trunk.kind]}</Badge>
           </div>
           <div className="font-mono text-[12.5px] text-muted-fg">{trunk.host}:{trunk.port} · {trunk.transport.toUpperCase()}{trunk.status?.last_error && trunk.status.state !== "up" ? ` · ${trunk.status.last_error}` : ""}</div>
@@ -103,6 +105,7 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
         }} loading={check.isPending}><RefreshCw className="h-4 w-4" />Run SIP check</Button>}
       </div>
 
+      <ConnectionCard trunk={trunk} feed={feed}/>
       <Card className="space-y-3 p-4" data-testid="registration-status">
         <header className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="font-semibold">SIP registration &amp; diagnostics</h3>
@@ -112,7 +115,7 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
         <div className="grid gap-3 text-sm sm:grid-cols-2 xl:grid-cols-4">
           {[
             ["Authentication",trunk.auth_mode==="ip"?"Trusted IP addresses":"Username and password"],
-            ["REGISTER",!trunk.enabled?"Trunk disabled":trunk.auth_mode==="ip"?"Not required":!trunk.register?"Registration off":trunk.status?.state==="up"?"Registered":s.label],
+            ["REGISTER",!trunk.enabled?"Trunk disabled":trunk.auth_mode==="ip"?"Not required":!trunk.register?"Registration off":!s.fresh?"Unknown":s.sample?.registration==="up"?"Registered":s.sample?.registration??"Unknown"],
             ["Requested expiry",trunk.register&&trunk.auth_mode==="register"?trunk.register_expiry_s+" seconds":"Not applicable"],
             ["Last state update",trunk.status?.updated_at?new Date(trunk.status.updated_at).toLocaleString():"Not reported"],
             ["Transport",trunk.transport.toUpperCase()+" · "+trunk.port],
@@ -246,7 +249,7 @@ function Tile({ icon, label, value, sub, tone }: { icon: ReactNode; label: strin
 function CheckCard({ r, onClose }: { r: CheckResult; onClose: () => void }) {
   const rows: Array<{ label: string; ok: boolean | null; text: string }> = [
     { label: "Address lookup (DNS)", ok: r.dns ? r.dns.ok !== false : null, text: r.dns?.error ?? (r.dns?.addresses?.join(", ") || "–") },
-    { label: "Carrier answers (SIP OPTIONS)", ok: r.options_rtt_ms != null && !/^[4-6]/.test(r.options_status??""), text: r.options_rtt_ms != null ? [r.options_status,r.options_rtt_ms+" ms round trip"].filter(Boolean).join(" · ") : "No answer" },
+    { label: "Carrier answers (SIP OPTIONS)", ok: r.options_rtt_ms != null && /^2[0-9]{2}/.test(r.options_status??""), text: r.options_rtt_ms != null ? [r.options_status,r.options_rtt_ms+" ms round trip"].filter(Boolean).join(" · ") : "No answer" },
     ...(r.register ? [{ label: "Sign-in (REGISTER)", ok: r.register.ok !== false, text: r.register.ok !== false ? [r.register.code,r.register.reason||"Accepted"].filter(Boolean).join(" ") : `${r.register.code ?? ""} ${r.register.reason ?? "Refused"}`.trim() }] : []),
   ];
   return (

@@ -66,9 +66,13 @@ export function useViewMode(me: Me): [ViewMode, (m: ViewMode) => void] {
   return [mode, set];
 }
 
-/** The first page of the user view in a company: the agent desktop for agents, else the phone. */
+/** Users with an extension start at Home. Supervisors open Live floor. Agents without an extension need the setup guidance on the agent desktop. */
 export function userHome(me: Me, tid: string): string {
-  return tenantPath(me.tenants.find((t) => t.id === tid) ?? tid, me.user.roles.includes("agent") ? "agent" : me.user.roles.includes("supervisor") ? "phone?tab=home" : "phone");
+  const { roles, extension } = me.user;
+  const page = roles.includes("supervisor") ? "wallboard"
+    : extension ? "phone?tab=home"
+    : roles.includes("agent") ? "agent" : "phone";
+  return tenantPath(me.tenants.find((t) => t.id === tid) ?? tid, page);
 }
 
 /** Top-level console paths that are not a company. */

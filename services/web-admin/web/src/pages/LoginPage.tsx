@@ -1,11 +1,11 @@
 import { useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { AlertCircle, ArrowRight, Eye, EyeOff, Mail, Phone, ShieldCheck } from "lucide-react";
+import { AlertCircle, Eye, EyeOff, Mail, Phone, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/input";
-import { VoiceArtwork } from "@/components/VoiceArtwork";
-import { Logo } from "@/components/Logo";
+import { Check, Building2, Headphones } from "lucide-react";
+
 import { MfaSignIn } from "@/components/TwoStep";
 import { SSO_ERROR_TEXT, SsoButtons } from "@/components/SsoSettings";
 import { api, ApiError } from "@/lib/api";
@@ -37,7 +37,8 @@ export function LoginPage() {
   const [tenant, setTenant] = useState(() => requested || remembered().tenant);
   // On an appliance the extension is looked up in its company; a lab or migrated box can hold other companies too,
   // so the company code can still be typed ("Extension in another company?").
-  const [otherCompany, setOtherCompany] = useState(() => !!(requested || remembered().tenant));
+  const [companyOverride, setOtherCompany] = useState<boolean | null>(null);
+  const otherCompany = companyOverride ?? (!!tenant && tenant.toLowerCase() !== company?.slug.toLowerCase());
   const askCompany = !company || otherCompany;
   const [extension, setExtension] = useState("");
   const [email, setEmail] = useState("");
@@ -91,27 +92,35 @@ export function LoginPage() {
   }
 
   return (
-    <div className="zc-login grid min-h-screen lg:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)]">
-      <aside className="zc-cover hidden lg:flex">
-        <Logo light/>
-        <VoiceArtwork/>
-        <div className="zc-intro">
-          <h1>Stay connected.<br/>Work together.</h1>
-          <p>Find a teammate, answer a call or join a meeting in one shared workspace.</p>
-        </div>
+    <div className="zc-login studio-login">
+      <aside className="studio-intro">
+        <div className="studio-word"><i aria-hidden="true">Z</i>ZenConnect</div>
+        <section>
+          <h1>Your phone, chat and contact center in one app</h1>
+          <p>Sign in with your work account to reach your team and take calls.</p>
+          <ol>
+            <li className={!site.data ? "current" : ""}><span>{site.data ? <Check size={16}/> : 1}</span><div>Connect to your company<small>{site.data ? location.host : "Checking the server"}</small></div></li>
+            <li className={site.data && !mfa ? "current" : ""}><span>{mfa ? <Check size={16}/> : 2}</span><div>Sign in<small>Work email or extension</small></div></li>
+            <li className={mfa ? "current" : ""}><span>3</span><div>Two-step check<small>When required by your company</small></div></li>
+            <li><span><Headphones size={16}/></span><div>Headset and alerts<small>Available in phone settings after sign-in</small></div></li>
+          </ol>
+        </section>
+        <footer>ZenConnect for web</footer>
       </aside>
-
-      <main className="flex items-center justify-center px-6 py-12">
-        <div className="w-full min-w-0 max-w-[404px]">
-          <Logo className="mb-10 lg:hidden" />
+      <main>
+        <div className="w-full min-w-0 max-w-[460px]">
+          <div className="studio-word lg:hidden"><i aria-hidden="true">Z</i>ZenConnect</div>
+          <div className="studio-company">
+            <span><Building2 size={19}/></span>
+            <div><b>{method==="extension" && askCompany ? tenant.trim() || "Select company" : company?.name || "ZenConnect"}</b><small>{location.host}</small></div>
+            {!mfa && company && <button type="button" aria-label={otherCompany ? "Extension at "+company.name : "Change · Extension in another company?"} onClick={()=>{setError(null);setOtherCompany(!otherCompany);setTenant("");setMethod("extension")}}>{otherCompany ? "Use "+company.name : "Change"}</button>}
+          </div>
           {mfa ? (
             <MfaSignIn kind={mfa.kind} token={mfa.token} onDone={enter} onRestart={(why) => { setMfa(null); setError(why ?? null); }} />
           ) : (<>
-          <h2 className="text-[30px] font-semibold tracking-tight">{company && !otherCompany ? `Sign in to ${company.name}` : "Sign in"}</h2>
-          <p className="mt-1.5 text-[13.5px] text-muted-fg">
-            {company && !otherCompany ? "Use your work email or extension to continue." : "Use your work email or company and extension."}
-          </p>
-
+          <h2>Welcome back</h2>
+          <p className="mt-1.5 text-sm text-muted-fg">Sign in to your workspace</p>
+          <SsoButtons company={askCompany ? tenant.trim() || null : null} next={params.get("next")} />
           <div role="radiogroup" aria-label="Sign in with" className="mt-6 grid grid-cols-2 gap-1 rounded-lg bg-muted p-1">
             {(["email", "extension"] as const).map((m) => (
               <button
@@ -155,7 +164,6 @@ export function LoginPage() {
                   <Field label="Extension" htmlFor="extension" hint={`Your phone extension at ${company!.name}, e.g. 1001`}>
                     <Input id="extension" inputMode="numeric" autoComplete="username" autoFocus required pattern="[0-9]{3,6}" maxLength={6} value={extension} onChange={(e) => setExtension(e.target.value.replace(/\D/g, ""))} placeholder="1001" className="h-10 font-mono" />
                   </Field>
-                  <button type="button" className="mt-1.5 text-[12.5px] font-medium text-primary hover:underline" onClick={() => setOtherCompany(true)}>Extension in another company?</button>
                 </div>
               ) : (
                 <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] gap-3">
@@ -165,9 +173,6 @@ export function LoginPage() {
                   <Field label="Extension" htmlFor="extension">
                     <Input id="extension" inputMode="numeric" autoComplete="username" autoFocus={!!tenant} required pattern="[0-9]{3,6}" maxLength={6} value={extension} onChange={(e) => setExtension(e.target.value.replace(/\D/g, ""))} placeholder="1001" className="h-10 font-mono" />
                   </Field>
-                  {company && (
-                    <button type="button" className="col-span-2 -mt-1.5 justify-self-start text-[12.5px] font-medium text-primary hover:underline" onClick={() => { setOtherCompany(false); setTenant(""); }}>Extension at {company.name}</button>
-                  )}
                 </div>
               )
             )}
@@ -181,11 +186,11 @@ export function LoginPage() {
             </Field>
             <div className="flex justify-end"><a href="/forgot-password" className="text-sm font-medium text-primary">Forgot password?</a></div>
             <Button type="submit" size="lg" className="w-full" loading={busy} disabled={!password || (method === "email" ? !email : (askCompany && !tenant.trim()) || extension.length < 3)}>
-              Sign in <ArrowRight size={17}/>
+              Sign in
             </Button>
           </form>
 
-          <SsoButtons company={company ? null : tenant.trim() || null} next={params.get("next")} />
+
 
           <div className="mt-8 flex items-center gap-2 text-[12.5px] text-muted-fg">
             <ShieldCheck className="h-4 w-4 text-success" />

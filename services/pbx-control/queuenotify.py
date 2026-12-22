@@ -96,14 +96,51 @@ class Mailer:
         self.ctl = ctl
         self.spool = Path(spool or ENV("NOTIFY_SPOOL_DIR") or ZEN / "notify-spool")
         self.send = send or send_mail
+        self.policies = {}
         self._missed = OrderedDict()
         self.wake = None
         self._notify_doc, self._notify_mtime = {}, None
 
     # --- jobs ---------------------------------------------------------------------------------------------------
+    async def refresh_policies(self):
+        db = getattr(getattr(self.ctl, "fc", None), "db", None)
+        if not db or not db.on:
+            return
+        def read(conn):
+            return dict(conn.execute("SELECT tenant_id::text,flags FROM zc_mail_policy").fetchall())
+        while True:
+            try:
+                self.policies = await asyncio.to_thread(db.run, read)
+            except Exception as exc:
+                log.warning("Cannot refresh company notification flags (%s)", type(exc).__name__)
+            await asyncio.sleep(5)
+
+    def allowed(self, tid, kind):
+        if tid in self.policies:
+            return self.policies[tid].get(kind) is True
+        if kind == "missed_call":
+            return missed_email_on()
+        if kind == "voicemail":
+            return bool(ENV("SMTP_HOST"))
+        return queue_email_on()
+
+    def submit(self, job, to):
+        # Stable across restarts and retries. Only the web service can access the SMTP password.
+        tid = job["tenant"]
+        key = str(uuid.uuid5(uuid.UUID(job["id"]), to))
+        payload = {"to": to, "subject": job["subject"], "body": job["body"],
+                   "owner": job.get("owner"), "ext": job.get("ext")}
+        if job.get("attach"):
+            payload["path"] = str(Path(job["attach"]["local"]).relative_to(VOICEMAIL_DIR))
+        def enqueue(conn):
+            conn.execute("INSERT INTO zc_mail_outbox(tenant_id,id,kind,payload) VALUES(%s,%s,%s,%s::jsonb) "
+                         "ON CONFLICT (tenant_id,id) DO NOTHING", (tid, key, job["kind"], json.dumps(payload)))
+            return conn.execute("SELECT status FROM zc_mail_outbox WHERE tenant_id=%s AND id=%s", (tid,key)).fetchone()[0]
+        return self.ctl.fc.db.run(enqueue)
+
     def add(self, job):
         """Store a job: {kind, to: [..], subject, body, attach?: {local, filename}, delete?: {box, domain, uuid}}."""
-        job = dict(job, id=str(uuid.uuid4()), created=time.time(), next_at=0, tries=0, sent=[], refused=[])
+        job = dict(job, company_relay=job.get("tenant") in self.policies, id=str(uuid.uuid4()), created=time.time(), next_at=0, tries=0, sent=[], refused=[])
         self.spool.mkdir(parents=True, exist_ok=True)
         tmp = self.spool / f".{job['id']}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -186,7 +223,7 @@ class Mailer:
         """Try the recipients not yet done. True when the job is finished (sent, refused or given up)."""
         loop = asyncio.get_running_loop()
         if job["kind"] == "missed_call":
-            if not missed_email_on() or now - job["created"] >= GIVE_UP:
+            if (not job.get("company_relay") and not self.allowed(job["tenant"], "missed_call")) or now - job["created"] >= GIVE_UP:
                 self._done(job)
                 return True
             try:
@@ -199,6 +236,22 @@ class Mailer:
         transient = False
         for to in job["to"]:
             if to in job["sent"] or to in job["refused"]:
+                continue
+            if job.get("company_relay"):
+                if now - job["created"] >= GIVE_UP:
+                    job["refused"].append(to)
+                    continue
+                try:
+                    status = await asyncio.to_thread(self.submit, job, to)
+                except Exception as exc:
+                    log.warning("Company mail pending (%s)", type(exc).__name__)
+                    status = "pending"
+                if status == "accepted":
+                    job["sent"].append(to)
+                elif status in ("cancelled", "failed"):
+                    job["refused"].append(to)
+                else:
+                    transient = True
                 continue
             msg, attached = self.message(job, to)
             if job.get("attach") and not attached:
@@ -221,6 +274,10 @@ class Mailer:
                           len(job["to"]), "; the voicemail is kept" if job.get("delete") else "")
                 self._done(job)
                 return True
+            if job.get("company_relay"):
+                job["next_at"] = now + 15
+                self._save(job)
+                return False
             job["next_at"] = now + min(RETRY_FIRST * 2 ** (job["tries"] - 1), RETRY_MAX)
             self._save(job)
             return False
@@ -271,7 +328,7 @@ class Mailer:
 
     def missed_call(self, call, event, data):
         """One alert for an unbridged extension A-leg. Exclude individual queue offers."""
-        if not missed_email_on() or call.direction not in ("internal", "inbound") or call.answered_by:
+        if not self.allowed(call.tid, "missed_call") or call.direction not in ("internal", "inbound") or call.answered_by:
             return
 
         def v(key):
@@ -308,7 +365,7 @@ class Mailer:
         n = req.get("notification")
         if not isinstance(n, dict) or n.get("kind") not in KINDS:
             return {"ok": False, "code": "invalid", "message": "notification.kind must be one of " + ", ".join(KINDS)}
-        if not queue_email_on():
+        if not self.allowed(tid, "queue"):
             return {"ok": True, "email": "off"}
         to = self.recipients(tid, n.get("emails"), n.get("supervisor_extensions"))
         if not to:
@@ -340,7 +397,7 @@ class Mailer:
             body = (f"The callback requested in {qlabel} could not reach the caller.\n\nCaller: {who}\n"
                     f"Tries: {int(n.get('attempts') or 0)}\nLast result: {clean(n.get('cause'), 40) or '-'}\n"
                     f"Time: {at}\n\nPlease call the customer back by hand.\n")
-        self.add({"kind": kind, "to": to, "subject": subject, "body": body})
+        self.add({"kind": kind, "tenant": tid, "to": to, "subject": subject, "body": body})
         return {"ok": True, "queued": len(to)}
 
     # --- voicemail ---------------------------------------------------------------------------------------------
@@ -351,12 +408,12 @@ class Mailer:
         if not EXT_RE.match(box):
             return None
         modes, to, labels = [], [], []
-        if owner and owner.get("voicemail_email") in MODES and owner.get("email") and ENV("SMTP_HOST"):
+        if owner and owner.get("voicemail_email") in MODES and owner.get("email") and self.allowed(tid, "voicemail"):
             m = str(owner["email"]).strip().lower()
             if EMAIL_RE.match(m):
                 modes.append(owner["voicemail_email"])
                 to.append(m)
-        if tid and queue_email_on():
+        if tid and self.allowed(tid, "queue") and self.allowed(tid, "voicemail"):
             for q in self.tenant_doc(tid).get("voicemail") or []:
                 if q.get("box") != box or q.get("mode") not in MODES:
                     continue
@@ -378,7 +435,7 @@ class Mailer:
         secs = clean(e.get("VM-Message-Len"), 8) or "?"
         where = f"{', '.join(labels)} (box {box})" if labels else f"extension {box}"
         job = {
-            "kind": "voicemail", "to": to, "from": f"voicemail@{dom}",
+            "kind": "voicemail", "tenant": tid, "ext": box, "to": to, "from": f"voicemail@{dom}",
             "subject": f"New voicemail for {where} from {who}",
             "body": (f"You have a new voicemail for {where}.\n\nFrom: {who}\nLength: {secs} s\n"
                      f"Received: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}\n"),

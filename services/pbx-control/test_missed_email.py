@@ -37,6 +37,19 @@ class Missed(unittest.IsolatedAsyncioTestCase):
         await self.ctl.on_a_leg({**self.e, **event}, "CHANNEL_HANGUP_COMPLETE", CALL, call)
         self.assertNotIn(CALL, self.ctl.calls)
 
+    async def test_company_mail_handoff(self):
+        self.mail.policies[TID] = {"missed_call": True}
+        with patch.dict(os.environ, SMTP_HOST="", MISSED_CALL_EMAIL="off"):
+            await self.hangup()
+            job, = self.mail.jobs()
+            self.assertTrue(job["company_relay"])
+            with patch.object(self.mail, "submit", side_effect=["pending", "accepted"]):
+                await self.mail.flush()
+                self.assertEqual(len(self.mail.jobs()), 1)
+                await self.mail.flush(now=job["created"] + 60)
+                self.assertEqual(self.mail.jobs(), [])
+                self.assertFalse(self.smtp.sent)
+
     async def test_voicemail_and_duplicate(self):
         await self.hangup(**{"Caller-Channel-Answered-Time": "1234567890"})
         await self.hangup()

@@ -163,8 +163,8 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
         <Popover.Trigger asChild>
           <button
             type="button"
-            // The name starts with what the button shows ("Dial pad · 1001" and the badge's count), so voice control works.
-            aria-label={c ? "Show call controls" : sp?.missed ? `Dial pad${sp.extension ? " · " + sp.extension : ""} ${sp.missed > 9 ? "9+" : sp.missed} missed ${sp.missed === 1 ? "call" : "calls"}` : `Dial pad${sp?.extension ? " · " + sp.extension : ""}`}
+            aria-label={c ? "Show call controls" : "New call · Dial pad"+(sp?.extension?" · "+sp.extension:"")+(sp?.missed?" · "+sp.missed+" missed":"")}
+            data-active={!!c}
             data-testid="phone-dock"
             className={cn(
               "relative flex h-9 items-center gap-2 rounded-lg px-2.5 text-[13px] font-medium transition-colors",
@@ -172,7 +172,7 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
             )}
           >
             {ringing ? <PhoneIncoming className="h-[18px] w-[18px]" /> : <Phone className="h-[18px] w-[18px]" />}
-            {!c && <span className="hidden sm:inline">Dial pad{sp?.extension?" · "+sp.extension:""}</span>}
+            {!c && <span className="hidden sm:inline">New call</span>}
             {c && (
               <span className="hidden font-mono tabular sm:inline">
                 {c.state === "talking" ? duration((now - (c.answeredAt ?? now)) / 1000) : ringing ? "Incoming" : c.answering ? "Connecting…" : "Calling…"}

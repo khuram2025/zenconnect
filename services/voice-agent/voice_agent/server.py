@@ -207,7 +207,10 @@ class App:
         tid = req.match_info["tid"]
         items = [{"id": a.id, "name": a.name, "profile": a.profile, "languages": a.languages,
                   "outcomes": sorted(a.outcomes), "source": src, "version": version}
-                 for a, src, version in self.m.catalog.agents_for(tid).values()]
+                 for a, src, version in self.m.catalog.agents_for(tid, include_disabled=req.query.get("include_disabled") == "1").values()]
+        if req.query.get("include_disabled") == "1":
+            for item in items:
+                item["enabled"] = self.m.catalog.agent(tid, item["id"]) is not None
         return web.json_response({"items": items, "next_cursor": None})
 
 

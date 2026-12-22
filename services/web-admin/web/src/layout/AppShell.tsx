@@ -64,7 +64,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: tenantPath(tid, `call-rules`), label: "Call rules and costs", icon: Scale, roles: ["tenant_admin", "supervisor"], group: "Routing" },
       { to: tenantPath(tid, `dial-codes`), label: "Dial codes and voicemail", icon: Hash, roles: ["tenant_admin", "supervisor"], group: "Routing" },
       { to: tenantPath(tid, `extensions`), label: "Extensions", icon: Phone, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G E" },
-      { to: tenantPath(tid, "email"), label: "Email delivery", icon: MailSettingsIcon, roles: ["tenant_admin"], group: "Administration" },
+      { to: tenantPath(tid, "email"), label: "SMTP & email", icon: MailSettingsIcon, roles: ["tenant_admin"], group: "Administration" },
       { to: tenantPath(tid, `users`), label: "Users", icon: Users, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G U" },
       { to: tenantPath(tid, `departments`), label: "Departments and groups", icon: Network, roles: ["tenant_admin", "supervisor"], group: "Administration", shortcut: "G G" },
       { to: tenantPath(tid, `queues`), label: "Queues", icon: ListOrdered, roles: ["tenant_admin", "supervisor"], group: "Routing", shortcut: "G Q" },
@@ -109,9 +109,20 @@ export function AppShell({ me }: { me: Me }) {
   const [preference, setView] = useViewMode(me);
   const admin = canAdmin(me);
   const loc = useLocation();
-  const view = admin && (isAdminPath(loc.pathname) || (loc.pathname === "/account" && preference === "admin")) ? "admin" : "user";
-  const sideNav = useMemo(() => nav.filter(n => !!n.user === (view === "user")), [nav, view]);
-  const groups = ["Workspace","Collaborate","Contact center","Personal","Administration","Routing","Services","System","Platform"].filter(g => sideNav.some(n=>n.group===g));
+  const agentSettings = !!tid && loc.pathname.split("/").filter(Boolean)[isAppliance(me)?0:1] === "ai-agents";
+  const view = admin && (agentSettings || isAdminPath(loc.pathname) || (loc.pathname === "/account" && preference === "admin")) ? "admin" : "user";
+  const sideNav = useMemo(() => {
+    if (view === "admin") return nav.filter(n=>!n.user || n.label==="AI agents").map(n=>n.label==="AI agents"?{...n,group:"Services"}:n);
+    const order = ["Home","My calls","Team chat","Meet","People","Voicemail","Agent desktop","Inbox","Live wallboard"];
+    const labels:Record<string,string>={"My calls":"Calls","Team chat":"Chat","Meet":"Meetings","Agent desktop":"Agent workspace","Live wallboard":"Live floor","Phone settings":"Settings","Phone details & QR":"Devices & QR"};
+    const rank=(item:NavItem)=>order.includes(item.label)?order.indexOf(item.label):100;
+    return nav.filter(n=>n.user && (!admin || n.label!=="AI agents")).sort((a,b)=>rank(a)-rank(b)).map(n=>{
+      const group=["Live wallboard","Campaigns","AI agents","Analytics","Reports","Call intelligence"].includes(n.label)?"Supervise":
+        n.label==="Inbox"?"Contact center":n.group==="Collaborate"?"Workspace":n.group;
+      return {...n,group,label:labels[n.label]??n.label};
+    });
+  }, [nav, view, admin]);
+  const groups = ["Workspace","Collaborate","Contact center","Supervise","Personal","Administration","Routing","Services","System","Platform"].filter(g => sideNav.some(n=>n.group===g));
   const [compact, setCompact] = useState(() => {try{return localStorage.getItem("zc.compact") === "1"}catch{return false}});
   const current = sideNav.find(n => n.to === loc.pathname + loc.search)
     ?? sideNav.find(n=>n.to.includes("?") && n.to.split("?")[0] === loc.pathname && [...new URLSearchParams(n.to.split("?")[1])].every(([k,v])=>new URLSearchParams(loc.search).get(k)===v))
@@ -186,11 +197,11 @@ export function AppShell({ me }: { me: Me }) {
   const sidebar = (
     <div className="zc-rail flex h-full flex-col bg-sidebar text-sidebar-fg">
       <div className="zc-brand flex h-16 shrink-0 items-center px-5">
-        <Logo light />
+        {view==="user" ? <div className="studio-word"><i aria-hidden="true">Z</i><span>ZenConnect<small>{tenant?.name}</small></span></div> : <Logo light />}
       </div>
-      <div className="zc-org px-3 pb-2">
+      {(view==="admin" || (!isAppliance(me)&&(isPlatform(me)||me.tenants.length>1))) && <div className="zc-org px-3 pb-2">
         <TenantSwitcher me={me} currentId={tid} />
-      </div>
+      </div>}
       {admin && (tid || view !== "admin") && (
         <div className="zc-mode px-3 pb-1">
           <button
@@ -210,7 +221,7 @@ export function AppShell({ me }: { me: Me }) {
       )}
       <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-3 scroll-thin" aria-label={view === "admin" ? "Admin settings" : "Workspace"}>
         {groups.map((g) => (
-          <div key={g}>
+          <div key={g} data-section={g}>
             <div className="px-2.5 pb-1.5 text-[11px] font-medium uppercase tracking-[0.08em] text-sidebar-muted/80">{g}</div>
             <ul className="space-y-0.5">
               {sideNav.filter((n) => n.group === g).map((n) => (
@@ -248,7 +259,7 @@ export function AppShell({ me }: { me: Me }) {
             </span>
             <div className="min-w-0 flex-1">
               <div className="truncate text-[13px] font-medium text-white">{me.user.display_name}</div>
-              <div className="truncate text-[11.5px] text-sidebar-muted">{me.user.roles.map((r) => ROLE_LABEL[r]).join(", ")}</div>
+              <div className="truncate text-[11.5px] text-sidebar-muted">{view==="user" && me.user.extension ? "Ext "+me.user.extension : me.user.roles.map((r) => ROLE_LABEL[r]).join(", ")}</div>
             </div>
             <ChevronsUpDown className="h-4 w-4 text-sidebar-muted" />
           </MenuTrigger>
@@ -296,21 +307,21 @@ export function AppShell({ me }: { me: Me }) {
           </div>
           {/* A made-up demo company (migration 066, deploy/demo): labelled on every page, also on phones. */}
           {tenant?.demo && <span className="shrink-0"><DemoDataPill /></span>}
-          <div className="ml-auto flex items-center gap-2">
+          <div className="studio-tools ml-auto flex items-center gap-2">
             {canAsk && !full && <button className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-primary/20 bg-primary/10 px-2.5 py-2 text-xs font-semibold text-primary hover:bg-primary/15" aria-label="Ask AI" aria-expanded={dock} onClick={()=>setDock(!dock)}><Sparkles size={16}/><span className="hidden sm:inline">Ask AI</span></button>}
             <button
               onClick={() => setPaletteOpen(true)}
               className="hidden h-9 w-72 items-center gap-2 rounded-lg border border-border bg-subtle px-3 text-[13px] text-muted-fg transition-colors hover:border-input md:flex"
             >
               <Search className="h-4 w-4" />
-              {view === "admin" ? "Search settings" : "Find people or pages"}
+              {view === "admin" ? "Search settings" : "Search people, numbers or pages"}
               <span className="ml-auto flex gap-1"><Kbd>{navigator.platform.includes("Mac") ? "⌘" : "Ctrl"}</Kbd><Kbd>K</Kbd></span>
             </button>
             <button onClick={() => setPaletteOpen(true)} className="rounded-md p-2 text-muted-fg hover:bg-muted md:hidden" aria-label="Search">
               <Search className="h-4 w-4" />
             </button>
-            <StatusButton name={me.user.display_name} />
             <PhoneDock tid={tid} />
+            <StatusButton name={me.user.display_name} />
             <Tip label="Toggle theme" side="bottom">
               <button onClick={toggle} className="rounded-lg p-2 text-muted-fg hover:bg-muted hover:text-fg" aria-label="Toggle theme">
                 <Sun className="hidden h-[18px] w-[18px] dark:block" />
