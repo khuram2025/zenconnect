@@ -232,15 +232,17 @@ func (t Tree) put(ctx context.Context, root *os.Root, src source, e fileInfo) (b
 			}
 		}
 	case mode&fs.ModeSymlink != 0:
-		if old.Link != e.Link {
-			if old.Path != "" {
-				if err := root.Remove(e.Path); err != nil {
-					return false, err
-				}
-			}
-			if err := root.Symlink(e.Link, e.Path); err != nil {
+		// The time of a link cannot be set, so it always differs: only what it points to counts.
+		if old.Link == e.Link {
+			return false, root.Lchown(e.Path, e.UID, e.GID)
+		}
+		if old.Path != "" {
+			if err := root.Remove(e.Path); err != nil {
 				return false, err
 			}
+		}
+		if err := root.Symlink(e.Link, e.Path); err != nil {
+			return false, err
 		}
 		return true, root.Lchown(e.Path, e.UID, e.GID)
 	case old.Size != e.Size || old.MTime != e.MTime || old.Path == "":

@@ -312,24 +312,21 @@ func (p *Pair) Stop(ctx context.Context, keepDatabase bool) error {
 	if err != nil {
 		return err
 	}
-	var tel, rest, db []string
+	var first, db []string
 	for s, h := range have {
 		if h.State != "running" && h.State != "restarting" {
 			continue
 		}
-		switch s {
-		case "kamailio", "freeswitch", "rtpengine", "pbx-control":
-			tel = append(tel, h.ID)
-		case p.Cfg.Database.Service:
-			if !keepDatabase {
-				db = append(db, h.ID)
-			}
-		default:
-			rest = append(rest, h.ID)
+		if s != p.Cfg.Database.Service {
+			first = append(first, h.ID)
+		} else if !keepDatabase {
+			db = append(db, h.ID)
 		}
 	}
+	// All at once (docker stops the containers of one command at the same time); the database
+	// last, because the others still write their last lines.
 	var errs []error
-	for _, g := range [][]string{tel, rest, db} {
+	for _, g := range [][]string{first, db} {
 		if len(g) > 0 {
 			errs = append(errs, p.quiet(ctx, append([]string{"stop", "--timeout", "10"}, g...)...))
 		}

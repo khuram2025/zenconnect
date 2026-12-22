@@ -1,0 +1,20 @@
+# For a pair of servers (docs/runbooks/standby-server.md): decides which of the two works. Install it on both
+# servers together with zenconnect-ha-guard.service. zenconnect.service stays enabled: it hands the work over
+# when this server shuts down.
+[Unit]
+Description=ZenConnect pair agent
+Requires=docker.service
+After=docker.service network-online.target
+Before=zenconnect.service
+Wants=network-online.target zenconnect-ha-guard.service
+
+[Service]
+Environment=ZC_ROOT=/opt/zenconnect
+ExecStart=/usr/local/sbin/zenctl ha agent
+# A new agent that starts within the lease goes on without the phone system noticing.
+Restart=always
+RestartSec=1
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

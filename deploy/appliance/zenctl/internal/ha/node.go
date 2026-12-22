@@ -52,7 +52,7 @@ type System interface {
 	// Prepare creates the containers without starting them, so that starting is quick.
 	Prepare(ctx context.Context) error
 	Start(ctx context.Context) error
-	// Stop stops the stack, all of it or all but the database, telephony first.
+	// Stop stops the stack, all of it or all but the database.
 	Stop(ctx context.Context, keepDatabase bool) error
 	// Healthy tells whether calls can be made, and if not, why.
 	Healthy(ctx context.Context) error

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -99,6 +100,8 @@ func TestVoterRemembersActive(t *testing.T) {
 func TestNeverTwoHolders(t *testing.T) {
 	for seed := int64(1); seed <= 80; seed++ {
 		r := rand.New(rand.NewSource(seed))
+		var mu sync.Mutex // the voters are asked at the same time
+		lost := rand.New(rand.NewSource(-seed))
 		c := &clock{time.Unix(1000, 0)}
 		dir := t.TempDir()
 		names := []string{"a", "b", "w"}
@@ -113,7 +116,11 @@ func TestNeverTwoHolders(t *testing.T) {
 		for _, n := range names[:2] {
 			l := &Lease{Name: n, Voters: map[string]Asker{}, TTL: ttl, Now: c.now}
 			for _, m := range names {
-				l.Voters[m] = link{voters[m], func() bool { return cut[[2]string{n, m}] }, func() bool { return n != m && r.Float64() < loss }}
+				l.Voters[m] = link{voters[m], func() bool { return cut[[2]string{n, m}] }, func() bool {
+					mu.Lock()
+					defer mu.Unlock()
+					return n != m && lost.Float64() < loss
+				}}
 			}
 			leases[n] = l
 		}
