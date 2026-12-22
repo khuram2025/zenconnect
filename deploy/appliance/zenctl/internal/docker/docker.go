@@ -38,7 +38,10 @@ func New(log io.Writer) appliance.RuntimeFactory {
 func (c *Compose) composeArgs(args ...string) []string {
 	a := []string{"compose", "--project-directory", c.Dir, "-p", c.Cfg.Project}
 	for _, f := range c.Cfg.ComposeFiles {
-		a = append(a, "-f", filepath.Join(c.Dir, f))
+		if !filepath.IsAbs(f) {
+			f = filepath.Join(c.Dir, f)
+		}
+		a = append(a, "-f", f)
 	}
 	return append(a, args...)
 }

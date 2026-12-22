@@ -15,6 +15,7 @@
 //	zenctl backup  --out <file.zcbackup> [--passphrase-file <f> | --no-encrypt]
 //	zenctl backup  --scheduled [--policy <file>]                  encrypted backup to the policy's target, prune, status file
 //	zenctl restore-test [--policy <file>] [--file <f.zcbackup>]   restore the newest backup into a scratch database and check it
+//	zenctl ha ...                                                  a second server that takes over (zenctl ha for help)
 //	zenctl restore <file.zcbackup> [--passphrase-file <f>] [--set KEY=VALUE ...]
 //
 // Global flags (before the command): --root (default /opt/zenconnect, env ZC_ROOT),
@@ -71,7 +72,7 @@ func main() {
 }
 
 func usage() error {
-	return errors.New("usage: zenctl [--root DIR] [--keys-dir DIR] [--bin-dir DIR] <keygen|bundle|verify|install|update|rollout|recover|start|stop|status|backup|restore-test|restore|version> ...")
+	return errors.New("usage: zenctl [--root DIR] [--keys-dir DIR] [--bin-dir DIR] <keygen|bundle|verify|install|update|rollout|recover|start|stop|status|backup|restore-test|restore|ha|version> ...")
 }
 
 func run(args []string) error {
@@ -110,7 +111,13 @@ func run(args []string) error {
 	if err := kr.LoadDir(*keysDir); err != nil {
 		return err
 	}
-	m := &appliance.Manager{Root: *root, Keys: kr, NewRuntime: docker.New(os.Stderr), Log: os.Stderr, BinDir: *binDir}
+	if cmd == "ha" {
+		return cmdHA(ctx, *root, rest)
+	}
+	if done, err := inPair(ctx, *root, cmd); done || err != nil {
+		return err
+	}
+	m := &appliance.Manager{Root: *root, Keys: kr, NewRuntime: docker.InPair(*root, docker.New(os.Stderr)), Log: os.Stderr, BinDir: *binDir}
 
 	switch cmd {
 	case "verify":
@@ -285,7 +292,7 @@ func cmdRollout(ctx context.Context, m *appliance.Manager, args []string) error 
 	if *stack == "" {
 		rep, err = m.Rollout(ctx, *opt)
 	} else {
-		rep, err = rolloutDir(ctx, *stack, *project, files, *opt)
+		rep, err = rolloutDir(ctx, m.Root, *stack, *project, files, *opt)
 	}
 	if rep != nil {
 		out, _ := json.MarshalIndent(rep, "", "  ")
@@ -294,21 +301,27 @@ func cmdRollout(ctx context.Context, m *appliance.Manager, args []string) error 
 	return err
 }
 
-func rolloutDir(ctx context.Context, dir, project string, files []string, opt rollout.Options) (*rollout.Report, error) {
+func rolloutDir(ctx context.Context, root, dir, project string, files []string, opt rollout.Options) (*rollout.Report, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	if len(files) == 0 {
-		files = []string{"docker-compose.yml"}
-		if _, err := os.Stat(filepath.Join(dir, "docker-compose.override.yml")); err == nil {
-			files = append(files, "docker-compose.override.yml")
-		}
-	}
-	c := &docker.Compose{Dir: dir, Log: os.Stderr, Cfg: &appliance.Config{Project: project, ComposeFiles: files,
-		Database: appliance.Database{Service: "postgres", UserEnv: "POSTGRES_USER", DBEnv: "POSTGRES_DB"}}}
+	c := (&docker.Compose{Dir: dir, Log: os.Stderr, Cfg: &appliance.Config{Project: project, ComposeFiles: composeFiles(dir, files),
+		Database: appliance.Database{Service: "postgres", UserEnv: "POSTGRES_USER", DBEnv: "POSTGRES_DB"}}}).UsePair(root)
 	r := &rollout.Roller{Stack: c, Plan: rollout.DefaultPlan(), Log: os.Stderr}
 	return r.Run(ctx, opt)
+}
+
+// composeFiles is what docker compose itself would take when no file is named.
+func composeFiles(dir string, files []string) []string {
+	if len(files) > 0 {
+		return files
+	}
+	files = []string{"docker-compose.yml"}
+	if _, err := os.Stat(filepath.Join(dir, "docker-compose.override.yml")); err == nil {
+		files = append(files, "docker-compose.override.yml")
+	}
+	return files
 }
 
 type listFlag []string

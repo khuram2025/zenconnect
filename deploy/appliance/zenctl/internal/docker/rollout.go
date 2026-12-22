@@ -32,6 +32,7 @@ const kamcmd = "kamcmd -s unix:/run/kamailio/kamailio_ctl"
 const settle = 3 * time.Second
 
 type container struct {
+	ID      string
 	Service string
 	Image   string // image ID
 	Ref     string // the image name it was created from
@@ -54,18 +55,18 @@ func (c *Compose) containers(ctx context.Context) (map[string]container, error) 
 	if len(list) == 0 {
 		return out, nil
 	}
-	const format = `{{index .Config.Labels "com.docker.compose.service"}}|{{.Image}}|{{.Config.Image}}|{{index .Config.Labels "com.docker.compose.config-hash"}}|{{.State.Status}}|{{with .State.Health}}{{.Status}}{{end}}|{{.RestartCount}}`
+	const format = `{{.Id}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.Image}}|{{.Config.Image}}|{{index .Config.Labels "com.docker.compose.config-hash"}}|{{.State.Status}}|{{with .State.Health}}{{.Status}}{{end}}|{{.RestartCount}}`
 	var b bytes.Buffer
 	if err := c.docker(ctx, ioSpec{stdout: &b}, append([]string{"inspect", "--format", format}, list...)...); err != nil {
 		return nil, err
 	}
 	for _, line := range strings.Split(strings.TrimSpace(b.String()), "\n") {
 		f := strings.Split(line, "|")
-		if len(f) != 7 {
+		if len(f) != 8 {
 			return nil, fmt.Errorf("unexpected container description %q", line)
 		}
-		n, _ := strconv.Atoi(f[6])
-		out[f[0]] = container{Service: f[0], Image: f[1], Ref: f[2], Hash: f[3], State: f[4], Health: f[5], Restart: n}
+		n, _ := strconv.Atoi(f[7])
+		out[f[1]] = container{ID: f[0], Service: f[1], Image: f[2], Ref: f[3], Hash: f[4], State: f[5], Health: f[6], Restart: n}
 	}
 	return out, nil
 }
