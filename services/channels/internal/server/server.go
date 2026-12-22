@@ -21,6 +21,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/channels/internal/adapters/whatsapp"
 	"github.com/khuram2025/zenconnect/services/channels/internal/auth"
 	"github.com/khuram2025/zenconnect/services/channels/internal/core"
+	"github.com/khuram2025/zenconnect/services/channels/internal/events"
 	"github.com/khuram2025/zenconnect/services/channels/internal/model"
 	"github.com/khuram2025/zenconnect/services/channels/internal/store"
 )
@@ -879,7 +880,8 @@ func (s *Server) customerCard(w http.ResponseWriter, r *http.Request) {
 }
 
 // customerCardLookup finds the card by a phone number or e-mail address (the console asks with the caller's
-// number while the call rings). 404 when nobody has that identity yet.
+// number while the call rings). Somebody who called before but never reached a person has no customer yet: the
+// lookup makes one, so that their earlier calls show. 404 when there is no identity and no earlier call.
 func (s *Server) customerCardLookup(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	phone, email := strings.TrimSpace(q.Get("phone")), strings.ToLower(strings.TrimSpace(q.Get("email")))
@@ -908,6 +910,17 @@ func (s *Server) customerCardLookup(w http.ResponseWriter, r *http.Request) {
 		for _, f := range forms {
 			id, err := tx.CustomerByIdentity(r.Context(), f)
 			if err == nil || !errors.Is(err, store.ErrNotFound) {
+				return id, err
+			}
+		}
+		if phone != "" {
+			numbers := []string{forms[0].Value, forms[1].Value}
+			called, err := tx.HasCallsFrom(r.Context(), numbers)
+			if err != nil {
+				return "", err
+			}
+			if called {
+				id, _, err := tx.FindOrCreateCustomer(r.Context(), events.UUIDv7(), forms[0], "", "")
 				return id, err
 			}
 		}

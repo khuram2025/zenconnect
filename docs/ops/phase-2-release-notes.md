@@ -5,7 +5,8 @@ What an operator has to know before installing this release over the December 20
 ## Before the release
 
 - Apply migrations 148 and 149. There is no 147.
-- Release web-admin, pbx-control, acd, dialer, reporting and ops together. ops-host is new and uses the ops image.
+- Release pbx-provisioner, pbx-control, acd, dialer, reporting, ops, channels and web-admin together. ops-host is new
+  and uses the ops image. The images of FreeSWITCH, Kamailio and RTPEngine do not change.
 - A site with its own Compose file does not get the new limits by itself. Take over the changes listed in
   `docs/runbooks/operations.md`: PostgreSQL connections and memory, the Valkey policy, ops-host and the site
   company for alert mail. `node ci/check-limits.mjs` adds up the connections of the stock file.
@@ -22,6 +23,9 @@ What an operator has to know before installing this release over the December 20
 - **Lines.** A carrier that carries calls but ignores status checks is no longer shown as faulty.
 - **Campaigns** leave 20% of a limited trunk, at least one line, for normal calls. A trunk with one line is not
   used by campaigns unless `DIALER_TRUNK_RESERVE_PCT` is 0.
+- **Agent workspace.** When a queue call rings but the browser phone does not get it, the page says so and offers to
+  reconnect that phone. Somebody who called before without reaching a person is no longer shown as a new caller.
+  Previous calls show on every site, queues have readable names, and the call that rings is not counted as waiting.
 
 ## Alerts
 
