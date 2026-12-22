@@ -103,6 +103,7 @@ import extstatus
 import featurecodes
 import vmretention
 import ivr
+import monitor
 import queuenotify
 
 log = logging.getLogger("pbx-control")
@@ -626,6 +627,8 @@ class Control:
         self.signal_queue = asyncio.Queue(maxsize=1024)
         self.signal_writer = None
         self.callbacks = {}      # callback agent leg uuid -> {tid, contact_id, queue_id, attempt, answered, bridged}
+        self.sip_ip = SIP_IP
+        self.monitors = monitor.Monitors(self)   # supervisor listen / whisper / barge (ADR 0036)
         self.mailer = queuenotify.Mailer(self)   # queue notifications and voicemail e-mail (durable spool)
 
     # --- tenant directory
@@ -924,6 +927,9 @@ class Control:
                 if early:self.capture.link(e,early[0])
             except Exception:
                 pass
+        if e.get("variable_zc_monitor_id"):  # a supervisor's leg: never a call of its own
+            asyncio.create_task(self.monitors.on_leg(e, name))
+            return
         if name == "CHANNEL_EXECUTE_COMPLETE":
             fut = self.exec_wait.pop(e.get("Application-UUID"), None)
             if fut and not fut.done():
@@ -956,6 +962,7 @@ class Control:
                     log.warning("SIP diagnostic skipped (%s)", type(exc).__name__)
             self.ivr.hangup(u)
             self.drop_queue_media(u)
+            self.monitors.target_gone(u)
             self.forget_bridges(u)  # a repeated bridge command now gets call_gone
             if u in self.callbacks:
                 asyncio.create_task(self.on_callback_hangup(e))
@@ -2337,6 +2344,7 @@ class Control:
         # Set first: a recording that starts while this runs sees it and masks itself (mask_if_paused).
         if pause:
             await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused true")
+            await self.monitors.payment(call_id, True)  # a listening supervisor hears silence
         rec = await self.esl.api(f"uuid_getvar {call_id} zen_recording")
         masked = False
         # Unmask only a recording that is meant to be running: an agent's own pause
@@ -2354,6 +2362,7 @@ class Control:
             n += st == 200
         if not pause:
             await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused false")
+            await self.monitors.payment(call_id, False)
         return {"ok": True, "recording_masked": masked, "streams": n}
 
     async def mask_if_paused(self, call_id, path):
@@ -2923,9 +2932,12 @@ class Control:
             state = self.DESK_STATES.get(d.get("state"))
             if not state:
                 return {"ok": False, "code": "invalid", "message": "state must be available, away or offline"}
+            data = {"extension": ext, "state": state}
+            if state == "away" and isinstance(d.get("reason"), str):
+                data["reason"] = d["reason"][:40]  # the ACD knows which reasons exist and refuses others
             body = {"specversion": "1.0", "id": uuid7(), "type": "zc.queue.cmd.agent_state", "source": SOURCE,
                     "time": now_iso(), "tenantid": tid, "datacontenttype": "application/json",
-                    "dataschema": "zc.queue.cmd.agent_state/v1", "data": {"extension": ext, "state": state}}
+                    "dataschema": "zc.queue.cmd.agent_state/v1", "data": data}
             try:
                 m = await self.nc.request(f"zc.{tid}.queue.cmd.agent_state", json.dumps(body).encode(), timeout=2)
                 rep = json.loads(m.data)
@@ -2996,6 +3008,12 @@ class Control:
                 reply = await self.pci(tid, req, True)
             elif (area, action) == ("call", "pci_resume"):
                 reply = await self.pci(tid, req, False)
+            elif (area, action) == ("call", "monitor"):
+                reply = await self.monitors.start(tid, req)
+            elif (area, action) == ("call", "monitor_stop"):
+                reply = await self.monitors.stop(tid, req)
+            elif (area, action) == ("call", "monitor_list"):
+                reply = await self.monitors.list(tid, req)
             elif (area, action) == ("call", "recording"):
                 reply = await self.recording(tid, req)
             elif (area, action) == ("call", "dial"):
