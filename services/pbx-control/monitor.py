@@ -13,6 +13,9 @@ supervisor is off it too. Keys pressed on the supervisor's phone do nothing (eav
 mode changes only through a command, which web-admin has recorded first. While a payment pause (pci_pause) holds the
 call the supervisor hears silence.
 
+A supervisor can have several registered phones (desk phone, browser, mobile). All of them ring, each on a channel of
+its own, and the result of the originate job names the one that answered: only that one is attached.
+
 Commands (request/reply): zc.<tid>.call.cmd.monitor | monitor_stop | monitor_list.
 Event (core NATS, nothing replays it): zc.<tid>.monitor.leg {monitor_id, call_id, state, mode, reason}. It is not a
 call.* event on purpose: agents' screens and other services follow those, and whether the agent is told is the
@@ -22,13 +25,13 @@ import asyncio
 import json
 import logging
 import re
-import uuid
 
 log = logging.getLogger("pbx-control")
 MODES = ("listen", "whisper", "barge")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(r"^[0-9]{3,6}$")
 RING_S = 20
+JOB_LATE_S = 2          # after an answer the originate result follows at once, unless the event socket was lost
 TAG = "zcmon"           # presence_data of the supervisor's leg, so the legs are found again after a restart
 SILENCE = "playback:silence_stream://-1"
 NOTICE_TONE = "tone_stream://%(180,120,880);%(180,0,880)"  # two short beeps to the agent, when the agent is told
@@ -48,7 +51,10 @@ def refuse(code, message):
 class Monitors:
     def __init__(self, ctl):
         self.ctl = ctl
-        self.live = {}        # monitor_id -> {tid, call_id, target, leg, supervisor, agent, mode, state, silent, done}
+        # monitor_id -> {tid, call_id, target, legs, leg, supervisor, agent, mode, state, silent, job, done}
+        # legs: the supervisor's phones still on this session; leg: the one that answered; job: its originate still runs
+        self.live = {}
+        self.gone = set()     # sessions that ended while their originate still runs: a phone that turns up is hung up
         self.adopted = False  # legs left by an earlier run of this service were looked for
 
     # --- commands
@@ -91,14 +97,15 @@ class Monitors:
         # phone got a third of the audio. So the supervisor's phone is offered the target's rate only.
         rate = await ctl.getvar(target, "read_rate")
         codecs = CODECS.get(rate or "", CODECS["8000"])
-        leg = str(uuid.uuid4())
-        m = {"tid": tid, "call_id": call_id, "target": target, "leg": leg, "supervisor": sup, "agent": agent, "mode": mode,
-             "state": "ringing", "silent": False, "notify": req.get("notify_agent") is True,
+        m = {"tid": tid, "call_id": call_id, "target": target, "legs": set(), "leg": None, "job": True, "supervisor": sup,
+             "agent": agent, "mode": mode, "state": "ringing", "silent": False, "notify": req.get("notify_agent") is True,
              "done": asyncio.get_running_loop().create_future()}
         self.live[mid] = m
+        self.gone.discard(mid)
         label = f"{mode.capitalize()}: {agent}"
         aleg, bleg = FLAGS[mode]
-        vars_ = (f"origination_uuid={leg},originate_timeout={RING_S},ignore_early_media=true,process_cdr=false,"
+        # No origination_uuid: user/ would give it to every phone, and FreeSWITCH then rings only the first.
+        vars_ = (f"originate_timeout={RING_S},ignore_early_media=true,process_cdr=false,"
                  f"zc_tenant_id={tid},zc_monitor_id={mid},zc_monitor_call={call_id},zc_monitor_target={target},"
                  f"zc_monitor_mode={mode},zc_monitor_sup={sup},zc_monitor_agent={agent},zc_monitor_notify={str(m['notify']).lower()},"
                  f"absolute_codec_string=^^:{codecs},"
@@ -107,10 +114,15 @@ class Monitors:
                  f"origination_caller_id_number={agent},origination_caller_id_name='{label}',"
                  # the supervisor has just clicked: phones that can, answer at once
                  f"sip_h_Call-Info=<sip:{ctl.sip_ip}>;answer-after=0,sip_h_Alert-Info=<http://127.0.0.1>;info=alert-autoanswer")
-        job = await ctl.esl.bgapi(f"originate {{{vars_}}}user/{sup}@{dom} &eavesdrop({target})")
-        job.add_done_callback(lambda j: self.job_done(mid, j))
+        try:
+            job = await ctl.esl.bgapi(f"originate {{{vars_}}}user/{sup}@{dom} &eavesdrop({target})")
+        except BaseException:
+            self.live.pop(mid, None)
+            self.gone.discard(mid)
+            raise
+        watch = asyncio.create_task(self.watch(mid, m, job))
         # A phone that cannot be reached fails within a moment; a ringing one is reported by events.
-        await asyncio.wait({job, m["done"]}, timeout=1.5, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait({watch, m["done"]}, timeout=1.5, return_when=asyncio.FIRST_COMPLETED)
         if m["state"] == "ended":
             return refuse(m["reason"], "the supervisor's phone could not be reached")
         return {"ok": True, "monitor_id": mid, "state": m["state"], "mode": mode}
@@ -199,34 +211,66 @@ class Monitors:
         mid = e.get("variable_zc_monitor_id")
         m = self.live.get(mid)
         if not m:
+            if mid in self.gone and name != "CHANNEL_HANGUP_COMPLETE" and e.get("Unique-ID"):
+                await self.ctl.esl.api(f"uuid_kill {e['Unique-ID']} ORIGINATOR_CANCEL")
             return
+        leg = e.get("Unique-ID")
         try:
-            if name == "CHANNEL_ANSWER" and m["state"] == "ringing":
-                m["state"], m["leg"] = "active", e.get("Unique-ID") or m["leg"]
-                if m["silent"] or await self.ctl.getvar(m["call_id"], "zc_pci_paused") == "true":
-                    await self.end(mid, m, "payment")
-                    return
-                await self.publish(mid, m)
-                if m["notify"]:
-                    await self.ctl.esl.api(f"uuid_displace {m['target']} start {NOTICE_TONE} 0 mux")
-            elif name == "CHANNEL_HANGUP_COMPLETE" and e.get("Unique-ID") == m["leg"]:
+            if name == "CHANNEL_HANGUP_COMPLETE":
+                m["legs"].discard(leg)
                 cause = e.get("Hangup-Cause") or ""
                 if m["state"] == "ringing":
-                    await self.finished(mid, m, CAUSES.get(cause, "no_answer"))
-                else:
+                    if not m["job"] and not m["legs"]:  # found after a restart: no job will tell
+                        await self.finished(mid, m, CAUSES.get(cause, "no_answer"))
+                elif leg == m["leg"]:
                     gone = not await self.ctl.alive(m["target"])  # eavesdrop can end just before the hangup event
                     await self.finished(mid, m, "call_ended" if gone else "hung_up")
+            elif m["state"] == "ringing" and leg:
+                m["legs"].add(leg)
+                if name == "CHANNEL_ANSWER":
+                    m["picked_up"] = leg
+                    if m["job"]:
+                        await asyncio.sleep(JOB_LATE_S)
+                    if m["picked_up"] == leg and leg in m["legs"]:
+                        await self.answered(mid, m, leg)
         except Exception as ex:  # noqa: BLE001
             log.error("monitor leg event failed: %s", ex)
 
-    def job_done(self, mid, job):
-        """The originate finished: a failure before the answer ends the session."""
-        m = self.live.get(mid)
-        if not m or m["state"] != "ringing" or job.cancelled() or job.exception() or job.result().startswith("+OK"):
+    async def watch(self, mid, m, job):
+        """The originate names the phone that answered, or says why none did."""
+        try:
+            res = str(await asyncio.wait_for(asyncio.shield(job), RING_S + 10))
+        except Exception:  # noqa: BLE001  (the event socket was lost meanwhile: the result never comes)
+            res = "-ERR NO_ANSWER"
+        m["job"] = False
+        leg = res[4:].strip() if res.startswith("+OK ") else ""
+        leg = leg if UUID_RE.match(leg) else ""
+        if self.live.get(mid) is not m:
+            self.gone.discard(mid)
+            if leg:  # answered in the moment it was withdrawn
+                await self.ctl.esl.api(f"uuid_kill {leg} ORIGINATOR_CANCEL")
+        elif leg:
+            await self.answered(mid, m, leg)
+        elif m["state"] == "ringing":
+            await self.end(mid, m, CAUSES.get(res.replace("-ERR", "").strip(), "no_answer"))
+
+    async def answered(self, mid, m, leg):
+        """The supervisor picked up this phone. FreeSWITCH hangs up the others."""
+        if self.live.get(mid) is not m or m["state"] != "ringing":
             return
-        code = CAUSES.get(job.result().replace("-ERR", "").strip(), "no_answer")
-        m["state"], m["reason"] = "ended", code
-        asyncio.get_running_loop().create_task(self.finished(mid, m, code))
+        m["state"], m["leg"], m["legs"] = "active", leg, {leg}
+        try:
+            if not await self.ctl.alive(leg):  # hung up again before the job's result came
+                await self.finished(mid, m, "hung_up")
+                return
+            if m["silent"] or await self.ctl.getvar(m["call_id"], "zc_pci_paused") == "true":
+                await self.end(mid, m, "payment")
+                return
+            await self.publish(mid, m)
+            if m["notify"]:
+                await self.ctl.esl.api(f"uuid_displace {m['target']} start {NOTICE_TONE} 0 mux")
+        except Exception as ex:  # noqa: BLE001
+            log.error("monitor answer failed: %s", ex)
 
     def target_gone(self, leg):
         """The agent's leg hung up. Eavesdrop ends by itself, but a supervisor hearing silence would stay on it."""
@@ -235,7 +279,11 @@ class Monitors:
                 asyncio.create_task(self.end(mid, m, "call_ended"))
 
     async def end(self, mid, m, reason):
-        await self.ctl.esl.api(f"uuid_kill {m['leg']} {'ORIGINATOR_CANCEL' if m['state'] == 'ringing' else 'NORMAL_CLEARING'}")
+        if m["job"]:
+            self.gone.add(mid)
+        cause = "ORIGINATOR_CANCEL" if m["state"] == "ringing" else "NORMAL_CLEARING"
+        for leg in list(m["legs"]):
+            await self.ctl.esl.api(f"uuid_kill {leg} {cause}")
         await self.finished(mid, m, reason)
 
     async def finished(self, mid, m, reason):
@@ -271,16 +319,24 @@ class Monitors:
         for r in rows:
             tag, _, mid = (r.get("presence_data") or "").partition(":")
             leg = r.get("uuid") or ""
-            if tag != TAG or not UUID_RE.match(mid) or not UUID_RE.match(leg) or mid in self.live:
+            if tag != TAG or not UUID_RE.match(mid) or not UUID_RE.match(leg):
+                continue
+            state = "active" if r.get("callstate") in ("ACTIVE", "HELD", "UNHELD") else "ringing"
+            m = self.live.get(mid)
+            if m:  # another phone of the same supervisor, all still ringing or one just answered
+                m["legs"].add(leg)
+                if state == "active" and m["state"] == "ringing":
+                    m["state"], m["leg"] = state, leg
                 continue
             v = {k: await get(leg, f"zc_monitor_{k}") for k in ("call", "target", "mode", "sup", "agent")}
             tid = await get(leg, "zc_tenant_id")
             if not tid or not all(v.values()) or v["mode"] not in MODES:
                 await self.ctl.esl.api(f"uuid_kill {leg} NORMAL_CLEARING")  # nobody can say what it is: off the call
                 continue
-            self.live[mid] = {"tid": tid, "call_id": v["call"], "target": v["target"], "leg": leg, "supervisor": v["sup"],
+            self.live[mid] = {"tid": tid, "call_id": v["call"], "target": v["target"], "legs": {leg}, "job": False,
+                              "leg": leg if state == "active" else None, "supervisor": v["sup"],
                               "agent": v["agent"], "mode": v["mode"], "notify": False,
-                              "state": "active" if r.get("callstate") in ("ACTIVE", "HELD", "UNHELD") else "ringing",
+                              "state": state,
                               "silent": await get(v["call"], "zc_pci_paused") == "true",
                               "done": asyncio.get_running_loop().create_future()}
             log.info("monitor %s found again on %s", mid, v["call"])

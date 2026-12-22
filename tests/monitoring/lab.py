@@ -7,7 +7,7 @@ records only what it HEARS, so the recordings prove who heard whom in every mode
   customer 400 Hz, agent 700 Hz, supervisor 1300 Hz
 
 No NATS, no database, no outside network. See README.md for how to start FreeSWITCH.
-  python lab.py --rec <folder that FreeSWITCH sees as /lab/rec> [--supervisor 2001|2002] [--outbound]
+  python lab.py --rec <folder that FreeSWITCH sees as /lab/rec> [--supervisor 2001|2002|2004] [--outbound]
 """
 import argparse
 import asyncio
@@ -26,7 +26,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--agent", default="1001", help="1001: G.711 phone, 1003: Opus phone, 1004: two phones, one answers (queue call only)")
 ap.add_argument("--rec", required=True)
 ap.add_argument("--outbound", action="store_true", help="the agent calls the customer, instead of a queue call")
-ap.add_argument("--supervisor", default="2001", help="2001: G.711 phone, 2002: Opus phone (browser)")
+ap.add_argument("--supervisor", default="2001", help="2001: G.711 phone, 2002: Opus phone (browser), 2004: two phones, one answers")
 A = ap.parse_args()
 REC = Path(A.rec)
 os.environ.update(ZEN_DIR=tempfile.mkdtemp(prefix="zc-lab-"), FS_ESL_PORT="18021", FS_ESL_PASSWORD="lab", FS_RECORDINGS_DIR="/lab/rec/calls",
@@ -74,7 +74,7 @@ async def main():
     ctl = pc.Control(nats, nats)
     ctl.tenants = {TID: "acme.test"}
     ctl.domain = lambda tid: "acme.test" if tid == TID else None
-    ctl.is_user = lambda dom, ext: ext in ("1001", "1002", "1003", "1004", "2001", "2002")
+    ctl.is_user = lambda dom, ext: ext in ("1001", "1002", "1003", "1004", "2001", "2002", "2004")
     marks, answered = [], {}
     offered = set()  # every phone of the agent that was rung
     on_event = ctl.on_event

@@ -38,6 +38,8 @@ supervisor's own phone and, when it is answered, attaches it to the **agent's** 
 - The session ends when the agent leaves the call, also when the call moves on to somebody else.
 - During a payment pause the supervisor hears silence and cannot speak; a session cannot start then.
 - Keys on the supervisor's phone do nothing. The way changes only through the console, so every change is recorded.
+- All registered phones of the supervisor ring, each on its own channel. The result of the originate job names the one that
+  answered, and only that one is attached. The agent is likewise joined on the phone that answered the call.
 - The supervisor's phone is offered the codecs of the agent leg's rate only. `eavesdrop` paces by the target's rate, and
   an Opus phone on an 8 kHz call got a third of the audio.
 - web-admin compares its open records with pbx-control every minute and after a restart, and closes what is gone.
