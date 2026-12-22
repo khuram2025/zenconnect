@@ -25,6 +25,7 @@ func (s *Server) screenRoutes(mux *http.ServeMux, t string) {
 	mux.HandleFunc("GET "+t+"/screen-policy/me", s.authed(readers, s.screenMe))
 	mux.HandleFunc("POST "+t+"/screen-policy/me", s.authed(readers, s.screenAnswer))
 
+	mux.HandleFunc("GET "+t+"/screen-call", s.authed(people, s.screenCall))
 	mux.HandleFunc("GET "+t+"/calls/{call_id}/screen", s.authed(people, s.screenState))
 	mux.HandleFunc("POST "+t+"/calls/{call_id}/screen", s.authed(people, s.screenUpload))
 
@@ -155,6 +156,21 @@ func (s *Server) screenAnswer(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------- while a call runs ----------
+
+// screenCall tells a person's browser which recorded call they are on, whatever phone they use.
+func (s *Server) screenCall(w http.ResponseWriter, r *http.Request) {
+	id, err := s.Engine.CurrentCall(r.Context(), r.PathValue("tenant_id"), ownExt(claimsFrom(r.Context())))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if id == "" {
+		writeJSON(w, 200, map[string]any{"call_id": nil})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"call_id": id})
+}
 
 func (s *Server) screenState(w http.ResponseWriter, r *http.Request) {
 	st, err := s.Engine.ScreenState(r.Context(), r.PathValue("tenant_id"), r.PathValue("call_id"), person(r), ownExt(claimsFrom(r.Context())))

@@ -17,6 +17,7 @@ import {
   lineAt, list, ratioPct, scorePct, scoreTone, SPEAKER_LABEL,
   type CallInsights, type ConversationView, type RecordingRow, type TranscriptLine,
 } from "@/lib/quality";
+import { ScreenPlayback } from "@/components/ScreenPlayback";
 import { RecordingPlayer, type PlayerHandle } from "@/components/RecordingPlayer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -47,6 +48,7 @@ export function CallDetail({ tid, callId, audioSrc, fallbackSeconds, privileged,
   const recordingsUp = useServiceAvailable("recordings");
   const player = useRef<PlayerHandle | null>(null);
   const [nowMs, setNowMs] = useState(-1);
+  const [sound, setSound] = useState({ playing: false, rate: 1, seconds: fallbackSeconds ?? 0 });
 
   const conv = useQuery({
     queryKey: ["conv", tid, callId],
@@ -71,7 +73,10 @@ export function CallDetail({ tid, callId, audioSrc, fallbackSeconds, privileged,
   return (
     <div className="space-y-3 py-1">
       {audioSrc && recording?.status !== "deleted" && (
-        <RecordingPlayer src={audioSrc} fallbackSeconds={fallbackSeconds} autoPlay={autoPlay} handle={player} onTime={(s) => setNowMs(s * 1000)} lanes={lanes} markers={markers} />
+        <RecordingPlayer src={audioSrc} fallbackSeconds={fallbackSeconds} autoPlay={autoPlay} handle={player} onTime={(s) => setNowMs(s * 1000)} onState={setSound} lanes={lanes} markers={markers} />
+      )}
+      {audioSrc && recording?.status !== "deleted" && (
+        <ScreenPlayback tid={tid} callId={callId} audioMs={Math.max(0, nowMs)} totalMs={sound.seconds * 1000} playing={sound.playing} rate={sound.rate} onSeek={(ms) => player.current?.seek(ms / 1000)} />
       )}
       {recording?.status === "deleted" && (
         <Note icon={<FileAudio />}>The recording was deleted {recording.deleted_reason ? `(${recording.deleted_reason.replace(/_/g, " ")})` : ""}. The transcript and scores stay until their own retention ends.</Note>

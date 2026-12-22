@@ -120,8 +120,17 @@ func TestScreenRecording(t *testing.T) {
 
 	// --- consent
 	call := uuid()
+	current := func(want any) {
+		t.Helper()
+		if code, c := e.do("GET", base+"/screen-call", agent, nil); code != 200 || c["call_id"] != want {
+			t.Fatalf("current call: %d %v, want %v", code, c, want)
+		}
+	}
+	current(nil)
+	e.pbx.setParties(call, "1001")
 	e.callEvent(A, "answered", map[string]any{"call_id": call, "direction": "inbound", "answered_by_extension": "1001", "extensions": []string{"1001"}})
 	e.waitEvent("started", call)
+	current(call)
 	// Parts are timed from the past so the test does not have to wait for them.
 	t0 := time.Now().Add(-time.Hour)
 	if _, err := e.admin.Exec(e.ctx, "UPDATE rec_recordings SET started_at = $2 WHERE call_id = $1", call, t0); err != nil {
@@ -254,6 +263,30 @@ func TestScreenRecording(t *testing.T) {
 		t.Fatalf("withdrawn: %v", s)
 	}
 	answer("accepted")
+
+	// --- the call goes on with somebody else: from then on this is not the agent's screen to record
+	e.pbx.setParties(call, "1002")
+	left := state(agent, call)
+	if left["reason"] != "left" || left["until"] == nil {
+		t.Fatalf("after the transfer: %v", left)
+	}
+	current(nil)
+	if code, b := e.part(agent, A, call, uuid(), time.Now(), time.Now().Add(1500*time.Millisecond), webm); code != 422 || !strings.Contains(b, "left") {
+		t.Fatalf("a part after the transfer: %d %s", code, b)
+	}
+	e.pbx.setParties(call, "1001")
+	e.pbx.mu.Lock()
+	e.pbx.pci[call] = true // the event has not arrived, or was lost
+	e.pbx.mu.Unlock()
+	if s := state(agent, call); s["record"] != false || s["reason"] != "payment" {
+		t.Fatalf("payment known only to the phone system: %v", s)
+	}
+	e.pbx.mu.Lock()
+	e.pbx.pci[call] = false
+	e.pbx.mu.Unlock()
+	if s := state(agent, call); s["record"] != true {
+		t.Fatalf("back on the call: %v", s)
+	}
 
 	// --- the call ends: the last part may still come, a later one may not
 	e.callEvent(A, "ended", map[string]any{"call_id": call, "ended_at": time.Now().UTC().Format(time.RFC3339Nano)})

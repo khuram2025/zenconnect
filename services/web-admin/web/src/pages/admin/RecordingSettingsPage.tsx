@@ -8,6 +8,7 @@ import { cn } from "@/lib/cn";
 import { rolesIn, useMe, useTenantId } from "@/lib/session";
 import { svc, ServiceGate, useServiceAvailable } from "@/lib/svc";
 import type { InsightSettings, RecordingPolicy, Tracker } from "@/lib/quality";
+import { EncryptionCard, ScreenPolicyCard } from "@/components/ScreenSettings";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader } from "@/components/ui/card";
 import { Field, Input } from "@/components/ui/input";
@@ -32,6 +33,8 @@ export function RecordingSettingsPage() {
         <ServiceGate service="recordings">
           {admin && <RecordingStorage tid={tid} />}
           <PolicyCard tid={tid} admin={admin} />
+          <ScreenPolicyCard tid={tid} admin={admin} />
+          {admin && <EncryptionCard tid={tid} />}
         </ServiceGate>
         <ServiceGate service="conv-intel"><AnalysisCard tid={tid} admin={admin} /></ServiceGate>
       </div>

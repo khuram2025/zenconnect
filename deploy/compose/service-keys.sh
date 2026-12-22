@@ -15,6 +15,10 @@
 #                             gateway and conv-intel both trust (a second copy in ai-gateway-callers/ would clash)
 #   secrets/dialer/signing.seed  the dialer's Ed25519 seed for campaign results to the CRM (P4-14); public key in
 #                             service-jwks.json as kid "dialer", bound to service:dialer by the AI gateway
+#   secrets/recordings.env    RECORDING_KEYS (AES-256-GCM for call and screen recordings, docs/adr/0167)
+#   secrets/trunk-secrets.env TRUNK_SECRET_KEYS (AES-256-GCM for trunk passwords in the database, docs/adr/0167)
+#                             Both: "id:key,id:key"; the first encrypts. For a new key put it in front, keep the old one
+#                             until the settings page shows that everything moved, then remove it.
 # Losing these makes the stored credentials unreadable: back them up with the rest of secrets/.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -42,6 +46,15 @@ if [ ! -s secrets/ai-gateway.env ]; then
   printf 'AI_GATEWAY_SECRETS_KEYS=k1:%s\n' "$(key)" > secrets/ai-gateway.env
   echo "created secrets/ai-gateway.env"
 fi
+if [ ! -s secrets/recordings.env ]; then
+  printf 'RECORDING_KEYS=k1:%s\n' "$(key)" > secrets/recordings.env
+  echo "created secrets/recordings.env"
+fi
+if [ ! -s secrets/trunk-secrets.env ]; then
+  printf 'TRUNK_SECRET_KEYS=k1:%s\n' "$(key)" > secrets/trunk-secrets.env
+  echo "created secrets/trunk-secrets.env"
+fi
+chmod 600 secrets/recordings.env secrets/trunk-secrets.env
 # Action grants (P0-07, ADR 0023). The public key goes to its own file, not service-jwks.json: a grant must never
 # pass as a bearer token, and no other service key may sign a grant.
 if ! grep -q '^AI_GATEWAY_GRANT_KEY=' secrets/ai-gateway.env; then

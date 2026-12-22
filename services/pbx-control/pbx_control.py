@@ -43,6 +43,8 @@ the call/extension (else tenant_mismatch):
                                     already, channel_roles}. pause/resume = uuid_record mask/unmask; resume is refused
                                     while a PCI pause holds the call; a start then records masked (state paused, pci).
                                     stop on a call not recording -> not_recording.
+  zc.<tid>.call.cmd.parties        {call_id} -> {ok, extensions, pci}: the extensions on the call now (not the ones it was
+                                    transferred away from) and whether a payment pause holds it (ADR 0169)
   zc.<tid>.pbx.cmd.device_check_sync {extension, sip_domain, event}
   zc.<tid>.pbx.cmd.vm_list         {extension} -> {ok, extension, new, total, messages:[{id, folder, created_at, read_at,
                                     caller_name, caller_number, duration_seconds, path}]}, newest first; path is relative
@@ -2358,6 +2360,15 @@ class Control:
             await self.publish(tid, "payment_pause", {"call_id": call_id, "paused": False, "at": now_iso()}, call_id)
         return {"ok": True, "recording_masked": masked, "streams": n}
 
+    async def parties(self, tid, req):
+        """Who is on a call now, for the screen recorder: an agent who passed the call on is no longer recorded."""
+        call_id = req.get("call_id")
+        err = await self.check_call(tid, call_id)
+        if err:
+            return err
+        return {"ok": True, "extensions": sorted(await self.call_parties(tid, call_id)),
+                "pci": await self.getvar(call_id, "zc_pci_paused") == "true"}
+
     async def mask_if_paused(self, call_id, path):
         """A recording started while a payment pause holds the call: mask it, or stop it when it cannot be
         masked, so card details are never recorded. pci_resume unmasks it. True when a pause holds the call."""
@@ -3001,6 +3012,8 @@ class Control:
                 reply = await self.pci(tid, req, True)
             elif (area, action) == ("call", "pci_resume"):
                 reply = await self.pci(tid, req, False)
+            elif (area, action) == ("call", "parties"):
+                reply = await self.parties(tid, req)
             elif (area, action) == ("call", "recording"):
                 reply = await self.recording(tid, req)
             elif (area, action) == ("call", "dial"):

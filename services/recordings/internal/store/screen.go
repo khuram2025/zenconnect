@@ -350,3 +350,19 @@ func (s *Store) ScreenPlayed(ctx context.Context, tid, recordingID, callID, user
 		return audit(ctx, tx, tid, user, "recording.screen_played", "call:"+callID)
 	}))
 }
+
+// LiveCallsOf lists the calls being recorded that an extension is or was on, newest first.
+func (s *Store) LiveCallsOf(ctx context.Context, tid, ext string) ([]string, error) {
+	var out []string
+	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT call_id FROM rec_recordings
+			WHERE tenant_id = $1 AND status IN ('recording', 'paused') AND started_at > now() - interval '1 day'
+			  AND (agent_extension = $2 OR $2 = ANY (extensions)) ORDER BY started_at DESC LIMIT 5`, tid, ext)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	})
+	return out, mapErr(err)
+}

@@ -44,6 +44,8 @@ const (
 	ScreenPaused      = "paused"         // somebody paused the recording
 	ScreenStopped     = "stopped"        // somebody stopped the recording
 	ScreenEnded       = "ended"          // the call is over
+	ScreenLeft        = "left"           // the call goes on without this person
+	ScreenUnknown     = "phone_system"   // the phone system does not say who is on the call
 	ScreenFull        = "storage"        // no room for new recordings
 	ScreenRecording   = "recording"      // the screen is to be recorded
 )
@@ -56,6 +58,62 @@ type ScreenState struct {
 	Until *time.Time `json:"until"`
 	// Now is this server's clock, which every time in this API refers to.
 	Now time.Time `json:"now"`
+}
+
+// parties asks the phone system whether an extension is on a call at this moment. Events only say who was on it at
+// some time: after a transfer the first agent's screen must no longer be recorded. last is the latest moment it
+// was confirmed, zero for never.
+func (e *Engine) parties(ctx context.Context, tid, callID, ext string) (on, payment bool, last time.Time, err error) {
+	k := key(tid, callID) + "/" + ext
+	at := e.now()
+	e.mu.Lock()
+	last = e.onCall[k]
+	e.mu.Unlock()
+	if e.Cmd == nil {
+		return false, false, last, ErrNoPhoneSystem
+	}
+	var r struct {
+		OK         bool     `json:"ok"`
+		Code       string   `json:"code"`
+		Extensions []string `json:"extensions"`
+		Payment    bool     `json:"pci"`
+	}
+	if err := e.Cmd.Request(ctx, tid, "parties", callID, map[string]any{"call_id": callID}, &r); err != nil {
+		return false, false, last, fmt.Errorf("%w: %v", ErrCommand, err)
+	}
+	if !r.OK && r.Code != "call_gone" {
+		return false, false, last, fmt.Errorf("%w: %s", ErrCommand, r.Code)
+	}
+	if !slices.Contains(r.Extensions, ext) || r.Payment {
+		return slices.Contains(r.Extensions, ext), r.Payment, last, nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.onCall == nil {
+		e.onCall = map[string]time.Time{}
+	}
+	if at.After(e.onCall[k]) {
+		e.onCall[k] = at
+	}
+	return true, false, e.onCall[k], nil
+}
+
+// CurrentCall is the recorded call a person is on now, "" for none. Their browser asks this between calls, so it
+// works for every kind of phone.
+func (e *Engine) CurrentCall(ctx context.Context, tid, ext string) (string, error) {
+	if ext == "" {
+		return "", nil
+	}
+	ids, err := e.Store.LiveCallsOf(ctx, tid, ext)
+	if err != nil {
+		return "", err
+	}
+	for _, id := range ids {
+		if on, _, _, err := e.parties(ctx, tid, id, ext); err == nil && on {
+			return id, nil
+		}
+	}
+	return "", nil
 }
 
 // screenCall is a call as the screen recorder needs it: from memory, or from the recording after a restart.
@@ -147,6 +205,19 @@ func (e *Engine) ScreenState(ctx context.Context, tid, callID, user, ext string)
 	}
 	if !sc.live {
 		st.Reason, st.Until = ScreenEnded, sc.ended
+	} else {
+		on, payment, last, err := e.parties(ctx, tid, callID, ext)
+		switch {
+		case err != nil:
+			st.Reason = ScreenUnknown
+		case !on:
+			st.Reason = ScreenLeft
+		case payment:
+			st.Reason = ScreenPayment // the event about it may still be on its way
+		}
+		if st.Reason != ScreenRecording && !last.IsZero() {
+			st.Until = &last
+		}
 	}
 	held, err := e.Store.Pauses(ctx, tid, callID)
 	if err != nil {
@@ -213,8 +284,19 @@ func (e *Engine) SaveScreenPart(ctx context.Context, tid, callID, user, ext stri
 	if up.Start.Before(sc.rec.StartedAt.Add(-2 * time.Second)) {
 		return refused("times")
 	}
-	if !sc.live && (sc.ended == nil || up.End.After(sc.ended.Add(2*time.Second)) || now.Sub(*sc.ended) > uploadGrace) {
+	if !sc.live && (sc.ended == nil || now.Sub(*sc.ended) > uploadGrace) {
 		return refused(ScreenEnded)
+	}
+	// Only as long as the phone system said this person was on the call: until its end when they were on it to the
+	// end, else until it was last confirmed (the browser asks every second or two, and keeps a part until it has).
+	e.mu.Lock()
+	limit := e.onCall[key(tid, callID)+"/"+ext].Add(time.Second)
+	e.mu.Unlock()
+	if !sc.live && sc.ended.Sub(limit) < 4*time.Second {
+		limit = sc.ended.Add(2 * time.Second)
+	}
+	if up.End.After(limit) {
+		return refused(ScreenLeft)
 	}
 	why, err := e.ScreenAllowed(ctx, tid, user, ext, sc.call.QueueID)
 	if err != nil {

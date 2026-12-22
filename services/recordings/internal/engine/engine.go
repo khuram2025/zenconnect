@@ -53,7 +53,8 @@ type Engine struct {
 	mu      sync.Mutex
 	calls   map[string]*Call // tenant/call_id -> live call
 	encWake chan struct{}
-	files   sync.Mutex // held while a file is rewritten or deleted
+	files   sync.Mutex           // held while a file is rewritten or deleted
+	onCall  map[string]time.Time // tenant/call_id/extension -> when the phone system last said it is on the call
 }
 
 // Call is what the engine knows about a live call.
@@ -144,6 +145,11 @@ func (e *Engine) ended(ev events.CallEvent) {
 	for k, c := range e.calls {
 		if !c.Ended.IsZero() && e.now().Sub(c.Ended) > uploadGrace {
 			delete(e.calls, k)
+		}
+	}
+	for k, t := range e.onCall {
+		if e.now().Sub(t) > 2*uploadGrace {
+			delete(e.onCall, k)
 		}
 	}
 }

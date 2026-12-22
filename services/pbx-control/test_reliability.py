@@ -244,6 +244,17 @@ class PaymentPause(Base):
             await self.ctl.pci(TID, {"call_id": CALL}, True)
         self.assertEqual([p["paused"] for p in self.pauses()], [True])
 
+    async def test_the_screen_recorder_can_ask_who_is_on_the_call_now(self):
+        call = self.ctl.calls[CALL] = pc.Call(TID, "inbound")
+        for ext in ("1001", "1002"):
+            call.add_ext(ext)
+        call.peer_ext = "1001"
+        self.assertEqual(await self.ctl.parties(TID, {"call_id": CALL}), {"ok": True, "extensions": ["1001"], "pci": False})
+        call.peer_ext = None  # 1001 passed the call on, 1002 has not answered yet
+        await self.ctl.pci(TID, {"call_id": CALL}, True)
+        self.assertEqual(await self.ctl.parties(TID, {"call_id": CALL}), {"ok": True, "extensions": [], "pci": True})
+        self.assertEqual((await self.ctl.parties("0" * 8 + TID[8:], {"call_id": CALL}))["code"], "tenant_mismatch")
+
 
 class RecordingReady(Base):
     async def test_the_event_says_when_the_audio_began(self):

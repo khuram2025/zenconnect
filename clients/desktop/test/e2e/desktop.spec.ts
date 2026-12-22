@@ -450,4 +450,33 @@ test.describe.serial("ZenConnect desktop", () => {
     await expect(page).toHaveURL(/\/acme\/phone\?tab=home$/); // where an agent starts since the workspace redesign
     await expect.poll(() => zc((z) => z.phone.status), { timeout: 30_000 }).toBe("ready");
   });
+
+  test("shares a whole screen only after a yes in the app", async () => {
+    // Chromium's fake media answers for the person and hides the app's question, so start without it.
+    await app.close();
+    const { ZC_FAKE_MEDIA: _fake, ...env } = baseEnv;
+    app = await electron.launch(EXE ? { executablePath: EXE, args: [], env } : { executablePath: ELECTRON, args: [APP_DIR], env });
+    const page = await consolePage();
+    await page.waitForLoadState();
+    const answer = (button: string) => app.evaluate(({ dialog }, b) => {
+      (globalThis as any).__asked = [];
+      dialog.showMessageBox = (async (_w: unknown, o: Electron.MessageBoxOptions) => {
+        (globalThis as any).__asked.push(o.message);
+        return { response: o.buttons!.findIndex((x) => x === b), checkboxChecked: false };
+      }) as unknown as typeof dialog.showMessageBox;
+    }, button);
+    const share = () => page.evaluate(async () => {
+      try {
+        const s = await navigator.mediaDevices.getDisplayMedia({ video: { displaySurface: "monitor" }, audio: false });
+        const surface = s.getVideoTracks()[0]!.getSettings().displaySurface;
+        s.getTracks().forEach((t) => t.stop());
+        return surface;
+      } catch (e) { return (e as DOMException).name; }
+    });
+    await answer("Don't share");
+    expect(await share()).not.toBe("monitor");
+    expect(await app.evaluate(() => (globalThis as any).__asked)).toEqual(["Share your screen?"]);
+    await answer("Share my screen");
+    expect(await share()).toBe("monitor");
+  });
 });

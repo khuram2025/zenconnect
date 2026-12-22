@@ -16,6 +16,7 @@ import {
   Notification,
   Tray,
   clipboard,
+  desktopCapturer,
   dialog,
   globalShortcut,
   ipcMain,
@@ -50,6 +51,7 @@ import { DIAL_SCHEMES, extractNumber, findDialArg, parseDialUri } from "./dial";
 import { isServerOrigin, normalizeServerUrl, ServerAddressError, hostnameOf } from "./server-url";
 import { describeCert, pickOfferedCa, sha256Hex, splitPems, verifyChain, normalizeFingerprint } from "./trust";
 import { probeServer } from "./probe";
+import { mayAskForScreen, shareQuestion } from "./screen-share";
 import { NO_PHONE, canRestartForUpdate, sanitizeState, trayView, wantsRingAlert, type HostCommand, type HostCommandResult, type HostPhoneState, type TrayView } from "./phone-state";
 import { initLog, log } from "./log";
 import { launchedAtLogin, setOpenAtLogin } from "./autostart";
@@ -890,11 +892,11 @@ async function askForMicrophone() {
 }
 
 function setPermissions() {
-  const allowed = new Set(["media", "notifications", "clipboard-sanitized-write", "fullscreen", "speaker-selection"]);
+  const allowed = new Set(["media", "notifications", "clipboard-sanitized-write", "fullscreen", "speaker-selection", "display-capture"]);
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb, details) => {
     const url = details.requestingUrl ?? "";
     if (!isServerOrigin(url, settings.serverUrl) || !allowed.has(permission)) return cb(false);
-    // Microphone only; the console never needs the camera or screen.
+    // Microphone only; the console never needs the camera. The screen has its own question below.
     if (permission === "media") {
       const types = (details as { mediaTypes?: string[] }).mediaTypes ?? [];
       return cb(types.every((t) => t === "audio"));
@@ -902,6 +904,22 @@ function setPermissions() {
     cb(true);
   });
   session.defaultSession.setPermissionCheckHandler((_wc, permission, origin) => isServerOrigin(origin, settings.serverUrl) && allowed.has(permission));
+  // Screen recording of calls (docs/adr/0169): whole screens only, never without the person's yes in this app.
+  session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
+    void chooseScreen(mayAskForScreen(request, settings.serverUrl))
+      .catch((e) => { log("warn", "screen sharing failed", e); return null; })
+      .then((source) => callback(source ? { video: source } : null));
+  });
+}
+
+async function chooseScreen(allowed: boolean) {
+  if (!allowed || !mainWin) return null;
+  // On Wayland the desktop shows its own question here; on macOS the first time needs a yes in System Settings.
+  const sources = await desktopCapturer.getSources({ types: ["screen"], thumbnailSize: { width: 0, height: 0 } });
+  if (!sources.length || !mainWin) return null;
+  const { buttons, ...text } = shareQuestion(sources, hostnameOf(settings.serverUrl ?? ""));
+  const { response } = await dialog.showMessageBox(mainWin, { type: "question", title: "ZenConnect", ...text, buttons, defaultId: 0, cancelId: buttons.length - 1, noLink: true });
+  return sources[response] ?? null;
 }
 
 // ---------------------------------------------------------------------------------------------

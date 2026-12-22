@@ -41,7 +41,9 @@ same contract.
 
 Security: context isolation and the Chromium sandbox are on, Node is off in every page. Only the
 configured server's origin may load in the console window. Other links open in the default
-browser. The console may use the microphone (not the camera or screen) and notifications. The
+browser. The console may use the microphone (not the camera) and notifications. It may capture a
+whole screen for screen recording of calls, only after a click there and a yes in the app's own
+question (`src/main/screen-share.ts`). The
 app's own pages (setup, settings, ring, offline) talk to the main process through an allow-list
 of `zc:ui:*` calls that are refused from any other page.
 

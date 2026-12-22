@@ -16,6 +16,7 @@ import { DirectionMark, HandledBy, MoodPill, OutcomePill, ScorePill } from "./bi
 import { usePlayback } from "./usePlayback";
 import { ReviewTools } from "./ReviewTools";
 import { CallPlayer } from "./CallPlayer";
+import { ScreenPlayback } from "@/components/ScreenPlayback";
 import { CallTranscript, lineKey } from "./CallTranscript";
 import { CustomerPanel, JourneyPanel, Panel, QualityPanel, SummaryPanel } from "./CallPanels";
 
@@ -148,6 +149,12 @@ function Loaded({ d, tid, embedded, previous, next, onOpen }: { d: CallRecordDat
           <Panel testId="ci-conversation" icon={<Clock />} title="Recording and transcript"
             aside={lines > 0 && <span className="text-[11.5px] text-muted-fg">{lines} lines</span>}>
             <CallPlayer d={d} pb={pb} expectAudio={!!src && pb.mode === "replay" && !pb.audioError} />
+            {d.recording.available && (
+              <div className="mt-4">
+                <ScreenPlayback tid={tid} callId={call.call_id} audioMs={pb.posMs - d.recording.offset_ms} totalMs={pb.totalMs - d.recording.offset_ms}
+                  playing={pb.playing} rate={pb.rate} onSeek={(ms) => pb.seek(ms + d.recording.offset_ms)} />
+              </div>
+            )}
             <div className="mt-4 border-t border-border pt-4">
               <CallTranscript d={d} pb={pb} evidence={evidence} focus={focus} embedded={embedded} />
             </div>
