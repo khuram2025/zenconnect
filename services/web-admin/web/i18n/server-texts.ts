@@ -70,6 +70,17 @@ const EXTRA = [
     "another call flow", "ends the call", "plays the menu again", "it points at itself", "that kind of destination isn't available here",
     "the outside number {0} needs a country code", "voicemail of {0} ({1})"],
   "There is no extension and no e-mail address: type an extension",
+  // server/src/public/ai-tools.ts: what an outside AI tool may do, on the page where an administrator approves it.
+  "Queues now", "Call totals", "Find a colleague", "Call list", "Callback requests", "Ask for a callback", "Cancel a callback",
+  "See each queue: callers waiting, agents available, today's totals",
+  "Count calls for a period: answered, missed, talk time, by queue",
+  "Look up staff names, extensions and departments",
+  "Read the call list, with callers' names and phone numbers",
+  "Read callback requests, with customers' names and phone numbers",
+  "Ask for a customer to be called back",
+  "Cancel a callback request",
+  // Field errors that continue the name of the field.
+  "choose at least one", "digits only", "handoff is reserved",
   // deploy/compose/migrations/048_feature_codes.sql and 056_conference_access.sql
   "Listen to your own voicemail",
   "Leave a voicemail for an extension: code + extension",
