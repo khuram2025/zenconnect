@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
+import { supervisorScope } from "../auth/scope.js";
 import { audit } from "../lib/audit.js";
 import { isUuid, type Tx } from "../lib/db.js";
 import { badRequest, conflict, notFound, Problem } from "../lib/problem.js";
@@ -453,6 +454,19 @@ export async function callRuleRoutes(api: FastifyInstance, ctx: Ctx) {
     await requireTenant(req as never, ctx.db, tid, [...VIEW]);
     return ctx.db.tenant(tid, fn);
   };
+
+  /**
+   * read() for what single extensions did: fn also gets the extensions a supervisor limited to their own queues may
+   * see (migration 115), or null for the whole company. Company and department totals are not theirs to see.
+   */
+  const readCalls = async <T>(req: { params: { tid: string } }, fn: (c: Tx, only: string[] | null) => Promise<T>) => {
+    const { tid } = req.params;
+    const { principal } = await requireTenant(req as never, ctx.db, tid, [...VIEW]);
+    const scope = await supervisorScope(ctx.db, tid, principal);
+    return ctx.db.tenant(tid, (c) => fn(c, scope && [...scope.extensions]));
+  };
+  /** Blocks, alerts, quotas and usage belong to the company, a department or an extension. */
+  const ownSubject = (alias: string, arg: string) => `(${arg}::text[] IS NULL OR (${alias}.subject_type = 'extension' AND ${alias}.subject_id = ANY (${arg})))`;
 
   // ---- overview: everything the page needs to draw pickers --------------------------------------
   api.get<P>(`${base}/options`, async (req) => read(req, async (c) => {
@@ -981,7 +995,7 @@ export async function callRuleRoutes(api: FastifyInstance, ctx: Ctx) {
       throw badRequest(`There is no extension ${b.subject_id}`, [{ field: "subject_id", message: `There is no extension ${b.subject_id}` }]);
     }
   };
-  api.get<P>(`${base}/quotas`, async (req) => read(req, async (c) => {
+  api.get<P>(`${base}/quotas`, async (req) => readCalls(req, async (c, only) => {
     const tz = (await c.query("SELECT time_zone FROM tenant_call_settings")).rows[0]?.time_zone ?? "Asia/Dubai";
     const r = await c.query(
       `SELECT q.*, u.cost AS used_cost, u.seconds AS used_seconds
@@ -992,8 +1006,9 @@ export async function callRuleRoutes(api: FastifyInstance, ctx: Ctx) {
               AND x.period_start = CASE q.period WHEN 'day' THEN (now() AT TIME ZONE $1)::date
                                                 ELSE date_trunc('month', now() AT TIME ZONE $1)::date END
               AND (cardinality(q.classes) = 0 OR x.call_class = ANY (q.classes))) u ON true
+        WHERE ${ownSubject("q", "$2")}
         ORDER BY q.subject_type, q.name`,
-      [tz],
+      [tz, only],
     );
     return { items: r.rows };
   }));
@@ -1039,12 +1054,13 @@ export async function callRuleRoutes(api: FastifyInstance, ctx: Ctx) {
   });
 
   // ---- blocks and alerts ------------------------------------------------------------------------
-  api.get<P>(`${base}/blocks`, async (req) => read(req, async (c) => ({
+  api.get<P>(`${base}/blocks`, async (req) => readCalls(req, async (c, only) => ({
     items: (await c.query(
       `SELECT b.*, q.name AS quota_name, (b.lifted_at IS NULL AND (b.until IS NULL OR b.until > now())) AS active
          FROM call_policy_blocks b LEFT JOIN call_quotas q ON q.id = b.quota_id
-        WHERE b.created_at > now() - interval '90 days' OR (b.lifted_at IS NULL AND (b.until IS NULL OR b.until > now()))
-        ORDER BY active DESC, b.created_at DESC LIMIT 200`)).rows,
+        WHERE (b.created_at > now() - interval '90 days' OR (b.lifted_at IS NULL AND (b.until IS NULL OR b.until > now())))
+          AND ${ownSubject("b", "$1")}
+        ORDER BY active DESC, b.created_at DESC LIMIT 200`, [only])).rows,
   })));
   api.post<P>(`${base}/blocks`, async (req, reply) => {
     const b = parse(BlockBody, req.body);
@@ -1077,9 +1093,9 @@ export async function callRuleRoutes(api: FastifyInstance, ctx: Ctx) {
       return blk;
     });
   });
-  api.get<P>(`${base}/alerts`, async (req) => read(req, async (c) => ({
-    items: (await c.query("SELECT * FROM call_policy_alerts ORDER BY created_at DESC LIMIT 200")).rows,
-    unacknowledged: (await c.query("SELECT count(*)::int AS n FROM call_policy_alerts WHERE acknowledged_at IS NULL")).rows[0].n,
+  api.get<P>(`${base}/alerts`, async (req) => readCalls(req, async (c, only) => ({
+    items: (await c.query(`SELECT a.* FROM call_policy_alerts a WHERE ${ownSubject("a", "$1")} ORDER BY a.created_at DESC LIMIT 200`, [only])).rows,
+    unacknowledged: (await c.query(`SELECT count(*)::int AS n FROM call_policy_alerts a WHERE a.acknowledged_at IS NULL AND ${ownSubject("a", "$1")}`, [only])).rows[0].n,
   })));
   api.post<P>(`${base}/alerts/ack`, async (req) => {
     const b = parse(z.object({ ids: z.array(uuid("alert")).max(500).optional() }), req.body);
@@ -1094,16 +1110,16 @@ export async function callRuleRoutes(api: FastifyInstance, ctx: Ctx) {
   });
 
   // ---- usage and reports ------------------------------------------------------------------------
-  api.get<P>(`${base}/usage`, async (req) => read(req, async (c) => {
+  api.get<P>(`${base}/usage`, async (req) => readCalls(req, async (c, only) => {
     const q = parse(PeriodQuery, req.query);
     const tz = (await c.query("SELECT time_zone, currency FROM tenant_call_settings")).rows[0] ?? { time_zone: "Asia/Dubai", currency: "AED" };
     const start = q.date
       ? (q.period === "month" ? `${q.date.slice(0, 7)}-01` : q.date)
       : (await c.query(q.period === "day" ? "SELECT (now() AT TIME ZONE $1)::date::text AS d" : "SELECT date_trunc('month', now() AT TIME ZONE $1)::date::text AS d", [tz.time_zone])).rows[0].d;
     const rows = (await c.query(
-      `SELECT subject_type, subject_id, call_class, calls, seconds, cost FROM call_usage
-        WHERE period = $1 AND period_start = $2::date ORDER BY subject_type, subject_id, call_class`,
-      [q.period, start],
+      `SELECT u.subject_type, u.subject_id, u.call_class, u.calls, u.seconds, u.cost FROM call_usage u
+        WHERE u.period = $1 AND u.period_start = $2::date AND ${ownSubject("u", "$3")} ORDER BY u.subject_type, u.subject_id, u.call_class`,
+      [q.period, start, only],
     )).rows;
     return { period: q.period, period_start: start, time_zone: tz.time_zone, currency: tz.currency, rows };
   }));
@@ -1112,7 +1128,7 @@ export async function callRuleRoutes(api: FastifyInstance, ctx: Ctx) {
     to: z.string().datetime({ offset: true }),
     group_by: z.enum(["extension", "class", "trunk", "destination", "day"]).default("extension"),
   });
-  api.get<P>(`${base}/report`, async (req) => read(req, async (c) => {
+  api.get<P>(`${base}/report`, async (req) => readCalls(req, async (c, only) => {
     const q = parse(ReportQuery, req.query);
     const tz = (await c.query("SELECT time_zone FROM tenant_call_settings")).rows[0]?.time_zone ?? "Asia/Dubai";
     const key = {
@@ -1121,31 +1137,33 @@ export async function callRuleRoutes(api: FastifyInstance, ctx: Ctx) {
       trunk: "coalesce(t.name, '(unknown)')",
       // the destination country or area: the rate's prefix, else the first 4 characters
       destination: "coalesce(ch.rate_prefix, left(ch.dialed_e164, 4))",
-      day: "to_char(ch.start_stamp AT TIME ZONE $3, 'YYYY-MM-DD')",
+      day: "to_char(ch.start_stamp AT TIME ZONE $4, 'YYYY-MM-DD')",
     }[q.group_by];
     const r = await c.query(
       `SELECT ${key} AS key, count(*)::int AS calls, sum(ch.billsec)::bigint AS seconds, sum(ch.billed_seconds)::bigint AS billed_seconds,
               coalesce(sum(ch.cost), 0) AS cost, count(*) FILTER (WHERE ch.cost IS NULL)::int AS unrated, min(ch.currency) AS currency
          FROM call_charges ch LEFT JOIN sip_trunks t ON t.id = ch.trunk_id
-        WHERE ch.start_stamp >= $1 AND ch.start_stamp < $2 ${q.group_by === "day" ? "AND $3::text IS NOT NULL" : ""}
+        WHERE ch.start_stamp >= $1 AND ch.start_stamp < $2 AND ($3::text[] IS NULL OR ch.extension = ANY ($3))
         GROUP BY 1 ORDER BY ${q.group_by === "day" ? "1" : "cost DESC, calls DESC"} LIMIT 500`,
-      q.group_by === "day" ? [q.from, q.to, tz] : [q.from, q.to],
+      q.group_by === "day" ? [q.from, q.to, only, tz] : [q.from, q.to, only],
     );
     const denied = await c.query(
       `SELECT route_tag AS reason, count(*)::int AS calls FROM cdrs
-        WHERE start_stamp >= $1 AND start_stamp < $2 AND route_tag LIKE 'denied%' GROUP BY 1 ORDER BY 2 DESC`,
-      [q.from, q.to],
+        WHERE start_stamp >= $1 AND start_stamp < $2 AND route_tag LIKE 'denied%'
+          AND ($3::text[] IS NULL OR coalesce(caller_extension, caller_id_number) = ANY ($3)) GROUP BY 1 ORDER BY 2 DESC`,
+      [q.from, q.to, only],
     );
     return { group_by: q.group_by, rows: r.rows, denied: denied.rows };
   }));
-  api.get<P>(`${base}/charges`, async (req) => read(req, async (c) => {
+  api.get<P>(`${base}/charges`, async (req) => readCalls(req, async (c, only) => {
     const q = parse(z.object({ extension: z.string().regex(/^[0-9]{2,6}$/).optional(), limit: z.coerce.number().int().min(1).max(500).default(100) }), req.query);
     const r = await c.query(
       `SELECT ch.cdr_id, ch.call_uuid, ch.start_stamp, ch.extension, ch.dialed_e164, ch.call_class, t.name AS trunk_name, ch.rate_prefix,
               ch.billsec, ch.billed_seconds, ch.cost, ch.currency
          FROM call_charges ch LEFT JOIN sip_trunks t ON t.id = ch.trunk_id
-        WHERE ($1::text IS NULL OR ch.extension = $1) ORDER BY ch.start_stamp DESC LIMIT $2`,
-      [q.extension ?? null, q.limit],
+        WHERE ($1::text IS NULL OR ch.extension = $1) AND ($3::text[] IS NULL OR ch.extension = ANY ($3))
+        ORDER BY ch.start_stamp DESC LIMIT $2`,
+      [q.extension ?? null, q.limit, only],
     );
     return { items: r.rows };
   }));
