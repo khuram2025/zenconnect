@@ -271,9 +271,10 @@ async function main() {
     const rota = page.getByTestId("channel-post").filter({ hasText: "Holiday rota" });
     await rota.waitFor();
     ok((await rota.innerText()).includes("IMPORTANT") || (await rota.innerText()).toLowerCase().includes("important"), "the new post has its subject and the Important flag", await rota.innerText());
-    const saved = (await asSara<{ items: Array<Record<string, any>> }>("GET", `${C}/conversations/${general.id}/messages?posts=true&limit=10`)).items;
-    const rotaMsg = saved.find((m) => m.subject === "Holiday rota");
-    ok(rotaMsg?.priority === "important" && rotaMsg.thread_root === null, "the server stored the post with subject and importance", rotaMsg);
+    // The page shows the post at once ("Posting…"); the server has it a moment later.
+    const rotaMsg = await eventually("the server stored the post with its subject", async () =>
+      (await asSara<{ items: Array<Record<string, any>> }>("GET", `${C}/conversations/${general.id}/messages?posts=true&limit=10`)).items.find((m) => m.subject === "Holiday rota"));
+    ok(rotaMsg?.priority === "important" && rotaMsg.thread_root === null, "the stored post is important and starts a thread", rotaMsg);
 
     // ---- live posts in another channel and Activity ----
     await post(asDaniel, esc.id, { body: `<@${sara}> a caller on 2004 is asking for a manager about order 5521.`, priority: "urgent" });
