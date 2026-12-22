@@ -169,7 +169,7 @@ suite("public API with API keys (P3-13)", () => {
     const list = (await admin.get(`/tenants/${acme}/api-keys`)).body.items as Json[];
     const row = list.find((x) => x.id === k.id)!;
     expect(row.name).toBe("Website form");
-    expect(JSON.stringify(list)).not.toContain(k.key.split("_")[2]);
+    expect(JSON.stringify(list)).not.toContain(KEY_RE.exec(k.key)![2]);
     expect(row).not.toHaveProperty("secret_sha256");
     expect(row).not.toHaveProperty("key");
     // Another company sees none of it.
