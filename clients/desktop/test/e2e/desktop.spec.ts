@@ -53,9 +53,9 @@ async function openPage(page: Page, name: string, url: RegExp): Promise<void> {
 }
 const phonePages = {
   people: ["People", /\/acme\/phone$/],
-  calls: ["My calls", /\/acme\/phone\?tab=calls$/],
+  calls: ["Calls", /\/acme\/phone\?tab=calls$/],
   voicemail: ["Voicemail", /\/acme\/phone\?tab=voicemail$/],
-  settings: ["Phone settings", /\/acme\/phone\?tab=settings$/],
+  settings: ["Settings", /\/acme\/phone\?tab=settings$/],
 } as const;
 const openPhonePage = (page: Page, tab: keyof typeof phonePages = "people") =>
   openPage(page, phonePages[tab][0], phonePages[tab][1]);
@@ -378,7 +378,7 @@ test.describe.serial("ZenConnect desktop", () => {
     await cc.locator("#away-reason").selectOption("lunch");
     await cc.getByRole("button", { name: "Away", exact: true }).click();
     await expect.poll(() => fake.phone.agent.reason).toBe("lunch");
-    await expect(cc.getByTestId("agent-state")).toHaveText("Away (lunch)");
+    await expect(cc.getByTestId("agent-state")).toHaveText("Away: at lunch");
     await shot(page, "phone-call-center");
   });
 
@@ -412,7 +412,7 @@ test.describe.serial("ZenConnect desktop", () => {
     }
     await scan("phone dock");
     await page.keyboard.press("Escape");
-    await openPage(page, "Agent desktop", /\/acme\/agent/);
+    await openPage(page, "Agent workspace", /\/acme\/agent/);
     await expect(page.getByText("Sam Waiting").first()).toBeAttached(); // live data arrived (the column is hidden below 1024 px)
     // The waiting-callers list scrolls, so it takes keyboard focus (the column is hidden below 1024 px).
     const waitingList = page.getByRole("region", { name: "Waiting callers" });
