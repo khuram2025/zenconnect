@@ -70,6 +70,33 @@ zenctl restore-test                                   # the newest backup
 zenctl restore-test --file /mnt/zenconnect-backups/zenconnect-zcc-20261216T023000Z.zcbackup
 ```
 
+The report lists the parts with their times (unpack, files, database, checks), and System > Backups shows them, so
+you see when a growing database makes a restore slower.
+
+### Twice a year: recover the whole server on a spare one
+
+The monthly drill proves that the backup can be read. Only a full restore shows how long you would be without
+phones, and that calls work afterwards.
+
+1. **Cut the spare server off from the internet and from your carriers first**: its own network with one or two test
+   phones, nothing else. The restored system has the same trunk passwords, mailboxes and campaigns as the real one.
+   With a way out it would sign in at your carriers and take live calls, send mail and start campaigns.
+2. Note the time, then do section 4, steps 1 to 3, on the spare server.
+3. Register a test phone, call the echo service (9196) and another phone, and note the time again. That is your
+   recovery time. Add what the drill leaves out: noticing the failure, and getting a server ready.
+4. The restore itself writes its time down: **System > Backups** on the spare server shows it. To keep the record on
+   the real server, copy the newest `/opt/zenconnect/backups/status/runs/*-restore-*.json` to the same folder there.
+   It then appears in the list and under "Time to recover the server".
+5. Erase the spare server's data: it is a full copy of customer data.
+
+For comparison, `deploy/appliance/test/real-stack.sh --demo-data` does this drill on a test machine (4 processor cores,
+15.7 GB). On 22 December 2026, with 224,747 call records (a 1.1 GB database, a 143 MB backup) and hardly any
+recordings, the wiped server took a call again after 245 s. The restore was 123 s of that: 6 s to stop, 4 s for files,
+36 s for the database, 76 s to start. Recordings come on top, at the speed of the disk.
+
+A standby server (docs/runbooks/standby-server.md) takes over in seconds, but it copies mistakes too: a deleted
+queue is deleted on both. It does not replace backups or this drill.
+
 ## 4. Restore onto new hardware (the appliance is lost)
 
 Time needed: about 15 minutes plus the restore itself (the drill report shows how long the database
@@ -92,10 +119,14 @@ with Compose v2).
    ```sh
    zenctl restore /root/restore/zenconnect-<host>-<time>.zcbackup --passphrase-file /etc/zenconnect/backup-passphrase
    ```
+
+   The time it took, part by part, is written to `backups/status/runs/` and shown in **System > Backups**.
 4. Install the boot and backup units again (section 1, steps 2 to 4) and the policy file, then run
    `systemctl start zenconnect-backup.service` so the new box has its own first backup.
 5. Check: sign in to the console; **System status** shows every service up; place a test call
    between two extensions and one over each trunk; check that a recording plays.
+   If the AI gateway and integrations keep restarting, the release is older than this fix: run
+   `chmod 644 secrets/ai-gateway-callers/*.json` in the `stack` folder and restart those two.
 6. Things that are tied to the old box and need attention:
    - **Licence**: a licence bound to the old appliance id warns (calls continue) for 30 days. Ask
      your supplier for a licence for the new appliance id (System > Licence shows it).

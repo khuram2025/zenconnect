@@ -271,7 +271,7 @@ services:
     # FreeSWITCH writes recordings as freeswitch:freeswitch (gid 101), directories 750: consumers
     # of zc_recordings join that group to read them (read-only mount)
     group_add: ["101"]
-    mem_limit: 64m
+    mem_limit: 128m
     depends_on:
       nats:
         condition: service_healthy

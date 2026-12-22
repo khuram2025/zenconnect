@@ -50,9 +50,9 @@ image (`tests/webrtc`).
 
 | Service | Image | Listens | Memory limit |
 |---------|-------|---------|--------------|
-| Kamailio 6.0 (SIP edge) | built from `ubuntu:26.04` | `SIP_IP` udp/tcp 5060, tls 5061, wss 8443 | 160 MiB |
-| RTPEngine 12.2 (media relay) | built from `alpine:3.22` | `SIP_IP` 16384-16584/udp; control on 127.0.0.1 | 128 MiB |
-| FreeSWITCH 1.10 (PBX) | built from `alpine:3.22` | `SIP_IP`:5070 (not opened in ufw); RTP on 127.0.0.1 only | 384 MiB |
+| Kamailio 6.0 (SIP edge) | built from `ubuntu:26.04` | `SIP_IP` udp/tcp 5060, tls 5061, wss 8443 | 256 MiB |
+| RTPEngine 12.2 (media relay) | built from `alpine:3.22` | `SIP_IP` 16384-16584/udp (docs/ops/sizing.md); control on 127.0.0.1 | 512 MiB |
+| FreeSWITCH 1.10 (PBX) | built from `alpine:3.22` | `SIP_IP`:5070 (not opened in ufw); RTP on 127.0.0.1 only | 1 GiB |
 | Web phone (nginx + JsSIP) | built from `nginx:1.28-alpine` | `https://SIP_IP:8080` | 32 MiB |
 
 ### Tenants and credentials

@@ -3,7 +3,10 @@
 # with zenctl on this host, run the Phase 0 and Phase 1 checks against it, back it up, wipe
 # everything, install again and restore, then run the checks again.
 #
-#   deploy/appliance/test/real-stack.sh [--no-build] [--p1-checks "edge tls ..."]
+#   deploy/appliance/test/real-stack.sh [--no-build] [--demo-data] [--p1-checks "edge tls ..."]
+#
+# --demo-data fills the database with the Northwind demo company (half a year of calls) before the backup, so
+# that the recovery time is measured with a database of a realistic size.
 #
 # Needs what the phase tests need (Docker, jq, python3, sudo, SIPp) plus Go. Used by CI.
 set -uo pipefail
@@ -13,10 +16,12 @@ APP=$(cd "$HERE/.." && pwd)
 REPO=$(cd "$APP/../.." && pwd)
 COMPOSE_DIR="$REPO/deploy/compose"
 BUILD_FLAG=""
+DEMO=""
 P1_CHECKS="edge tls tenant xtenant register echo rtpengine topo srtp ext cdr voicemail conf"
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-build) BUILD_FLAG=--no-build; shift ;;
+    --demo-data) DEMO=1; shift ;;
     --p1-checks) P1_CHECKS=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -110,6 +115,13 @@ if zc install "$WORK/dist/zenconnect-$VERSION.zcb"; then pass "install ($(( $(da
 [ "$(sudo jq -r .current "$ROOT/state.json")" = "$VERSION" ] && pass "state shows $VERSION" || fail "state shows $VERSION"
 phase_checks installed
 
+if [ -n "$DEMO" ]; then
+  step "demo company"
+  if python3 "$REPO/deploy/demo/northwind.py" reset >"$WORK/demo.log" 2>&1; then
+    pass "demo data: $(docker compose -p zenconnect exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qtAX -c "SELECT (SELECT count(*) FROM cdrs) || \$\$ call records, database of \$\$ || pg_size_pretty(pg_database_size(current_database()))"')"
+  else fail "demo data"; tail -5 "$WORK/demo.log"; fi
+fi
+
 step "backup, wipe, reinstall, restore"
 pw_before=$(sudo grep '^POSTGRES_PASSWORD=' "$ROOT/stack/.env")
 ext_pw_before=$(sudo jq -r '."acme.local"."1001".password' "$ROOT/stack/secrets/sip-credentials.json")
@@ -121,6 +133,14 @@ sudo rm -rf -- "$ROOT/stack" "$ROOT/releases" "$ROOT/state.json" "$ROOT/backups"
 t0=$(date +%s)
 zc install "$WORK/dist/zenconnect-$VERSION.zcb" >"$WORK/reinstall.log" 2>&1 || { fail "reinstall"; tail -20 "$WORK/reinstall.log"; }
 if zc restore "$WORK/site.zcbackup"; then pass "restore onto a wiped host ($(( $(date +%s) - t0 ))s including install)"; else fail "restore"; dump_logs; fi
+# Recovery time: calls are possible again when a phone registers and hears the echo service.
+link_appliance_files
+if bash "$REPO/tests/phase1_test.sh" register echo >"$WORK/p1-first-call.log" 2>&1; then pass "first call $(( $(date +%s) - t0 ))s after the hardware was replaced (install, restore, start, the call itself)"
+else fail "first call after the restore"; grep -E '^(PASS|FAIL)' "$WORK/p1-first-call.log"; fi
+run=$(sudo sh -c "ls -t '$ROOT'/backups/status/runs/*-restore-*.json" 2>/dev/null | head -1)
+if [ -n "$run" ] && [ "$(sudo jq -r '.ok and .duration_ms > 0 and (.report.steps | length) == 5' "$run")" = true ]; then
+  pass "restore written down for System > Backups: $(sudo jq -r '"\(.duration_ms / 1000 | round)s (" + ([.report.steps[] | "\(.name) \(.seconds)s"] | join(", ")) + ")"' "$run")"
+else fail "restore written down for System > Backups"; fi
 [ "$(sudo grep '^POSTGRES_PASSWORD=' "$ROOT/stack/.env")" = "$pw_before" ] && pass "site secrets restored" || fail "site secrets restored"
 [ "$(sudo jq -r '."acme.local"."1001".password' "$ROOT/stack/secrets/sip-credentials.json")" = "$ext_pw_before" ] \
   && pass "extension passwords restored" || fail "extension passwords restored"

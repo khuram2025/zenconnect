@@ -80,6 +80,11 @@ restart. `node ci/check-limits.mjs <your compose file>` checks the first two (ru
    the carrier's real channel limit on each trunk; a trunk without a limit is not held back.
 6. **Media relay** (only where it is needed): next section.
 
+## Number of calls
+
+The default settings leave room for 40 calls at once. More need more audio ports, in the settings and in the
+firewall: docs/ops/sizing.md. How close the server is to its limits: **System > Capacity**.
+
 ## Browser phones on strict networks (media relay)
 
 Browser phones send audio straight to RTPEngine's UDP ports. Where a network blocks those, calls connect
