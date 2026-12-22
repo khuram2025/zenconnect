@@ -21,7 +21,7 @@ import { CallHistoryView } from "@/components/phone/CallHistoryView";
 import { tenantPath, useMe, useTenantId } from "@/lib/session";
 import { audioPrefs, canPickOutput, isTestDevice, listAudioDevices, micConstraints, micProblem, routeOutput, setAudioPrefs, type DeviceList } from "@/lib/audio";
 import type { Softphone } from "@/lib/softphone";
-import { useFavorites, usePhonePrefs, useRefreshOnCallEnd, type CallType } from "@/lib/call-history";
+import { useFavorites, usePhonePrefs, type CallType } from "@/lib/call-history";
 
 // ---------------------------------------------------------------------------------------------
 // API shapes (routes/phone.ts)
@@ -96,9 +96,8 @@ export function PhonePage() {
     retry: false,
     refetchInterval: 30_000,
   });
-  useRefreshOnCallEnd(tid, sp, me?.user.extension);
   const call = useCall(sp);
-  const ready = !!sp && sp.enabled && sp.status === "ready" && !sp.call;
+  const ready = !!sp?.canAdd;
   const onHistory = (n:string) => {setFocusNumber(n);setTab("calls")};
   const consumeFocus = useCallback(() => setFocusNumber(null), []);
 
@@ -407,6 +406,15 @@ function SettingsPanel({ tid, sp }: { tid: string; sp: Softphone | null }) {
             <p className="text-[12.5px] text-muted-fg">Registers your extension here so calls ring in this app.</p>
           </div>
           <Switch id="phone-on" checked={sp.enabled} onCheckedChange={sp.setEnabled} />
+        </div>
+      )}
+      {sp && (
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <label htmlFor="call-waiting" className="text-[13.5px] font-medium">Call waiting</label>
+            <p className="text-[12.5px] text-muted-fg">A second caller shows on screen with a soft beep while you talk. When off, they hear a busy tone.</p>
+          </div>
+          <Switch id="call-waiting" checked={sp.callWaiting} onCheckedChange={sp.setCallWaiting} />
         </div>
       )}
 

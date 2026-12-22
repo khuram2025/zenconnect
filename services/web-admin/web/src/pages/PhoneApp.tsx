@@ -4,12 +4,13 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDownLeft, ArrowUpRight, ChevronLeft, ContactRound, Delete, Download, Grid3x3, History, Phone, QrCode, Settings, Video, Volume2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, ApiError, del, errorText, post } from "@/lib/api";
-import { useSoftphone } from "@/lib/softphone";
+import { useSoftphone, type Softphone } from "@/lib/softphone";
 import { dialDigits } from "@/lib/saudi-dial";
 import { clearInstall, installEvent, type InstallEvent, phonePath, readPairCode } from "@/lib/phone-app";
 import type { HistoryItem } from "@/lib/call-history";
 import { UserPhoneQr } from "@/components/UserPhoneQr";
 import { ImagePair, PairScanner } from "@/components/phone/PairScanner";
+import { ParkedCalls } from "@/components/phone/Calls";
 import { InCall, Keypad } from "@/components/phone/parts";
 import { CallAlerts, PendingCall, useAlerts } from "@/components/phone/CallAlerts";
 import { Permissions } from "@/components/phone/PhoneDetails";
@@ -109,7 +110,9 @@ export default function PhoneApp({pairing}:{pairing:string}){
 }
 
 function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
-  const sp=useSoftphone(me.tid,true);
+  const line=useSoftphone(me.tid,true);
+  const sp:Softphone={...line,missed:0,markMissedSeen:()=>{}};
+  const qc=useQueryClient();
   const [signingOut,signOut]=useState(false);
   const alerts=useAlerts(me.tid+":"+me.extension,signingOut);
   const [view,select]=useState<View>(tabs.find(t=>t[0]===start)?.[0]??"dial");
@@ -132,7 +135,9 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
     if(!sp.lastEnded)return;
     if(sp.lastEnded.result==="missed") toast.message("Missed call from "+(sp.lastEnded.peerName||sp.lastEnded.peer));
     if(sp.lastEnded.result==="failed") toast.error(sp.lastEnded.reason||"Call failed. Check the number and microphone.");
-    if(view==="calls")void recent.refetch();
+    // The phone system writes a call to the history when it ends.
+    const timer=setTimeout(()=>void qc.invalidateQueries({queryKey:["my-calls",me.tid]}),1500);
+    return ()=>clearTimeout(timer);
   },[sp.lastEnded]);
   useEffect(()=>{
     const update=()=>{network(navigator.onLine);if(!document.hidden && navigator.onLine && !sp.call && sp.status==="failed")sp.retry();};
@@ -161,9 +166,10 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
     </header>
     <main className="zp-main" key={sp.call?.id||view}>
       {sp.call?<section className="zp-active" role={sp.call.state==="ringing"?"alertdialog":"region"} aria-label={sp.call.state==="ringing"?"Incoming call":"Call controls"}>
-        <InCall sp={sp} now={clock}/>
+        <InCall sp={sp} now={clock} tenant={me.tid}/>
       </section>:<>
       <PendingCall alerts={alerts} sp={sp}/>
+      {view==="dial"&&online&&<div className="mb-3 empty:hidden"><ParkedCalls tid={me.tid} sp={sp}/></div>}
       {!online?<p className="zp-install">Reconnect to make and receive calls.</p>:!sp.enabled?<Button onClick={()=>sp.setEnabled(true)}>Enable phone</Button>:sp.status==="failed"?
         <div role="alert" className="mb-4 text-sm">{sp.error}<Button variant="secondary" onClick={sp.retry}>Retry</Button></div>:
         !armed && view==="dial"?<button className="zp-arm" onClick={()=>void enable()}><Volume2 size={18}/>Enable microphone &amp; test ring</button>:null}

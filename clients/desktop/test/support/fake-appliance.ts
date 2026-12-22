@@ -33,6 +33,8 @@ export interface FakeAppliance {
     agent: { state: string; reason: string | null; since: string };
     voicemail: Array<{ id: string; created_at: string; read_at: string | null; caller_name: string; caller_number: string; duration_seconds: number }>;
     audioFetches: number;
+    /** Start times of the calls 1001 missed and has not looked at (the phone system's call history). */
+    missed: string[];
     /** Slows the directory search down, to test keys pressed before the results arrive. */
     directoryDelayMs: number;
   };
@@ -120,6 +122,7 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
     agent: { state: "logged_out", reason: null, since: new Date().toISOString() },
     voicemail: [{ id: "5b7c2f1e-0a1b-4c2d-8e3f-405162738495", created_at: new Date(Date.now() - 600_000).toISOString(), read_at: null, caller_name: "Omar Caller", caller_number: "1002", duration_seconds: 8 }],
     audioFetches: 0,
+    missed: [],
     directoryDelayMs: 0,
   };
   const me = {
@@ -184,6 +187,15 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
             { extension: "1003", name: "Lobby phone", label: null, is_me: false, user_id: null },
           ];
           return json(res, 200, { items: all.filter((x) => !q || x.extension.startsWith(q) || x.name.toLowerCase().includes(q)), truncated: false });
+        }
+        if (p === "/api/v1/tenants/t1/me/calls" && req.method === "GET") return json(res, 200, { extension: "1001", items: [], next_cursor: null });
+        if (p === "/api/v1/tenants/t1/me/calls/summary") {
+          const n = phone.missed.length;
+          return json(res, 200, { extension: "1001", missed_new: n, seen_at: null, last_missed_at: phone.missed.at(-1) ?? null, today: { total: n, missed: n, incoming: n, outgoing: 0, talk_seconds: 0 } });
+        }
+        if (p === "/api/v1/tenants/t1/me/calls/seen" && req.method === "POST") {
+          phone.missed = [];
+          return json(res, 200, { ok: true });
         }
         if (p === "/api/v1/tenants/t1/me/voicemail" && req.method === "GET") {
           const items = phone.voicemail.map((m) => ({ ...m, folder: "inbox", audio: true }));
@@ -288,6 +300,7 @@ export async function startFakeAppliance(opts: FakeOptions): Promise<FakeApplian
       if (legs) {
         const other = legs[0] === ws ? legs[1] : legs[0];
         if (method === "BYE" || method === "CANCEL") sipLog.push(method);
+        if (method === "CANCEL" && other === regs.get("1001")) phone.missed.push(new Date().toISOString());
         return other.send(raw);
       }
       if (method === "ACK") return; // ACK for our own 401/407

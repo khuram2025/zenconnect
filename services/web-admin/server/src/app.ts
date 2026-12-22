@@ -44,6 +44,7 @@ import { wallboardRoutes } from "./routes/wallboard.js";
 import { aiAgentRegistryRoutes } from "./routes/ai-agent-registry.js";
 import { aiEvalRoutes } from "./routes/ai-evals.js";
 import { phoneRoutes } from "./routes/phone.js";
+import { phoneCallRoutes } from "./routes/phone-calls.js";
 import { callHistoryRoutes } from "./routes/call-history.js";
 import { analyticsCallRoutes } from "./routes/analytics-calls.js";
 import { callIntelligenceRoutes } from "./routes/call-intelligence.js";
@@ -238,6 +239,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     await recordingRoutes(api, ctx);
     await recordingLibraryRoutes(api, ctx);
     await phoneRoutes(api, ctx);
+    await phoneCallRoutes(api, ctx);
     await callHistoryRoutes(api, ctx);
     await analyticsCallRoutes(api, ctx);
     await callIntelligenceRoutes(api, ctx);

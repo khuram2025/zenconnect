@@ -46,16 +46,16 @@ const peerState = () => peer.evaluate(() => (window as any).peer.state());
 
 /** Opens a page from the sidebar; below 1024 px the sidebar is behind "Open navigation". */
 async function openPage(page: Page, name: string, url: RegExp): Promise<void> {
-  const link = page.getByRole("link", { name, exact: true });
+  const link = page.getByRole("link", { name: new RegExp(`^${name}(\\s*\\d+ new)?$`) }); // the count is part of the name
   if (!(await link.first().isVisible())) await page.getByRole("button", { name: "Open navigation" }).click();
   await link.filter({ visible: true }).first().click();
   await expect(page).toHaveURL(url);
 }
 const phonePages = {
   people: ["People", /\/acme\/phone$/],
-  calls: ["My calls", /\/acme\/phone\?tab=calls$/],
+  calls: ["Calls", /\/acme\/phone\?tab=calls$/],
   voicemail: ["Voicemail", /\/acme\/phone\?tab=voicemail$/],
-  settings: ["Phone settings", /\/acme\/phone\?tab=settings$/],
+  settings: ["Settings", /\/acme\/phone\?tab=settings$/],
 } as const;
 const openPhonePage = (page: Page, tab: keyof typeof phonePages = "people") =>
   openPage(page, phonePages[tab][0], phonePages[tab][1]);
@@ -116,13 +116,13 @@ test.describe.serial("ZenConnect desktop", () => {
     await page.locator("input[type=email], input[name=email]").first().fill("dana@acme.local");
     await page.locator("input[type=password]").first().fill("desk-secret");
     await page.locator("button[type=submit]").first().click();
-    await expect(page).toHaveURL(/\/acme\/agent/);
+    await expect(page).toHaveURL(/\/acme\/phone\?tab=home$/); // where an agent starts since the workspace redesign
     await expect.poll(() => zc((z) => z.phone.status), { timeout: 30_000 }).toBe("ready");
     expect(fake.registered("1001")).toBe(true);
     expect(fake.sipLog).toContain("REGISTER 1001");
     expect(await zc((z) => z.tray.statusLine)).toBe("Extension 1001 · Ready");
     expect(await zc((z) => z.signedIn)).toBe(true);
-    await shot(page, "console-agent-desktop");
+    await shot(page, "console-home");
     if (process.platform === "linux") {
       // Start at sign-in is on by default: an XDG autostart entry that opens hidden in the tray.
       const entry = readFileSync(join(userData, "xdg", "autostart", "zenconnect.desktop"), "utf8");
@@ -378,7 +378,7 @@ test.describe.serial("ZenConnect desktop", () => {
     await cc.locator("#away-reason").selectOption("lunch");
     await cc.getByRole("button", { name: "Away", exact: true }).click();
     await expect.poll(() => fake.phone.agent.reason).toBe("lunch");
-    await expect(cc.getByTestId("agent-state")).toHaveText("Away (lunch)");
+    await expect(cc.getByTestId("agent-state")).toHaveText("Away: at lunch");
     await shot(page, "phone-call-center");
   });
 
@@ -412,8 +412,9 @@ test.describe.serial("ZenConnect desktop", () => {
     }
     await scan("phone dock");
     await page.keyboard.press("Escape");
-    await openPage(page, "Agent desktop", /\/acme\/agent/);
-    await expect(page.getByText("Sam Waiting").first()).toBeAttached(); // live data arrived (the column is hidden below 1024 px)
+    await openPage(page, "Agent workspace", /\/acme\/agent/);
+    // Live data arrived: one line per queue with how many wait (the column is hidden below 1024 px).
+    await expect(page.locator('[aria-label="Waiting callers"]')).toContainText("3 waiting");
     // The waiting-callers list scrolls, so it takes keyboard focus (the column is hidden below 1024 px).
     const waitingList = page.getByRole("region", { name: "Waiting callers" });
     if (await waitingList.isVisible()) {
@@ -446,7 +447,7 @@ test.describe.serial("ZenConnect desktop", () => {
     await app.close();
     app = await electron.launch(EXE ? { executablePath: EXE, args: [], env: baseEnv } : { executablePath: ELECTRON, args: [APP_DIR], env: baseEnv });
     const page = await consolePage();
-    await expect(page).toHaveURL(/\/acme\/agent/);
+    await expect(page).toHaveURL(/\/acme\/phone\?tab=home$/); // where an agent starts since the workspace redesign
     await expect.poll(() => zc((z) => z.phone.status), { timeout: 30_000 }).toBe("ready");
   });
 });

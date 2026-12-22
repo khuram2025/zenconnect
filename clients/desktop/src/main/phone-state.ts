@@ -2,7 +2,7 @@
  * What the desktop shows for the console's phone state: tray icon, tooltip, badge, and whether
  * an incoming-call alert should be up. Pure, so it is unit-tested.
  */
-import type { HostPhoneState } from "../../../../services/web-admin/web/src/lib/host-bridge";
+import type { HostCall, HostPhoneState } from "../../../../services/web-admin/web/src/lib/host-bridge";
 
 export type { HostPhoneState, HostCommand, HostCommandResult, HostCall } from "../../../../services/web-admin/web/src/lib/host-bridge";
 
@@ -22,6 +22,10 @@ export function trayView(s: HostPhoneState, signedIn: boolean): TrayView {
   const ext = s.extension ? `Extension ${s.extension}` : "ZenConnect";
   const badge = s.missed > 0 ? s.missed : 0;
   const missed = badge ? ` · ${badge} missed` : "";
+  if (s.call?.state === "talking" && s.waiting) {
+    const who = s.waiting.peerName ? `${s.waiting.peerName} (${s.waiting.peer})` : s.waiting.peer;
+    return { icon: "ringing", tooltip: `ZenConnect: ${who} is waiting`, statusLine: `Waiting: ${who}`, badge };
+  }
   if (s.call) {
     const who = s.call.peerName ? `${s.call.peerName} (${s.call.peer})` : s.call.peer;
     if (s.call.state === "ringing") return { icon: "ringing", tooltip: `ZenConnect: incoming call from ${who}`, statusLine: `Incoming call: ${who}`, badge };
@@ -37,9 +41,15 @@ export function trayView(s: HostPhoneState, signedIn: boolean): TrayView {
   }
 }
 
+/** The caller to answer: the call that rings, or the one waiting while another call goes on. */
+export function ringingCall(s: HostPhoneState): HostCall | null {
+  if (s.call?.direction === "incoming" && s.call.state === "ringing") return s.call;
+  return s.waiting ?? null;
+}
+
 /** The incoming-call alert is up while a call rings and the user is not looking at the console. */
 export function wantsRingAlert(s: HostPhoneState, consoleFocused: boolean): boolean {
-  return !!s.call && s.call.direction === "incoming" && s.call.state === "ringing" && !consoleFocused;
+  return !!ringingCall(s) && !consoleFocused;
 }
 
 /** Restarting for an update drops calls, so it waits until the phone is idle. */
@@ -54,11 +64,11 @@ export function sanitizeState(raw: unknown): HostPhoneState | null {
   const statuses = ["none", "off", "connecting", "ready", "failed"];
   if (!statuses.includes(r.status as string)) return null;
   const s200 = (v: unknown) => (typeof v === "string" ? v.slice(0, 200) : null);
-  let call: HostPhoneState["call"] = null;
-  const c = r.call as Record<string, unknown> | null;
-  if (c && typeof c === "object") {
-    if (!["incoming", "outgoing"].includes(c.direction as string) || !["ringing", "dialing", "talking"].includes(c.state as string)) return null;
-    call = {
+  const readCall = (v: unknown): HostCall | null | undefined => {
+    const c = v as Record<string, unknown> | null;
+    if (!c || typeof c !== "object") return null;
+    if (!["incoming", "outgoing"].includes(c.direction as string) || !["ringing", "dialing", "talking"].includes(c.state as string)) return undefined;
+    return {
       id: s200(c.id) ?? "",
       direction: c.direction as "incoming" | "outgoing",
       peer: s200(c.peer) ?? "unknown",
@@ -69,13 +79,17 @@ export function sanitizeState(raw: unknown): HostPhoneState | null {
       muted: !!c.muted,
       held: !!c.held,
     };
-  }
+  };
+  const call = readCall(r.call);
+  const waiting = readCall(r.waiting);
+  if (call === undefined || waiting === undefined) return null;
   return {
     bridge: Number(r.bridge) || 1,
     status: r.status as HostPhoneState["status"],
     error: s200(r.error),
     extension: s200(r.extension),
     call,
+    ...(waiting ? { waiting } : {}),
     missed: Math.max(0, Math.min(999, Math.floor(Number(r.missed) || 0))),
   };
 }

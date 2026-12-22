@@ -121,6 +121,12 @@ suite("phone features for native clients and the console", () => {
     expect((await phone.post("/phone-app/my-qr",{},headers)).status).toBe(401);
     expect((await phone.get(base+"/agent/sip",headers)).body.extension).toBe("1001");
     expect((await phone.get(base+"/me/calls",headers)).status).toBe(200);
+    // The phone app parks and keeps calls too (503: no phone system in this test), but only with these methods.
+    expect((await phone.get(base+"/agent/parked",headers)).status).toBe(503);
+    expect((await phone.post(base+"/agent/park",{sip_call_id:"a"},headers)).status).toBe(503);
+    expect((await phone.post(base+"/agent/phone-calls",{action:"back",sip_call_ids:["a"],at:1},headers)).status).toBe(503);
+    expect((await phone.post(base+"/directory",{},headers)).status).not.toBe(200);
+    expect((await phone.post(base+"/agent/dial",{to:"1002"},headers)).status).toBe(401);
     expect((await phone.get(base+"/directory",headers)).status).toBe(200);
     expect((await phone.get(base+"/agent/sip")).status).toBe(401);
     expect((await phone.get("/auth/me",headers)).status).toBe(401);
@@ -296,6 +302,47 @@ suite("phone features for native clients and the console", () => {
       bus.request = orig;
       delete bus.hasNats;
       await dbi.admin.query("UPDATE extension_settings SET hidden=false WHERE tenant_id=$1", [acme]);
+    }
+  });
+
+  it("parks and keeps calls only for the caller's own extension, and says why not", async () => {
+    const base = `/tenants/${acme}/agent`;
+    expect((await alice.post(`${base}/park`, { sip_call_id: "abc@x" })).body.code).toBe("phone_system_unavailable");
+    const asked: Array<{ subject: string; data: any }> = [];
+    let answer: Record<string, unknown> = { ok: true, slot: "7001", code: "7001" };
+    const bus = h.bus as any;
+    const orig = bus.request;
+    Object.defineProperty(bus, "hasNats", { get: () => true, configurable: true });
+    bus.request = async (subject: string, env: any) => {
+      asked.push({ subject, data: env.data });
+      return answer;
+    };
+    try {
+      const parked = await alice.post(`${base}/park`, { sip_call_id: "abc@x", peer: "1002", peer_name: "Bob", extension: "1002" });
+      expect(parked).toMatchObject({ status: 200, body: { slot: "7001", code: "7001" } });
+      // The extension comes from the session, never from the request.
+      expect(asked.at(-1)).toEqual({ subject: `zc.${acme}.pbx.cmd.park`, data: { extension: "1001", sip_call_id: "abc@x", peer: "1002", peer_name: "Bob" } });
+      expect((await alice.post(`${base}/phone-calls`, { action: "leaving", sip_call_ids: ["a", "b"], at: 5 })).status).toBe(204);
+      expect(asked.at(-1)).toEqual({ subject: `zc.${acme}.pbx.cmd.phone_calls`, data: { extension: "1001", action: "leaving", sip_call_ids: ["a", "b"], at: 5 } });
+      expect((await alice.post(`${base}/phone-calls`, { action: "leaving", sip_call_ids: [], at: 5 })).status).toBe(422);
+      expect((await alice.post(`${base}/park`, { sip_call_id: "a b" })).status).toBe(422);
+
+      answer = { ok: true, enabled: true, calls: [{ slot: "7001", code: "7001", number: "1002", name: "", parked_at: 1700000000, parked_by: "1001" }] };
+      expect((await alice.get(`${base}/parked`)).body).toEqual({ enabled: true, items: [{ slot: "7001", code: "7001", number: "1002", name: null, parked_at: "2023-11-14T22:13:20.000Z", parked_by: "1001" }] });
+      for (const [code, status, words] of [["park_off", 409, /turned off/], ["park_full", 409, /in use/], ["call_gone", 409, /ended/], ["odd", 502, /could not/]] as const) {
+        answer = { ok: false, code };
+        const r = await alice.post(`${base}/park`, { sip_call_id: "abc" });
+        expect([r.status, r.body.code]).toEqual([status, code]);
+        expect(r.body.detail).toMatch(words);
+      }
+      const n = asked.length;
+      expect((await dev.post(`${base}/park`, { sip_call_id: "abc" })).status).toBe(403);
+      expect((await alice.get(`/tenants/${globex}/agent/parked`)).status).toBe(404);
+      expect((await client(h.app).get(`${base}/parked`)).status).toBe(401);
+      expect(asked).toHaveLength(n);
+    } finally {
+      bus.request = orig;
+      delete bus.hasNats;
     }
   });
 

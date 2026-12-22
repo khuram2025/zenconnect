@@ -2,7 +2,7 @@ import "./call-panel.css";
 import { publicPilot } from "@/lib/pilot";
 import { useEffect, useRef, useState } from "react";
 import { LinkExtension } from "./LinkExtension";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import { Minus, Maximize2, Grid3x3, History, MicOff, Phone, PhoneIncoming, PhoneMissed, PhoneOff } from "lucide-react";
@@ -15,6 +15,7 @@ import { useNow } from "@/lib/live";
 import { usePhone } from "@/lib/phone";
 import { errorText } from "@/lib/api";
 import type { Softphone } from "@/lib/softphone";
+import { ParkedCalls } from "./Calls";
 import { ConnectionProblem, Dialer, InCall, RecentCalls, StatusDot } from "./parts";
 import { tenantPath } from "@/lib/session";
 
@@ -34,10 +35,10 @@ export function PhonePanel({ tid, sp, now, compact, onDialled }: { tid: string; 
 
   if (sp.call) return null;
 
-  function callBack(n: string) {
+  function callBack(n: string, name?: string) {
     if (sp.enabled && sp.status === "ready") {
       try {
-        sp.dial(n);
+        sp.dial(n, name);
         onDialled?.();
       } catch (e) {
         toast.error(errorText(e));
@@ -76,15 +77,14 @@ export function PhonePanel({ tid, sp, now, compact, onDialled }: { tid: string; 
           </button>
         ))}
       </div>
+      {sp.enabled && <ParkedCalls tid={tid} sp={sp} />}
       {tab === "keypad" && <Dialer key={prefill?.k ?? 0} tid={tid} sp={sp} initial={prefill?.n} compact={compact} onDialled={onDialled} />}
       {tab !== "keypad" && (
         <div className="max-h-[320px] overflow-y-auto scroll-thin">
-          <RecentCalls sp={sp} filter={tab === "missed" ? "missed" : "all"} onCall={callBack} />
+          <RecentCalls tid={tid} sp={sp} filter={tab === "missed" ? "missed" : "all"} onCall={callBack} />
         </div>
       )}
-      {tab !== "keypad" && sp.log.length > 0 && (
-        <button type="button" onClick={sp.clearLog} className="block w-full text-center text-[11.5px] text-muted-fg hover:text-fg">Clear call history</button>
-      )}
+      {tab !== "keypad" && <Link to={tenantPath(tid, "phone?tab=calls")} className="block w-full text-center text-[11.5px] text-muted-fg hover:text-fg">All calls</Link>}
     </div>
   );
 }
@@ -163,7 +163,7 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
         <Popover.Trigger asChild>
           <button
             type="button"
-            aria-label={c ? "Show call controls" : "New call · Dial pad"+(sp?.extension?" · "+sp.extension:"")+(sp?.missed?" · "+sp.missed+" missed":"")}
+            aria-label={c ? "Show call controls" : "New call"+(sp?.missed?" "+(sp.missed > 9 ? "9+" : sp.missed)+" missed":"")+" · Dial pad"+(sp?.extension?" · "+sp.extension:"")}
             data-active={!!c}
             data-testid="phone-dock"
             className={cn(
@@ -246,6 +246,9 @@ function CallPanel({sp}:{sp:Softphone}) {
     window.addEventListener("zc:restore-call",restore);
     return ()=>window.removeEventListener("zc:restore-call",restore);
   },[]);
+  // A second caller must not be missed because the call controls are minimized.
+  const waiting=sp.waiting.length;
+  useEffect(()=>{if(waiting)minimize(false);},[waiting]);
   const video=c.state==="talking" && (c.video.local || c.video.remote);
   return <section role={incoming?"alertdialog":"region"} aria-label={incoming?"Incoming call":"Call controls"}
     data-testid={incoming?"incoming-call":"call-panel"}

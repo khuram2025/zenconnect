@@ -325,7 +325,12 @@ export const TASKS: HelpTask[] = [
     title: "Make calls, use voicemail and find colleagues",
     steps: [
       "Open Workspace > Phone & people to call a number or a colleague, see who is free, and start a video call.",
-      "\"My calls\" lists your calls; \"Voicemail\" plays your messages.",
+      "\"My calls\" lists your calls from every phone and browser you use; \"Voicemail\" plays your messages.",
+      "When someone calls while you talk, they show as waiting: \"Hold and answer\" takes the call and puts the first one on hold, \"Resume\" goes back. Phone settings has a switch to turn call waiting off.",
+      "To pass a call on, press \"Transfer\" and type a colleague's name. \"Ask first\" lets you talk to them while the caller waits, then \"Complete transfer\" connects the two.",
+      "\"Add call\" and then \"Merge\" puts everyone in one conversation. It lasts while this page is open.",
+      "\"Park\" puts the caller on hold for the whole company and shows a code. Anyone can dial that code, or press \"Pick up\" under \"Parked calls\" in the phone. After three minutes the call rings you again.",
+      "You can refresh the page during a call: the call goes on. A call that is still ringing ends, and closing the page ends your calls.",
       "Team chat (Collaborate > Team chat) is for quick questions to colleagues during a call.",
     ],
   },

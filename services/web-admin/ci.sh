@@ -139,6 +139,8 @@ if [ -n "${TEST_PG_ADMIN_URL:-}" ]; then
   fi
   # one-to-one calls switching to video, browser to browser through a tiny SIP relay
   npx tsx e2e/video-call.e2e.ts
+  # several calls at once: call waiting, a page refresh during calls, transfer after asking, conference audio, park
+  npx tsx e2e/multi-call.e2e.ts
   # Team page, Teams-style (chats, teams and channels, threaded posts, Activity) against the real collab service,
   # built from services/collab; axe light/dark at 320/768/1440
   if command -v go >/dev/null; then

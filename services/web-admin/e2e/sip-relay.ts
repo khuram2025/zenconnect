@@ -2,7 +2,7 @@
  * A tiny SIP-over-WebSocket registrar and relay for browser-to-browser tests (RFC 7118 framing, no
  * media). It accepts every REGISTER, then routes each request by its Request-URI user (an extension
  * or a JsSIP contact id) and each response back to the socket that sent the request. Only for tests:
- * no authentication, no Record-Route, no forking.
+ * no authentication, no Record-Route, no forking, and a transfer is only recorded, not carried out.
  */
 import { createServer, type Server } from "node:http";
 import { createHash } from "node:crypto";
@@ -63,6 +63,7 @@ function readFrames(buf: Buffer): { texts: string[]; rest: Buffer; close: boolea
 }
 
 const header = (msg: string, name: string) => new RegExp(`^${name}:\\s*(.*)$`, "im").exec(msg)?.[1]?.trim() ?? null;
+const tag = (s: string | null) => /;tag=([^;>\s]+)/.exec(s ?? "")?.[1] ?? "";
 const uriUser = (s: string | null) => (s ? /sips?:([^@;>]+)@/.exec(s)?.[1] ?? null : null);
 
 export class SipRelay {
@@ -72,6 +73,10 @@ export class SipRelay {
   /** Call-ID + CSeq -> the socket that sent the request (to route its responses) */
   private pending = new Map<string, Sock>();
   readonly log: string[] = [];
+  /** Transfers asked for (the relay plays the phone system: it takes the REFER and reports success). */
+  readonly refers: Array<{ callId: string; from: string | null; referTo: string }> = [];
+  /** Dialogs set up through the relay, by Call-ID: the tags of the caller and of the one who answered. */
+  readonly dialogs = new Map<string, { caller: string; answerer: string }>();
 
   constructor() {
     this.server = createServer((_req, res) => res.writeHead(426).end());
@@ -109,6 +114,7 @@ export class SipRelay {
     if (first.startsWith("SIP/2.0")) {
       // response: back to whoever sent the request
       const to = this.pending.get(`${callId} ${cseq}`);
+      if (/^SIP\/2\.0 200/.test(first) && cseq.endsWith("INVITE") && !this.dialogs.has(callId)) this.dialogs.set(callId, { caller: tag(header(msg, "From")), answerer: tag(header(msg, "To")) });
       if (to && to !== from) to.send(msg);
       return;
     }
@@ -130,6 +136,16 @@ export class SipRelay {
       if (contact) lines.push(`Contact: ${contact.replace(/;expires=\d+/, "")};expires=300`);
       lines.push("Content-Length: 0", "", "");
       from.send(lines.join("\r\n"));
+      return;
+    }
+    if (method === "REFER") {
+      this.refers.push({ callId, from: uriUser(header(msg, "From")), referTo: decodeURIComponent(header(msg, "Refer-To") ?? "") });
+      this.reply(from, msg, 202, "Accepted");
+      from.send([
+        `NOTIFY sip:${uriUser(header(msg, "Contact"))}@relay.invalid;transport=ws SIP/2.0`, `Via: SIP/2.0/WS relay.invalid;branch=z9hG4bK${Date.now()}`, "Max-Forwards: 70",
+        `From: ${header(msg, "To")}`, `To: ${header(msg, "From")}`, `Call-ID: ${callId}`, "CSeq: 900000 NOTIFY", `Event: refer;id=${cseq.split(" ")[0]}`,
+        "Subscription-State: terminated;reason=noresource", "Contact: <sip:relay@relay.invalid;transport=ws>", "Content-Type: message/sipfrag", "Content-Length: 16", "", "SIP/2.0 200 OK\r\n",
+      ].join("\r\n"));
       return;
     }
     const target = this.byUser.get(uriUser(ruri ?? "") ?? "");

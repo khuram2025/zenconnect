@@ -55,6 +55,27 @@ describe("desktop host bridge (web/src/lib/host-bridge.ts)", () => {
     expect(runHostCommand(null, { type: "dial", number: "1002" }).ok).toBe(false);
   });
 
+  it("answers and declines the caller who waits, and leaves the call in front alone", () => {
+    const next: HostCall = { ...ringing, id: "c2", peer: "1003", peerName: null };
+    const p = fakePhone({ call: talking, waiting: [next], answerCall: vi.fn(), declineCall: vi.fn() });
+    expect(toHostState(p).waiting).toMatchObject({ id: "c2", peer: "1003", state: "ringing" });
+    expect(toHostState(fakePhone({ call: talking, waiting: [] }))).not.toHaveProperty("waiting");
+    expect(runHostCommand(p, { type: "answer" }).ok).toBe(true);
+    expect(p.answerCall).toHaveBeenCalledWith("c2");
+    expect(runHostCommand(p, { type: "decline" }).ok).toBe(true);
+    expect(p.declineCall).toHaveBeenCalledWith("c2");
+    // Hanging up is for the call in front, also while somebody waits.
+    expect(runHostCommand(p, { type: "hangup" }).ok).toBe(true);
+    expect(p.hangup).toHaveBeenCalledOnce();
+    expect(p.answer).not.toHaveBeenCalled();
+    expect(p.decline).not.toHaveBeenCalled();
+    // The call in front still rings: answer is for that one.
+    const both = fakePhone({ call: ringing, waiting: [next], answerCall: vi.fn() });
+    runHostCommand(both, { type: "answer" });
+    expect(both.answer).toHaveBeenCalledOnce();
+    expect(both.answerCall).not.toHaveBeenCalled();
+  });
+
   it("turns phone errors into a result instead of throwing", () => {
     const p = fakePhone({ dial: () => { throw new Error("Finish the current call first"); } });
     expect(runHostCommand(p, { type: "dial", number: "1002" })).toEqual({ ok: false, error: "Finish the current call first" });

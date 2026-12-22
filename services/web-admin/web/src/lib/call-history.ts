@@ -147,7 +147,7 @@ export function useCallSummary(tid: string, enabled = true) {
  * line had anywhere else (desk phone, other app, a call that rang me and went to voicemail), seen
  * through the live line state collab streams. The PBX writes the CDR at hangup.
  */
-export function useRefreshOnCallEnd(tid: string, sp: Softphone | null, ext: string | null | undefined) {
+export function useRefreshOnCallEnd(tid: string, sp: Pick<Softphone, "lastEnded"> | null, ext: string | null | undefined) {
   const qc = useQueryClient();
   const c = useCollab();
   const last = sp?.lastEnded?.id;

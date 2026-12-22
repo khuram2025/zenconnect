@@ -54,6 +54,7 @@ the call/extension (else tenant_mismatch):
                                     an agent whose call ended without it hearing; ok:false means unknown.
   zc.<tid>.pbx.cmd.registrations  {} -> {ok, extensions: ["1001", ...]}: the tenant's extensions with a phone registered
                                     now (desk phone, softphone, app); collab seeds presence with it.
+  zc.<tid>.pbx.cmd.phone_calls | park | parked   browser phone: calls kept over a page refresh, call parking (phonecalls.py)
 Registration events (core NATS, not stored): zc.<tid>.pbx.registration.changed {extension, registered} when an
   extension goes from no phone registered to at least one, or back (sofia::register|unregister|expire).
 Agent desktop (web-admin): zc.<tid>.pbx.cmd.set_state|hangup|hold|resume|transfer|answer
@@ -103,6 +104,7 @@ import extstatus
 import featurecodes
 import vmretention
 import ivr
+import phonecalls
 import queuenotify
 
 log = logging.getLogger("pbx-control")
@@ -619,6 +621,7 @@ class Control:
         self.ivr = ivr.Runtime(self)
         self.xs = extstatus.ExtStatus(self)   # extension status globals for call handling (023-025, 036)
         self.fc = featurecodes.FeatureCodes(self, uuid7, now_iso)  # *3 status, *62/*63, hot desking (048/049)
+        self.phones = phonecalls.PhoneCalls(self)  # browser phone: page refresh, park
         self.vmr = vmretention.Retention(self, vmretention.Db(self.fc.db))  # voicemail retention (057)
         self.registered = {}     # (tid, ext) -> a phone is registered (last state published)
         self.trunk_events = TrunkEvents()
@@ -3205,6 +3208,12 @@ class Control:
                 reply = await self.vm_update(tid, req)
             elif (area, action) == ("pbx", "registrations"):
                 reply = await self.registrations(tid, req)
+            elif (area, action) == ("pbx", "phone_calls"):
+                reply = await self.phones.calls(tid, req)
+            elif (area, action) == ("pbx", "park"):
+                reply = await self.phones.park(tid, req)
+            elif (area, action) == ("pbx", "parked"):
+                reply = await self.phones.parked(tid, req)
             elif (area, action) == ("pbx", "calls_alive"):
                 reply = await self.calls_alive(tid, req)
             elif (area, action) == ("pbx", "trunk_check"):
@@ -3288,7 +3297,8 @@ async def main():
     ctl.capture = sipcapture.Capture(ctl,SIP_IP)
     ctl.capture.start()
     for subj in ("zc.*.call.cmd.*", "zc.*.pbx.cmd.device_check_sync", "zc.*.pbx.cmd.vm_list", "zc.*.pbx.cmd.vm_update",
-                 "zc.*.pbx.cmd.registrations", "zc.*.pbx.cmd.trunk_check", "zc.*.pbx.cmd.vm_retention_run", "zc.*.pbx.cmd.calls_alive"):
+                 "zc.*.pbx.cmd.registrations", "zc.*.pbx.cmd.trunk_check", "zc.*.pbx.cmd.vm_retention_run", "zc.*.pbx.cmd.calls_alive",
+                 "zc.*.pbx.cmd.phone_calls", "zc.*.pbx.cmd.park", "zc.*.pbx.cmd.parked"):
         await nc.subscribe(subj, queue="pbx-control", cb=ctl.on_command)
     for action in ("set_state", "answer", "hold", "resume", "hangup", "transfer"):
         await nc.subscribe(f"zc.*.pbx.cmd.{action}", queue="pbx-control", cb=ctl.on_desktop)

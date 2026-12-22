@@ -22,6 +22,12 @@ def a(s):
     return quoteattr(str(s))
 
 
+def direct_call_lines():
+    """ZC_DIRECT_CALL_LINES: direct calls one extension may have at a time (1 to 9, 4 unless set)."""
+    v = os.getenv("ZC_DIRECT_CALL_LINES", "").strip()
+    return int(v) if re.fullmatch(r"[1-9]", v) else 4
+
+
 def directory_xml(t, pins):
     dom = t["sip_domain"]
     users = []
@@ -351,16 +357,18 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
     parts.append(groups.pickup_legs_xml(t))
     pk = features.extra_legs(t, groups.has_pickup(t))
 
-    # Single-line browser phones. Only direct calls between classic
+    # Browser phones: how many direct calls one extension has at a time (call waiting and consult calls
+    # need more than one; 1 gives the second caller a busy tone). Only direct calls between classic
     # extensions enter this rule. Preserve custom forwarding and inbound routes.
     simple = sorted(present - handled.keys())
     if tid and tid in os.getenv("ZC_DIRECT_CALL_TENANTS", "").split(",") and simple:
         lines = "|".join(simple)
+        most = direct_call_lines()
         parts.append(f"""
     <extension name="zc_direct_guard" continue="true">
       <condition field="${{zc_dir}}:${{zc_caller_ext}}:${{destination_number}}" expression="^internal:({lines}):({lines})$">
-        <action application="limit" data="hash zc_direct {dom}_$1 1 !USER_BUSY"/>
-        <action application="limit" data="hash zc_direct {dom}_$2 1 !USER_BUSY"/>
+        <action application="limit" data="hash zc_direct {dom}_$1 {most} !USER_BUSY"/>
+        <action application="limit" data="hash zc_direct {dom}_$2 {most} !USER_BUSY"/>
         <action application="export" data="media_timeout_audio=20000"/>
         <action application="export" data="media_hold_timeout=1800000"/>
         <action application="set" data="continue_on_fail=NO_ANSWER,NO_USER_RESPONSE,ALLOTTED_TIMEOUT"/>
