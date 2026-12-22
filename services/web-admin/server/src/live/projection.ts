@@ -200,6 +200,22 @@ export interface Alert { id: string; at: number; severity: "info" | "warning" | 
   /** "emergency": someone dialled an emergency number. Others come from the supervisor AI. */
   kind?: "emergency" }
 
+export type MonitorMode = "listen" | "whisper" | "barge";
+/** A supervisor on a live call (ADR 0036). `since`: when they joined, or while their phone rings, when they asked. */
+export interface LiveMonitor {
+  id: string;
+  call_id: string;
+  mode: MonitorMode;
+  /** paused: a payment is being taken, the supervisor hears nothing. */
+  state: "ringing" | "active" | "paused" | "ended";
+  supervisor_user_id: string;
+  supervisor_name: string;
+  agent_extension: string;
+  /** Whether the company tells the agent. False: nothing of this may reach the agent's screen. */
+  agent_notified: boolean;
+  since: number;
+}
+
 /** How long an emergency call stays on the supervisors' screens. */
 export const EMERGENCY_ALERT_MS = 30 * 60_000;
 export const emergencyAlerts = (alerts: Alert[], now = Date.now()) => alerts.filter((a) => a.kind === "emergency" && now - a.at < EMERGENCY_ALERT_MS);
@@ -272,6 +288,8 @@ export class TenantLive {
   agents = new Map<string, LiveAgent>();
   queues = new Map<string, QueueStat>();
   alerts: Alert[] = [];
+  /** Supervisors on calls now, by session id. */
+  monitors = new Map<string, LiveMonitor>();
   transcripts = new Map<string, Segment[]>();
   suggestions = new Map<string, Suggestion[]>();
   /** "Detected so far" chips by call id (P2-09). */
@@ -463,6 +481,11 @@ export class TenantLive {
     switch (env.type) {
       case "zc.agent.state_changed":
         this.agentChanged(d, at);
+        break;
+
+      case "zc.monitor.updated":
+        if (d.state === "ended") this.monitors.delete(String(d.id));
+        else this.monitors.set(String(d.id), d as LiveMonitor);
         break;
 
       // Someone dialled an emergency number: shown until it is EMERGENCY_ALERT_MS old, also after the call ends.
@@ -782,6 +805,7 @@ export class TenantLive {
       agents: [...this.agents.values()].sort((a, b) => a.extension.localeCompare(b.extension)),
       queues: [...this.queues.values()].sort((a, b) => a.name.localeCompare(b.name)),
       alerts: this.alerts,
+      monitors: [...this.monitors.values()],
     };
   }
 
@@ -799,6 +823,7 @@ export class TenantLive {
       if (!q.external) t.targets.set(q.name, { goal: q.service_level_goal_pct ?? null, limit: q.abandon_limit_pct ?? null });
     });
     t.alerts = [...s.alerts];
+    (s.monitors ?? []).forEach((m) => t.monitors.set(m.id, { ...m }));
     t.last_event_at = s.server_time;
     return t;
   }
