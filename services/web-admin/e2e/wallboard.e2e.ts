@@ -84,7 +84,7 @@ const boardFor = (view: View) => {
       bq(QS, "Support", { goal_pct: 80, limit_pct: 5, offered: 120, answered: 112, ai: 57, people: 55, abandoned: 6, ai_share_pct: 50.9, first_reply_seconds: 80, msg_waiting: messaging || view === "all" ? 1 : 0,
         msg_waiting_since: messaging || view === "all" ? new Date(Date.now() - 20_000).toISOString() : null, msg_in_progress: voice || ai ? 0 : 1,
         sl_answered: 90, sl_within: 63, sl_abandoned: 10 }),
-      bq(QB, "Billing", { offered: 60, answered: 58, ai: 14, people: 44, abandoned: 2, ai_share_pct: 24.1, first_reply_seconds: 130, languages: ["en"] }),
+      bq(QB, "Billing", { offered: 60, answered: 58, ai: 14, people: 44, abandoned: 2, ai_share_pct: 24.1, first_reply_seconds: 130, languages: ["en"], display_name: "Billing_Team" }),
       bq(QO, "Order tracking", { goal_pct: 80, limit_pct: 8, offered: 23, answered: 22, ai: 0, people: 22, abandoned: 0, ai_share_pct: 0, languages: ["ar"] }),
     ],
     hours,
@@ -192,6 +192,7 @@ try {
     check(support.includes("Below target") && support.includes("Service level 72.2%, goal 80% · 10% hung up, limit 5%") && support.includes("Goal 80%"), "Support row flagged, with its goal and abandon limit for screen readers", support);
     check(/Support EN · AR .*\b3 0:4\d\b.*72%.*\b2 51%/.test(support), "Support row: languages, callers and a chat waiting with the longest wait, service level, in progress (call and chat), AI share", support);
     const billing = await rowText(page, "Billing");
+    check(billing.includes("Billing Team") && !(await page.locator("body").innerText()).includes("Billing_Team"), "a queue name is shown without underscores", billing);
     check(!billing.includes("Below target") && billing.includes("No goal set") && billing.includes("50%") && billing.includes("24%"), "a queue with no goal is not flagged at 50% (80% is a reference only)", billing);
     const orders = await rowText(page, "Order tracking");
     check(orders.includes("Order tracking AR") && orders.includes("0%"), "a queue the ACD has not reported on yet still shows its day", orders);

@@ -17,6 +17,7 @@ import { SentimentBar } from "@/components/live";
 import { cn } from "@/lib/cn";
 import { duration, phone, time } from "@/lib/format";
 import { zoneName } from "@/lib/zone";
+import { displayQueue } from "@/lib/pilot";
 import { ApprovalsPanel } from "@/components/ApprovalsPanel";
 import {
   axisFor, CHANNEL_LABEL, hourColumn, initialsOf, MOOD_LABEL, SHIFT_LABEL, useBoard, VIEW_LABEL, wallModel,
@@ -372,7 +373,7 @@ function QueueName({ q }: { q: QueueRow }) {
   return (
     <td className={cn(TD, "max-w-[260px]")}>
       <span className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-        <b className="font-semibold">{q.name}</b>
+        <b className="font-semibold">{displayQueue(q.name)}</b>
         {q.languages.length > 0 && <span className="text-[10.5px] uppercase text-muted-fg" title="Languages customers use on this queue (last 30 days)">{q.languages.join(" · ")}</span>}
         {q.below.length > 0 && <span title={missed}><StatusPill tone="danger" className="below-target px-2 py-px">Below target</StatusPill><span className="sr-only">{missed}</span></span>}
       </span>
@@ -393,7 +394,7 @@ function QueueLine({ q, now, messaging }: { q: QueueRow; now: number; messaging:
       ) : (
         <td className={cn(TD, "pl-3.5")} title={q.goal !== null ? `Goal ${q.goal}%${q.slaSeconds ? ` answered within ${q.slaSeconds} s` : ""}` : `No goal set${q.slaSeconds ? `; answer time ${q.slaSeconds} s` : ""}`}>
           <span className="flex items-center gap-2">
-            <Bar value={sl} target={q.goal ?? undefined} className="w-[74px] shrink-0" label={`Service level, ${q.name}`} />
+            <Bar value={sl} target={q.goal ?? undefined} className="w-[74px] shrink-0" label={`Service level, ${displayQueue(q.name)}`} />
             <span className={cn("tabular", low && "font-semibold text-danger dark:text-red-300")}>{sl === null ? "–" : `${sl}%`}</span>
             <span className="sr-only">{q.goal !== null ? `Goal ${q.goal}%` : "No goal set"}</span>
           </span>
@@ -402,7 +403,7 @@ function QueueLine({ q, now, messaging }: { q: QueueRow; now: number; messaging:
       <td className={cn(TD, NUM)}>{q.inProgress}</td>
       <td className={cn(TD, "pl-3.5")}>
         <span className="flex items-center gap-2">
-          <Bar value={q.aiShare} color={C_AI} className="w-[60px] shrink-0" label={`AI share, ${q.name}`} />
+          <Bar value={q.aiShare} color={C_AI} className="w-[60px] shrink-0" label={`AI share, ${displayQueue(q.name)}`} />
           <span className="tabular">{q.aiShare === null ? "–" : `${Math.round(q.aiShare)}%`}</span>
         </span>
       </td>
@@ -420,7 +421,7 @@ function AiQueueRow({ q }: { q: QueueRow }) {
       <td className={cn(TD, NUM)}>{fmt(q.people)}</td>
       <td className={cn(TD, "pl-3.5")}>
         <span className="flex items-center gap-2">
-          <Bar value={rate} color={C_AI} className="w-[74px] shrink-0" label={`AI resolution, ${q.name}`} />
+          <Bar value={rate} color={C_AI} className="w-[74px] shrink-0" label={`AI resolution, ${displayQueue(q.name)}`} />
           <span className="tabular">{rate === null ? "–" : `${rate}%`}</span>
         </span>
       </td>
@@ -689,7 +690,7 @@ function TargetBanner({ items }: { items: QueueRow[] }) {
         <ul className="mt-0.5 space-y-0.5">
           {items.map((q) => (
             <li key={q.key}>
-              <b className="font-medium">{q.name}</b>:{" "}
+              <b className="font-medium">{displayQueue(q.name)}</b>:{" "}
               {[
                 q.below.includes("service_level") && q.serviceLevel !== null ? `service level ${q.serviceLevel}% (goal ${q.goal}%)` : null,
                 q.below.includes("abandon") && q.abandonRate !== null ? `${q.abandonRate}% hung up waiting (limit ${q.limit}%)` : null,
