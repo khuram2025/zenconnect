@@ -46,7 +46,7 @@ const peerState = () => peer.evaluate(() => (window as any).peer.state());
 
 /** Opens a page from the sidebar; below 1024 px the sidebar is behind "Open navigation". */
 async function openPage(page: Page, name: string, url: RegExp): Promise<void> {
-  const link = page.getByRole("link", { name, exact: true });
+  const link = page.getByRole("link", { name: new RegExp(`^${name}(\\s*\\d+ new)?$`) }); // the count is part of the name
   if (!(await link.first().isVisible())) await page.getByRole("button", { name: "Open navigation" }).click();
   await link.filter({ visible: true }).first().click();
   await expect(page).toHaveURL(url);
@@ -413,7 +413,8 @@ test.describe.serial("ZenConnect desktop", () => {
     await scan("phone dock");
     await page.keyboard.press("Escape");
     await openPage(page, "Agent workspace", /\/acme\/agent/);
-    await expect(page.getByText("Sam Waiting").first()).toBeAttached(); // live data arrived (the column is hidden below 1024 px)
+    // Live data arrived: one line per queue with how many wait (the column is hidden below 1024 px).
+    await expect(page.locator('[aria-label="Waiting callers"]')).toContainText("3 waiting");
     // The waiting-callers list scrolls, so it takes keyboard focus (the column is hidden below 1024 px).
     const waitingList = page.getByRole("region", { name: "Waiting callers" });
     if (await waitingList.isVisible()) {

@@ -163,7 +163,7 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
         <Popover.Trigger asChild>
           <button
             type="button"
-            aria-label={c ? "Show call controls" : "New call · Dial pad"+(sp?.extension?" · "+sp.extension:"")+(sp?.missed?" · "+sp.missed+" missed":"")}
+            aria-label={c ? "Show call controls" : "New call"+(sp?.missed?" "+(sp.missed > 9 ? "9+" : sp.missed)+" missed":"")+" · Dial pad"+(sp?.extension?" · "+sp.extension:"")}
             data-active={!!c}
             data-testid="phone-dock"
             className={cn(
