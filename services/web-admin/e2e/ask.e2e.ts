@@ -219,7 +219,8 @@ try {
     const errors: string[] = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.goto(url + "/analytics");
-    await page.getByRole("button", { name: "Ask AI" }).click();
+    // The page's own button: the top bar has another "Ask AI", which opens the assistant.
+    await page.getByRole("main").getByRole("button", { name: "Ask AI" }).click();
     const dlg = page.getByRole("dialog", { name: "Ask your contact center" });
     await dlg.waitFor();
     check(await page.locator("#ask-cc").evaluate((e) => e === document.activeElement), "Ask AI opens the dialog with the question box focused");
@@ -271,7 +272,7 @@ try {
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       check(overflow <= 0, `${theme} ${width}px: no sideways scroll`, overflow);
       await page.goto(url + "/analytics");
-      await page.getByRole("button", { name: "Ask AI" }).click();
+      await page.getByRole("main").getByRole("button", { name: "Ask AI" }).click();
       await page.locator("#ask-cc").fill("Service level by queue last week");
       await page.keyboard.press("Enter");
       await page.getByTestId("ask-answer").waitFor();

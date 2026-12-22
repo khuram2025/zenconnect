@@ -181,7 +181,7 @@ export function CallsView({ viewSwitch }: { viewSwitch?: ReactNode }) {
       <strong className="text-fg">Internal QA · {P.internal_avg==null?"No scores":P.internal_avg.toFixed(1)+" / 100"} ({P.internal_scored??0})</strong>
       <span>{P.ai_summaries??0} AI summaries</span><span>{P.scored} AI scores</span><span>{P.reviewed??0} reviewed</span><span>{P.rules_only??0} rules only</span>
       <button className="text-primary hover:underline" onClick={()=>toggle("has","partial")}>{P.partial??0} incomplete evaluations</button>
-      <span>{P.placeholders??0} legacy markers excluded</span></div>}
+      <span>{P.placeholders??0} without a real transcript</span></div>}
       <Card className="mt-4 min-w-0">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 pt-4 sm:px-5">
           <h2 className="text-[14px] font-semibold tracking-tight">Calls</h2>
@@ -270,7 +270,8 @@ const td = "px-2 py-2 align-middle";
 
 function CallsTable({ rows, open, tid, dim }: { rows: CallRow[]; open: (c: CallRow) => void; tid: string; dim: boolean }) {
   return (
-    <div role="region" aria-label="Calls" tabIndex={0} className={cn("scroll-thin w-full overflow-x-auto rounded-md transition-opacity", dim && "opacity-60")}>
+    // relative: the screen-reader-only texts in the table are absolutely placed, and must scroll with it instead of widening the page.
+    <div role="region" aria-label="Calls" tabIndex={0} className={cn("scroll-thin relative w-full overflow-x-auto rounded-md transition-opacity", dim && "opacity-60")}>
       <table className="w-full border-collapse text-[12.5px]" data-testid="ci-table">
         <caption className="sr-only">Calls, newest first. Open a call for its transcript, summary and quality score.</caption>
         <thead>

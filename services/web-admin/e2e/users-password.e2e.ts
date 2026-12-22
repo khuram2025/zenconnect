@@ -139,7 +139,7 @@ try {
     await page.getByRole("button", { name: "Add user" }).first().click();
     await page.getByLabel("Full name").fill("Omar Gen");
     await page.getByLabel("Work e-mail").fill("omar@northwind.demo");
-    await page.getByLabel("Extension").click();
+    await dialog(page).getByLabel("Extension").click();
     await page.getByRole("option", { name: /2102/ }).click();
     await dialog(page).getByRole("button", { name: "Add user" }).click();
     await page.getByRole("dialog", { name: "Omar Gen can now sign in" }).waitFor();
@@ -187,13 +187,13 @@ try {
     await page.evaluate(() => localStorage.clear());
     await page.goto(url + "/login");
     await page.getByTestId("login-extension").click();
-    await page.getByLabel("Extension").fill("1001");
+    await page.getByRole("textbox", { name: "Extension" }).fill("1001");
     await page.getByLabel("Password", { exact: true }).fill("abcde");
     await page.getByRole("button", { name: "Sign in" }).click();
     await page.getByText("The company, extension or password is not correct").waitFor();
     check(!("tenant" in (lastPost("/auth/login")?.body ?? {})), "extension alone is looked up in the site company (no company code sent)", lastPost("/auth/login")?.body);
     await page.getByRole("button", { name: "Extension in another company?" }).click();
-    await page.getByLabel("Company").fill("acme");
+    await page.getByRole("textbox", { name: "Company" }).fill("acme");
     await page.getByRole("button", { name: "Sign in" }).click();
     await page.waitForURL((u) => !u.pathname.startsWith("/login"));
     const sent = lastPost("/auth/login")?.body ?? {};
@@ -201,10 +201,10 @@ try {
     signedIn = false;
     await ctx.clearCookies();
     await page.goto(url + "/login");
-    await page.getByLabel("Company").waitFor();
-    check(await page.getByLabel("Company").inputValue() === "acme", "the other company is remembered for next time");
+    await page.getByRole("textbox", { name: "Company" }).waitFor();
+    check(await page.getByRole("textbox", { name: "Company" }).inputValue() === "acme", "the other company is remembered for next time");
     await page.getByRole("button", { name: "Extension at Northwind Demo" }).click();
-    check(await page.getByLabel("Company").count() === 0, "\"Extension at Northwind Demo\" goes back to the site company");
+    check(await page.getByRole("textbox", { name: "Company" }).count() === 0, "\"Extension at Northwind Demo\" goes back to the site company");
     signedIn = true;
     check(errors.length === 0, "no page errors", errors);
     await ctx.close();
@@ -236,7 +236,7 @@ try {
       await page.goto(url + "/login");
       await page.getByTestId("login-extension").click();
       await page.getByRole("button", { name: "Extension in another company?" }).click();
-      await page.getByLabel("Company").waitFor();
+      await page.getByRole("textbox", { name: "Company" }).waitFor();
       await page.waitForTimeout(200);
       const v = await axe(page);
       check(v.length === 0, `axe ${theme} ${width}px sign-in, extension in another company: no violations`, v);

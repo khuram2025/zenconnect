@@ -1,10 +1,10 @@
 /**
  * Call intelligence, the calls view and the call record. Serves dist/web with a stand-in for the console's own
  * API (routes/call-intelligence.ts, same shapes as its tests) and checks:
- *   - /intelligence opens on Calls: six tiles from the period's totals, the "scored by AI" pill, reasons as
- *     chips, the list with customer, who handled it, reason and summary, mood, score and outcome;
+ *   - /intelligence opens on Calls: six tiles from the period's totals, how many conversations the AI scored,
+ *     topics as chips, the list with from and to, time and length, topic and summary, tone, score, analysis and outcome;
  *   - tiles, chips, selects and the search box narrow the list through the API and the page address, the
- *     count follows, Clear filters resets, Show more calls pages with the cursor, Trends keeps its own view;
+ *     count and the tiles follow (marked "Filtered results"), Clear filters resets, Show more calls pages with the cursor, Trends keeps its own view;
  *   - a row opens the call's record: header facts, AI summary with follow-ups and the AI agent's part, the
  *     transcript of both parts (Arabic right to left with its translation, switch to hide it, search),
  *     quality scores for the person's and the AI agent's part with evidence that moves the player, the
@@ -221,17 +221,18 @@ try {
     // The list.
     const head = await text(page, "main");
     check(await page.getByRole("radio", { name: "Calls" }).getAttribute("aria-checked") === "true", "opens on the Calls view");
-    check(head.includes("100% scored by AI"), "pill: share of conversations scored", head.slice(0, 200));
+    check(head.includes("8,888 of 8,888 AI-scored"), "pill: share of conversations scored", head.slice(0, 200));
     check((await text(page, '[data-testid="tile-calls"]')).includes("9,323") && (await text(page, '[data-testid="tile-calls"]')).includes("5,479 answered by people"), "tile: calls", await text(page, '[data-testid="tile-calls"]'));
     check((await text(page, '[data-testid="tile-ai"]')).includes("3,047") && (await text(page, '[data-testid="tile-ai"]')).includes("33% of calls"), "tile: resolved by AI", await text(page, '[data-testid="tile-ai"]'));
-    check((await text(page, '[data-testid="tile-score"]')).includes("89.8") && (await text(page, '[data-testid="tile-score"]')).includes("1,342 below the pass mark"), "tile: quality score");
+    check((await text(page, '[data-testid="tile-score"]')).includes("89.8") && (await text(page, '[data-testid="tile-score"]')).includes("1,342 below pass · all calls"), "tile: quality score", await text(page, '[data-testid="tile-score"]'));
     check((await text(page, '[data-testid="tile-mood"]')).includes("640") && (await text(page, '[data-testid="tile-mood"]')).includes("8,888 calls with tone data"), "tile: negative tone", await text(page, '[data-testid="tile-mood"]'));
     check((await text(page, '[data-testid="tile-review"]')).includes("275"), "tile: to review");
     check((await text(page, '[data-testid="ci-count"]')).includes("9,323 calls · last 7 days"), "count of the period", await text(page, '[data-testid="ci-count"]'));
     const first = await text(page, '[data-testid="ci-row"]');
-    check(["Fatima Mansour", "+971 555 555 306", "Layla Haddad", "after AI agent Noor", "Delivery delay", "Order arrived late", "🙂", "Positive", "91", "Answered"].every((s) => first.includes(s)), "row: customer, who handled it, reason, summary, mood, score, outcome", first);
+    // Who handled the call is on the record (checked below), not in the list, since the list shows From → To.
+    check(["Incoming call", "Fatima Mansour (+971555555306) → +97145550100", "inbound · #999", "3:30 · Arabic", "Delivery delay", "Order arrived late", "🙂", "Positive", "91 out of 100, passed", "Ready", "From transcript", "Answered", "Review"].every((s) => first.includes(s)), "row: from and to, length, language, topic, summary, tone, score, analysis, outcome", first);
     const rows = await page.getByTestId("ci-row").allInnerTexts();
-    check(rows.length === 4 && rows[1]!.includes("Rayan") && rows[1]!.includes("Resolved by AI") && rows[3]!.includes("Nobody spoke to the customer") && rows[3]!.includes("Abandoned"), "rows: AI-only and abandoned calls read as such", rows.map((r) => r.replace(/\s+/g, " ")));
+    check(rows.length === 4 && rows[1]!.includes("Rayan (AI agent)") && rows[1]!.includes("Resolved by AI") && /^Incoming call, abandoned/.test(rows[3]!.trim()) && rows[3]!.includes("No recording") && rows[3]!.includes("Unrated") && rows[3]!.includes("Ineligible") && rows[3]!.includes("Abandoned"), "rows: AI-only and abandoned calls read as such", rows.map((r) => r.replace(/\s+/g, " ")));
     const sp = new URLSearchParams(lastAsk("call-intelligence/calls?").split("?")[1]);
     const days = (Date.now() - Date.parse(sp.get("from") ?? "")) / 86_400_000;
     check(Math.abs(days - 7) < 0.01 && sp.get("limit") === "50", "asks for the last 7 days, 50 at a time", [days, sp.get("limit")]);
@@ -247,9 +248,11 @@ try {
     check(new URL(page.url()).searchParams.get("handled") === "ai" && lastAsk("calls?").includes("handled=ai"), "tile narrows the list to AI agents' calls", page.url());
     check(await page.getByTestId("tile-ai").getAttribute("aria-pressed") === "true", "the pressed tile says so");
     check((await text(page, '[data-testid="ci-count"]')).includes("1 call match"), "count follows the filters", await text(page, '[data-testid="ci-count"]'));
-    check((await text(page, '[data-testid="tile-calls"]')).includes("9,323"), "tiles keep the period's totals while the list is narrowed");
+    const narrowedTile = await text(page, '[data-testid="tile-calls"]');
+    check(/^Calls 1 /.test(narrowedTile) && (await text(page, "main")).includes("Filtered results · last 7 days"), "tiles count the narrowed list, and the page says so", narrowedTile);
     await page.getByTestId("tile-ai").click();
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="ci-row"]').length >= 4);
+    check((await text(page, '[data-testid="tile-calls"]')).includes("9,323") && (await text(page, "main")).includes("All calls · last 7 days"), "tiles return to the period's totals when the filter is off", await text(page, '[data-testid="tile-calls"]'));
     await page.getByTestId("ci-topics").getByRole("button", { name: /Refund status/ }).click();
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="ci-row"]').length === 1);
     check(new URL(page.url()).searchParams.get("topic") === "Refund status" && (await text(page, '[data-testid="ci-row"]')).includes("Jose Murphy"), "a reason chip narrows the list", page.url());
