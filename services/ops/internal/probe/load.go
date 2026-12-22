@@ -16,13 +16,14 @@ import (
 
 // Load is how busy the server is (measured by the host-network helper).
 type Load struct {
-	At         time.Time `json:"at"`
-	CPUPct     float64   `json:"cpu_pct"` // of all cores, since the report before
-	MemTotal   uint64    `json:"mem_total_bytes"`
-	MemFree    uint64    `json:"mem_available_bytes"`
-	Calls      int       `json:"calls"`       // with audio through the relay
-	PortsUsed  int       `json:"ports_used"`  // audio ports of the relay's outside address
-	PortsTotal int       `json:"ports_total"` // 0 = not known
+	At       time.Time `json:"at"`
+	CPUPct   float64   `json:"cpu_pct"` // of all cores, since the report before
+	MemTotal uint64    `json:"mem_total_bytes"`
+	MemFree  uint64    `json:"mem_available_bytes"`
+	// Legs: phones and outside lines with audio through the relay. A call between two phones is two.
+	Legs       int `json:"call_legs"`
+	PortsUsed  int `json:"ports_used"`  // audio ports of the relay's outside address
+	PortsTotal int `json:"ports_total"` // 0 = not known
 }
 
 // MemPct is the memory in use, in percent.
@@ -139,11 +140,11 @@ func (l *Load) relay(ctx context.Context, addr string) error {
 	if st == nil {
 		st = dict(v)
 	}
-	calls, ok := dict(st["currentstatistics"])["sessionstotal"].(int64)
+	legs, ok := dict(st["currentstatistics"])["sessionstotal"].(int64)
 	if !ok {
 		return errors.New("no sessions in the answer")
 	}
-	l.Calls = int(calls)
+	l.Legs = int(legs)
 	ifs, _ := st["interfaces"].([]any)
 	for _, i := range ifs {
 		p := dict(dict(i)["ports"])

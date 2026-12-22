@@ -40,7 +40,7 @@ func healthy(at time.Time) *probe.Snapshot {
 		Backups: probe.Backups{Configured: true, LastBackup: &probe.BackupRun{Kind: "backup", OK: true}, LastSuccess: &ok,
 			LastRestoreTest: &probe.BackupRun{Kind: "restore_test", OK: true}, LastRestoreOK: &drill},
 		Licence: probe.LicenceInfo{State: "valid"},
-		Load:    &probe.Load{At: at, CPUPct: 20, MemTotal: 100, MemFree: 60, Calls: 40, PortsUsed: 160, PortsTotal: 1000},
+		Load:    &probe.Load{At: at, CPUPct: 20, MemTotal: 100, MemFree: 60, Legs: 40, PortsUsed: 160, PortsTotal: 1000},
 		Pair: &probe.Pair{At: at, Node: "a", Role: "active", Peer: probe.PairMember{Name: "b", Reachable: true, Role: "standby", Ready: true},
 			Witness: probe.PairMember{Name: "w", Reachable: true}, Last: &probe.Takeover{At: at.Add(-time.Hour), From: "b", To: "a", Reason: "switchover", Seconds: 12}},
 	}

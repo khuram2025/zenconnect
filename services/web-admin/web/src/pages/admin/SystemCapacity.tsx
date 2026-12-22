@@ -22,12 +22,12 @@ const RANGES: Array<{ value: Range; label: string }> = [
 interface History {
   range: Range; step_seconds: number; at: string[];
   avg: Record<string, Array<number | null>>; max: Record<string, Array<number | null>>; now?: Record<string, number>;
-  load?: { calls: number; ports_used: number; ports_total: number; mem_total_bytes: number } | null;
+  load?: { call_legs: number; ports_used: number; ports_total: number; mem_total_bytes: number } | null;
 }
 
 /** The figures, in the order they usually run out. `high`: where the alert for it starts (services/ops alerts). */
 const FIGURES: Array<{ key: string; label: string; unit?: "percent"; high?: number; hint: string }> = [
-  { key: "calls", label: "Calls at the same time", hint: "Calls with audio, phone to phone included" },
+  { key: "call_legs", label: "Phones and lines on a call", hint: "A call between two phones counts as two" },
   { key: "audio_ports_pct", label: "Audio ports in use", unit: "percent", high: 80, hint: "A new call without a free port is refused" },
   { key: "cpu_pct", label: "Processor", unit: "percent", high: 85, hint: "All cores together; audio suffers above 85%" },
   { key: "memory_pct", label: "Memory", unit: "percent", high: 92, hint: "Without what can be freed" },

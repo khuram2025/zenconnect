@@ -17,7 +17,7 @@ import (
 
 // The figures kept besides the state of each component ("up." + its id: 100 while it works, 0 while it does not).
 const (
-	Calls    = "calls"
+	Legs     = "call_legs"
 	Waiting  = "queue_waiting"
 	Ports    = "audio_ports_pct"
 	CPU      = "cpu_pct"
@@ -53,7 +53,7 @@ func Figures(s *probe.Snapshot) map[string]float64 {
 	if l := s.Load; l != nil {
 		f[CPU], f[Memory] = l.CPUPct, l.MemPct()
 		if l.PortsTotal > 0 {
-			f[Calls], f[Ports] = float64(l.Calls), l.PortsPct()
+			f[Legs], f[Ports] = float64(l.Legs), l.PortsPct()
 		}
 	}
 	for _, d := range s.Disks {

@@ -3,7 +3,7 @@
 - Status: Accepted for the build (improvement plan, phase 5, item 5)
 - Date: 2026-12-22
 - Owner: `services/ops` (`internal/history`), screens in `services/web-admin`
-- Builds on: ADR 0032 (ops), migration 092
+- Builds on: the ops service (services/ops, migration 092)
 
 ## Context
 
@@ -17,8 +17,8 @@ People without an account had no way to see whether a problem is known.
    for 2 days, one per 10 minutes for 15 days, one per hour for 400 days (under 15,000 rows). A customer who wants
    more scrapes `/metrics`. If the database is away, up to a day of minutes waits in memory and is written afterwards, so
    that the outage itself is in the history.
-2. **`ops-host` measures the server**: processor, memory, and from RTPEngine the calls with audio and the audio ports
-   in use. These run out first (docs/ops/sizing.md). New alerts: `server_busy`, `memory_low`, `audio_ports_low`.
+2. **`ops-host` measures the server**: processor, memory, and from RTPEngine the phones and lines on a call and the
+   audio ports in use. These run out first (docs/ops/sizing.md). New alerts: `server_busy`, `memory_low`, `audio_ports_low`.
 3. **What could not be measured is not zero and not 100%.** It is a gap in the chart and a grey day on the status page.
    While the whole server is off nothing measures; that time is not counted, and the pages say so. The time without
    service when a standby takes over is measured by the pair's agents and listed under System > Backups.

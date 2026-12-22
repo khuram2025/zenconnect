@@ -157,7 +157,7 @@ func udpAsk(ctx context.Context, addr string, msg []byte) ([]byte, error) {
 	if _, err := conn.Write(msg); err != nil {
 		return nil, err
 	}
-	buf := make([]byte, 2048)
+	buf := make([]byte, 64<<10) // rtpengine's figures are several kilobytes
 	n, err := conn.Read(buf)
 	if err != nil {
 		return nil, err

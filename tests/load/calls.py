@@ -24,6 +24,7 @@ import math
 import os
 import platform
 import re
+import socket
 import statistics
 import subprocess
 import sys
@@ -99,6 +100,7 @@ class Sampler(threading.Thread):
         self.mem = {p: 0 for p in self.groups}
         self.total = []
         self.calls = 0
+        self.ports = (0, 0)
         self.dropped = 0
 
     @staticmethod
@@ -124,6 +126,18 @@ class Sampler(threading.Thread):
         return n
 
     @staticmethod
+    def audio_ports():
+        """(audio ports in use, audio ports there are) on RTPEngine's outside address."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(2)
+            try:
+                s.sendto(b"load%d d7:command10:statisticse" % time.time_ns(), ("127.0.0.1", 2223))
+                m = re.search(rb"5:portsd.*?4:usedi(\d+)e.*?6:totalsi(\d+)e", s.recv(65535), re.S)
+            except OSError:
+                m = None
+        return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+    @staticmethod
     def host():
         v = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
         return sum(v), v[3] + v[4]
@@ -144,6 +158,7 @@ class Sampler(threading.Thread):
                 self.mem[p] = max(self.mem[p], m)
             lt, lh = now, h
             self.dropped = max(self.dropped, self.drops())
+            self.ports = max(self.ports, self.audio_ports())
             m = re.match(r"\s*(\d+)", fs("show calls count") or "")
             if m:
                 self.calls = max(self.calls, int(m.group(1)))
@@ -231,6 +246,7 @@ def level(n, a, ip, creds, work):
     r["connected"] = int(v.get("SuccessfulCall(C)", 0))
     r["failed"] = n - r["connected"]
     r["packets_dropped"] = s.dropped
+    r["audio_ports"], r["audio_ports_total"] = s.ports
     want = hold * 50  # 20 ms packets
     recs = [x.split() for x in fs_records() if x.count(" ") == 3]
     both = [x for x in recs if int(x[1]) >= 0.97 * want and int(x[2]) >= 0.97 * want]
@@ -303,7 +319,7 @@ def main():
         rep["levels"].append(r)
         print(f"{'PASS' if r['passed'] else 'FAIL'} {n:4d} calls: connected {r['connected']}, good audio both ways {r['good_audio_calls']}, "
               f"answer p95 <{r['setup_ms']['p95']} ms, worst MOS {r['worst_mos']}, fewest packets {r['fewest_packets_pct']}%, "
-              f"dropped {r['packets_dropped']}, "
+              f"dropped {r['packets_dropped']}, audio ports {r['audio_ports']} of {r['audio_ports_total']}, "
               f"machine {r['host_cpu_pct']}% busy, " + ", ".join(f"{k} {v}" for k, v in r["cpu_cores"].items() if v >= 0.05), flush=True)
         (work / "report.json").write_text(json.dumps(rep, indent=1))
         if not r["passed"] and not a.keep_going:

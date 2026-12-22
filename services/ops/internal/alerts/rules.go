@@ -291,7 +291,7 @@ func Rules() []Rule {
 			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
 				if s.Load != nil && s.Load.PortsPct() >= t.PortsPct {
 					v := fmt.Sprintf("%d of %d", s.Load.PortsUsed, s.Load.PortsTotal)
-					return []Condition{site("audio_ports", fmt.Sprintf("%s audio ports in use with %d calls", v, s.Load.Calls), v)}
+					return []Condition{site("audio_ports", fmt.Sprintf("%s audio ports in use by %d phones and lines", v, s.Load.Legs), v)}
 				}
 				return nil
 			}},

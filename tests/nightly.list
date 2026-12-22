@@ -100,3 +100,4 @@ phase9e  | demo     | trial  | 10 |
 
 # --- not at night
 journeys | -        |        |    | runs checks of the suites above a second time; its map is checked on every push (journeys_test.sh --lint)
+rollout  | -        |        |    | replaces running services and turns new calls away while it counts them: only on a stack of its own, by hand (LOAD_TEST_ISOLATED=yes)

@@ -109,7 +109,7 @@ func Write(w io.Writer, s *probe.Snapshot, x Extra) {
 		m.g("zc_host_memory_total_bytes", "The server's memory.", float64(l.MemTotal))
 		m.g("zc_host_memory_available_bytes", "Memory that is free or can be freed.", float64(l.MemFree))
 		if l.PortsTotal > 0 {
-			m.g("zc_calls", "Calls with audio through the relay.", float64(l.Calls))
+			m.g("zc_call_legs", "Phones and outside lines with audio through the relay (a call between two phones is two).", float64(l.Legs))
 			m.g("zc_audio_ports_used", "Audio ports in use.", float64(l.PortsUsed))
 			m.g("zc_audio_ports", "Audio ports there are.", float64(l.PortsTotal))
 		}

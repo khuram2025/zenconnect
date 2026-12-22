@@ -112,11 +112,11 @@ const steps = 144;
 const series = (f: (i: number) => number) => Array.from({ length: steps }, (_, i) => (i < 30 || (i > 60 && i < 66) ? null : Math.round(f(i) * 100) / 100));
 const wave = (i: number) => Math.max(0, Math.sin((i - 40) / 14));
 const metrics = (range: string) => {
-  const max = { calls: series((i) => 12 + 90 * wave(i)), audio_ports_pct: series((i) => 6 + 78 * wave(i)), cpu_pct: series((i) => 9 + 40 * wave(i)), memory_pct: series(() => 58), queue_waiting: series((i) => Math.round(6 * wave(i))),
+  const max = { call_legs: series((i) => 12 + 90 * wave(i)), audio_ports_pct: series((i) => 6 + 78 * wave(i)), cpu_pct: series((i) => 9 + 40 * wave(i)), memory_pct: series(() => 58), queue_waiting: series((i) => Math.round(6 * wave(i))),
     db_connections_pct: series(() => 21), session_store_pct: series(() => 3), disk_pct: series((i) => 60 + i / 30) };
   return { range, step_seconds: 600, at: Array.from({ length: steps }, (_, i) => new Date(now - (steps - 1 - i) * 600_000).toISOString()), max,
     avg: { ...max, "up.calls": series(() => 100), "up.queues": series((i) => (i === 80 ? 40 : 100)) },
-    now: { calls: 101, audio_ports_pct: 83.4, cpu_pct: 46.2, memory_pct: 58, queue_waiting: 2, db_connections_pct: 21, session_store_pct: 3, disk_pct: 64.7 }, load: { calls: 101, ports_used: 3016, ports_total: 3616, mem_total_bytes: 16e9 } };
+    now: { call_legs: 101, audio_ports_pct: 83.4, cpu_pct: 46.2, memory_pct: 58, queue_waiting: 2, db_connections_pct: 21, session_store_pct: 3, disk_pct: 64.7 }, load: { call_legs: 101, ports_used: 3016, ports_total: 3616, mem_total_bytes: 16e9 } };
 };
 type Note = { id: string; kind: string; title_en: string; title_ar: string; body_en: string; body_ar: string; starts_at: string; ends_at: string | null };
 let pageSettings = { enabled: false, name_en: "", name_ar: "" };
@@ -280,11 +280,11 @@ try {
 
     // Capacity.
     await openTab(page, "Capacity");
-    await page.locator("[data-figure=calls]").waitFor();
+    await page.locator("[data-figure=call_legs]").waitFor();
     const ports = await flat(page, "[data-figure=audio_ports_pct]");
     check(ports.includes("83%") && ports.includes("3,016 of 3,616") && ports.includes("close to the limit"), "audio ports close to the limit are marked", ports);
     check(!(await flat(page, "[data-figure=cpu_pct]")).includes("close to the limit"), "a figure within its limit is not marked");
-    check(await page.locator("[data-figure=calls] polyline").count() === 2, "a gap in the figures is a gap in the line");
+    check(await page.locator("[data-figure=call_legs] polyline").count() === 2, "a gap in the figures is a gap in the line");
     check((await flat(page, "ul[aria-label='Time each part worked']")).includes("Queues and menus 99.45%"), "time each part worked", await flat(page, "ul[aria-label='Time each part worked']"));
     await page.getByLabel("Time range").click();
     await page.getByRole("option", { name: "Last 7 days" }).click();

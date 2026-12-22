@@ -19,7 +19,7 @@ func TestLoad(t *testing.T) {
 	}
 	write("stat", "cpu  100 0 100 700 100 0 0 0 0 0\ncpu0 1 2\n")
 	write("meminfo", "MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:    4000000 kB\n")
-	// rtpengine with two interfaces, answering like the real one (shortened)
+	// rtpengine with two interfaces, answering like the real one: several kilobytes
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +33,7 @@ func TestLoad(t *testing.T) {
 		}
 		cookie, _, _ := strings.Cut(string(b[:n]), " ")
 		pc.WriteTo([]byte(cookie+" d17:currentstatisticsd11:sessionsowni7e13:sessionstotali7ee10:interfacesl"+
-			"d4:name3:pub5:portsd4:usedi28e6:totalsi100eee"+"d4:name4:priv5:portsd4:usedi2e6:totalsi100eeee6:result2:oke"), from)
+			"d4:name3:pub5:portsd4:usedi28e6:totalsi100eee"+"d4:name4:priv5:portsd4:usedi2e6:totalsi100eeee6:result6000:"+strings.Repeat("x", 6000)+"e"), from)
 	}()
 	m := &loadMeter{proc: dir, ng: pc.LocalAddr().String()}
 	now := time.Now()
@@ -45,7 +45,7 @@ func TestLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.CPUPct != 80 || l.MemPct() != 75 || l.Calls != 7 || l.PortsUsed != 28 || l.PortsPct() != 28 {
+	if l.CPUPct != 80 || l.MemPct() != 75 || l.Legs != 7 || l.PortsUsed != 28 || l.PortsPct() != 28 {
 		t.Errorf("%+v", l)
 	}
 }

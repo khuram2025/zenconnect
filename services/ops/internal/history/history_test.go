@@ -17,7 +17,7 @@ var t0 = time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
 
 func snap(at time.Time, calls int, down ...string) *probe.Snapshot {
 	s := &probe.Snapshot{At: at, Postgres: probe.Postgres{Up: true, Connections: 50, MaxConnections: 200}, NATS: probe.NATS{Up: true},
-		Load: &probe.Load{CPUPct: 10, MemTotal: 100, MemFree: 50, Calls: calls, PortsUsed: 4 * calls, PortsTotal: 1000}}
+		Load: &probe.Load{CPUPct: 10, MemTotal: 100, MemFree: 50, Legs: calls, PortsUsed: 4 * calls, PortsTotal: 1000}}
 	state := map[string]string{}
 	for _, n := range down {
 		state[n] = probe.Down
@@ -133,10 +133,10 @@ func TestHistoryAndPublicPage(t *testing.T) {
 		}
 		return -1
 	}
-	if at(Calls, 1) != 10 || at("up.calls", 1) != 100 || at("up.calls", 12) != 0 || at("up.queues", 12) != 100 || at("up.calls", 11) != 20 || h.Avg[Calls][0] != nil {
-		t.Errorf("calls %v, up %v", at(Calls, 1), at("up.calls", 12))
+	if at(Legs, 1) != 10 || at("up.calls", 1) != 100 || at("up.calls", 12) != 0 || at("up.queues", 12) != 100 || at("up.calls", 11) != 20 || h.Avg[Legs][0] != nil {
+		t.Errorf("calls %v, up %v", at(Legs, 1), at("up.calls", 12))
 	}
-	if v := h.Max[Calls][last-15]; v == nil || *v != 90 {
+	if v := h.Max[Legs][last-15]; v == nil || *v != 90 {
 		t.Error("the highest value is lost")
 	}
 
