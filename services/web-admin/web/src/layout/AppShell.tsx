@@ -6,8 +6,9 @@ import { lazy } from "react";
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { Link, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 import {
+  CalendarDays, CalendarRange,
   House, History, Voicemail, ChevronRight, PanelLeftClose, PanelLeftOpen, Activity, ArrowLeft, Building2, Cable, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
-  Scale, Hash, Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings, Video, ClipboardCheck, Disc3, CalendarDays, CalendarRange,
+  Scale, Hash, Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings, Video, ClipboardCheck, Disc3,
   Network, ChartNoAxesCombined,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
