@@ -78,9 +78,10 @@ function serve(): Promise<{ url: string; close: () => void }> {
       if (path === "/api/v1/auth/session") return json(200, session());
       if (path === "/api/v1/services") return json(200, { items: [] });
       if (path === `${lm}/settings`) return req.method === "PUT" ? body((b) => { settings = { ...settings, ...b }; json(200, rule()); }) : json(200, rule());
-      if (path === `${lm}/sessions`) return json(200, { days: 30, everyone: who === "admin", items: [
+      // Slow on purpose: the dialog opens before its rows arrive.
+      if (path === `${lm}/sessions`) return void setTimeout(() => json(200, { days: 30, everyone: who === "admin", items: [
         { id: "s1", supervisor_name: "Sara Supervisor", agent_name: "Adel Haddad", agent_extension: "1001", queue_name: "Support", modes_used: ["listen", "whisper"], agent_notified: true, simulated: false, state: "ended", started_at: new Date(ago(3600)).toISOString(), joined_at: new Date(ago(3590)).toISOString(), seconds: 184, end_reason: "stopped" },
-        { id: "s2", supervisor_name: "Omar Lead", agent_name: null, agent_extension: "1002", queue_name: null, modes_used: ["listen"], agent_notified: true, simulated: false, state: "ended", started_at: new Date(ago(7200)).toISOString(), joined_at: null, seconds: null, end_reason: "unregistered" }] });
+        { id: "s2", supervisor_name: "Omar Lead", agent_name: null, agent_extension: "1002", queue_name: null, modes_used: ["listen"], agent_notified: true, simulated: false, state: "ended", started_at: new Date(ago(7200)).toISOString(), joined_at: null, seconds: null, end_reason: "unregistered" }] }), 1500);
       if (path === `${lm}/stop`) return body(() => { monitor({ state: "ended" }); json(200, { ok: true }); });
       if (path === lm) return body((b) => json(202, monitor(monitors.length ? { mode: b.mode } : { mode: b.mode, state: "ringing" })));
       if (path === `/api/v1/tenants/${TID}/agent/control`) return body((b) => {
@@ -193,8 +194,11 @@ try {
     monitor({ state: "ended" });
 
     await page.getByRole("button", { name: "Who listened" }).click();
-    const log = await text(page.getByRole("dialog"));
-    check(/Sara Supervisor was on Adel Haddad's call Support · Listen, Whisper · agent told/.test(log) && /Omar Lead tried to join extension 1002's call/.test(log) && /Phone not connected/.test(log), "who listened to whom, how, how long", log);
+    const log = page.getByRole("dialog").getByRole("listitem");
+    check(await until(async () => await log.count() === 2), "the sessions appear when a slow answer arrives", await text(page.getByRole("dialog")));
+    const [joined, failed] = [await text(log.nth(0)), await text(log.nth(1))];
+    check(/Sara Supervisor was on Adel Haddad's call Support · Listen, Whisper · agent told/.test(joined) && / · 3:04 /.test(joined), "who listened to whom, how, how long", joined);
+    check(/Omar Lead tried to join extension 1002's call Listen/.test(failed) && /Phone not connected/.test(failed), "and why someone could not join", failed);
     await page.keyboard.press("Escape");
 
     await page.goto(url + "/wallboard");
