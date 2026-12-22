@@ -119,6 +119,10 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
                if "queue" in tenant_audio else '<action application="playback" data="silence_stream://-1"/>')
     exts = [e["ext"] for e in t["extensions"]]
     present = set(exts)
+    # *4 reads as many digits as this company's extensions have; with mixed lengths a short pause ends the number
+    lens = sorted({len(x) for x in exts}) or [4]
+    xfer_read = (f"{lens[0]} {lens[-1]} tone_stream://%(100,0,440) zen_xfer_to 15000 #"
+                 + (" 3000" if lens[0] != lens[-1] else ""))
     # extensions with call-handling settings (023) are rendered by ext_handling_xml; the rest keep
     # the classic rule: ring 30 s, then voicemail
     handled = {e["ext"]: e for e in t["extensions"] if e.get("settings") is not None and e.get("sid") is not None}
@@ -286,10 +290,10 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
       </condition>
     </extension>
 
-    <!-- attended transfer: the called party presses *4, then the 4-digit target -->
+    <!-- attended transfer: the called party presses *4, then the target extension -->
     <extension name="zen_att_xfer">
       <condition field="destination_number" expression="^zen_att_xfer$">
-        <action application="read" data="4 4 tone_stream://%(100,0,440) zen_xfer_to 15000 #"/>
+        <action application="read" data="{xfer_read}"/>
         <action application="att_xfer" data="user/${{zen_xfer_to}}@{dom}"/>
       </condition>
     </extension>""")

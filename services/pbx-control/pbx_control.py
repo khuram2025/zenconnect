@@ -41,7 +41,8 @@ the call/extension (else tenant_mismatch):
                                     <recordings>/<sip_domain>/<YYYYMMDD>/<call_id>.wav and sets zen_recording (CDR
                                     recording_path); idempotent (already:true). Reply {ok, path (relative), state,
                                     already, channel_roles}. pause/resume = uuid_record mask/unmask; resume is refused
-                                    while a PCI pause holds the call. stop on a call not recording -> not_recording.
+                                    while a PCI pause holds the call; a start then records masked (state paused, pci).
+                                    stop on a call not recording -> not_recording.
   zc.<tid>.pbx.cmd.device_check_sync {extension, sip_domain, event}
   zc.<tid>.pbx.cmd.vm_list         {extension} -> {ok, extension, new, total, messages:[{id, folder, created_at, read_at,
                                     caller_name, caller_number, duration_seconds, path}]}, newest first; path is relative
@@ -49,6 +50,8 @@ the call/extension (else tenant_mismatch):
   zc.<tid>.pbx.cmd.vm_update       {extension, id, action: read|unread|delete} -> {ok, id, action, new, total}; the message
                                     must be in that extension's box; vm_read / vm_delete refresh the MWI lamp.
                                     For both, the FreeSWITCH domain comes from <tid> (generated directory), never the request.
+  zc.<tid>.pbx.cmd.calls_alive     {call_ids (at most 200)} -> {ok, alive: [...]}: which calls still exist, so the ACD can free
+                                    an agent whose call ended without it hearing; ok:false means unknown.
   zc.<tid>.pbx.cmd.registrations  {} -> {ok, extensions: ["1001", ...]}: the tenant's extensions with a phone registered
                                     now (desk phone, softphone, app); collab seeds presence with it.
 Registration events (core NATS, not stored): zc.<tid>.pbx.registration.changed {extension, registered} when an
@@ -75,6 +78,7 @@ IVR: a DID with target ivr parks the call in zc_ivr (CUSTOM zc::ivr); ivr.py run
 No secrets in any payload. GET /healthz, /readyz on 127.0.0.1:HEALTH_PORT.
 """
 import asyncio
+import collections
 import json
 import socket
 import ssl
@@ -84,6 +88,7 @@ import re
 import struct
 import threading
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
@@ -122,7 +127,7 @@ QUEUE_PROMPT_DIRS = (  # (as pbx-control sees it, as FreeSWITCH sees it): queue 
 )
 QUEUE_MEDIA_DELAY = float(ENV("QUEUE_MEDIA_DELAY_S", "0.5"))  # let the hold music start before the intro
 RING_ALL_MAX = 50
-ESL_EVENTS = ("DTMF RELOADXML CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
+ESL_EVENTS = ("DTMF RELOADXML CHANNEL_HOLD CHANNEL_UNHOLD RECORD_START RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
               "CHANNEL_HANGUP_COMPLETE CHANNEL_EXECUTE_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency zc::ivr vm::maintenance zc::trunk "
               "sofia::gateway_state "
               "sofia::register sofia::unregister sofia::expire zc::feature")
@@ -136,7 +141,11 @@ AGENT_RE = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")  # AI agent id (registry, migr
 NUMBER_RE = re.compile(r"^\+?[0-9]{2,20}$")
 E164_RE = re.compile(r"^\+[1-9][0-9]{6,14}$")
 CID_RE = re.compile(r"^\+?[0-9]{3,16}$")
-NAME_RE = re.compile(r"^[A-Za-z0-9 ._'-]{0,40}$")
+NAME_RE = re.compile(r"^[\w\u0610-\u061a\u064b-\u065f\u0670 ._'-]{0,40}$")  # letters of any language, Arabic vowel marks
+OUTBOX_MAX = 5000      # call events kept while NATS is away
+OUTBOX_RETRY_S = 1.0   # first retry; doubles up to 15 s
+SWEEP_S = 60           # how often calls are checked against FreeSWITCH
+ALIVE_MAX = 200        # call ids per pbx.cmd.calls_alive
 # Outbound routes. No carrier trunks yet: only the lab loopback trunk (dev/CI) is a route. Numbers starting
 # with LAB_TRUNK_PREFIX go to the SIP UAS at LAB_TRUNK_TARGET (host:port); everything else is no_route.
 LAB_TRUNK_PREFIX = ENV("LAB_TRUNK_PREFIX", "")
@@ -440,6 +449,13 @@ def parse_vm_list(xml, ext, dom):
     return out
 
 
+def caller_name(name, limit):
+    """A caller name safe inside an originate variable: letters (with their marks) and digits of any language and
+    a few signs. Quotes, commas, braces, control and text-direction characters are dropped."""
+    out = "".join(c for c in str(name or "") if c.isalnum() or c in " _.[]@+-" or unicodedata.category(c) in ("Mn", "Mc"))
+    return out[:limit].strip()
+
+
 def tenant_of(e):
     return e.get("variable_zc_tenant_id") or e.get("variable_zen_tenant_id")
 
@@ -451,7 +467,7 @@ class Esl:
     def __init__(self, on_event):
         self.on_event = on_event
         self.reader = self.writer = None
-        self.replies = asyncio.Queue()
+        self.waiting = collections.deque()  # one Future per command sent, in order: FreeSWITCH answers in order
         self.lock = asyncio.Lock()
         self.jobs = {}
 
@@ -477,9 +493,29 @@ class Esl:
         if not STATE["esl"]:
             raise ConnectionError("ESL not connected")
         async with self.lock:
+            fut = asyncio.get_running_loop().create_future()
+            # A command that timed out or was cancelled keeps its place in the line: its late reply is
+            # dropped with it, instead of being read as the answer to the next command.
+            self.waiting.append(fut)
             self.writer.write(f"{cmd}\n\n".encode())
             await self.writer.drain()
-            return await asyncio.wait_for(self.replies.get(), timeout)
+            return await asyncio.wait_for(fut, timeout)
+
+    def on_reply(self, headers, body):
+        if not self.waiting:
+            log.warning("a FreeSWITCH reply without a command was dropped")
+            return
+        fut = self.waiting.popleft()
+        if not fut.done():
+            fut.set_result((headers, body))
+
+    def drop_waiting(self):
+        """The connection is gone: nothing sent on it will be answered."""
+        waiting, self.waiting = self.waiting, collections.deque()
+        self.jobs = {}  # results that will not come; their callers time out, as the calls may still be up
+        for fut in waiting:
+            if not fut.done():
+                fut.set_exception(ConnectionError("ESL closed"))
 
     async def api(self, cmd):
         _, body = await self.command(f"api {cmd}")
@@ -487,9 +523,13 @@ class Esl:
 
     async def bgapi(self, cmd):
         loop = asyncio.get_running_loop()
-        h, _ = await self.command(f"bgapi {cmd}")
-        fut = loop.create_future()
-        self.jobs[h.get("Job-UUID")] = fut
+        job, fut = str(uuid.uuid4()), loop.create_future()
+        self.jobs[job] = fut  # our own id, known before the job runs: a fast result cannot arrive too early
+        try:
+            await self.command(f"bgapi {cmd}\nJob-UUID: {job}")
+        except BaseException:
+            self.jobs.pop(job, None)
+            raise
         return fut
 
     async def run(self):
@@ -520,11 +560,12 @@ class Esl:
                             continue
                         await self.on_event(e)  # handlers never block on ESL replies (they spawn tasks)
                     elif ct in ("command/reply", "api/response"):
-                        await self.replies.put((h, body))
+                        self.on_reply(h, body)
                     elif ct == "text/disconnect-notice":
                         raise ConnectionError("ESL disconnect notice")
             except Exception as ex:  # noqa: BLE001
                 STATE["esl"] = False
+                self.drop_waiting()
                 log.warning("ESL connection problem (%s); retrying in 3 s", ex)
                 await asyncio.sleep(3)
 
@@ -543,6 +584,8 @@ class Call:
         self.dial = False        # placed by call.cmd.dial: the customer answers, not an extension
         self.app_answered = False  # answered by an application (queue, IVR, voicemail...), not by a bridge
         self.started = self.answered = False
+        self.t0 = self.seen = time.time()  # first seen; last time FreeSWITCH was known to have it
+        self.t_answered = None
         self.lock = asyncio.Lock()
 
     def add_ext(self, ext):
@@ -555,7 +598,9 @@ class Control:
         self.nc, self.js = nc, js
         self.esl = Esl(self.on_event)
         self.calls = {}          # A-leg uuid -> Call
-        self.bridges = {}        # (call_id, contact_id) -> reply (idempotency)
+        self.bridges = {}        # (tid, call_id, contact_id, attempt) -> reply (idempotency), until the call ends
+        self.outbox = collections.deque()  # call events NATS has not taken yet, oldest first
+        self.outbox_task = None
         self.agent_legs = {}     # agent leg uuid -> dict
         self.orig_wait = {}      # originated leg uuid -> Future(ringing bool)
         self.tenants = {}        # tenant id -> sip domain (from the generated FreeSWITCH directory)
@@ -671,10 +716,112 @@ class Control:
         env = {"specversion": "1.0", "id": eid, "type": f"zc.call.{kind}", "source": SOURCE, "time": now_iso(),
                "tenantid": tid, "correlationid": correlation, "subject": f"call/{correlation}",
                "datacontenttype": "application/json", "dataschema": f"zc.call.{kind}/v1", "data": data}
-        await self.js.publish(f"zc.{tid}.call.{kind}", json.dumps(env, separators=(",", ":")).encode(),
-                              headers={"Nats-Msg-Id": eid})
+        item = (f"zc.{tid}.call.{kind}", json.dumps(env, separators=(",", ":")).encode(), eid)
+        if not self.outbox:  # events waiting go first, so a call's events keep their order
+            try:
+                await self.send_event(item)
+                return
+            except Exception as ex:  # noqa: BLE001
+                log.warning("call event %s %s kept for retry (%s)", kind, correlation, type(ex).__name__)
+        if len(self.outbox) >= OUTBOX_MAX:
+            log.error("call event %s dropped: %d events are waiting for NATS", self.outbox.popleft()[0], OUTBOX_MAX)
+        self.outbox.append(item)
+        if self.outbox_task is None or self.outbox_task.done():
+            self.outbox_task = asyncio.create_task(self.drain_outbox())
+
+    async def send_event(self, item):
+        subject, body, eid = item
+        await self.js.publish(subject, body, headers={"Nats-Msg-Id": eid})  # same id on a retry: stored once
         STATE["published"] += 1
-        log.info("published zc.%s.call.%s %s", tid, kind, correlation)
+        log.info("published %s", subject)
+
+    async def drain_outbox(self):
+        wait = OUTBOX_RETRY_S
+        while self.outbox:
+            item = self.outbox[0]
+            try:
+                await self.send_event(item)
+            except Exception:  # noqa: BLE001
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, 15)
+                continue
+            wait = OUTBOX_RETRY_S
+            if self.outbox and self.outbox[0] is item:
+                self.outbox.popleft()
+
+    # --- calls whose hangup was never seen (the event socket was down, FreeSWITCH restarted)
+    async def alive(self, u):
+        return (await self.esl.api(f"uuid_exists {u}")).strip() == "true"
+
+    async def calls_alive(self, tid, req):
+        """zc.<tid>.pbx.cmd.calls_alive {call_ids}: which of them still exist, so the ACD can free an agent
+        whose call ended without it hearing. An error means unknown, never "gone"."""
+        ids = req.get("call_ids")
+        if not isinstance(ids, list) or len(ids) > ALIVE_MAX or not all(isinstance(x, str) and UUID_RE.match(x) for x in ids):
+            return {"ok": False, "code": "invalid", "message": f"call_ids must list at most {ALIVE_MAX} call ids"}
+        out = []
+        for u in ids:
+            call = self.calls.get(u)
+            if (call is None or call.tid == tid) and await self.alive(u):
+                out.append(u)
+        return {"ok": True, "alive": out}
+
+    async def sweep_calls(self, recheck=5):
+        now, gone = time.time(), []
+        for u, call in list(self.calls.items()):
+            if await self.alive(u):
+                call.seen = now
+            elif now - call.t0 > SWEEP_S:
+                gone.append(u)
+        legs = [x for x, leg in list(self.agent_legs.items())
+                if time.monotonic() - leg["t0"] > SWEEP_S and not await self.alive(x)]
+        if not gone and not legs:
+            return
+        await asyncio.sleep(recheck)  # a hangup that is on its way is reported as usual
+        for x in legs:
+            if x in self.agent_legs:
+                log.warning("agent leg %s is gone without a hangup event", x)
+                await self.on_agent_leg({"Unique-ID": x, "Hangup-Cause": "NORMAL_CLEARING"}, "CHANNEL_HANGUP_COMPLETE")
+        for u in gone:
+            call = self.calls.get(u)
+            if call:
+                await self.call_lost(u, call)
+
+    async def call_lost(self, u, call):
+        async with call.lock:
+            if self.calls.get(u) is not call:
+                return
+            log.warning("call %s is gone without a hangup event: closing it", u)
+            now = time.time()
+            end = now if now - call.seen < 2 * SWEEP_S + 10 else call.seen  # after a long gap: when it was last there
+            try:
+                if call.started:
+                    await self.publish(call.tid, "ended", {
+                        "call_id": u, "direction": call.direction, "extensions": list(call.extensions),
+                        **call.original_identity, "ended_at": ts(int(end * 1e6)), "duration_sec": int(end - call.t0),
+                        "billsec": max(0, int(end - call.t_answered)) if call.t_answered else 0,
+                        "hangup_cause": "NORMAL_UNSPECIFIED", "recording": False, "reconciled": True}, u)
+            finally:
+                self.forget_call(u)
+
+    def forget_call(self, u):
+        for d in (self.calls, self.dials, self.enqueue_opts, self.held, self.bridged_to):
+            d.pop(u, None)
+        self.forget_bridges(u)
+
+    def forget_bridges(self, u):
+        for key in [k for k in self.bridges if k[1] == u]:
+            self.bridges.pop(key, None)
+
+    async def sweep_loop(self):
+        while True:
+            await asyncio.sleep(SWEEP_S)
+            if not STATE["esl"]:
+                continue
+            try:
+                await self.sweep_calls()
+            except Exception as ex:  # noqa: BLE001
+                log.warning("call sweep failed: %s", ex)
 
     def common(self, e, call):
         d = {
@@ -809,6 +956,7 @@ class Control:
                     log.warning("SIP diagnostic skipped (%s)", type(exc).__name__)
             self.ivr.hangup(u)
             self.drop_queue_media(u)
+            self.forget_bridges(u)  # a repeated bridge command now gets call_gone
             if u in self.callbacks:
                 asyncio.create_task(self.on_callback_hangup(e))
             if any(lg["call_id"] == u and not lg.get("answered") for lg in self.agent_legs.values()):
@@ -845,6 +993,10 @@ class Control:
             return
         if name == "CUSTOM" and e.get("Event-Subclass") == "zc::emergency":
             asyncio.create_task(self.on_emergency(e))
+            return
+        if name == "RECORD_START":
+            if e.get("variable_zc_pci_paused") == "true":
+                asyncio.create_task(self.mask_if_paused(u, e.get("Record-File-Path") or ""))
             return
         if name == "RECORD_STOP":
             asyncio.create_task(self.on_record_stop(e))
@@ -950,7 +1102,7 @@ class Control:
                     await self.publish(call.tid, "started", d, u)
                 if not call.answered and (name == "CHANNEL_ANSWER" or (
                         name == "CHANNEL_HANGUP_COMPLETE" and as_int(e.get("Caller-Channel-Answered-Time")) > 0)):
-                    call.answered = True
+                    call.answered, call.t_answered = True, time.time()
                     if call.direction == "internal" and (e.get("variable_zc_trunk_id") or e.get("variable_zc_emergency")):
                         call.direction = "outbound"
                     # a bridge that comes later (an ACD agent) did not answer this call
@@ -980,17 +1132,15 @@ class Control:
                         d["consult_leg_id"] = call.consult_leg
                         d.update(call.original_identity)
                     await self.publish(call.tid, "ended", d, u)
-                    self.calls.pop(u, None)
-                    self.dials.pop(u, None)
-                    self.enqueue_opts.pop(u, None)
-                    self.held.pop(u, None)
-                    self.bridged_to.pop(u, None)
+                    self.forget_call(u)
                     try:
                         self.mailer.missed_call(call, e, d)
                     except Exception as exc:  # notification failure must never impair call cleanup
                         log.warning("missed call alert failed: %s", type(exc).__name__)
             except Exception as ex:  # noqa: BLE001
                 log.error("call event %s failed: %s", name, ex)
+                if name == "CHANNEL_HANGUP_COMPLETE":
+                    self.forget_call(u)
 
     def hold_target(self, u):
         """(tid, call_id, extension) for a hold event on a tenant A-leg or on its ACD agent leg."""
@@ -1679,7 +1829,7 @@ class Control:
             if req.get(k):
                 await self.esl.api(f"uuid_setvar {call_id} {var} {req[k]}")
         cid = await self.esl.api(f"uuid_getvar {call_id} caller_id_number")
-        cname = re.sub(r"[^A-Za-z0-9 _.\[\]@+-]", "", str(req.get("caller_id_name") or ""))[:48]
+        cname = caller_name(req.get("caller_id_name"), 48)
         vars_ = (f"origination_uuid={agent},originate_timeout={ring},ignore_early_media=true,hangup_after_bridge=true,"
                  f"zc_tenant_id={tid},"
                  f"zc_contact_id={contact_id or ''},zc_queue_id={req.get('queue_id') or ''},"
@@ -1725,7 +1875,7 @@ class Control:
             if req.get(k):
                 await self.esl.api(f"uuid_setvar {call_id} {var} {req[k]}")
         cid = await self.esl.api(f"uuid_getvar {call_id} caller_id_number")
-        cname = re.sub(r"[^A-Za-z0-9 _.\[\]@+-]", "", str(req.get("caller_id_name") or ""))[:48]
+        cname = caller_name(req.get("caller_id_name"), 48)
         group = {"won": False}
         on_call = await self.busy_of([ext for ext, _ in legs], dom)
         started = []
@@ -1921,7 +2071,7 @@ class Control:
         if await self.esl.api(f"user_exists id {ext} {dom}") != "true":
             return {"ok": False, "code": "unknown_extension", "message": "no such extension"}
         ring = max(5, min(as_int(req.get("ring_timeout_seconds")) or 20, 120))
-        name = re.sub(r"[^A-Za-z0-9 +_.\[\]-]", "", str(req.get("caller_id_name") or "Callback"))[:60].strip() or "Callback"
+        name = caller_name(req.get("caller_id_name"), 60) or "Callback"
         queue_id = str(req.get("queue_id") or "")
         x = str(uuid.uuid4())
         self.callbacks[x] = {"tid": tid, "contact_id": contact_id, "attempt": attempt,
@@ -2184,6 +2334,9 @@ class Control:
         err = await self.check_call(tid, call_id)
         if err:
             return err
+        # Set first: a recording that starts while this runs sees it and masks itself (mask_if_paused).
+        if pause:
+            await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused true")
         rec = await self.esl.api(f"uuid_getvar {call_id} zen_recording")
         masked = False
         # Unmask only a recording that is meant to be running: an agent's own pause
@@ -2199,8 +2352,20 @@ class Control:
             else:
                 st, _ = await self.gw("POST", f"/streams/{sid}/resume", {})
             n += st == 200
-        await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused {'true' if pause else 'false'}")
+        if not pause:
+            await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused false")
         return {"ok": True, "recording_masked": masked, "streams": n}
+
+    async def mask_if_paused(self, call_id, path):
+        """A recording started while a payment pause holds the call: mask it, or stop it when it cannot be
+        masked, so card details are never recorded. pci_resume unmasks it. True when a pause holds the call."""
+        if await self.getvar(call_id, "zc_pci_paused") != "true" or not path.startswith(FS_RECORDINGS_DIR + "/"):
+            return False
+        if not (await self.esl.api(f"uuid_record {call_id} mask {path}")).startswith("+OK"):
+            log.error("recording on %s could not be masked during a payment pause: stopped", call_id)
+            await self.esl.api(f"uuid_record {call_id} stop {path}")
+            await self.esl.api(f"uuid_setvar {call_id} zc_rec_state stopped")
+        return True
 
     async def ai_agent(self, tid, call_id, target):
         """Route the call to an AI voice agent: open a session with the voice runtime, then stream."""
@@ -2408,7 +2573,8 @@ class Control:
         else:
             # counted with the dialplan's outgoing calls (trunk.usage); CDR direction + trunk (zc_cdr.lua)
             vars_ += (f",zc_trunk_id={trunk_id},zc_leg_trunk={trunk_id},zc_dir=outbound,"
-                      f"execute_on_originate='limit hash zc_trunk_out {trunk_id} -1'")
+                      f"execute_on_originate_1='limit hash zc_trunk_out {trunk_id} -1',"
+                      f"execute_on_originate_2='limit hash zc_trunk {trunk_id} -1'")
             dest = f"sofia/gateway/{trunk['gateway']}/{send}"
         job = await self.esl.bgapi(f"originate {{{vars_}}}{dest} &park()")
         asyncio.create_task(self.dial_job(call_id, job))
@@ -2599,6 +2765,10 @@ class Control:
                 log.warning("uuid_record start on %s failed: %s", call_id, out.strip())
                 return {"ok": False, "code": "failed", "message": "the recording did not start"}
             await self.esl.api(f"uuid_setvar {call_id} zc_rec_state recording")
+            if await self.mask_if_paused(call_id, path):
+                if await self.getvar(call_id, "zc_rec_state") == "stopped":
+                    return {"ok": False, "code": "failed", "message": "the recording could not be masked during a payment"}
+                return {"ok": True, "path": rel(path), "state": "paused", "pci": True, "already": False, "channel_roles": roles}
             return {"ok": True, "path": rel(path), "state": "recording", "already": False, "channel_roles": roles}
 
         if not cur or state not in ("recording", "paused"):
@@ -2838,6 +3008,8 @@ class Control:
                 reply = await self.vm_update(tid, req)
             elif (area, action) == ("pbx", "registrations"):
                 reply = await self.registrations(tid, req)
+            elif (area, action) == ("pbx", "calls_alive"):
+                reply = await self.calls_alive(tid, req)
             elif (area, action) == ("pbx", "trunk_check"):
                 reply = await self.trunk_check(tid, req)
             elif (area, action) == ("pbx", "vm_retention_run"):
@@ -2919,7 +3091,7 @@ async def main():
     ctl.capture = sipcapture.Capture(ctl,SIP_IP)
     ctl.capture.start()
     for subj in ("zc.*.call.cmd.*", "zc.*.pbx.cmd.device_check_sync", "zc.*.pbx.cmd.vm_list", "zc.*.pbx.cmd.vm_update",
-                 "zc.*.pbx.cmd.registrations", "zc.*.pbx.cmd.trunk_check", "zc.*.pbx.cmd.vm_retention_run"):
+                 "zc.*.pbx.cmd.registrations", "zc.*.pbx.cmd.trunk_check", "zc.*.pbx.cmd.vm_retention_run", "zc.*.pbx.cmd.calls_alive"):
         await nc.subscribe(subj, queue="pbx-control", cb=ctl.on_command)
     for action in ("set_state", "answer", "hold", "resume", "hangup", "transfer"):
         await nc.subscribe(f"zc.*.pbx.cmd.{action}", queue="pbx-control", cb=ctl.on_desktop)
@@ -2939,6 +3111,7 @@ async def main():
     asyncio.create_task(ctl.mailer.run())
     log.info("serving call.cmd.*, pbx.cmd.device_check_sync, pbx.cmd.vm_list|vm_update and pbx.cmd.registrations; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
     asyncio.create_task(ctl.trunk_usage_loop())
+    asyncio.create_task(ctl.sweep_loop())
     if ctl.trunk_events.on:
         from trunkmonitor import Monitor
         asyncio.create_task(Monitor(ctl, sip_options).run())
