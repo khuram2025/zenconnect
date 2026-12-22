@@ -1,4 +1,5 @@
 import { callInScopeSql, supervisorScope } from "../auth/scope.js";
+import { sharedAnswer } from "../lib/shared-answer.js";
 import {parse,z} from "../lib/validate.js";
 import {badRequest,notFound} from "../lib/problem.js";
 import { recordedSql } from "../lib/recording-status.js";
@@ -20,21 +21,25 @@ const callsWithReport = `FROM cdrs c LEFT JOIN rpt_calls r ON r.tenant_id=c.tena
 
 export async function tenantRoutes(api: FastifyInstance, ctx: Ctx) {
   // Overview: tenant, counts, and today's call stats from CDRs. A supervisor limited to their own queues gets the
-  // figures of those calls only.
+  // figures of those calls only. Everyone who may see the same calls shares one answer for a few seconds, because it
+  // goes through all calls of the day.
+  const overview = sharedAnswer<object>(ctx.cfg.sharedAnswerMs);
   // The day and its hours are the company's (lib/company-zone.ts); ?time_zone= is the viewer's, for a company without one.
   api.get<P & { Querystring: { time_zone?: string } }>("/tenants/:tid/overview", async (req) => {
     const { tid } = req.params;
     const { principal } = await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor", "developer"]);
+    const viewerZone = validZone(req.query.time_zone);
     const scope = await supervisorScope(ctx.db, tid, principal);
+    const sees = scope ? [[...scope.queueIds].sort(), [...scope.extensions].sort()] : "company";
     const inScope = (args: unknown[]) => (scope ? ` AND ${callInScopeSql(scope, (v) => "$" + args.push(v))}` : "");
-    return ctx.db.tenant(tid, async (c) => {
+    return overview(JSON.stringify([tid, viewerZone, sees]), () => ctx.db.tenant(tid, async (c) => {
       const t = await c.query("SELECT id, slug, name, sip_domain, created_at FROM tenants WHERE id = $1", [tid]);
       const counts = await c.query(
         `SELECT (SELECT count(*) FROM sip_subscribers)::int AS extensions,
                 (SELECT count(*) FROM web_users)::int AS users,
                 (SELECT count(*) FROM web_users WHERE 'agent' = ANY(roles))::int AS agents`,
       );
-      const zone = (await companyZone(c, tid)) ?? validZone(req.query.time_zone) ?? "UTC";
+      const zone = (await companyZone(c, tid)) ?? viewerZone ?? "UTC";
       const todayArgs: unknown[] = [tid, zone], hourlyArgs: unknown[] = [zone], recentArgs: unknown[] = [];
       const today = await c.query(
         `SELECT count(*)::int AS calls,
@@ -61,7 +66,7 @@ export async function tenantRoutes(api: FastifyInstance, ctx: Ctx) {
         recentArgs,
       );
       return { time_zone: zone, tenant: t.rows[0], counts: counts.rows[0], today: today.rows[0], hourly: hourly.rows, recent_calls: recent.rows };
-    });
+    }));
   });
 
   // Apply every predicate before pagination. Local calendar dates arrive as explicit ISO instants.

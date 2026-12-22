@@ -82,7 +82,7 @@ suite("Supervisors scoped by queue (P6-05)", () => {
 
   beforeAll(async () => {
     dbi = await freshDatabase();
-    h = await makeApp(dbi);
+    h = await makeApp(dbi, { sharedAnswerMs: 60_000 }); // as in production, where people share the start page's figures
     const creds = await bootstrapAdmin(h.db);
     root = client(h.app);
     expect((await root.login(creds.email, creds.password)).status).toBe(200);
@@ -154,7 +154,7 @@ suite("Supervisors scoped by queue (P6-05)", () => {
     expect(await list("admin")).toHaveLength(4);
   });
 
-  it("limits the start page and the call list the same way", async () => {
+  it("limits the start page and the call list the same way, also while others share an answer", async () => {
     const calls = async (who: string) => {
       const o = await c[who]!.get(`/tenants/${acme}/overview?time_zone=UTC`);
       const l = await c[who]!.get(`/tenants/${acme}/cdrs?metrics=1`);

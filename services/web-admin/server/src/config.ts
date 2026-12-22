@@ -13,6 +13,8 @@ export interface Config {
   jwtPrivateKeyPem: string | null;
   cookieSecure: boolean;
   sessionTtlSeconds: number;
+  /** How long one read of the start page's figures serves everyone in the company (0: always read again). */
+  sharedAnswerMs: number;
   /** Idle lifetime of bearer tokens for native clients (extension, Android, desktop); sliding. */
   clientTokenTtlSeconds: number;
   bootstrapAdmin: { email: string; password: string; name: string } | null;
@@ -88,6 +90,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       ? env.JWT_PRIVATE_KEY_PEM.replace(/\\n/g, "\n")
       : null,
     cookieSecure: env.COOKIE_SECURE ? env.COOKIE_SECURE !== "false" : production,
+    sharedAnswerMs: production ? 5_000 : 0,
     sessionTtlSeconds: int(env.SESSION_TTL_HOURS, 12) * 3600,
     clientTokenTtlSeconds: int(env.CLIENT_TOKEN_TTL_DAYS, 30) * 86400,
     bootstrapAdmin:

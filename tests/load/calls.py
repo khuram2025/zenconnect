@@ -8,6 +8,7 @@ directions and a mean opinion score of 4 or better.
 
   --pattern ext    phone -> phone: two call legs each, the most work per call (default)
   --pattern echo   phone -> echo service 9196: one call leg each, like a caller in a menu or a queue
+  --recorded       with ext: every call is recorded, as the test company does for extension 1003
 
 It makes hundreds of calls and fills the processor: ONLY for a test system without real users. It refuses to
 start unless LOAD_TEST_ISOLATED=yes is set, and when calls are up or somebody else called in the last hour.
@@ -38,7 +39,7 @@ COMPOSE = ROOT / "deploy/compose"
 HERE = Path(__file__).resolve().parent
 DC = ["docker", "compose", "-f", str(COMPOSE / "docker-compose.yml")]
 DOMAIN = "acme.local"
-CALLEE = "1004"
+CALLEE, RECORDED = "1004", "1003"
 CALLER = "1000"
 # parts whose processor and memory use the report lists
 PARTS = ("freeswitch", "rtpengine", "kamailio", "pbx-control", "postgres", "nats", "acd", "web-admin")
@@ -211,13 +212,14 @@ def stat(path):
 
 def level(n, a, ip, creds, work):
     pw = lambda e: creds[DOMAIN][e]["password"]
+    called = RECORDED if a.recorded else CALLEE
     rate = min(a.rate, max(2, n))
     hold = max(a.hold, math.ceil(n / rate) + 10)  # all N calls are up together for at least 10 s
     log = open(work / f"sipp-{n}.log", "w")
     sh(*DC, "exec", "-T", "freeswitch", "touch", "/tmp/zc_load_mark")
     callee = None
     if a.pattern == "ext":
-        reg = subprocess.run(["sipp", f"{ip}:5060", "-nostdin", "-s", CALLEE, "-au", CALLEE, "-ap", pw(CALLEE), "-key", "domain",
+        reg = subprocess.run(["sipp", f"{ip}:5060", "-nostdin", "-s", called, "-au", called, "-ap", pw(called), "-key", "domain",
                               DOMAIN, "-m", "1", "-p", "25900", "-timeout", "10s", "-sf", str(ROOT / "tests/sipp/register.xml")],
                              stdout=log, stderr=log, stdin=subprocess.DEVNULL)
         if reg.returncode:
@@ -228,7 +230,7 @@ def level(n, a, ip, creds, work):
     s = Sampler()
     s.start()
     st = work / f"stat-{n}.csv"
-    caller = sipp([f"{ip}:5060", "-nostdin", "-s", CALLEE if a.pattern == "ext" else "9196", "-au", CALLER, "-ap", pw(CALLER),
+    caller = sipp([f"{ip}:5060", "-nostdin", "-s", called if a.pattern == "ext" else "9196", "-au", CALLER, "-ap", pw(CALLER),
                    "-key", "from_user", CALLER, "-key", "domain", DOMAIN, "-d", str(hold * 1000), "-m", str(n), "-l", str(n),
                    "-r", str(rate), "-p", "25800", "-min_rtp_port", "30000", "-max_rtp_port", "60000", "-rtp_threadtasks", "50",
                    "-trace_stat", "-stf", str(st), "-fd", "1", "-trace_err", "-error_file", str(work / f"errors-{n}.log"),
@@ -291,12 +293,15 @@ def setup_times(v):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--pattern", choices=("ext", "echo"), default="ext")
+    p.add_argument("--recorded", action="store_true", help="record every call (with --pattern ext)")
     p.add_argument("--levels", default="10,25,50,100")
     p.add_argument("--hold", type=int, default=20)
     p.add_argument("--rate", type=int, default=10, help="new calls per second while a level fills up")
     p.add_argument("--keep-going", action="store_true", help="go on after a level that failed")
     p.add_argument("--out", default="")
     a = p.parse_args()
+    if a.recorded and a.pattern != "ext":
+        p.error("--recorded goes with --pattern ext")
     if os.environ.get("LOAD_TEST_ISOLATED") != "yes":
         sys.exit("refused: this fills the machine with calls. On a test system without real users set LOAD_TEST_ISOLATED=yes")
     env = read_env()
@@ -313,7 +318,7 @@ def main():
     audio(work / "tone.al")
     scenario(ROOT / "tests/sipp/uac_auth.xml", work / "uac.xml", work / "tone.al")
     rep = {"format": "zenconnect-load/v1", "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "machine": machine(),
-           "pattern": a.pattern, "callers_on_same_machine": True, "levels": []}
+           "pattern": a.pattern, "recorded": a.recorded, "callers_on_same_machine": True, "levels": []}
     for n in (int(x) for x in a.levels.split(",")):
         r = level(n, a, env["SIP_IP"], creds, work)
         rep["levels"].append(r)
