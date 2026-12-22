@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/recfile"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/speech"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/store"
 	"io"
-	"os"
 	"sort"
 	"time"
 )
@@ -16,8 +16,17 @@ func (e *Engine) recordedVoice(tid string, c store.Conversation) bool {
 	return tid != "" && tid == e.RecordingTenant && !e.RecordingFrom.IsZero() && c.Channel == "voice" && c.Source == "recording" && !c.StartedAt.Before(e.RecordingFrom)
 }
 
+// openRecording opens a recording by its path on the volume. Encrypted ones (docs/adr/0167) read as the plain audio.
+func (e *Engine) openRecording(rel string) (*recfile.File, error) {
+	path, err := safeJoin(e.RecordingsDir, rel)
+	if err != nil {
+		return nil, err
+	}
+	return e.RecordingKeys.Open(path, rel)
+}
+
 // Stream PCM frames so an hour-long stereo call need not fit in RAM.
-func wavFrames(f *os.File) (rate, channels int, frames io.Reader, err error) {
+func wavFrames(f io.ReadSeeker) (rate, channels int, frames io.Reader, err error) {
 	var hdr [16]byte
 	bad := errors.New("invalid recording WAV header")
 	if _, err = io.ReadFull(f, hdr[:12]); err != nil || string(hdr[:4]) != "RIFF" || string(hdr[8:12]) != "WAVE" {
@@ -62,11 +71,7 @@ func (e *Engine) transcribeQueued(ctx context.Context, tid string, c store.Conve
 	if err != nil {
 		return err
 	}
-	path, err := safeJoin(e.RecordingsDir, rel)
-	if err != nil {
-		return err
-	}
-	f, err := os.Open(path)
+	f, err := e.openRecording(rel)
 	if err != nil {
 		return err
 	}

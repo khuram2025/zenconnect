@@ -1,5 +1,6 @@
 // Configuration from environment variables only (ADR 0001 / 0003).
 import type { LiveKitConfig } from "./meetings/livekit.js";
+import { parseKeyRing, parseMode, type EncryptionMode, type KeyRing } from "./lib/at-rest.js";
 import { parseKey } from "./lib/totp.js";
 import { turnConfig, type TurnConfig } from "./lib/turn.js";
 
@@ -30,6 +31,10 @@ export interface Config {
   voicemailDir: string | null;
   /** Where FreeSWITCH writes recordings; cdrs.recording_path starts with it. */
   fsRecordingsDir: string;
+  /** Opens encrypted recordings (RECORDING_KEYS, docs/adr/0167); empty = plain recordings only. */
+  recordingKeys: KeyRing;
+  /** Encrypts trunk passwords before they are stored (TRUNK_SECRET_KEYS, TRUNK_SECRET_ENCRYPTION, docs/adr/0167). */
+  trunkSecrets: { mode: EncryptionMode; keys: KeyRing };
   webRoot: string | null;
   /**
    * "appliance" (default): an on-site install for one company. The console hides companies: no
@@ -108,6 +113,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     publicUrl: env.PUBLIC_URL ? env.PUBLIC_URL.replace(/\/+$/, "") : null,
     recordingsDir: env.RECORDINGS_DIR ? env.RECORDINGS_DIR.replace(/\/$/, "") : env.RECORDINGS_DIR === "" ? null : production ? "/recordings" : null,
     fsRecordingsDir: (env.FS_RECORDINGS_DIR ?? "/var/lib/freeswitch/recordings").replace(/\/$/, ""),
+    recordingKeys: parseKeyRing(env.RECORDING_KEYS, "RECORDING_KEYS"),
+    trunkSecrets: { mode: parseMode(env.TRUNK_SECRET_ENCRYPTION, "TRUNK_SECRET_ENCRYPTION"), keys: parseKeyRing(env.TRUNK_SECRET_KEYS, "TRUNK_SECRET_KEYS") },
     // FreeSWITCH voicemail boxes (zc_voicemail volume, read-only) for personal voicemail playback.
     voicemailDir: env.VOICEMAIL_DIR ? env.VOICEMAIL_DIR.replace(/\/$/, "") : env.VOICEMAIL_DIR === "" ? null : production ? "/voicemail" : null,
     webRoot: env.WEB_ROOT ?? null,
@@ -131,6 +138,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (env.ZC_DEPLOYMENT && env.ZC_DEPLOYMENT !== "multi" && env.ZC_DEPLOYMENT !== "appliance") {
     throw new Error('ZC_DEPLOYMENT must be "appliance" or "multi"');
   }
+  if (cfg.trunkSecrets.mode === "on" && !cfg.trunkSecrets.keys.current) throw new Error("TRUNK_SECRET_ENCRYPTION=on needs TRUNK_SECRET_KEYS");
   if (production) {
     if (!cfg.valkeyUrl) throw new Error("VALKEY_URL or VALKEY_PASSWORD is required in production");
     if (!cfg.jwtPrivateKeyPem) throw new Error("JWT_PRIVATE_KEY_PEM is required in production");

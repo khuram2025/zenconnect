@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, makeApp } from "./helpers.js";
+import { parseKeyRing } from "../src/lib/at-rest.js";
 import { cidrError } from "../src/routes/trunks.js";
 
 describe("trunk carrier address check", () => {
@@ -56,6 +57,46 @@ suite("SIP trunks and DID numbers (ADR 0014)", () => {
     expect(pw.rows[0].password).toBe("s3cret!");
     const a = await dbi.admin.query("SELECT action FROM audit_log WHERE target = $1 ORDER BY id", [`sip_trunk/${trunk}`]);
     expect(a.rows.map((x) => x.action)).toEqual(["pbx.trunk_created", "trunk.secret_set"]);
+  });
+
+  it("stores passwords encrypted once that is switched on, with a way back", async () => {
+    const stored = async () => (await dbi.admin.query("SELECT password FROM sip_trunk_secrets WHERE trunk_id = $1", [trunk])).rows[0].password as string;
+    const status = async () => (await root.get(`/tenants/${acme}/trunks/password-encryption`)).body;
+    // pbx-provisioner's side of it, under its own database role (its code is tested in its own folder).
+    const reseal = async (from: string, to: string) => {
+      await dbi.admin.query("SET ROLE zen_pbx_provisioner");
+      try {
+        return (await dbi.admin.query("SELECT reseal_trunk_secret($1, $2, $3) AS ok", [trunk, from, to])).rows[0].ok as boolean;
+      } finally {
+        await dbi.admin.query("RESET ROLE");
+      }
+    };
+    expect(await status()).toEqual({ mode: "off", total: 1, encrypted: 0 });
+    h.cfg.trunkSecrets = { mode: "on", keys: parseKeyRing(`t1:${Buffer.alloc(32, 8).toString("base64")}`, "K") };
+    try {
+      const long = "é".repeat(256); // the longest password the form takes still fits when encrypted
+      for (const pw of [long, "s3cret!"]) {
+        expect((await root.patch(`/tenants/${acme}/trunks/${trunk}`, { password: pw })).status).toBe(200);
+        expect(await stored()).toMatch(/^zcsec1:t1:[A-Za-z0-9_-]+$/);
+      }
+      expect(await status()).toEqual({ mode: "on", total: 1, encrypted: 1 });
+      const fake = await root.patch(`/tenants/${acme}/trunks/${trunk}`, { password: "zcsec1:t1:abc" });
+      expect([fake.status, fake.body.errors[0].field]).toEqual([422, "password"]);
+      const sealed = await stored();
+      expect(await reseal("something else", "s3cret!").catch((e) => e.message)).toContain("one of the two");
+      expect(await reseal("zcsec1:t1:old", "s3cret!")).toBe(false); // changed in between: the newer one stays
+      expect(await stored()).toBe(sealed);
+      h.cfg.trunkSecrets = { ...h.cfg.trunkSecrets, mode: "decrypt" };
+      expect(await reseal(sealed, "s3cret!")).toBe(true);
+      expect(await status()).toEqual({ mode: "decrypt", total: 1, encrypted: 0 });
+      expect((await root.patch(`/tenants/${acme}/trunks/${trunk}`, { password: "s3cret!" })).status).toBe(200);
+      expect(await stored()).toBe("s3cret!");
+      // The app's own role can neither read a password nor use the provisioner's function.
+      await expect(h.db.tenant(acme, (c) => c.query("SELECT reseal_trunk_secret($1, 'zcsec1:x', 'y')", [trunk]))).rejects.toThrow(/permission denied/);
+      await expect(h.db.tenant(acme, (c) => c.query("SELECT password FROM sip_trunk_secrets"))).rejects.toThrow(/permission denied/);
+    } finally {
+      h.cfg.trunkSecrets = { mode: "off", keys: parseKeyRing("", "K") };
+    }
   });
 
   it("maps database rules to form fields", async () => {

@@ -5,8 +5,11 @@ socket and fake NATS; no FreeSWITCH, no network.
 Run: python -m unittest -v test_reliability   (needs nats-py, as in the Dockerfile)
 """
 import asyncio
+import os
+import tempfile
 import time
 import unittest
+import wave
 from unittest import mock
 
 import pbx_control as pc
@@ -219,6 +222,41 @@ class PaymentPause(Base):
         await self.ctl.pci(TID, {"call_id": CALL}, False)
         await self.ev("RECORD_START", CALL, **{"Record-File-Path": REC, "variable_zc_pci_paused": "true"})
         self.assertEqual(self.esl.sent(f"uuid_record {CALL} mask "), [])
+
+    def pauses(self):
+        return [b["data"] for s, b in self.ctl.js.events if s == f"zc.{TID}.call.payment_pause"]
+
+    async def test_the_screen_recorder_is_told_when_a_payment_begins_and_ends(self):
+        before = pc.now_iso()
+        await self.ctl.pci(TID, {"call_id": CALL}, True)
+        self.assertEqual([(p["call_id"], p["paused"]) for p in self.pauses()], [(CALL, True)])
+        self.assertGreaterEqual(self.pauses()[0]["at"], before)
+        await self.ctl.pci(TID, {"call_id": CALL}, False)
+        self.assertEqual([p["paused"] for p in self.pauses()], [True, False])
+
+    async def test_the_pause_is_announced_before_anything_that_can_fail(self):
+        async def broken(cmd):
+            if "uuid_getvar" in cmd:
+                return TID
+            raise ConnectionError
+        self.esl.api = broken
+        with self.assertRaises(ConnectionError):
+            await self.ctl.pci(TID, {"call_id": CALL}, True)
+        self.assertEqual([p["paused"] for p in self.pauses()], [True])
+
+
+class RecordingReady(Base):
+    async def test_the_event_says_when_the_audio_began(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(pc, "RECORDINGS_DIR", d):
+            rel = REC[len(pc.FS_RECORDINGS_DIR) + 1:]
+            os.makedirs(os.path.dirname(os.path.join(d, rel)))
+            with wave.open(os.path.join(d, rel), "wb") as w:
+                w.setparams((2, 2, 8000, 0, "NONE", ""))
+                w.writeframes(bytes(4 * 8000 * 3))
+            await self.ctl.on_record_stop({"Unique-ID": CALL, "variable_zc_tenant_id": TID, "Record-File-Path": REC,
+                                           "Event-Date-Timestamp": "1798000010500000"})
+        data = [b["data"] for s, b in self.ctl.js.events if s.endswith(".recording_ready")][0]
+        self.assertEqual((data["duration_sec"], data["started_at"]), (3.0, pc.ts(1798000007500000)))
 
 
 class CallerNames(Base):

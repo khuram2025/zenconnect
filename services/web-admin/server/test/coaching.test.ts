@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, makeApp } from "./helpers.js";
 import { cutWav } from "../src/routes/coaching.js";
+import { RecordingFile } from "../src/lib/at-rest.js";
 
 const suite = ADMIN_URL ? describe : describe.skip;
 
@@ -101,7 +102,9 @@ suite("Coaching (P2-17)", () => {
 
   it("cuts only the clip's part out of a WAV", async () => {
     const f = join(dir, "acme.test", "20261216", "call.wav");
-    const cut = await cutWav(f, 20_000, 25_000);
+    const rec = await RecordingFile.open(f, "x", { current: null, keys: new Map() });
+    const cut = await cutWav(rec, 20_000, 25_000);
+    await rec.close();
     expect(cut.toString("ascii", 0, 4)).toBe("RIFF");
     expect(cut.readUInt32LE(40)).toBe(5 * 8000 * 2);
     expect(cut.length).toBe(44 + 5 * 8000 * 2);

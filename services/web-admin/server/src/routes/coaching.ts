@@ -1,13 +1,13 @@
-import { open } from "node:fs/promises";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { Ctx } from "../app.js";
 import { isPlatformAdmin, requireTenant, type Principal, type Role } from "../auth/principal.js";
 import { audit } from "../lib/audit.js";
+import type { RecordingFile } from "../lib/at-rest.js";
 import { isUuid, type Tx } from "../lib/db.js";
 import { badRequest, forbidden, notFound, Problem } from "../lib/problem.js";
 import { recordedSql } from "../lib/recording-status.js";
 import { parse, z } from "../lib/validate.js";
-import { locateRecording, parseRange } from "./recordings.js";
+import { openRecording, parseRange } from "./recordings.js";
 import { supervisorScope, type SupervisorScope } from "../auth/scope.js";
 
 /**
@@ -127,45 +127,40 @@ export async function flagMoments(c: Tx, tid: string, days: number): Promise<num
 }
 
 /** Cuts [startMs, endMs) out of a PCM WAV file: a new header and that part of the data, nothing else. */
-export async function cutWav(file: string, startMs: number, endMs: number): Promise<Buffer> {
-  const fh = await open(file, "r");
-  try {
-    const head = Buffer.alloc(Math.min(4096, (await fh.stat()).size));
-    await fh.read(head, 0, head.length, 0);
-    if (head.toString("ascii", 0, 4) !== "RIFF" || head.toString("ascii", 8, 12) !== "WAVE") throw new Error("not a WAV file");
-    let off = 12;
-    let fmt: Buffer | null = null;
-    let dataStart = -1;
-    let dataSize = 0;
-    while (off + 8 <= head.length) {
-      const id = head.toString("ascii", off, off + 4);
-      const size = head.readUInt32LE(off + 4);
-      if (id === "fmt ") fmt = Buffer.from(head.subarray(off + 8, off + 8 + size));
-      if (id === "data") { dataStart = off + 8; dataSize = size; break; }
-      off += 8 + size + (size % 2);
-    }
-    if (!fmt || fmt.length < 16 || dataStart < 0) throw new Error("no fmt or data chunk");
-    const byteRate = fmt.readUInt32LE(8);
-    const blockAlign = fmt.readUInt16LE(12) || 1;
-    const total = Math.min(dataSize, (await fh.stat()).size - dataStart);
-    const at = (ms: number) => Math.min(total, Math.floor((ms * byteRate) / 1000 / blockAlign) * blockAlign);
-    const a = at(startMs);
-    const b = at(endMs);
-    const body = Buffer.alloc(Math.max(0, b - a));
-    if (body.length) await fh.read(body, 0, body.length, dataStart + a);
-    const out = Buffer.alloc(12 + 8 + fmt.length + 8);
-    out.write("RIFF", 0, "ascii");
-    out.writeUInt32LE(out.length - 8 + body.length, 4);
-    out.write("WAVE", 8, "ascii");
-    out.write("fmt ", 12, "ascii");
-    out.writeUInt32LE(fmt.length, 16);
-    fmt.copy(out, 20);
-    out.write("data", 20 + fmt.length, "ascii");
-    out.writeUInt32LE(body.length, 24 + fmt.length);
-    return Buffer.concat([out, body]);
-  } finally {
-    await fh.close();
+export async function cutWav(fh: RecordingFile, startMs: number, endMs: number): Promise<Buffer> {
+  const head = Buffer.alloc(Math.min(4096, fh.size));
+  await fh.read(head, 0, head.length, 0);
+  if (head.toString("ascii", 0, 4) !== "RIFF" || head.toString("ascii", 8, 12) !== "WAVE") throw new Error("not a WAV file");
+  let off = 12;
+  let fmt: Buffer | null = null;
+  let dataStart = -1;
+  let dataSize = 0;
+  while (off + 8 <= head.length) {
+    const id = head.toString("ascii", off, off + 4);
+    const size = head.readUInt32LE(off + 4);
+    if (id === "fmt ") fmt = Buffer.from(head.subarray(off + 8, off + 8 + size));
+    if (id === "data") { dataStart = off + 8; dataSize = size; break; }
+    off += 8 + size + (size % 2);
   }
+  if (!fmt || fmt.length < 16 || dataStart < 0) throw new Error("no fmt or data chunk");
+  const byteRate = fmt.readUInt32LE(8);
+  const blockAlign = fmt.readUInt16LE(12) || 1;
+  const total = Math.min(dataSize, fh.size - dataStart);
+  const at = (ms: number) => Math.min(total, Math.floor((ms * byteRate) / 1000 / blockAlign) * blockAlign);
+  const a = at(startMs);
+  const b = at(endMs);
+  const body = Buffer.alloc(Math.max(0, b - a));
+  if (body.length) await fh.read(body, 0, body.length, dataStart + a);
+  const out = Buffer.alloc(12 + 8 + fmt.length + 8);
+  out.write("RIFF", 0, "ascii");
+  out.writeUInt32LE(out.length - 8 + body.length, 4);
+  out.write("WAVE", 8, "ascii");
+  out.write("fmt ", 12, "ascii");
+  out.writeUInt32LE(fmt.length, 16);
+  fmt.copy(out, 20);
+  out.write("data", 20 + fmt.length, "ascii");
+  out.writeUInt32LE(body.length, 24 + fmt.length);
+  return Buffer.concat([out, body]);
 }
 
 /**
@@ -384,12 +379,14 @@ export async function coachingRoutes(api: FastifyInstance, ctx: Ctx) {
     });
     if (!row) throw notFound("Clip");
     if (!row.recording_path || !row.sip_domain) throw new Problem(404, "not_recorded", "Not recorded", "The call of this clip has no recording.");
-    const { file } = await locateRecording(ctx, row.recording_path, row.sip_domain);
+    const { file } = await openRecording(ctx, row.recording_path, row.sip_domain);
     let wav: Buffer;
     try {
       wav = await cutWav(file, row.start_ms, row.end_ms);
     } catch {
       throw new Problem(415, "unsupported_recording", "Clip unavailable", "This recording cannot be cut into a clip.");
+    } finally {
+      await file.close();
     }
     const range = parseRange(req.headers.range, wav.length);
     if (range === "invalid") {

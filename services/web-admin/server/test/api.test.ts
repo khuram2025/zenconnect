@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalJWKSet, jwtVerify } from "jose";
+import { parseKeyRing } from "../src/lib/at-rest.js";
 import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, linkDir, linkFile, makeApp } from "./helpers.js";
 
 const suite = ADMIN_URL ? describe : describe.skip;
@@ -646,6 +647,24 @@ suite("live wallboard and agent desktop (simulated)", () => {
       expect((await alice.get(url("999999"))).status).toBe(404);
       expect((await alice.get(`/tenants/${tid}/cdrs/abc/recording`)).status).toBe(404);
       expect((await client(h.app).get(url(own))).status).toBe(401);
+
+      // Encrypted by the recordings service (docs/adr/0167): the same audio, ranges and rules; without the key, a clear answer.
+      const v = JSON.parse(readFileSync(new URL("../../../recordings/internal/recfile/testdata/vector.json", import.meta.url), "utf8"));
+      const audio = Buffer.from("ZenConnect recording. ".repeat(4000));
+      mkdirSync(join(dir, "acme.test", "20261222"), { recursive: true });
+      writeFileSync(join(dir, v.Rel), Buffer.from(v.File, "base64"));
+      const enc = await cdr(`${fsDir}/${v.Rel}`, "+97150000", "1001");
+      expect((await alice.get(url(enc))).body.code).toBe("recording_locked");
+      h.cfg.recordingKeys = parseKeyRing(v.Keys, "RECORDING_KEYS");
+      const whole = await alice.get(url(enc));
+      expect([whole.status, whole.headers["content-length"]]).toEqual([200, String(audio.length)]);
+      expect(Buffer.compare(whole.body, audio)).toBe(0);
+      const mid = await alice.get(url(enc), { range: "bytes=65500-65599" });
+      expect([mid.status, mid.headers["content-range"]]).toEqual([206, `bytes 65500-65599/${audio.length}`]);
+      expect(Buffer.compare(mid.body, audio.subarray(65_500, 65_600))).toBe(0);
+      expect((await alice.get(url(enc), { range: `bytes=${audio.length}-` })).status).toBe(416);
+      writeFileSync(join(dir, v.Rel), Buffer.from(v.File, "base64").subarray(0, 5000));
+      expect((await alice.get(url(enc))).body.code).toBe("recording_damaged");
 
       // A supervisor-level user (the platform admin here) hears any call in the tenant.
       const root = rootC;

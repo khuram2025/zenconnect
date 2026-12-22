@@ -2336,6 +2336,7 @@ class Control:
             return err
         # Set first: a recording that starts while this runs sees it and masks itself (mask_if_paused).
         if pause:
+            await self.publish(tid, "payment_pause", {"call_id": call_id, "paused": True, "at": now_iso()}, call_id)
             await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused true")
         rec = await self.esl.api(f"uuid_getvar {call_id} zen_recording")
         masked = False
@@ -2354,6 +2355,7 @@ class Control:
             n += st == 200
         if not pause:
             await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused false")
+            await self.publish(tid, "payment_pause", {"call_id": call_id, "paused": False, "at": now_iso()}, call_id)
         return {"ok": True, "recording_masked": masked, "streams": n}
 
     async def mask_if_paused(self, call_id, path):
@@ -2820,7 +2822,10 @@ class Control:
         roles = e.get("variable_zc_rec_roles")
         roles = roles.split(",") if roles else self.rec_roles(call)
         direction = e.get("variable_zc_rec_direction") or (call.direction if call else None)
-        await self.publish(tid, "recording_ready", {"call_id": u, "path": rel, "duration_sec": dur, "channels": ch,
+        # When the audio began, so a screen recording can be lined up with it (the file plays from there).
+        stopped = as_int(e.get("Event-Date-Timestamp"))
+        started = ts(stopped - round(dur * 1e6)) if stopped and dur else None
+        await self.publish(tid, "recording_ready", {"call_id": u, "path": rel, "duration_sec": dur, "channels": ch, "started_at": started,
                                                     "direction": direction, "channel_roles": roles,
                                                     "reason": e.get("variable_zc_rec_reason") or "extension_setting"}, u)
 
