@@ -14,7 +14,8 @@ import { cn } from "@/lib/cn";
 import { ApiError, api, del, errorText, post } from "@/lib/api";
 import { duration, phone as fmtPhone, relative } from "@/lib/format";
 import { usePhone } from "@/lib/phone";
-import { agentStatus } from "@/lib/presence-status";
+import { agentStatus, AWAY_CHOICES } from "@/lib/presence-status";
+import type { AwayReason } from "@server/lib/away";
 import { LinkExtension } from "@/components/phone/LinkExtension";
 import { PeopleView, SpeedDialDialog } from "@/components/phone/PeopleView";
 import { CallHistoryView } from "@/components/phone/CallHistoryView";
@@ -489,11 +490,10 @@ const STATE_LABEL: Record<string, { label: string; tone: "success" | "warning" |
   away: { label: "Away", tone: "warning" },
   logged_out: { label: "Logged out", tone: "neutral" },
 };
-const AWAY_REASONS = ["break", "lunch", "meeting", "training", "outbound", "other"] as const;
 
 function CallCenterCard({ tid }: { tid: string }) {
   const qc = useQueryClient();
-  const [reason, setReason] = useState<(typeof AWAY_REASONS)[number]>("break");
+  const [reason, setReason] = useState<AwayReason>("break");
   const p = useQuery({
     queryKey: ["agent-profile", tid],
     queryFn: () => api<AgentProfile>(`/tenants/${tid}/agent/profile`),
@@ -545,8 +545,8 @@ function CallCenterCard({ tid }: { tid: string }) {
         </div>
         <div className="flex gap-2">
           <label htmlFor="away-reason" className="sr-only">Away reason</label>
-          <select id="away-reason" value={reason} onChange={(e) => setReason(e.target.value as typeof reason)} className="h-9 min-w-0 flex-1 rounded-lg border border-input bg-card px-2 text-[13px] capitalize">
-            {AWAY_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
+          <select id="away-reason" value={reason} onChange={(e) => setReason(e.target.value as typeof reason)} className="h-9 min-w-0 flex-1 rounded-lg border border-input bg-card px-2 text-[13px]">
+            {AWAY_CHOICES.map((r) => <option key={r.id} value={r.id}>{r.en} · {r.ar}</option>)}
           </select>
           <Button variant="secondary" aria-pressed={a.state === "away"} disabled={set.isPending} onClick={() => set.mutate({ state: "away", reason })}>Away</Button>
         </div>

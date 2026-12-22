@@ -1,4 +1,4 @@
-import {QrCode, Mail as MailSettingsIcon} from "lucide-react";
+import {Ear, QrCode, Mail as MailSettingsIcon} from "lucide-react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { DemoDataPill } from "../components/ds/StatusPill";
 import { publicPilot } from "@/lib/pilot";
@@ -49,6 +49,7 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: tenantPath(tid, "phone?tab=details"), label: "Phone details & QR", icon: QrCode, roles: staff, group: "Personal", user: true },
       { to: tenantPath(tid, "phone?tab=settings"), label: "Phone settings", icon: Settings, roles: staff, group: "Personal", user: true },
       { to: tenantPath(tid, `wallboard`), label: "Live wallboard", icon: Activity, roles: ["supervisor", "tenant_admin"], user: true, group: "Contact center", shortcut: "G W" },
+      { to: tenantPath(tid, "live-team"), label: "Live team", icon: Ear, roles: ["supervisor", "tenant_admin"], user: true, group: "Contact center" },
       // Build plan P0-03: AI agents (with the live count) and Integrations sit in the Contact center group, as in the deck.
       { to: tenantPath(tid, "ai-agents"), label: "AI agents", icon: Bot, roles: ["supervisor", "tenant_admin"], user: true, group: "Contact center", badge: "ai" },
       { to: tenantPath(tid, `meet`), label: "Meet", icon: Video, roles: ["agent", "supervisor", "tenant_admin", "developer"], group: "Collaborate", shortcut: "G V", user: true },
@@ -113,11 +114,11 @@ export function AppShell({ me }: { me: Me }) {
   const view = admin && (agentSettings || isAdminPath(loc.pathname) || (loc.pathname === "/account" && preference === "admin")) ? "admin" : "user";
   const sideNav = useMemo(() => {
     if (view === "admin") return nav.filter(n=>!n.user || n.label==="AI agents").map(n=>n.label==="AI agents"?{...n,group:"Services"}:n);
-    const order = ["Home","My calls","Team chat","Meet","People","Voicemail","Agent desktop","Inbox","Live wallboard"];
+    const order = ["Home","My calls","Team chat","Meet","People","Voicemail","Agent desktop","Inbox","Live wallboard","Live team"];
     const labels:Record<string,string>={"My calls":"Calls","Team chat":"Chat","Meet":"Meetings","Agent desktop":"Agent workspace","Live wallboard":"Live floor","Phone settings":"Settings","Phone details & QR":"Devices & QR"};
     const rank=(item:NavItem)=>order.includes(item.label)?order.indexOf(item.label):100;
     return nav.filter(n=>n.user && (!admin || n.label!=="AI agents")).sort((a,b)=>rank(a)-rank(b)).map(n=>{
-      const group=["Live wallboard","Campaigns","AI agents","Analytics","Reports","Call intelligence"].includes(n.label)?"Supervise":
+      const group=["Live wallboard","Live team","Campaigns","AI agents","Analytics","Reports","Call intelligence"].includes(n.label)?"Supervise":
         n.label==="Inbox"?"Contact center":n.group==="Collaborate"?"Workspace":n.group;
       return {...n,group,label:labels[n.label]??n.label};
     });
@@ -135,7 +136,7 @@ export function AppShell({ me }: { me: Me }) {
   function oldPath(p:string){return p.startsWith("/t/")}
   const [visited,setVisited]=useState(false);
   useEffect(()=>{if(full||dock)setVisited(true);if(!canAsk){setDock(false);setVisited(false)}},[full,dock,canAsk]);
-  const restricted=["calls","reports","wallboard","campaigns","analytics","intelligence","ai-agents","integrations"].includes(section??"");
+  const restricted=["calls","reports","wallboard","live-team","campaigns","analytics","intelligence","ai-agents","integrations"].includes(section??"");
   const oldLink=loc.pathname.startsWith("/t/") || (isAppliance(me) && loc.pathname.startsWith("/"+tenant?.slug+"/"));
   const denied=!oldLink && !current && (restricted || isAdminPath(loc.pathname));
   const pilotDesk=publicPilot && tid && ["/phone","/agent"].includes(loc.pathname) && new URLSearchParams(loc.search).get("tab")==="practice";

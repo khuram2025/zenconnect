@@ -30,7 +30,7 @@ const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javas
 const WORKSPACE: Record<string, string[]> = {
   Workspace: ["Home", "Calls", "Chat", "Meetings", "People", "Voicemail"],
   "Contact center": ["Agent workspace", "Inbox", "Quality", "Team call history", "Recordings", "Integrations"],
-  Supervise: ["Live floor", "Campaigns", "Analytics", "Call intelligence", "Reports"],
+  Supervise: ["Live floor", "Live team", "Campaigns", "Analytics", "Call intelligence", "Reports"],
   Personal: ["Devices & QR", "Settings"],
 };
 /** Admin settings of the same person. AI agents is set up here; Integrations is not: it is in the workspace. */

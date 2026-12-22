@@ -1,4 +1,5 @@
 import type { Presence } from "@/lib/collab";
+import type { AwayReason } from "@server/lib/away";
 
 /**
  * One status in plain words, in English and Arabic, for every screen that shows a person's or an agent's status.
@@ -9,6 +10,7 @@ export interface Words { en: string; ar: string }
 const REASON: Record<string, Words> = {
   break: { en: "on a break", ar: "في استراحة" },
   lunch: { en: "at lunch", ar: "في استراحة الغداء" },
+  prayer: { en: "at prayer", ar: "في الصلاة" },
   meeting: { en: "in a meeting", ar: "في اجتماع" },
   training: { en: "in training", ar: "في تدريب" },
   outbound: { en: "making outgoing calls", ar: "يجري مكالمات صادرة" },
@@ -21,6 +23,13 @@ const OTHER: Words = { en: "queue calls paused", ar: "مكالمات قائمة 
 
 /** Why an agent is away. A reason this console does not know (or "other") reads as "queue calls paused". */
 export const awayReason = (reason: string | null | undefined): Words => REASON[reason ?? ""] ?? OTHER;
+
+/** The reasons a person picks from when they go away, as the choices read. */
+export const AWAY_CHOICES: Array<Words & { id: AwayReason }> = [
+  { id: "break", en: "Break", ar: "استراحة" }, { id: "lunch", en: "Lunch", ar: "غداء" }, { id: "prayer", en: "Prayer", ar: "صلاة" },
+  { id: "meeting", en: "Meeting", ar: "اجتماع" }, { id: "training", en: "Training", ar: "تدريب" },
+  { id: "outbound", en: "Making outgoing calls", ar: "مكالمات صادرة" }, { id: "other", en: "Something else", ar: "سبب آخر" },
+];
 
 const AWAY: Words = { en: "Away", ar: "بعيد" };
 const AGENT: Record<string, Words> = {
@@ -47,7 +56,7 @@ export function agentStatus(state: string | null | undefined, reason?: string | 
 const LABEL_AR: Record<string, string> = {
   Available: "متاح", Busy: "مشغول", "Do not disturb": "عدم الإزعاج", Away: "بعيد", "Be right back": "سأعود قريبًا", Offline: "غير متصل",
   "On a call": "في مكالمة", "On hold": "مكالمة قيد الانتظار", Ringing: "يرن الهاتف", "Wrap-up": "إنهاء ما بعد المكالمة", "Available on phone": "متاح على الهاتف",
-  "On a break": "في استراحة", "At lunch": "في استراحة الغداء", "In a meeting": "في اجتماع", "In training": "في تدريب",
+  "On a break": "في استراحة", "At lunch": "في استراحة الغداء", "At prayer": "في الصلاة", "In a meeting": "في اجتماع", "In training": "في تدريب",
 };
 const AVAILABILITY: Record<Presence["availability"], Words> = {
   available: { en: "Available", ar: "متاح" }, busy: { en: "Busy", ar: "مشغول" }, dnd: { en: "Do not disturb", ar: "عدم الإزعاج" },

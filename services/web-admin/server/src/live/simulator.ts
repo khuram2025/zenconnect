@@ -133,10 +133,10 @@ class TenantSim {
     this.bus.publishLocal(ev.subject, ev.envelope);
   }
 
-  private setAgent(a: SimAgent, state: string, call: string | null = a.call) {
+  private setAgent(a: SimAgent, state: string, call: string | null = a.call, reason: string | null = null) {
     a.state = state;
     a.call = call;
-    this.emit("agent", "state_changed", { extension: a.ext, name: a.name, state, call_uuid: call, simulated_human: a.human });
+    this.emit("agent", "state_changed", { extension: a.ext, name: a.name, state, call_uuid: call, simulated_human: a.human, ...(state === "away" ? { reason: reason ?? "break" } : {}) });
   }
 
   announce() {
@@ -277,7 +277,7 @@ class TenantSim {
     return a;
   }
 
-  control(ext: string, name: string, action: string, arg: { call_uuid?: string; state?: string; disposition?: string; notes?: string; target?: string }) {
+  control(ext: string, name: string, action: string, arg: { call_uuid?: string; state?: string; reason?: string; disposition?: string; notes?: string; target?: string }) {
     this.clock = Date.now();
     const a = this.human(ext, name);
     const c = arg.call_uuid ? this.calls.get(arg.call_uuid) : undefined;
@@ -288,7 +288,7 @@ class TenantSim {
           this.emit("call", "wrapped_up", { call_uuid: a.call, agent_extension: ext, disposition: arg.disposition ?? null, notes: arg.notes ?? null }, a.call);
         }
         if (a.state === "busy" || a.state === "ringing") return false;
-        this.setAgent(a, s, null);
+        this.setAgent(a, s, null, arg.reason ?? "other");
         return true;
       }
       case "answer":

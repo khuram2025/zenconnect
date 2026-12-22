@@ -17,7 +17,7 @@ export const RESERVED_SLUGS = new Set([
   // A company's pages, which an appliance shows at the top level (/phone, /ai): COMPANY_SECTIONS there.
   "overview", "assistant", "extensions", "lines", "email", "users", "queues", "ivr", "receptionist", "hours", "integrations", "ai",
   "phones", "calls", "audit", "wallboard", "reports", "inbox", "campaigns", "channels", "agent", "team", "phone",
-  "call-rules", "departments", "analytics", "quality", "intelligence", "meet", "recording", "dial-codes", "ai-agents", "system",
+  "call-rules", "departments", "analytics", "quality", "intelligence", "meet", "live-team", "recording", "dial-codes", "ai-agents", "system",
 ]);
 
 const domainRe = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;

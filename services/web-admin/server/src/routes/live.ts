@@ -5,6 +5,7 @@ import type { Principal } from "../auth/principal.js";
 import { agentScope, agentSnapshot, callInScope, monitorForAgent, monitorInScope, ownCall, scopeSnapshot, supervisorScope } from "../auth/scope.js";
 import { callIdOf, type LiveMonitor } from "../live/projection.js";
 import { CONTROL_ACTIONS } from "../live/hub.js";
+import { AWAY_REASONS } from "../lib/away.js";
 import { Problem, badRequest, forbidden, notFound } from "../lib/problem.js";
 import { isUuid } from "../lib/db.js";
 import { iceServers } from "../lib/turn.js";
@@ -17,6 +18,7 @@ const Control = z.object({
   action: z.enum(CONTROL_ACTIONS),
   call_uuid: z.string().uuid().optional(),
   state: z.enum(["available", "away", "wrap_up", "offline"]).optional(),
+  reason: z.enum(AWAY_REASONS).optional(),
   disposition: z.string().max(60).optional(),
   notes: z.string().max(2000).optional(),
   target: z.string().regex(/^[0-9]{3,6}$/).optional(),

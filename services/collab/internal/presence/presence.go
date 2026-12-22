@@ -676,7 +676,7 @@ func (e *Engine) extView(t *tenant, ext string) ExtensionView {
 }
 
 var reasonLabel = map[string]string{
-	"break": "On a break", "lunch": "At lunch", "meeting": "In a meeting", "training": "In training",
+	"break": "On a break", "lunch": "At lunch", "prayer": "At prayer", "meeting": "In a meeting", "training": "In training",
 	"offline": "Away", "personal": "Away",
 }
 

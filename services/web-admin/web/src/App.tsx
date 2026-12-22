@@ -54,6 +54,7 @@ const TenantsPage = named(() => import("@/pages/platform/TenantsPage"), "Tenants
 const AdminsPage = named(() => import("@/pages/platform/AdminsPage"), "AdminsPage");
 const AiPage = named(() => import("@/pages/admin/AiPage"), "AiPage");
 const PlatformAiPage = named(() => import("@/pages/admin/AiPage"), "PlatformAiPage");
+const LiveTeamPage = named(() => import("@/pages/live/LiveTeamPage"), "LiveTeamPage");
 const WallboardPage = named(() => import("@/pages/live/WallboardPage"), "WallboardPage");
 const AiAgentsPage = named(() => import("@/pages/live/AiAgentsPage"), "AiAgentsPage");
 const KnowledgePage = named(() => import("@/pages/live/KnowledgePage"), "KnowledgePage");
@@ -113,6 +114,7 @@ function companyPages() {
     <Route key="audit-privacy" path="audit/privacy" element={<PrivacyPage />} />,
     <Route key="audit-security" path="audit/security" element={<SecurityPage />} />,
     <Route key="wallboard" path="wallboard" element={<WallboardPage />} />,
+    <Route key="live-team" path="live-team" element={<LiveTeamPage />} />,
     <Route key="ai-agents" path="ai-agents" element={<AiAgentsPage />} />,
     <Route key="ai-agents/knowledge" path="ai-agents/knowledge" element={<KnowledgePage />} />,
     <Route key="reports" path="reports" element={<ReportsPage />} />,

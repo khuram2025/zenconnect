@@ -560,7 +560,7 @@ paths:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     post:
       summary: "Agent actions: set_state, answer, hold, resume, hangup, transfer (requests zc.<tid>.pbx.cmd.<action>; 202 only when the phone system did it). 403 not_your_call: the call is not on the caller's extension now. 409 call_gone, 422 invalid or unsupported, 502, 503 phone_system_unavailable or no_acd."
-      requestBody: { content: { application/json: { schema: { type: object, required: [action], properties: { action: { type: string, enum: [set_state, answer, hold, resume, hangup, transfer] }, call_uuid: { type: string }, state: { type: string, enum: [available, away, wrap_up, offline] }, disposition: { type: string }, notes: { type: string }, target: { type: string } } } } } }
+      requestBody: { content: { application/json: { schema: { type: object, required: [action], properties: { action: { type: string, enum: [set_state, answer, hold, resume, hangup, transfer] }, call_uuid: { type: string }, state: { type: string, enum: [available, away, wrap_up, offline] }, reason: { type: string, enum: [break, lunch, prayer, meeting, training, outbound, other], description: "with state away: why" }, disposition: { type: string }, notes: { type: string }, target: { type: string } } } } } }
       responses: { "202": { description: Accepted } }
   /tenants/{tid}/agent/profile:
     parameters: [{ $ref: "#/components/parameters/tid" }]
@@ -571,7 +571,7 @@ paths:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     put:
       summary: "Set the caller's own availability in the ACD (agent, supervisor, tenant_admin). available also finishes wrap-up; reason only with away. {ok, pending, state}: pending when the change waits for the current call to end."
-      requestBody: { content: { application/json: { schema: { type: object, required: [state], properties: { state: { type: string, enum: [available, away, logged_out] }, reason: { type: string, enum: [break, lunch, meeting, training, outbound, other] } } } } } }
+      requestBody: { content: { application/json: { schema: { type: object, required: [state], properties: { state: { type: string, enum: [available, away, logged_out] }, reason: { type: string, enum: [break, lunch, prayer, meeting, training, outbound, other] } } } } } }
       responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/directory:
     parameters: [{ $ref: "#/components/parameters/tid" }]
