@@ -6,6 +6,7 @@ Run: python -m unittest -v test_phone_alerts
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -40,6 +41,16 @@ class Base(QueueBase):
 
     def offers(self, ringing=True):
         return [d for d in self.core if d["ringing"] is ringing]
+
+    async def published(self, kind, count=1, seconds=5):
+        """Wait until count call events of this kind are out (on_event publishes from tasks of its own). Then give a
+        duplicate the time to show up, so that the caller can assert the exact list."""
+        deadline = time.monotonic() + seconds
+        while len(self.events(kind)) < count and time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.02)
 
     async def resume(self, attempt, ext="1001", leg=APP, tid=TID):
         base = {"Channel-Name": f"sofia/internal/{ext}@acme.test", "Call-Direction": "inbound",
@@ -104,6 +115,7 @@ class QueueOffer(Base):
         self.assertEqual(self.esl.sent("uuid_kill"), [])
         await self.ev("CHANNEL_ANSWER", APP)
         self.assertEqual(self.esl.sent("uuid_bridge"), [f"uuid_bridge {CALL} {APP}"])
+        await self.published("bridged")
         b, = self.events("bridged")
         self.assertEqual((b["extension"], b["agent_leg_id"], b["contact_id"]), ("1001", APP, "k1"))
         self.assertEqual(len(self.offers(False)), 1)
@@ -120,6 +132,7 @@ class QueueOffer(Base):
         self.assertIn(f"uuid_kill {leg} LOSE_RACE", self.esl.cmds)
         await self.ev("CHANNEL_HANGUP_COMPLETE", leg, **{"Hangup-Cause": "LOSE_RACE"})
         await self.ev("CHANNEL_ANSWER", APP)
+        await self.published("bridged")
         self.assertEqual(len(self.events("bridged")), 1)
         self.assertEqual(self.events("bridge_failed"), [])
 
@@ -140,6 +153,7 @@ class QueueOffer(Base):
         await self.ev("CHANNEL_PROGRESS", leg)
         await t
         await self.ev("CHANNEL_HANGUP_COMPLETE", leg, **{"Hangup-Cause": "CALL_REJECTED"})
+        await self.published("bridge_failed")
         self.assertEqual([x["cause"] for x in self.events("bridge_failed")], ["rejected"])
         self.assertEqual(len(self.offers(False)), 1)
 
@@ -158,6 +172,7 @@ class QueueOffer(Base):
         await t
         await self.resume(self.offers()[0]["attempt"])
         await self.ev("CHANNEL_HANGUP_COMPLETE", APP, **{"Hangup-Cause": "ORIGINATOR_CANCEL"})
+        await self.published("bridge_failed")
         self.assertEqual([x["cause"] for x in self.events("bridge_failed")], ["no_answer"])  # never "call_gone"
 
     async def test_only_that_extension_of_that_company_may_take_it(self):
@@ -212,6 +227,7 @@ class QueueOffer(Base):
         self.assertEqual(self.events("bridge_failed"), [])
         await self.ev("CHANNEL_ANSWER", APP)
         self.assertEqual(self.esl.sent("uuid_bridge"), [f"uuid_bridge {CALL} {APP}"])
+        await self.published("bridged")
         self.assertEqual(len(self.events("bridged")), 1)
         await self.gone(APP, "NORMAL_CLEARING")
         self.nothing_left()
@@ -275,6 +291,7 @@ class RingAll(Base):
         self.assertEqual(self.events("bridge_failed"), [])
         await self.resume(self.offers()[1]["attempt"], ext="1002")
         await self.ev("CHANNEL_ANSWER", APP)
+        await self.published("bridged")
         self.assertEqual(self.events("bridged")[0]["extension"], "1002")
         self.assertIn(f"uuid_kill {legs['1003']} LOSE_RACE", self.esl.cmds)
         self.assertEqual(len(self.offers(False)), 2)
@@ -324,10 +341,12 @@ class AgentFirst(Base):
         await asyncio.sleep(0.01)
         self.assertEqual(self.results(), [])
         await self.resume(self.offers()[0]["attempt"])
+        await self.published("callback_result")
         self.assertEqual(self.results(), [(APP, "agent_answered")])
         self.assertIn(f"uuid_transfer {APP} +15550100 XML acme.test", self.esl.cmds)
         self.assertTrue(any(f"zc_callback_contact={self.CONTACT}" in c for c in self.esl.sent(f"uuid_setvar_multi {APP}")))
         await self.ev("CHANNEL_BRIDGE", APP, **{"Bridge-A-Unique-ID": APP, "Bridge-B-Unique-ID": "z"})
+        await self.published("callback_result", 2)
         self.assertEqual(self.results()[-1], (APP, "customer_answered"))
 
     async def test_callback_nobody_answers_and_withdrawn(self):
@@ -376,6 +395,7 @@ class AgentFirst(Base):
         self.esl.jobs[x].set_result("-ERR SUBSCRIBER_ABSENT")
         self.assertTrue((await t)["ok"])
         await self.ctl.alerts._expire(self.offers()[0]["attempt"], 0)
+        await self.published("ended")
         e, = self.events("ended")
         self.assertEqual((e["call_id"], e["hangup_cause"], e["origin"]["record_id"]), (x, "NO_ANSWER", "a1"))
 
@@ -386,6 +406,7 @@ class AgentFirst(Base):
         await self.ev("CHANNEL_CREATE", x, **base)
         await self.ev("CHANNEL_ANSWER", x, **base)
         self.assertEqual((await t)["call_id"], x)
+        await self.published("started")
         self.assertEqual([s["call_id"] for s in self.events("started")], [x])
         self.assertEqual(len(self.offers(False)), 1)
         await self.resume(self.offers()[0]["attempt"])
@@ -452,6 +473,7 @@ class SeveralPhonesAndApp(AgentFirst):
         await self.job("-ERR LOSE_RACE")
         await self.phone("CHANNEL_HANGUP_COMPLETE", self.WEB, "LOSE_RACE")
         await self.phone("CHANNEL_HANGUP_COMPLETE", late, "LOSE_RACE")
+        await self.published("callback_result")
         self.assertEqual(self.results(), [(APP, "agent_answered")])
         self.assertEqual(self.calls(), {"started": [], "answered": [], "ended": []})  # nothing for the phones that rang
         self.nothing_left()
@@ -467,6 +489,7 @@ class SeveralPhonesAndApp(AgentFirst):
         self.assertEqual(self.esl.sent("uuid_")[before:], [f"uuid_setvar {DESK} process_cdr false", f"uuid_kill {DESK} LOSE_RACE"])
         for u in (DESK, self.WEB):
             await self.phone("CHANNEL_HANGUP_COMPLETE", u, "LOSE_RACE")
+        await self.published("callback_result")
         self.assertEqual((self.results(), self.calls()["started"]), ([(APP, "agent_answered")], []))
         self.nothing_left()
 
@@ -479,9 +502,10 @@ class SeveralPhonesAndApp(AgentFirst):
         self.assertIn(f"uuid_kill {APP} CALL_REJECTED", self.esl.cmds)
         await self.job("+OK " + self.WEB)
         await self.phone("CHANNEL_HANGUP_COMPLETE", DESK, "LOSE_RACE")
-        await asyncio.sleep(0.45)
+        await self.published("answered")
         self.assertEqual((self.results(), self.calls()["answered"]), ([(self.WEB, "agent_answered")], [self.WEB]))
         await self.phone("CHANNEL_HANGUP_COMPLETE", self.WEB, "NORMAL_CLEARING")
+        await self.published("ended")
         self.assertEqual(self.calls()["ended"], [self.WEB])
         self.nothing_left()
 
@@ -493,6 +517,7 @@ class SeveralPhonesAndApp(AgentFirst):
         self.assertEqual((self.results(), self.calls()["ended"]), ([], []))
         await self.resume(self.offers()[0]["attempt"])
         await self.phone("CHANNEL_HANGUP_COMPLETE", self.WEB, "NO_ANSWER")  # its last event comes late
+        await self.published("callback_result")
         self.assertEqual(self.results(), [(APP, "agent_answered")])
         self.assertEqual(self.calls(), {"started": [], "answered": [], "ended": []})
         self.nothing_left()
@@ -502,7 +527,7 @@ class SeveralPhonesAndApp(AgentFirst):
         await self.ring()
         await self.all_fail()
         await self.ctl.alerts._expire(self.offers()[0]["attempt"], 0)
-        await asyncio.sleep(0.01)
+        await self.published("ended")
         self.assertEqual([o for _, o in self.results()], ["agent_no_answer"])
         self.assertEqual((len(self.calls()["started"]), len(self.calls()["ended"])), (1, 1))  # one failed call
         self.assertEqual(self.ctl.callbacks, {})
@@ -563,6 +588,7 @@ class SeveralPhonesAndApp(AgentFirst):
             self.assertEqual((s["call_id"], s["origin"]["record_id"], s["destination_number"]), (APP, "a1", "+15550100"))
             self.nothing_left()
             await self.gone(APP, "NORMAL_CLEARING")
+            await self.published("ended")
 
     async def test_preview_call_nobody_answers(self):
         for rang in (True, False):
@@ -577,7 +603,7 @@ class SeveralPhonesAndApp(AgentFirst):
             self.assertEqual(await t, {"ok": True})
             self.assertEqual(self.calls()["ended"], [])
             await self.ctl.alerts._expire(self.offers()[0]["attempt"], 0)
-            await asyncio.sleep(0.01)
+            await self.published("ended")
             (s,), (e,) = self.events("started"), self.events("ended")
             self.assertEqual((s["call_id"], e["origin"]["record_id"]), (e["call_id"], "a1"))
             self.nothing_left()
@@ -587,9 +613,11 @@ class SeveralPhonesAndApp(AgentFirst):
         await self.ring()
         await self.phone("CHANNEL_ANSWER", DESK)
         await self.job("+OK " + DESK)
+        await self.published("started")
         self.assertEqual((await t, self.calls()["started"], len(self.offers(False))), ({"ok": True}, [DESK], 1))
         await self.phone("CHANNEL_HANGUP_COMPLETE", self.WEB, "LOSE_RACE")
-        self.assertEqual(self.calls()["ended"], [])
+        await self.published("answered")
+        self.assertEqual(self.calls(), {"started": [DESK], "answered": [DESK], "ended": []})
 
 
 class DialPlanGroups(Base):
