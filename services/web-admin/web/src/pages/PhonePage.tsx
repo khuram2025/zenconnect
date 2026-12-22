@@ -278,7 +278,6 @@ function VoicemailPanel({ tid, sp, hasExtension, q }: {
                       {m.caller_name && m.caller_number && <span className="font-mono">{fmtPhone(m.caller_number)} · </span>}
                       {duration(m.duration_seconds)}{m.created_at && <> · {relative(m.created_at)}</>}
                     </div>
-                    {open !== m.id && <VoicemailText transcript={m.transcript} short />}
                   </div>
                 </button>
                 {m.caller_number && (
@@ -296,6 +295,7 @@ function VoicemailPanel({ tid, sp, hasExtension, q }: {
                   <Trash2 className="h-4 w-4 text-danger" />
                 </Button>
               </div>
+              {open !== m.id && <div className="ps-7"><VoicemailText transcript={m.transcript} short /></div>}
               {open === m.id && (
                 <div className="mt-2 ps-7">
                   {m.audio ? (

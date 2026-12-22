@@ -254,10 +254,10 @@ function VoicemailCard({ tid, admin }: { tid: string; admin: boolean }) {
         </label>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Mailbox size limit (GB)" hint="A full mailbox takes no new messages. Counted as 8 kHz audio, about 93 hours for 5 GB." error={errors.find((e) => e.field === "mailbox_limit_mb")?.message}>
-            <div><Input type="number" min={0.1} max={100} step={0.5} value={gb} onChange={(e) => setP({ ...p, mailbox_limit_mb: Math.round(Math.max(0.01, Number(e.target.value) || 0) * 1024) })} className="w-32" /></div>
+            <div><Input type="number" aria-label="Mailbox size limit (GB)" min={0.1} max={100} step={0.5} value={gb} onChange={(e) => setP({ ...p, mailbox_limit_mb: Math.round(Math.max(0.01, Number(e.target.value) || 0) * 1024) })} className="w-32" /></div>
           </Field>
           <Field label="Keep messages for (days)" error={errors.find((e) => e.field === "retention_days")?.message}>
-            <div><Input type="number" min={1} max={3650} value={p.retention_days} onChange={(e) => setP({ ...p, retention_days: Math.max(1, Math.min(3650, Number(e.target.value) || 1)) })} className="w-32" /></div>
+            <div><Input type="number" aria-label="Keep messages for (days)" min={1} max={3650} value={p.retention_days} onChange={(e) => setP({ ...p, retention_days: Math.max(1, Math.min(3650, Number(e.target.value) || 1)) })} className="w-32" /></div>
           </Field>
         </div>
         <div className="space-y-3 rounded-lg border border-border p-3">
