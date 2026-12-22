@@ -67,8 +67,8 @@ restart. `node ci/check-limits.mjs <your compose file>` checks the first two (ru
    `--maxmemory 128mb --maxmemory-policy noeviction` and `mem_limit: 256m`. With an evicting policy
    (`allkeys-lru`) a full store signs people out without a word; now new sign-ins fail instead, and the alert
    `session_store_full` comes at 80%. Keep the append-only file, so the restart signs nobody out.
-3. **Checks of the phone system.** Add the service `ops-host` (same image as `ops`, command `host-checks`, host
-   network, the NATS login and `OPS_SIP_IP`) and set `OPS_HOST_CHECKS: "1"` on `ops`. Without the setting ops
+3. **Checks of the phone system.** Add the service `ops-host` (same image as `ops`, command `host-checks`, health
+   check `/ops host-checks alive`, host network, the NATS login and `OPS_SIP_IP`) and set `OPS_HOST_CHECKS: "1"` on `ops`. Without the setting ops
    works as before and does not watch FreeSWITCH, RTPEngine and the media gateway. With the setting but without
    the service it reports `monitoring_source_error`.
 4. **Alerts by e-mail.** Apply migration 149 before the new `ops` starts, and update `web-admin` with it. Set up

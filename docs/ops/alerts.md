@@ -37,7 +37,7 @@ another machine to hear about those.
 
 FreeSWITCH, Kamailio, RTPEngine and the media gateway run on the host network, out of reach of the ops
 container. The small `ops-host` service checks them from there every 10 seconds and reports over the event
-bus. If it falls silent, they show as unknown and `monitoring_source_error` fires.
+bus. If it falls silent, they show as unknown and an alert under Monitoring fires.
 
 ## Thresholds
 

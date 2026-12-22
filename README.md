@@ -144,8 +144,8 @@ Secrets live only in `deploy/compose/.env` and `secrets/sip-credentials.json`
 
 | Service | Image | Memory limit | Ports (host) |
 |---------|-------|--------------|--------------|
-| PostgreSQL | `postgres:17` | 512 MiB | `127.0.0.1:5432` |
-| Valkey | `valkey/valkey:8` | 160 MiB | `127.0.0.1:6379` |
+| PostgreSQL | `postgres:17` | 1 GiB (`POSTGRES_MEM_LIMIT`) | `127.0.0.1:5432` |
+| Valkey | `valkey/valkey:8` | 256 MiB (`VALKEY_MEM_LIMIT`), data up to 128 MB (`VALKEY_MAXMEMORY`) | `127.0.0.1:6379` |
 | NATS + JetStream | `nats:2-alpine` (user/password from `.env`) | 256 MiB | `127.0.0.1:4222`, `127.0.0.1:8222` |
 
 Data-store ports are bound to loopback on purpose: Docker-published ports

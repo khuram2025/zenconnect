@@ -5,6 +5,7 @@
 //	ops                          run the service
 //	ops healthcheck              exit 0 when the local service answers /healthz (container health check)
 //	ops host-checks              check the phone system from the host network and report over the event bus
+//	ops host-checks alive        exit 0 while that program is reporting (container health check of ops-host)
 //	ops licence keygen  --id <key id> --out <dir>                       new licence signing key pair
 //	ops licence sign    --key <private> --in <licence.json> --out <file> sign a licence (offline machine)
 //	ops licence inspect <file> [--trust <dir>]                          show and verify a licence file
@@ -56,7 +57,11 @@ func main() {
 		case "licence", "license":
 			err = licenceCmd(os.Args[2:])
 		case "host-checks":
-			err = hostChecks()
+			if len(os.Args) > 2 && os.Args[2] == "alive" {
+				err = hostChecksAlive(hostReportFile, time.Now())
+			} else {
+				err = hostChecks()
+			}
 		default:
 			err = fmt.Errorf("unknown command %q (healthcheck, host-checks, licence)", os.Args[1])
 		}
@@ -103,6 +108,21 @@ func healthcheck() error {
 	return nil
 }
 
+// hostReportFile is touched with every report ops-host sends; it has no web server to ask.
+var hostReportFile = filepath.Join(os.TempDir(), "ops-host-report")
+
+// hostChecksAlive returns an error when the last report is too old, or there was none.
+func hostChecksAlive(file string, now time.Time) error {
+	st, err := os.Stat(file)
+	if err != nil {
+		return err
+	}
+	if age := now.Sub(st.ModTime()); age > probe.HostReportMaxAge {
+		return fmt.Errorf("the last report was sent %s ago", age.Round(time.Second))
+	}
+	return nil
+}
+
 // hostChecks runs the helper on the host network (compose service ops-host, probe/host.go) until it is stopped.
 func hostChecks() error {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -116,7 +136,13 @@ func hostChecks() error {
 	targets := probe.HostTargets(os.Getenv("OPS_SIP_IP"), os.Getenv("OPS_TURN_ADDR"))
 	log.Info("host checks started", "targets", len(targets))
 	probe.RunHostChecks(ctx, targets, 10*time.Second,
-		func(b []byte) error { return bus.NC.Publish(probe.HostSubject, b) },
+		func(b []byte) error {
+			// FlushTimeout waits for the server, so a report that only sits in the client's buffer does not count.
+			if err := errors.Join(bus.NC.Publish(probe.HostSubject, b), bus.NC.FlushTimeout(5*time.Second)); err != nil {
+				return err
+			}
+			return os.WriteFile(hostReportFile, nil, 0o600)
+		},
 		func(err error) { log.Warn("send host checks", "err", err) })
 	return nil
 }

@@ -1,7 +1,10 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/khuram2025/zenconnect/services/ops/internal/probe"
 	"github.com/khuram2025/zenconnect/services/ops/internal/store"
@@ -33,6 +36,22 @@ func TestHostTargetsAreChecked(t *testing.T) {
 		if x.Check == "host" {
 			t.Errorf("%s needs the helper, which is off", x.Name)
 		}
+	}
+}
+
+func TestHostChecksAlive(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "report")
+	if hostChecksAlive(file, time.Now()) == nil {
+		t.Error("alive before the first report")
+	}
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostChecksAlive(file, time.Now()); err != nil {
+		t.Error(err)
+	}
+	if hostChecksAlive(file, time.Now().Add(2*probe.HostReportMaxAge)) == nil {
+		t.Error("alive long after the last report")
 	}
 }
 

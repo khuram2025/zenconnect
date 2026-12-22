@@ -1,0 +1,44 @@
+# Phase 2 release notes: every call reliable
+
+What an operator has to know before installing this release over the December 2026 baseline (`f81b7d0`).
+
+## Before the release
+
+- Apply migrations 148 and 149. There is no 147.
+- Release web-admin, pbx-control, acd, dialer, reporting and ops together. ops-host is new and uses the ops image.
+- A site with its own Compose file does not get the new limits by itself. Take over the changes listed in
+  `docs/runbooks/operations.md`: PostgreSQL connections and memory, the Valkey policy, ops-host and the site
+  company for alert mail. `node ci/check-limits.mjs` adds up the connections of the stock file.
+- PostgreSQL and Valkey must restart once for the new limits. Calls in progress go on, but plan it outside
+  office hours.
+
+## What changes for users
+
+- **Answered calls.** A call counts as answered when a person or an AI agent took it. Callers who only heard the
+  phone menu are shown apart as "menu only". Answer rates and totals change, also for past periods.
+- **Time zone.** Days and hours follow the company's reports time zone, else the zone of its business hours. A
+  reports time zone of UTC counts as not chosen.
+- **Agents** set to Away after a missed call can go back to available from the status menu on any page.
+- **Lines.** A carrier that carries calls but ignores status checks is no longer shown as faulty.
+- **Campaigns** leave 20% of a limited trunk, at least one line, for normal calls. A trunk with one line is not
+  used by campaigns unless `DIALER_TRUNK_RESERVE_PCT` is 0.
+
+## Alerts
+
+- Email channels that were only recorded until now start sending through the company's mail account. Check the
+  recipients on System > Alerts > Channels first. Teams, SNMP and syslog are still only recorded.
+- Email needs a working account and delivery switched on under SMTP & email.
+
+## After the release
+
+- About 30 seconds after the first start of acd, calls left open as "connected" by earlier restarts are closed.
+- The media relay for browser phones on strict networks is off. It starts only with the `turn` profile and
+  `TURN_URLS` and `TURN_SECRET`.
+
+## Known limits
+
+- Voicemail reached after a phone rang still counts as answered: the call record cannot tell it from a
+  forwarded call.
+- After a transfer, the event that frees the first agent can be missing; the queue service then frees the agent
+  by its own check.
+- A call an agent answers while the queue service is down is not recorded as handled by that agent.

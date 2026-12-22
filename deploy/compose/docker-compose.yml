@@ -669,9 +669,12 @@ services:
       OPS_SIP_IP: ${SIP_IP:?SIP_IP must be set in .env}
       OPS_TURN_ADDR: ${TURN_URLS:+${SIP_IP}:3478}
     mem_limit: 32m
-    # the image's own check asks for the ops web server, which this one does not run; ops notices its silence
+    # the image's own check asks for the ops web server, which this one does not run
     healthcheck:
-      disable: true
+      test: ["CMD", "/ops", "host-checks", "alive"]
+      interval: 15s
+      timeout: 3s
+      start_period: 30s
     depends_on:
       nats:
         condition: service_healthy
