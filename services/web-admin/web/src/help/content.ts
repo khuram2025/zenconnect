@@ -1,12 +1,12 @@
 /**
- * Help content for the console (build plan P6-14): the help on every page and the three guides (administrator,
- * supervisor, agent). One source: the in-app help reads it, and `npm run help-docs` writes docs/guides/*.md from
+ * Help content for the console (build plan P6-14): the help on every page and the guides (administrator,
+ * supervisor, agent, shift planning). One source: the in-app help reads it, and `npm run help-docs` writes docs/guides/*.md from
  * it (a unit test keeps those files in step). Plain data only, no imports, so node scripts can read it too.
  *
  * Words follow the screens: button and field names are quoted exactly as they appear.
  */
 
-export type Audience = "admin" | "supervisor" | "agent";
+export type Audience = "admin" | "supervisor" | "agent" | "shifts";
 
 export interface HelpTask {
   /** Stable id, used as the anchor in the guides (#add-a-user). */
@@ -289,6 +289,37 @@ export const TASKS: HelpTask[] = [
     ],
   },
 
+  {
+    id: "plan-a-week",
+    title: "Plan a week of shifts",
+    steps: [
+      "Open Supervise > Workforce. On the \"Forecast\" tab, look at the calls each queue expects and the agents they need. For a holiday or a campaign, press \"Change\" on that day and enter more or fewer calls in percent.",
+      "On the \"Schedule\" tab, press \"Templates\" once and save your usual shifts with their breaks.",
+      "Press \"Add shifts\": pick a template, the days and the agents. Or press \"Copy last week\" and change what differs. Click a shift to change or delete it.",
+      "Each day's heading says \"Covered\", or how many agents are short and when. The chart below the week shows agents planned against agents needed.",
+      "Press \"Publish\". Agents see the week on their \"My schedule\" page only after that; dashed shifts are not published yet.",
+    ],
+    check: "The button says \"Published\" and no shift is dashed.",
+  },
+  {
+    id: "follow-adherence",
+    title: "See who is off schedule",
+    steps: [
+      "Open Supervise > Workforce and the \"Adherence\" tab. Agents who are off schedule come first, with what they should be doing and what they are doing.",
+      "\"Just off\" means within the minutes your company allows. A call never counts against an agent, even when it runs into a break.",
+      "\"By week\" gives each agent's share of planned time kept. Click the number under \"Off schedule\" to see each time.",
+    ],
+  },
+  {
+    id: "answer-schedule-requests",
+    title: "Answer time off and shift trades",
+    steps: [
+      "Open Supervise > Workforce and the \"Requests\" tab; the number on the tab is how many wait for you.",
+      "Press \"Approve\" or \"Decline\". A reason you add is shown to the agent.",
+      "A shift trade reaches you after a colleague accepted it. Approving moves the shifts at once.",
+      "\"Add time off\" is for an agent who called in sick; it is approved right away.",
+    ],
+  },
   // ---------- agent ----------
   {
     id: "take-calls",
@@ -330,6 +361,16 @@ export const TASKS: HelpTask[] = [
     ],
   },
   {
+    id: "my-shifts",
+    title: "See your shifts, ask for time off and trade a shift",
+    steps: [
+      "Open Contact center > My schedule for your week: shifts, breaks and approved time off.",
+      "\"Ask for time off\" sends whole days or part of a day to your supervisor. You can withdraw it until it starts.",
+      "\"Offer\" on a coming shift gives it to a colleague, or swaps it for one of theirs. It stays yours until they accept and, where your company wants it, your supervisor approves.",
+      "Shifts colleagues offer you are at the top of the page: press \"Accept\" to take one.",
+    ],
+  },
+  {
     id: "team-chat",
     title: "Chat with colleagues, teams and channels",
     steps: [
@@ -361,6 +402,12 @@ export const GUIDES: Guide[] = [
     title: "Agent guide",
     intro: "For agents taking calls and messages: the agent desktop, AI assist, the Inbox and your phone.",
     tasks: ["take-calls", "use-ai-assist", "answer-messages", "phone-and-voicemail", "team-chat"],
+  },
+  {
+    id: "shifts",
+    title: "Shift planning guide",
+    intro: "For supervisors who plan shifts and for agents who work them: the forecast, the week's schedule, who keeps to it, time off and shift trades.",
+    tasks: ["plan-a-week", "follow-adherence", "answer-schedule-requests", "my-shifts"],
   },
 ];
 
@@ -416,6 +463,11 @@ export const PAGES: PageHelp[] = [
       "Pick a recording to open its call record: the summary, quality score with evidence, the customer and the call's journey. Switch to \"Waveform and search\" for the waveform, who spoke when and the transcript with \"Find in transcript\" (it opens first after a \"Words said\" search). Keys in that player: Space play or pause, J and L ten seconds back or forward.",
       "The link button copies a link to the open recording; it only opens for people allowed to hear the call.",
     ] },
+  { path: "workforce", title: "Workforce", menu: "Supervise > Workforce", audience: ["supervisor", "shifts"], tasks: ["plan-a-week", "follow-adherence", "answer-schedule-requests"],
+    summary: "Plan shifts against the calls you expect, publish them to your agents, see who keeps to them, and answer time off and shift trades.",
+    tips: ["The forecast covers calls only: chats and e-mails are not in the agents needed.", "ZenConnect does not check working-hour laws or leave balances."] },
+  { path: "schedule", title: "My schedule", menu: "Contact center > My schedule", audience: ["agent", "shifts"], tasks: ["my-shifts"],
+    summary: "Your published shifts and breaks, your time off, and trading shifts with colleagues." },
   { path: "quality", title: "Quality", menu: "Contact center > Quality", audience: ["supervisor", "agent"], tasks: ["review-quality"],
     summary: "Scores for every analysed call, topics and reasons for calling, transcript search and coaching. Agents see their own calls and coaching." },
   { path: "recording", title: "Recording and AI", menu: "Services > Recording and AI", audience: ["admin"], tasks: ["turn-on-recording"],

@@ -2,7 +2,7 @@
  * Help on every page and the guides (build plan P6-14), against a stub server. Checks:
  *   - every company page has the Help button; ? opens the page's help (not while typing in a field);
  *   - the Queues help gives the queue task step by step; "All guides" opens the Help page;
- *   - the Help page has the administrator (ten tasks or more), supervisor and agent guides;
+ *   - the Help page has the administrator (ten tasks or more), supervisor, agent and shift planning guides;
  *   - axe (WCAG 2.1 A/AA) with the help open, and on the Help page light and dark at 320/768/1440 px with no
  *     sideways scroll; no page errors.
  *
@@ -101,6 +101,7 @@ try {
     const admin = page.getByTestId("guide-admin");
     check(await admin.locator(":scope > ol > li").count() >= 10, "the administrator guide has at least ten tasks", await admin.locator(":scope > ol > li").count());
     check(await page.getByTestId("guide-supervisor").count() === 1 && await page.getByTestId("guide-agent").count() === 1, "supervisor and agent guides");
+    check(await page.getByTestId("guide-shifts").count() === 1, "shift planning guide");
 
     await page.goto(`${url}/users`);
     const search = page.getByRole("textbox").first();

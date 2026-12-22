@@ -42,6 +42,8 @@ const CallRulesPage = named(() => import("@/pages/admin/CallRulesPage"), "CallRu
 const DialCodesPage = named(() => import("@/pages/admin/DialCodesPage"), "DialCodesPage");
 const ChannelsPage = named(() => import("@/pages/admin/ChannelsPage"), "ChannelsPage");
 const DevicesPage = named(() => import("@/pages/admin/DevicesPage"), "DevicesPage");
+const WorkforcePage = named(() => import("@/pages/live/WorkforcePage"), "WorkforcePage");
+const MySchedulePage = named(() => import("@/pages/live/MySchedulePage"), "MySchedulePage");
 const QualityPage = named(() => import("@/pages/live/QualityPage"), "QualityPage");
 const RecordingSettingsPage = named(() => import("@/pages/admin/RecordingSettingsPage"), "RecordingSettingsPage");
 const CallsPage = named(() => import("@/pages/admin/CallsPage"), "CallsPage");
@@ -105,6 +107,8 @@ function companyPages() {
     <Route key="phones" path="phones" element={<DevicesPage />} />,
     <Route key="calls" path="calls" element={<CallsPage />} />,
     <Route key="quality" path="quality" element={<QualityPage />} />,
+    <Route key="workforce" path="workforce" element={<WorkforcePage />} />,
+    <Route key="schedule" path="schedule" element={<MySchedulePage />} />,
     <Route key="recording" path="recording" element={<RecordingSettingsPage />} />,
     <Route key="audit" path="audit" element={<AuditPage />} />,
     // System page: /system once the menu has its item (AppShell owner); until then it opens under the Audit log menu item.

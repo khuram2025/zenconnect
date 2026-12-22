@@ -3,8 +3,8 @@
 For the person who runs the appliance day to day. Build plan task P6-14. Commands run as root on the
 appliance; `zenctl` is in `/usr/local/sbin`, the stack in `/opt/zenconnect/stack` (see
 [deploy/appliance/README.md](../../deploy/appliance/README.md)). Company settings are changed in the console;
-the guides for that are [administrator](../guides/admin.md), [supervisor](../guides/supervisor.md) and
-[agent](../guides/agent.md).
+the guides for that are [administrator](../guides/admin.md), [supervisor](../guides/supervisor.md),
+[agent](../guides/agent.md) and [shift planning](../guides/shifts.md).
 
 ## Daily check (2 minutes)
 

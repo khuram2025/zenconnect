@@ -44,6 +44,10 @@ const AGENT: Record<string, string[]> = {
   "Contact center": ["Agent workspace", "Inbox", "Quality"],
   Personal: ["Devices & QR", "Settings"],
 };
+// Workforce management: the plan for supervisors, an agent's own week.
+WORKSPACE["Contact center"]!.splice(WORKSPACE["Contact center"]!.indexOf("Quality") + 1, 0, "My schedule");
+WORKSPACE.Supervise!.push("Workforce");
+AGENT["Contact center"]!.push("My schedule");
 
 const me = (roles: string[], name: string) => ({
   user: { id: "00000000-0000-4000-8000-0000000000" + (roles.includes("tenant_admin") ? "01" : "02"), tenant_id: TID, email: "nav@northwind.demo", display_name: name, roles, sip_subscriber_id: null, extension: "2001" },

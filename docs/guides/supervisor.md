@@ -70,6 +70,7 @@ For supervisors running the floor: watching queues live, helping agents on calls
 - **Queues** (Routing > Queues): Call queues: who answers, in what order, what callers hear while waiting, service level goals, callbacks and who gets chats and messages.
 - **Business hours** (Routing > Business hours): Opening hours, breaks, public holidays and one-off closures, used by IVRs and queues.
 - **Team call history** (Contact center > Team call history): Every call with its path, outcome and recording; open a call to hear it and read its transcript and summary.
+- **Workforce** (Supervise > Workforce): Plan shifts against the calls you expect, publish them to your agents, see who keeps to them, and answer time off and shift trades.
 - **Quality** (Contact center > Quality): Scores for every analysed call, topics and reasons for calling, transcript search and coaching. Agents see their own calls and coaching.
 - **Live wallboard** (Contact center > Live wallboard): Queues, agents and AI agents live: waiting callers, service level, sentiment and alerts. Open a call to read its transcript.
 - **AI agents** (Contact center > AI agents): The AI agents that answer calls and chats: their instructions, versions, who they hand over to, and their live calls.

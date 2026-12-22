@@ -504,6 +504,81 @@ paths:
                           daily_error_pct: { type: number }
                           bias_pct: { type: number, description: "Above 0: the forecast was too high" }
         "422": { description: "Bad date, time_zone or queue" }
+  /api/v1/tenants/{tenant_id}/reporting/forecast/workload:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - { name: from, in: query, schema: { type: string, format: date }, description: "First local day (default today); 120 days back to 90 ahead" }
+      - { name: days, in: query, schema: { type: integer, minimum: 1, maximum: 14, default: 7 } }
+      - { name: queue, in: query, schema: { type: string, format: uuid }, description: "One queue; default every enabled queue the caller may see" }
+      - { name: time_zone, in: query, schema: { type: string }, description: "IANA zone; default the company's" }
+    get:
+      summary: Calls per half hour into each queue and the agents they need (ADR 0163)
+      description: >-
+        The mean of the same half hour on the same weekday in the last 8 weeks (at least 4, else available is false with a
+        reason), changed by the supervisors' adjustments for the day. Voice calls only. agents_answering meets the queue's
+        service level (Erlang C) within the company's occupancy limit; agents_scheduled adds shrinkage. accuracy is the
+        same method's error on the 28 days before, each day forecast a week ahead. Supervisors, tenant admins and services.
+      responses:
+        "200":
+          description: Workload
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  from: { type: string, format: date }
+                  days: { type: integer }
+                  time_zone: { type: string }
+                  settings:
+                    type: object
+                    properties:
+                      sla_target_pct: { type: integer }
+                      max_occupancy_pct: { type: integer }
+                      shrinkage_pct: { type: integer }
+                  queues:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string, format: uuid }
+                        name: { type: string }
+                        sla_seconds: { type: integer }
+                        available: { type: boolean }
+                        reason: { type: string }
+                        weeks_used: { type: integer }
+                        aht_measured: { type: boolean, description: "False: no answered calls yet, 5 minutes assumed" }
+                        days:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              date: { type: string, format: date }
+                              adjustment_pct: { type: integer }
+                              adjustment_note: { type: string }
+                              calls: { type: number }
+                              slots:
+                                type: array
+                                items:
+                                  type: object
+                                  properties:
+                                    start: { type: string, format: date-time }
+                                    calls: { type: number }
+                                    low: { type: number }
+                                    high: { type: number }
+                                    aht_seconds: { type: integer }
+                                    agents_answering: { type: integer }
+                                    agents_scheduled: { type: integer }
+                                    actual: { type: [integer, "null"], description: "Calls that came in; null until the half hour is over" }
+                        accuracy:
+                          type: [object, "null"]
+                          properties:
+                            days_tested: { type: integer }
+                            from: { type: string, format: date }
+                            to: { type: string, format: date }
+                            wape_pct: { type: number }
+                            daily_error_pct: { type: number }
+                            bias_pct: { type: number }
+        "422": { description: "Bad from, days, queue or time_zone" }
   /api/v1/tenants/{tenant_id}/reporting/customers/{customer_id}/conversations:
     parameters:
       - $ref: "#/components/parameters/TenantId"

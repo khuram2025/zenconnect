@@ -6,7 +6,7 @@ import { GUIDES, PAGES, taskById, type HelpTask } from "@/help/content";
 export function HelpPage() {
   return (
     <div className="mx-auto max-w-4xl">
-      <PageHeader title="Help" description="Step-by-step guides for administrators, supervisors and agents. Press ? on any page for that page's help." />
+      <PageHeader title="Help" description="Step-by-step guides for administrators, supervisors and agents, and for planning shifts. Press ? on any page for that page's help." />
       <nav aria-label="Guides" className="mb-6 flex flex-wrap gap-2">
         {GUIDES.map((g) => <a key={g.id} href={`#guide-${g.id}`} className="rounded-lg border border-border bg-card px-3 py-1.5 text-[13px] font-medium hover:bg-muted">{g.title}</a>)}
       </nav>

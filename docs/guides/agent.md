@@ -56,6 +56,7 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 
 ## Pages
 
+- **My schedule** (Contact center > My schedule): Your published shifts and breaks, your time off, and trading shifts with colleagues.
 - **Quality** (Contact center > Quality): Scores for every analysed call, topics and reasons for calling, transcript search and coaching. Agents see their own calls and coaching.
 - **Inbox** (Collaborate > Inbox): Chats, WhatsApp, SMS and e-mails from your queues, with AI summaries and drafts.
 - **Agent desktop** (Workspace > Agent desktop): Where agents take queue calls: the caller, the live transcript, AI assist and the wrap-up.

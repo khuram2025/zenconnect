@@ -16,6 +16,7 @@ export const RESERVED_SLUGS = new Set([
   "platform", "readyz", "settings", "setup", "static", "svc", "t", "design-system",
   // A company's pages, which an appliance shows at the top level (/phone, /ai): COMPANY_SECTIONS there.
   "overview", "assistant", "extensions", "lines", "email", "users", "queues", "ivr", "receptionist", "hours", "integrations", "ai",
+  "workforce", "schedule",
   "phones", "calls", "audit", "wallboard", "reports", "inbox", "campaigns", "channels", "agent", "team", "phone",
   "call-rules", "departments", "analytics", "quality", "intelligence", "meet", "recording", "dial-codes", "ai-agents", "system",
 ]);

@@ -87,6 +87,11 @@ npx tsx e2e/wrap-up.e2e.ts
 npx tsx e2e/copilot-actions.e2e.ts
 npx tsx e2e/coaching.e2e.ts
 
+# Workforce management (ADR 0163): week schedule with templates, copy and publish, plan against need, forecast with a
+# changed day, adherence now and by week, requests, rules; the agent's own week, time off and trades; company time
+# zone, axe light/dark at 320/768/1440. In-memory schedule.
+npx tsx e2e/workforce.e2e.ts
+
 # Inbox with AI agents (P4-03/04/05/07): header numbers, tabs and chips, AI pill, tool chips, what the AI used and
 # did with audit links, step-in typing pauses within 1 s, take over, live stream row within 1 s, draft edit and
 # send, axe. Stubbed channels.

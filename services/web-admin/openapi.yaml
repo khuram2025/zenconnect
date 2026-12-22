@@ -630,6 +630,128 @@ paths:
     get:
       summary: "One call's record (callId is the call's uuid, not the CDR id). -> {call (a list row), customer:{id, name, number, language, since, identities, calls, calls_90d, first_call_at, csat:{average, answers}, other_calls (up to 8 list rows)}, ai_session, steps:[{kind start|ai|queue|ring|talk|survey|end, at, seconds, tone, title, detail}], parts:[{kind ai|person, conversation, who, started_at, ended_at, offset_ms, sentiment, summary:{summary, disposition, note}, segments:[{seq, speaker customer|agent|ai|system, text, lang, translation, start_ms, end_ms, at_ms}]}], summary, insights (talk statistics, reason, topics, action items), quality:[{part, scorecard_name, score_pct, pass_pct, passed, auto_fail, needs_review, sections, answers:[{label, section, value, score, reason, evidence:[{seq, at_ms, quote}]}]}], line, recording:{available, cdr_id, offset_ms}}. at_ms and offset_ms count from the start of the call, so the AI part and the person's part share one clock. The audio itself comes from /tenants/{tid}/cdrs/{id}/recording. 404 for a call outside the viewer's queues."
       responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/settings:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Workforce rules (ADR 0163): sla_target_pct, max_occupancy_pct, shrinkage_pct, adherence_grace_minutes, trades_need_approval. Supervisors and tenant admins."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+    put:
+      summary: "Replace the rules (tenant admins only, audited)."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/templates:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Shift templates: {items:[{id, name, start HH:MM, minutes, activities:[{kind break|lunch|meeting|training, offset, minutes}]}]}. offset counts minutes from the start of the shift."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+    post:
+      summary: "Add a template {name, start, minutes, activities}. 409 template_exists."
+      responses: { "201": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/templates/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    put:
+      summary: "Replace a template. Shifts already planned do not change."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+    delete:
+      summary: "Delete a template."
+      responses: { "204": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/forecast-adjustments:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    put:
+      summary: "Change one day's forecast of one queue {queue_id, day, percent -100..500, note}; percent 0 takes the change back. The forecast itself is reporting's GET /tenants/{tenant_id}/reporting/forecast/workload."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/schedule:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The plan for from (YYYY-MM-DD) and days (1..31): {time_zone, week_start, agents, queues, shifts:[... state new|changed|published], removed (still published, no longer planned), time_off, unpublished}. A supervisor limited to queues gets those agents and queues. Days are the company's; time_zone (query) is used only for a company without a zone."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/shifts:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "The same shift for agent_ids on dates {start, minutes, activities, note} -> {created, skipped:[{agent_id, date, reason overlap|time_off}]}. Agents see it after publishing."
+      responses: { "201": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/shifts/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    patch:
+      summary: "Change a planned shift. 409 shift_overlap or time_off."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+    delete:
+      summary: "Remove a shift from the plan."
+      responses: { "204": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/schedule/copy:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Repeat the shifts of {from, days} at {to}, same local times -> {created, skipped}."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/schedule/publish:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Show the plan for {from, days} to the agents -> {published, removed, trades_cancelled}. Audited. 409 shift_overlap when a shift published on a nearby day overlaps."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/adherence:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Each agent against the published schedule now: status on_schedule|grace|off_schedule|time_off|not_scheduled, expected, actual, off_since, next, shift, and today so far."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/adherence/history:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Adherence per agent over from and days (1..31): adherence_pct, conformance_pct, and per shift the deviations longer than the grace period."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/requests:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Time off and shift trades: open ones, and those of the last 30 days; waiting is how many the caller can answer."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/time-off:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Time off entered for an agent {agent_id, kind vacation|sick|personal|other, from, to, start?, end?, note}, approved at once. Audited."
+      responses: { "201": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/time-off/{id}/decision:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "{approve, note}. Declining also takes back an approval. A supervisor cannot approve their own request. Audited."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/trades/{id}/decision:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "{approve, note}. Approving moves the shifts at once; 409 when the shifts changed since or somebody is busy. Audited."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The signed-in agent's own published shifts, time off, trades (theirs and those open to them) and adherence for from and days. agent is null for somebody who answers no queue."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me/time-off:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Ask for time off {kind, from, to, start?, end?, note}."
+      responses: { "201": { description: OK }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me/time-off/{id}/cancel:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Withdraw a request, or approved time off that has not begun."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me/trade-options:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "For shift_id: colleagues who share a queue, whether each is free then, and which of their shifts could be taken in exchange."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me/trades:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Offer a shift {shift_id, to_agent_id?, return_shift_id?, note}. Without to_agent_id any colleague may accept."
+      responses: { "201": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me/trades/{id}/accept:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Accept an offer. The shifts change hands after approval, or at once when trades_need_approval is off."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me/trades/{id}/close:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Decline an offer, or take back an own one."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/me/calls:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
