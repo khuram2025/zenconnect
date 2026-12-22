@@ -37,7 +37,7 @@ IP=$SIP_IP
 A=acme.local
 G=globex.local
 
-ALL=(edge tls tenant xtenant register echo rtpengine topo srtp webrtc webrtc_console console_phone ext blindxfer attxfer park pickup
+ALL=(edge tls tenant xtenant register echo rtpengine topo srtp webrtc webrtc_console console_phone multi_call ext blindxfer attxfer park pickup
      ringgroup hunt timecond recording conf voicemail mwi cdr load flood)
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 
@@ -284,6 +284,23 @@ check_console_phone() {
   if jq -e '.signedIn and .phoneReady and .outbound.ended and .incoming.rang and .incoming.ended' <<<"$out" >/dev/null 2>&1; then
     pass console_phone "console softphone (wss://$IP:9443/sip/ws, HA1 login): calls 9196 and answers a call from 1000"
   else fail console_phone "console softphone: $out"; fi
+}
+
+# Several calls at once on the console's phone (1001) with 1002 and 1003 as plain web phones: call waiting, a page
+# refresh during calls, conference, transfer after asking and without, park and pick-up, and a closed page.
+check_multi_call() {
+  local logins="$COMPOSE_DIR/secrets/web-admin-logins.txt" out
+  [ -s "$logins" ] || { fail multi_call "no web console logins (web-admin-seed.sh)"; return; }
+  docker build -q -t "$WEBRTC_IMAGE" "$ROOT/tests/webrtc" >/dev/null
+  local apw; apw=$(awk '$0 ~ " alice@acme.local " {for (i=1;i<=NF;i++) if ($i=="alice@acme.local") print $(i+1)}' "$logins")
+  docker run --rm --network host --shm-size=512m --entrypoint node -e BASE="https://$IP:9443" -e PHONE="https://$IP:8080/" \
+    -e WSS="wss://$IP:9443/sip/ws" -e TID="$(tenant_id "$A")" -e DOMAIN="$A" -e EMAIL=alice@acme.local -e PASSWORD="$apw" \
+    -e PW2="$(pw $A 1002)" -e PW3="$(pw $A 1003)" "$WEBRTC_IMAGE" multi_call.mjs > "$WORK/multi_call.out" 2>&1
+  sed 's/^/     /' "$WORK/multi_call.out"
+  out=$(tail -1 "$WORK/multi_call.out")
+  if jq -e '.passed > 0 and (.failed | length) == 0' <<<"$out" >/dev/null 2>&1; then
+    pass multi_call "several calls on the console phone: waiting, refresh, conference, both transfers, park, closed page ($(jq -r .passed <<<"$out") checks)"
+  else fail multi_call "console phone: $out"; fi
 }
 
 check_ext() {

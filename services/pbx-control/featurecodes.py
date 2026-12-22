@@ -95,6 +95,17 @@ class Db:
                 return cur.fetchone()[0]
         return self.run(q)
 
+    def park_codes(self, tid):
+        """The company's park codes {park_auto, unpark_slot: code or None} (view of 048; ZenConnect codes before it)."""
+        def q(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('public.pbx_feature_codes_v') IS NOT NULL")
+                if not cur.fetchone()[0]:
+                    return {"park_auto": "*70"}
+                cur.execute("SELECT key, code FROM pbx_feature_codes_v WHERE tenant_id = %s AND key IN ('park_auto', 'unpark_slot')", (tid,))
+                return dict(cur.fetchall())
+        return self.run(q)
+
     def hotdesk_login(self, tid, desk, user):
         """Replace any session of this desk phone or this person; True when the row was written."""
         def q(conn):

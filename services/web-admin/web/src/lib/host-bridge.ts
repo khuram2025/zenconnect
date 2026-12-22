@@ -5,6 +5,7 @@
  * The host injects `window.zenHost` before the console's scripts run. The console then:
  *  - pushes a small phone state whenever it changes (registration, current call, missed count),
  *    so the host can drive its tray icon, taskbar badge, native notification and ring popup;
+ *  - says who is waiting while another call goes on, so the host can alert for them too;
  *  - takes commands from the host (answer, decline, hang up, mute, hold, dial, DTMF), so global
  *    hotkeys, tel:/sip: links and the host's own popup work while the console is minimised.
  *
@@ -37,6 +38,8 @@ export interface HostPhoneState {
   error: string | null;
   extension: string | null;
   call: HostCall | null;
+  /** The caller who has waited longest while another call is in front (absent when nobody waits). */
+  waiting?: HostCall;
   /** Missed calls the user has not looked at yet. */
   missed: number;
 }
@@ -72,7 +75,11 @@ export interface BridgePhone {
   error: string | null;
   extension: string | null;
   call: HostCall | null;
+  /** Callers waiting while another call is in front, longest first. */
+  waiting?: HostCall[];
   missed: number;
+  answerCall?(id: string): void;
+  declineCall?(id: string): void;
   dial(target: string): void;
   answer(): void;
   decline(): void;
@@ -95,14 +102,17 @@ export const hostHandlesAlerts = () => typeof getHost()?.phoneState === "functio
 export function toHostState(phone: BridgePhone | null): HostPhoneState {
   if (!phone) return { bridge: BRIDGE_VERSION, status: "none", error: null, extension: null, call: null, missed: 0 };
   const c = phone.call;
+  const w = phone.waiting?.[0];
+  const pick = (x: HostCall): HostCall => ({
+    id: x.id, direction: x.direction, peer: x.peer, peerName: x.peerName, state: x.state, startedAt: x.startedAt, answeredAt: x.answeredAt, muted: x.muted, held: x.held,
+  });
   return {
     bridge: BRIDGE_VERSION,
     status: phone.enabled ? phone.status : "off",
     error: phone.error,
     extension: phone.extension,
-    call: c
-      ? { id: c.id, direction: c.direction, peer: c.peer, peerName: c.peerName, state: c.state, startedAt: c.startedAt, answeredAt: c.answeredAt, muted: c.muted, held: c.held }
-      : null,
+    call: c ? pick(c) : null,
+    ...(w ? { waiting: pick(w) } : {}),
     missed: phone.missed,
   };
 }
@@ -119,20 +129,25 @@ const DTMF = /^[0-9*#A-Da-d]$/;
 export function runHostCommand(phone: BridgePhone | null, cmd: HostCommand): HostCommandResult {
   if (!phone) return { ok: false, error: "No phone on this page. Sign in with a user that has an extension." };
   const c = phone.call;
+  const ringing = !!c && c.direction === "incoming" && c.state === "ringing";
+  // With another call in front, answer and decline are for the caller who waits.
+  const next = ringing ? undefined : phone.waiting?.[0];
   try {
     switch (cmd?.type) {
       case "answer":
-        if (!c || c.direction !== "incoming" || c.state !== "ringing") return { ok: false, error: "No call is ringing" };
-        phone.answer();
+        if (next && phone.answerCall) phone.answerCall(next.id);
+        else if (ringing) phone.answer();
+        else return { ok: false, error: "No call is ringing" };
         return { ok: true };
       case "decline":
-        if (!c || c.direction !== "incoming" || c.state !== "ringing") return { ok: false, error: "No call is ringing" };
-        phone.decline();
+        if (next && phone.declineCall) phone.declineCall(next.id);
+        else if (ringing) phone.decline();
+        else return { ok: false, error: "No call is ringing" };
         return { ok: true };
       case "hangup":
         if (!c) return { ok: false, error: "No call to hang up" };
         // A ringing incoming call is declined, so it is logged as declined rather than missed.
-        if (c.direction === "incoming" && c.state === "ringing") phone.decline();
+        if (ringing) phone.decline();
         else phone.hangup();
         return { ok: true };
       case "toggleMute":

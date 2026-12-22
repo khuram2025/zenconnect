@@ -124,8 +124,9 @@ jobs:
           bash deploy/compose/web-admin-keys.sh
           bash deploy/compose/service-keys.sh
           $COMPOSE up -d --wait --wait-timeout 300
-      - name: webrtc test
-        run: bash tests/phase1_test.sh webrtc
+          bash deploy/compose/web-admin-seed.sh
+      - name: webrtc tests (web phone, several calls on the console's phone)
+        run: bash tests/phase1_test.sh webrtc multi_call
       - name: container logs
         if: failure()
         run: $COMPOSE logs --tail=300

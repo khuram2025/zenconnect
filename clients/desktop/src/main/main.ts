@@ -50,7 +50,7 @@ import { DIAL_SCHEMES, extractNumber, findDialArg, parseDialUri } from "./dial";
 import { isServerOrigin, normalizeServerUrl, ServerAddressError, hostnameOf } from "./server-url";
 import { describeCert, pickOfferedCa, sha256Hex, splitPems, verifyChain, normalizeFingerprint } from "./trust";
 import { probeServer } from "./probe";
-import { NO_PHONE, canRestartForUpdate, sanitizeState, trayView, wantsRingAlert, type HostCommand, type HostCommandResult, type HostPhoneState, type TrayView } from "./phone-state";
+import { NO_PHONE, canRestartForUpdate, ringingCall, sanitizeState, trayView, wantsRingAlert, type HostCommand, type HostCommandResult, type HostPhoneState, type TrayView } from "./phone-state";
 import { initLog, log } from "./log";
 import { launchedAtLogin, setOpenAtLogin } from "./autostart";
 import { checkNow, onUpdateStatus, restartToUpdate, startUpdater, updateStatus } from "./updater";
@@ -412,7 +412,7 @@ function notify(title: string, body: string, onClick?: () => void, opts: Partial
 
 function updateRingAlert() {
   const want = wantsRingAlert(phone, consoleFocused());
-  const call = phone.call;
+  const call = ringingCall(phone);
   if (want && call) {
     if (notifiedCall !== call.id) {
       notifiedCall = call.id;
@@ -459,7 +459,7 @@ function updateRingAlert() {
   } else {
     if (ringWin && !ringWin.isDestroyed()) ringWin.close();
     ringWin = null;
-    if (!phone.call || phone.call.state !== "ringing") {
+    if (!call) {
       callNote?.close();
       callNote = null;
       if (notifiedCall && mainWin && !mainWin.isDestroyed()) mainWin.flashFrame(false);
@@ -837,7 +837,7 @@ function registerUiHandlers() {
   handle("zc:ui:restart-update", () => (canRestartForUpdate(phone) ? restartToUpdate() : { error: "Finish the call first" }));
   handle("zc:ui:open-logs", () => shell.openPath(join(app.getPath("userData"), "logs")));
   handle("zc:ui:retry", () => loadConsole());
-  handle("zc:ui:ring-state", () => phone.call);
+  handle("zc:ui:ring-state", () => ringingCall(phone));
   handle("zc:ui:ring-action", async (action: "answer" | "decline") => {
     if (action === "answer") return runHotkey("answer");
     return phoneCommand({ type: "decline" });

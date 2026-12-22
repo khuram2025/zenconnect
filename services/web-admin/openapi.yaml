@@ -709,6 +709,23 @@ paths:
         "200": { description: "{online: [extension], checked_at}" }
         "502": { $ref: "#/components/responses/Problem" }
         "503": { $ref: "#/components/responses/Problem" }
+  /tenants/{tid}/agent/phone-calls:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Browser phone: the page leaves these answered calls for the page that replaces it (a refresh), or has them back. The phone system ends a call that nobody takes back within 20 seconds."
+      requestBody: { content: { application/json: { schema: { type: object, required: [action, sip_call_ids, at], properties: { action: { type: string, enum: [leaving, back] }, sip_call_ids: { type: array, minItems: 1, maxItems: 8, items: { type: string } }, at: { type: integer, description: "The browser's clock in milliseconds" } } } } } }
+      responses: { "204": { description: "Noted" }, "422": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/agent/park:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Parks the other party of the caller's own call in the company's next free park slot; not picked up in 3 minutes, it rings back"
+      requestBody: { content: { application/json: { schema: { type: object, required: [sip_call_id], properties: { sip_call_id: { type: string }, peer: { type: string }, peer_name: { type: string, nullable: true } } } } } }
+      responses: { "200": { description: "{slot, code}: dial the code on any phone to pick the call up" }, "409": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/agent/parked:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The company's parked calls: {enabled, items: [{slot, code, number, name, parked_at, parked_by}]}"
+      responses: { "200": { description: "OK" }, "503": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/agent/dial:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     post:

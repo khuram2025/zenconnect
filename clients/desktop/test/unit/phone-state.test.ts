@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { NO_PHONE, canRestartForUpdate, sanitizeState, trayView, wantsRingAlert, type HostPhoneState } from "../../src/main/phone-state";
+import { NO_PHONE, canRestartForUpdate, ringingCall, sanitizeState, trayView, wantsRingAlert, type HostPhoneState } from "../../src/main/phone-state";
 
 const ready: HostPhoneState = { bridge: 1, status: "ready", error: null, extension: "1001", call: null, missed: 0 };
 const ringing: HostPhoneState = { ...ready, call: { id: "a", direction: "incoming", peer: "1002", peerName: "Omar", state: "ringing", startedAt: 1, answeredAt: null, muted: false, held: false } };
@@ -19,6 +19,19 @@ describe("tray and alerts from the console's phone state", () => {
     expect(wantsRingAlert(ringing, true)).toBe(false);
     expect(wantsRingAlert({ ...ringing, call: { ...ringing.call!, direction: "outgoing", state: "dialing" } }, false)).toBe(false);
     expect(wantsRingAlert(ready, false)).toBe(false);
+  });
+
+  it("alerts for a caller who waits while another call goes on", () => {
+    const busy: HostPhoneState = { ...ringing, call: { ...ringing.call!, id: "c0", peer: "1005", peerName: null, state: "talking" }, waiting: ringing.call! };
+    expect(ringingCall(busy)).toBe(busy.waiting);
+    expect(ringingCall(ringing)).toBe(ringing.call);
+    expect(ringingCall({ ...busy, waiting: undefined })).toBeNull();
+    expect(wantsRingAlert(busy, false)).toBe(true);
+    expect(wantsRingAlert(busy, true)).toBe(false);
+    expect(trayView(busy, true)).toMatchObject({ icon: "ringing", statusLine: "Waiting: Omar (1002)" });
+    expect(sanitizeState(busy)).toEqual(busy);
+    expect(sanitizeState({ ...busy, waiting: { ...busy.waiting, state: "x" } })).toBeNull();
+    expect(sanitizeState(ringing)).not.toHaveProperty("waiting");
   });
 
   it("never restarts for an update during a call", () => {
