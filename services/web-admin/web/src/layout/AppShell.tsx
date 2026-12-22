@@ -1,4 +1,3 @@
-import { locale, LOCALES, setLocale } from "@/i18n";
 import {QrCode, Mail as MailSettingsIcon} from "lucide-react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { DemoDataPill } from "../components/ds/StatusPill";
@@ -9,10 +8,12 @@ import { Link, Outlet, useLocation, useMatch, useNavigate } from "react-router-d
 import {
   House, History, Voicemail, ChevronRight, PanelLeftClose, PanelLeftOpen, Activity, ArrowLeft, Building2, Cable, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
   Scale, Hash, Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings, Video, ClipboardCheck, Disc3,
-  Network, ChartNoAxesCombined, Languages,
+  Network, ChartNoAxesCombined,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Logo } from "@/components/Logo";
+import { Languages } from "lucide-react";
+import { locale, LOCALES, setLocale } from "@/i18n";
 import { Avatar, Kbd } from "@/components/ui/misc";
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
