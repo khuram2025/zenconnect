@@ -5,7 +5,7 @@
  */
 import { parseAst } from "rolldown/parseAst";
 
-type Node = { type: string; start: number; end: number; [k: string]: any };
+export type Node = { type: string; start: number; end: number; [k: string]: any };
 
 /** With start === end the text is inserted: before what starts there, or (`close`) after what ends there. */
 export interface Edit { start: number; end: number; text: string; close?: boolean }
@@ -15,13 +15,15 @@ export interface Kept { key: string; start: number }
 export interface Found { edits: Edit[]; messages: Message[]; kept: Kept[]; uses: Set<string> }
 
 /** Attributes and properties whose value is always shown or read out. */
-const TEXT_PROPS = new Set(["title", "placeholder", "aria-label", "ariaLabel", "aria-description", "aria-roledescription", "aria-valuetext", "alt", "label", "description", "hint", "help", "subtitle", "heading", "message", "note", "empty", "emptyText", "confirmLabel", "cancelLabel", "caption", "tooltip", "blurb", "summary", "tagline", "suffix", "prefix", "unit"]);
+const TEXT_PROPS = new Set(["title", "placeholder", "aria-label", "ariaLabel", "aria-description", "aria-roledescription", "aria-valuetext", "alt", "label", "description", "hint", "help", "sub", "subtitle", "heading", "message", "note", "empty", "emptyText", "confirmLabel", "cancelLabel", "caption", "tooltip", "blurb", "summary", "tagline", "suffix", "prefix", "unit"]);
 /** Attributes and properties that never hold a text for people. */
 const NEVER_PROPS = new Set(["className", "class", "id", "type", "name", "value", "defaultValue", "to", "href", "src", "key", "role", "htmlFor", "variant", "size", "side", "align", "tone", "kind", "status", "method", "path", "url", "mode", "color", "fill", "stroke", "d", "viewBox", "transform", "style", "cls", "testid", "autoComplete", "inputMode", "pattern", "accept", "target", "rel", "headers", "queryKey", "code", "lang", "dir", "shortcut", "event", "font", "fontFamily", "sound", "timeZone", "locale", "as", "xmlns", "roles", "icon", "scope", "sort", "order", "op", "field", "metric", "format", "provider", "engine", "voice", "model"]);
 /** Calls whose text arguments are data, not words on the screen. */
 const NEVER_CALLS = new Set(["ask", "cn", "clsx", "api", "post", "patch", "del", "fetch", "put", "get", "set", "has", "delete", "includes", "startsWith", "endsWith", "indexOf", "lastIndexOf", "split", "replace", "replaceAll", "match", "test", "getItem", "setItem", "removeItem", "addEventListener", "removeEventListener", "querySelector", "querySelectorAll", "getElementById", "closest", "matches", "createElement", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "navigate", "RegExp", "Event", "CustomEvent", "KeyboardEvent", "Blob", "File", "URL", "Worker", "getContext", "canPlayType", "isTypeSupported", "tenantPath", "log", "warn", "debug", "lazy", "import", "require", "localeCompare", "toLocaleString", "toLocaleDateString", "toLocaleTimeString", "getPropertyValue", "setProperty", "postMessage", "dispatchEvent", "t", "tx", "raw", "td"]);
 const LOCALE_CALLS = new Set(["toLocaleString", "toLocaleDateString", "toLocaleTimeString"]);
 const LOCALE_CLASSES = new Set(["DateTimeFormat", "NumberFormat", "RelativeTimeFormat", "ListFormat", "DisplayNames"]);
+/** `ROLE_LABEL[r]`: always a word to show, also when it is joined to others or put in an option. */
+const labelTable = (n: Node) => n.computed && unwrap(n.object).type === "Identifier" && /^[A-Z][A-Z0-9_]*_(LABELS?|TITLES?|WORDS?|TEXTS?|NAMES?)$/.test(unwrap(n.object).name);
 /** `{item.label}` and friends: shows a kept text (see Kept) in the reader's language. */
 const DYNAMIC_PROPS = new Set(["label", "hint", "heading", "group"]);
 
@@ -56,19 +58,22 @@ const looksHuman = (s: string) => {
   if (/^[A-Z][a-z]+([ ’'-][A-Za-z]|$|[.?!…:,])/.test(x)) return true;
   return /^\W*[A-Z0-9“]/.test(x) && /[A-Za-z]{2,}[^\w]* \S*[A-Za-z]/.test(x) && !/^[A-Z]+ \//.test(x);
 };
+/** "{0} min", "{0} of {1}", "last {0} days": a number with its unit, wherever it is put together. */
+const amount = (s: string) => /\{\d+\}/.test(s) && /(^|\s)(of|in|out|min|mins|h|hr|s|sec|ms|days?|hours?|minutes?|seconds?|weeks?|months?|calls?|last|ago|left|more)(\s|$)/.test(s)
+  && /^(\{\d+(:s)?\}|of|in|out|min|mins|h|hr|s|sec|ms|days?|hours?|minutes?|seconds?|weeks?|months?|calls?|last|ago|left|more|[\s·,()+–-])+$/.test(s);
 const plainWord = (s: string) => /^[a-z0-9_./:#-]+$/.test(s.trim()) && /[_./:#-]|\d/.test(s.trim());
 
-const isStr = (n: Node | null | undefined): n is Node => !!n && n.type === "Literal" && typeof n.value === "string";
+export const isStr = (n: Node | null | undefined): n is Node => !!n && n.type === "Literal" && typeof n.value === "string";
 const isTpl0 = (n: Node | null | undefined) => !!n && n.type === "TemplateLiteral" && n.expressions.length === 0;
 const strOf = (n: Node): string => (n.type === "TemplateLiteral" ? n.quasis[0].value.cooked : n.value);
 const unwrap = (n: Node): Node => (["ParenthesizedExpression", "TSAsExpression", "TSNonNullExpression", "TSSatisfiesExpression"].includes(n.type) ? unwrap(n.expression) : n);
-const calleeName = (n: Node): string => {
+export const calleeName = (n: Node): string => {
   const c = unwrap(n.callee);
   return c.type === "Identifier" ? c.name : c.type === "MemberExpression" && !c.computed ? c.property.name : c.type === "ChainExpression" ? calleeName({ ...n, callee: c.expression }) : "";
 };
 const keyName = (k: Node): string => (k.type === "Identifier" || k.type === "JSXIdentifier" ? k.name : k.type === "Literal" ? String(k.value) : k.type === "JSXNamespacedName" ? `${k.namespace.name}:${k.name.name}` : "");
 const isNode = (v: unknown): v is Node => !!v && typeof (v as Node).type === "string" && typeof (v as Node).start === "number";
-function children(n: Node): Node[] {
+export function children(n: Node): Node[] {
   const out: Node[] = [];
   for (const k in n) {
     const v = n[k];
@@ -82,7 +87,7 @@ const suffix = (n: Node): boolean => {
   return c.type === "ConditionalExpression" && [c.consequent, c.alternate].every((x: Node) => isStr(unwrap(x)) && /^[a-z]{0,3}$/.test(unwrap(x).value)) && [c.consequent, c.alternate].some((x: Node) => ["s", "es", "ies", "y", ""].includes(unwrap(x).value));
 };
 
-const parse = (code: string, file: string) => parseAst(code, { lang: file.endsWith("x") ? "tsx" : "ts" }, file) as unknown as Node;
+export const parse = (code: string, file: string) => parseAst(code, { lang: file.endsWith("x") ? "tsx" : "ts" }, file) as unknown as Node;
 
 /**
  * Texts a file compares with, switches on, uses as an object key or lists in a type. Translating them where they are
@@ -177,7 +182,7 @@ export function findMessages(code: string, file: string, identity: Set<string>):
       return false;
     }
     if (ctx === "text") return hasWord(key) && !plainWord(key) && !looksLikeClasses(key);
-    if (!looksHuman(s)) return false;
+    if (!looksHuman(s) && !amount(s)) return false;
     if (identity.has(s) || identity.has(key)) { found.kept.push({ key, start: n.start }); return false; }
     return true;
   };
@@ -218,7 +223,7 @@ export function findMessages(code: string, file: string, identity: Set<string>):
           });
           run(n.start, n.end, parts, "_t", false);
           for (const e of n.expressions) if (!suffix(e)) visit(e, "text");
-        } else for (const e of n.expressions) visit(e, "never");
+        } else for (const e of n.expressions) visit(e, ctx === "text" ? "text" : "never"); // `${on ? "On" : "Off"} · ${n}`
         return;
       }
       case "BinaryExpression": {
@@ -282,7 +287,10 @@ export function findMessages(code: string, file: string, identity: Set<string>):
         const name = calleeName(n);
         if (n.type === "CallExpression" && LOCALE_CALLS.has(name)) { visit(n.callee, "never"); locale(n, n.arguments[0]); return; }
         if (LOCALE_CLASSES.has(name)) { locale(n, n.arguments[0]); return; }
-        visit(n.callee, "never");
+        const over = unwrap(n.callee).type === "MemberExpression" ? unwrap(unwrap(n.callee).object) : null;
+        // {["First do this", "Then that"].map((step) => <li>{step}</li>)}
+        if (ctx !== "never" && name === "map" && over?.type === "ArrayExpression") visit(over, "maybe");
+        else visit(n.callee, "never");
         if (["t", "tx"].includes(name) && isStr(n.arguments[0])) { found.messages.push({ key: n.arguments[0].value, start: n.start, values: n.arguments.slice(1).map((a: Node) => src(a).slice(0, 60)) }); for (const a of n.arguments.slice(1)) visit(a, "never"); return; }
         const quiet = NEVER_CALLS.has(name);
         for (const a of n.arguments) {
@@ -295,7 +303,7 @@ export function findMessages(code: string, file: string, identity: Set<string>):
       case "MemberExpression":
         visit(n.object, n.computed && ctx !== "never" ? "maybe" : ["join", "filter", "concat"].includes(n.property?.name) ? "maybe" : "never");
         if (n.computed) visit(n.property, "never");
-        if (ctx === "text" && (n.computed ? unwrap(n.object).type === "Identifier" && /^[A-Z][A-Z0-9_]+$/.test(unwrap(n.object).name) || unwrap(n.object).type === "ObjectExpression" : DYNAMIC_PROPS.has(n.property.name))) {
+        if (ctx === "text" && (n.computed ? unwrap(n.object).type === "Identifier" && /^[A-Z][A-Z0-9_]+$/.test(unwrap(n.object).name) || unwrap(n.object).type === "ObjectExpression" : DYNAMIC_PROPS.has(n.property.name)) || ctx === "maybe" && labelTable(n)) {
           edit(n.start, n.start, `${use("_d")}(`); edit(n.end, n.end, ")", true);
         }
         return;

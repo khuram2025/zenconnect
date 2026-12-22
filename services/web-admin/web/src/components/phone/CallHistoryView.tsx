@@ -1,3 +1,4 @@
+import { word } from "@/lib/words";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import {
@@ -297,7 +298,7 @@ function CallRow({ tid, i, active, ready, onSelect, onCall, onHide, onWith }: {
   return (
     <li className={cn("group flex items-center gap-1 px-2 py-2 transition sm:gap-3 sm:px-3", active ? "bg-primary/5" : "hover:bg-muted/40")} data-testid="call-row">
       <button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-center gap-3 text-left">
-        <span className="sr-only">{STATUS_LABEL[i.status]} {i.direction} call: </span>
+        <span className="sr-only">{STATUS_LABEL[i.status]} {word(i.direction)} call: </span>
         <CallIcon item={i} size="lg" />
         <span className="min-w-0 flex-1">
           <span className={cn("flex items-center gap-1.5 truncate text-[13.5px] font-medium", missed && "text-danger")}>

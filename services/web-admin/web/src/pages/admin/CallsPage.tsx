@@ -1,3 +1,4 @@
+import { word } from "@/lib/words";
 import { SignalDetails, type CallStats, type LogRow } from "@/components/SignalDetails";
 import * as Dialog from "@radix-ui/react-dialog";
 import type {Trunk} from "@/lib/lines";
@@ -168,7 +169,7 @@ function CallList({number}:{number:string}) {
                     </Td>
                     <Td className="text-right tabular">{answered ? duration(c.talk_seconds) : "–"}</Td>
                     <Td className="text-right tabular text-muted-fg">{duration(c.duration)}</Td>
-                    <Td>{c.trunk_name&&<div>{c.trunk_name}</div>}{c.direction&&<div className="text-xs text-muted-fg">{c.direction}</div>}{c.route_tag ? <Badge>{c.route_tag}</Badge> : <span className="text-muted-fg">Direct</span>}</Td>
+                    <Td>{c.trunk_name&&<div>{c.trunk_name}</div>}{c.direction&&<div className="text-xs text-muted-fg">{word(c.direction)}</div>}{c.route_tag ? <Badge>{c.route_tag}</Badge> : <span className="text-muted-fg">Direct</span>}</Td>
                     <Td className="text-right">
                       {c.recorded || (answered && insights) ? (
                         <Tip label={playing === c.id ? "Close" : c.recorded && canPlay ? "Play recording" : "See available call details"}>

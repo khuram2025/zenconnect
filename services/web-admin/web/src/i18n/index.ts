@@ -23,6 +23,7 @@ const stored = (): Mode => {
 
 let mode: Mode = "en";
 let texts: Record<string, string> = {};
+let serverKeys: string[] = [];
 
 export const locale = (): Locale => (mode === "en" ? "en" : "ar");
 export const direction = (): "ltr" | "rtl" => (mode === "en" ? "ltr" : "rtl");
@@ -31,7 +32,11 @@ export const direction = (): "ltr" | "rtl" => (mode === "en" ? "ltr" : "rtl");
 export async function startLocale() {
   mode = stored();
   if (mode === "ar") {
-    try { texts = (await import("./ar")).default; } catch { mode = "en"; }
+    try {
+      const ar = await import("./ar");
+      texts = ar.default;
+      serverKeys = ar.server;
+    } catch { mode = "en"; }
   }
   document.documentElement.lang = locale();
   document.documentElement.dir = direction();
@@ -44,7 +49,7 @@ export function setLocale(to: Locale) {
 }
 
 /** For unit tests. */
-export function useTexts(m: Mode, t: Record<string, string> = {}) { mode = m; texts = t; }
+export function useTexts(m: Mode, t: Record<string, string> = {}, server: string[] = []) { mode = m; texts = t; serverKeys = server; patterns = null; }
 
 // ---- messages ----------------------------------------------------------------------------------------------------
 
@@ -105,6 +110,35 @@ export function _d<T>(v: T): T {
 }
 /** A text that arrives at run time but belongs to the console (a group name, a status): translated when known. */
 export const td = _d;
+
+let patterns: { key: string; re: RegExp }[] | null = null;
+const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * A sentence the server wrote (it always writes English): an error, a hint, a set-up step. Translated when the
+ * catalogue knows it, also with names and numbers in it: "Room 7002 already exists" is "Room {0} already exists".
+ */
+export function fromServer<T>(v: T): T {
+  if (mode === "en" || typeof v !== "string" || !v) return v;
+  if (mode === "xx") return `⟦${v}⟧` as T;
+  if (texts[v]) return texts[v] as T;
+  const count = /^([\d.,]+) ([a-z].*)$/.exec(v);
+  const phrase = count && texts[`{0} ${count[2]}`];
+  if (phrase) return fill(parseMessage(phrase), [count[1]]).map(show).join("") as T;
+  patterns ??= serverKeys.filter((k) => k.includes("{0}"))
+    // The most literal text first, so a general sentence never takes the place of an exact one.
+    .sort((a, b) => b.replace(/\{\d+\}/g, "").length - a.replace(/\{\d+\}/g, "").length)
+    .map((key) => ({ key, re: new RegExp(`^${key.split(/\{\d+\}/).map(escape).join("([\\s\\S]*?)")}$`) }));
+  for (const { key, re } of patterns) {
+    const m = re.exec(v);
+    if (!m) continue;
+    const values: string[] = [];
+    // "3 lines" inside a sentence is a phrase of its own; a name stays as it is.
+    [...key.matchAll(/\{(\d+)\}/g)].forEach((h, i) => { const x = m[i + 1]!; values[Number(h[1])] = /^\d+ [a-z]/.test(x) ? fromServer(x) : isolate(x); });
+    return fill(parseMessage(texts[key]!), values).map(show).join("") as T;
+  }
+  return v;
+}
 
 const ARABIC = "ar-SA-u-ca-gregory-nu-latn";
 /** The language dates and numbers are written in: Arabic month names, but the digits and calendar used at work. */

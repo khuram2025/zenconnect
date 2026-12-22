@@ -1,3 +1,4 @@
+import { fromServer } from "@/i18n";
 import {SipTrace} from "@/components/lines/SipTrace";
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -551,11 +552,11 @@ export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { 
               Template: {tpl.name}{!tpl.verified && <Badge>Not tested with a live account yet</Badge>}
               {tpl.docs_url && <a href={tpl.docs_url} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-0.5 font-normal text-primary hover:underline">Provider's guide<ExternalLink className="h-3 w-3" /></a>}
             </div>
-            <ul className="list-disc space-y-0.5 pl-4 text-muted-fg">{tpl.notes.map((n) => <li key={n}>{n}</li>)}</ul>
+            <ul className="list-disc space-y-0.5 pl-4 text-muted-fg">{tpl.notes.map((n) => <li key={n}>{fromServer(n)}</li>)}</ul>
           </div>
         )}
 
-        <Section title={f.kind === "carrier" ? "Carrier" : KIND_LABEL[f.kind]}>
+        <Section title={f.kind === "carrier" ? "Carrier" : fromServer(KIND_LABEL[f.kind])}>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Name" htmlFor="t-name" error={fe(err, "name")} hint="For you, e.g. the carrier and the site">
               <Input id="t-name" value={f.name} onChange={(e) => set("name", e.target.value)} placeholder="du main line" autoFocus />
@@ -565,7 +566,7 @@ export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { 
             </Field>
             <Field label="Type of connection" htmlFor="t-kind" error={fe(err, "kind")}>
               <Select id="t-kind" value={f.kind} onValueChange={(v) => set("kind", v as Trunk["kind"])}
-                options={(Object.keys(KIND_LABEL) as Array<Trunk["kind"]>).map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
+                options={(Object.keys(KIND_LABEL) as Array<Trunk["kind"]>).map((k) => ({ value: k, label: fromServer(KIND_LABEL[k]) }))} />
             </Field>
             <div className="flex flex-wrap items-end gap-2 sm:col-span-1">
               <Toggle id="t-in" label="Incoming calls" checked={f.allow_inbound} onChange={(v) => set("allow_inbound", v)} />
@@ -709,7 +710,7 @@ export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { 
 
               <Section title="Calls and headers">
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <Field label="Keypad tones (DTMF)" htmlFor="t-dtmf" hint={f.dtmf_mode === "inband" ? PHONE_SIDE_LIMITS.inband : undefined}>
+                  <Field label="Keypad tones (DTMF)" htmlFor="t-dtmf" hint={f.dtmf_mode === "inband" ? fromServer(PHONE_SIDE_LIMITS.inband) : undefined}>
                     <Select id="t-dtmf" value={f.dtmf_mode} onValueChange={(v) => set("dtmf_mode", v as Trunk["dtmf_mode"])} options={[
                       { value: "rfc2833", label: "RFC 2833 / 4733 (most carriers)" }, { value: "info", label: "SIP INFO" },
                       { value: "auto", label: "Detect automatically" }, { value: "inband", label: "In the audio (not available yet)" },
@@ -725,7 +726,7 @@ export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { 
                   <Toggle id="t-div" label="Send Diversion on forwarded calls" hint="Tells the carrier which of your numbers forwarded the call" checked={f.send_diversion} onChange={(v) => set("send_diversion", v)} />
                   <Toggle id="t-refer" label="Let the carrier transfer calls (REFER)" hint="Hands transferred calls back to the carrier, freeing channels" checked={f.allow_refer} onChange={(v) => set("allow_refer", v)} />
                   <Toggle id="t-repl" label="Support Replaces" hint="Attended transfer and call pickup across systems" checked={f.allow_replaces} onChange={(v) => set("allow_replaces", v)} />
-                  <Toggle id="t-t38" label="Fax (T.38)" hint={PHONE_SIDE_LIMITS.t38} checked={f.t38} onChange={(v) => set("t38", v)} />
+                  <Toggle id="t-t38" label="Fax (T.38)" hint={fromServer(PHONE_SIDE_LIMITS.t38)} checked={f.t38} onChange={(v) => set("t38", v)} />
                 </div>
               </Section>
 
@@ -1146,7 +1147,7 @@ function DialingForm({ tid, isAdmin, d, trunks }: { tid: string; isAdmin: boolea
   const err = save.error;
   const generic = err && !(err instanceof ApiError && err.errors.length) ? errorText(err) : null;
   const ro = !isAdmin;
-  const countryOptions = [...COUNTRIES.map((c) => ({ value: c.iso, label: `${c.name} (+${c.code})` })), { value: "custom", label: "Other: enter the codes yourself" }];
+  const countryOptions = [...COUNTRIES.map((c) => ({ value: c.iso, label: `${fromServer(c.name)} (+${c.code})` })), { value: "custom", label: "Other: enter the codes yourself" }];
 
   return (
     <form onSubmit={(e) => { e.preventDefault(); save.mutate(); }} className="grid gap-6 lg:grid-cols-[1fr_340px]">

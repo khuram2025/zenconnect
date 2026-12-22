@@ -1,4 +1,5 @@
 // The access report (build plan P6-05): who in the company can do what. Server: routes/access.ts.
+import { fromServer } from "@/i18n";
 import { useQuery } from "@tanstack/react-query";
 import { Check, Download, Minus } from "lucide-react";
 import { api } from "@/lib/api";
@@ -69,7 +70,7 @@ export function AccessReportCard({ tid }: { tid: string }) {
           </div>
           <CardBody className="space-y-2 border-t border-border text-[12.5px] text-muted-fg">
             <div>API keys: {r.api_keys.filter((k) => !k.revoked_at).length} active{r.api_keys.length ? ` (${r.api_keys.filter((k) => !k.revoked_at).map((k) => `${k.name}: ${k.scopes.join(", ")}`).join("; ")})` : ""}.</div>
-            {r.notes.map((n) => <div key={n}>{n}</div>)}
+            {r.notes.map((n) => <div key={n}>{fromServer(n)}</div>)}
           </CardBody>
         </>
       )}

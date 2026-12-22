@@ -3,7 +3,9 @@
  *
  *   npm run i18n                      how much is translated, per screen
  *   npm run i18n -- todo <path>       the texts of screens under web/src/<path> still in English, numbered
+ *                                     (`todo server/` for what the server answers; add those to the part `server`)
  *   npm run i18n -- add <part> <file> adds "number|Arabic" lines answering the last `todo` to web/src/i18n/ar/<part>.json
+ *   npm run i18n -- sync              copies sentences the server and a screen share into the part `server`
  *   npm run i18n -- check             fails on a broken translation (test: server/test/i18n.test.ts runs the same)
  *   npm run i18n -- clean             drops translations of texts no screen shows any more
  */
@@ -12,9 +14,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { findMessages, type Message } from "../web/i18n/messages.ts";
 import { readSources } from "../web/i18n/plugin.ts";
+import { readServerTexts } from "../web/i18n/server-texts.ts";
 import { parseMessage } from "../web/src/i18n/parse.ts";
 
 export const SRC = resolve(import.meta.dirname, "../web/src");
+const SERVER = resolve(import.meta.dirname, "../server/src");
 const AR = join(SRC, "i18n/ar");
 
 /** Texts that look the same in Arabic: names of products and standards, codes, examples of what to type. */
@@ -29,6 +33,11 @@ export function screenTexts() {
       const e = out.get(m.key);
       if (e) { if (!e.files.includes(f.name)) e.files.push(f.name); } else out.set(m.key, { files: [f.name], message: m });
     }
+  }
+  // What the server says is looked up at run time, so it is all in one part: `todo server/`, then `add server <file>`.
+  for (const [key, from] of readServerTexts(SERVER)) {
+    const e = out.get(key);
+    if (e) e.files.push(...from); else out.set(key, { files: from, message: { key, start: 0, values: [] } });
   }
   return out;
 }
@@ -45,10 +54,11 @@ const holes = (s: string) => [...s.matchAll(/\{(\d+)(:s)?(?:\}|, plural)/g)].map
 export function problems(): string[] {
   const out: string[] = [];
   const seen = new Map<string, string>();
-  for (const [part, texts] of Object.entries(catalogue())) {
+  const parts = catalogue();
+  for (const [part, texts] of Object.entries(parts).sort(([a], [b]) => Number(a === "server") - Number(b === "server"))) {
     for (const [key, ar] of Object.entries(texts)) {
       const at = `${part}.json: "${key.slice(0, 70)}"`;
-      if (seen.has(key)) out.push(`${at} is also in ${seen.get(key)}.json`);
+      if (seen.has(key) && !(part === "server" && ar === parts[seen.get(key)!]![key])) out.push(`${at} is also in ${seen.get(key)}.json`);
       seen.set(key, part);
       if (!ar.trim()) out.push(`${at} is empty`);
       try { parseMessage(ar); } catch (e) { out.push(`${at}: ${(e as Error).message}`); }
@@ -56,13 +66,20 @@ export function problems(): string[] {
       const want = holes(key);
       // An English ending can also be a word of its own ("trunk is" / "trunks are"); an Arabic plural covers it.
       const plural = ar.includes(", plural,");
-      for (const h of want) if (!h.ending && !plural && !have.has(h.n)) out.push(`${at} lost {${h.n}}`);
+      // The server's templates do not say which value is an ending ("record{2}"), and zod's own words are not for readers.
+      const optional = (n: string) => part === "server" && (key.startsWith("Invalid input") || new RegExp(`[a-z]\\{${n}\\}`).test(key));
+      for (const h of want) if (!h.ending && !plural && !have.has(h.n) && !optional(h.n)) out.push(`${at} lost {${h.n}}`);
       for (const n of have) if (!want.some((h) => h.n === n)) out.push(`${at} has {${n}}, which the English does not`);
       if (want.length === 0 && /[?؟]$/.test(key) !== /[?؟]$/.test(ar) && /\?$/.test(key)) out.push(`${at} lost its question mark`);
     }
   }
+  for (const key of patternsMissing(parts)) out.push(`server.json lacks "${key}", which a screen also shows: run \`npm run i18n -- sync\``);
   return out;
 }
+
+/** An answer with a name or number in it is found by its pattern, so the part `server` holds those even when a screen has them too. */
+const patternsMissing = (parts: Record<string, Record<string, string>>) =>
+  [...readServerTexts(SERVER).keys()].filter((k) => k.includes("{0}") && !(k in (parts.server ?? {})) && Object.values(parts).some((p) => k in p));
 
 const TODO = join(tmpdir(), "zc-i18n-todo.json");
 const save = (part: string, texts: Record<string, string>) =>
@@ -107,6 +124,10 @@ function main([cmd = "status", ...args]: string[]) {
       const kept = Object.fromEntries(Object.entries(p).filter(([k]) => texts.has(k) || part === "extra"));
       if (Object.keys(kept).length !== Object.keys(p).length) { save(part, kept); console.log(`${part}.json: ${Object.keys(p).length - Object.keys(kept).length} dropped`); }
     }
+  } else if (cmd === "sync") {
+    const server = parts.server ?? {};
+    for (const k of patternsMissing(parts)) server[k] = Object.values(parts).find((p) => k in p)![k]!;
+    save("server", server);
   } else if (cmd !== "check") throw new Error(`unknown command ${cmd}`);
   const bad = problems();
   if (bad.length) { console.error(bad.join("\n")); process.exitCode = 1; }

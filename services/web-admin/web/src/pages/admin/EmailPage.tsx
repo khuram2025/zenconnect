@@ -1,3 +1,5 @@
+import { td } from "@/i18n";
+import { word } from "@/lib/words";
 import { displayZone } from "@/lib/zone";
 import {useState} from "react";
 import {useQuery,useQueryClient} from "@tanstack/react-query";
@@ -36,7 +38,7 @@ function DeliveryLog({path}:{path:string}){
  q.data.items.map((m,i)=><div className="flex flex-wrap items-center gap-3 border-t border-border py-3 text-sm" key={i}>
    <span className="min-w-40 flex-1"><b>{eventNames[m.kind]??m.kind}</b><small className="block text-muted-fg">{new Date(m.at).toLocaleString(undefined, { timeZone: displayZone() })}</small></span>
    {m.reason&&<span className="max-w-sm text-xs">{m.reason}</span>}<span className="text-xs text-muted-fg">{m.attempts>1?m.attempts+" attempts":""}</span>
-   <strong className={"capitalize "+(m.status==="failed"?"text-danger":m.status==="accepted"||m.status==="verified"?"text-success":"text-muted-fg")}>{m.status}</strong>
+   <strong className={"capitalize "+(m.status==="failed"?"text-danger":m.status==="accepted"||m.status==="verified"?"text-success":"text-muted-fg")}>{word(m.status)}</strong>
  </div>)}</Card>
 }
 
@@ -123,7 +125,7 @@ function EmailForm({path,initial}:{path:string;initial:Config}){
  <div className="flex items-center gap-3"><ShieldCheck className="h-6 w-6 text-primary"/><div><strong>{saved.settings.enabled?"Delivery enabled":"Delivery off"}</strong><p className="text-xs text-muted-fg">{changed?"Unsaved changes":saved.configured?"Saved configuration":"Save a server before sending a test"}</p></div></div>
  <Button onClick={()=>run()} disabled={busy||!changed||!s.host.trim()||!s.from.trim()||!s.sender.trim()}><Save className="h-4 w-4"/>Save changes</Button></div>
  {error&&<p role="alert" className="text-sm text-danger">{error}</p>}
- <div className="flex flex-wrap gap-1 rounded-xl border border-border bg-card p-1">{tabs.map(tab=><Button key={tab} variant={tab===section?"primary":"ghost"} aria-pressed={tab===section} size="sm" onClick={()=>setSection(tab)}>{tab}</Button>)}</div>
+ <div className="flex flex-wrap gap-1 rounded-xl border border-border bg-card p-1">{tabs.map(tab=><Button key={tab} variant={tab===section?"primary":"ghost"} aria-pressed={tab===section} size="sm" onClick={()=>setSection(tab)}>{td(tab)}</Button>)}</div>
  {section==="Notifications"&&<Card className="p-5">
   <h2 className="font-semibold">Automatic notifications</h2>
   <p className="mb-4 text-sm text-muted-fg">Select which events may send email. Delivery also requires the main SMTP switch.</p>

@@ -1,3 +1,4 @@
+import { locale, LOCALES, setLocale } from "@/i18n";
 import {QrCode, Mail as MailSettingsIcon} from "lucide-react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { DemoDataPill } from "../components/ds/StatusPill";
@@ -8,7 +9,7 @@ import { Link, Outlet, useLocation, useMatch, useNavigate } from "react-router-d
 import {
   House, History, Voicemail, ChevronRight, PanelLeftClose, PanelLeftOpen, Activity, ArrowLeft, Building2, Cable, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
   Scale, Hash, Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings, Video, ClipboardCheck, Disc3,
-  Network, ChartNoAxesCombined,
+  Network, ChartNoAxesCombined, Languages,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Logo } from "@/components/Logo";
@@ -272,6 +273,7 @@ export function AppShell({ me }: { me: Me }) {
               </MenuItem>
             )}
             <MenuItem icon={<Moon />} onSelect={toggle}>Toggle dark mode</MenuItem>
+            {LOCALES.filter((l) => l.id !== locale()).map((l) => <MenuItem key={l.id} icon={<Languages />} onSelect={() => setLocale(l.id)}><span lang={l.id}>{l.name}</span></MenuItem>)}
             <MenuSeparator />
             <SignOutItem />
           </MenuContent>

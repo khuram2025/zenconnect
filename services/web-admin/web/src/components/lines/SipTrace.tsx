@@ -1,3 +1,4 @@
+import { word } from "@/lib/words";
 import {useQuery} from "@tanstack/react-query";
 import {useEffect,useState} from "react";
 import {useSearchParams} from "react-router-dom";
@@ -77,7 +78,7 @@ export function SipTrace({tid,trunks}:{tid:string;trunks:Trunk[]}){
           {rows.map(r=><button type="button" key={r.id} aria-pressed={active.id===r.id} className={"block w-full min-w-0 border-b border-border px-3 py-3 text-left hover:bg-subtle "+(active.id===r.id?"bg-primary/10":"")} onClick={()=>{pick(r);setLive(false)}}>
             <span className="flex flex-wrap items-center gap-1.5 text-xs">
               {r.direction==="sent"?<ArrowUpRight className="h-4 w-4 text-primary"/>:<ArrowDownLeft className="h-4 w-4 text-success"/>}
-              <span className="capitalize">{r.direction}</span><b className={color(r)}>{r.status||""} {r.method}</b>
+              <span className="capitalize">{word(r.direction)}</span><b className={color(r)}>{r.status||""} {r.method}</b>
               <time className="ml-auto font-mono text-muted-fg">{timeOf(r.at)}</time>
             </span>
             <span className="mt-1 block truncate text-[13px] font-medium">{r.line}</span>

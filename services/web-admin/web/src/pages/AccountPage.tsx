@@ -1,3 +1,4 @@
+import { fromServer } from "@/i18n";
 import { MobileAppTab } from "@/components/MobileSetup";
 import { useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -88,7 +89,7 @@ export function AccountPage() {
             <Field label="Current password" htmlFor="cur" error={err?.fieldError("current_password")}>
               <PasswordInput id="cur" autoComplete="current-password" value={cur} onChange={(e) => setCur(e.target.value)} aria-invalid={!!err?.fieldError("current_password")} />
             </Field>
-            <Field label="New password" htmlFor="new" error={err?.fieldError("new_password")} hint={(rules.data?.rules ?? [`At least ${min} characters`]).join(". ")}>
+            <Field label="New password" htmlFor="new" error={err?.fieldError("new_password")} hint={(rules.data?.rules.map(fromServer) ?? [`At least ${min} characters`]).join(". ")}>
               <PasswordInput id="new" autoComplete="new-password" minLength={min} value={next} onChange={(e) => setNext(e.target.value)} aria-invalid={!!err?.fieldError("new_password")} />
             </Field>
             <Field label="Confirm new password" htmlFor="again" error={mismatch ? "The two new passwords do not match" : undefined}>

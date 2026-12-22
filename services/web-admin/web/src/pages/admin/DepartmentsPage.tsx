@@ -1,3 +1,4 @@
+import { fromServer } from "@/i18n";
 import { useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -726,7 +727,7 @@ function RingGroupForm({ tid, g, departmentId, onClose, onSaved }: { tid: string
           <div className="rounded-lg bg-muted/60 p-4">
             <div className="mb-2 flex items-center gap-3"><span className="text-[13px] font-medium">Test the routing (saved settings)</span>
               <Input type="datetime-local" value={at} onChange={(e) => setAt(e.target.value)} className="ml-auto w-56" aria-label="At" /></div>
-            {preview.data && <ol className="list-decimal space-y-0.5 pl-5 text-[13px]">{preview.data.steps.map((s, i) => <li key={i}>{s}</li>)}<li>{destText(preview.data.destination)}</li></ol>}
+            {preview.data && <ol className="list-decimal space-y-0.5 pl-5 text-[13px]">{preview.data.steps.map((s, i) => <li key={i}>{fromServer(s)}</li>)}<li>{destText(preview.data.destination)}</li></ol>}
           </div>
         )}
       </form>

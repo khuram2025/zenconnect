@@ -1,3 +1,4 @@
+import { fromServer } from "@/i18n";
 import { displayZone } from "@/lib/zone";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
@@ -34,7 +35,7 @@ export function useTrunkMonitor(tid:string) {
     // The checks are only a sign: a trunk that carries calls works, and not knowing is not a fault.
     const verdict=judgeTrunk({enabled:t.enabled,state:fresh&&sample.state!=="off"?sample.state:"unknown",detail:checked,link:fresh?sample.link:null,code:fresh?sample.code:null,
       registration:fresh?sample.registration:null,last_call_at:q.isError?null:row?.last_call_at??null,last_up_at:row?.last_up_at??null},now);
-    return {...styles[verdict.state],...verdict,label:verdict.by_calls?"Working":styles[verdict.state].label,row,sample,fresh,live};
+    return {...styles[verdict.state],...verdict,detail:fromServer(verdict.detail),label:verdict.by_calls?"Working":styles[verdict.state].label,row,sample,fresh,live};
   }
   return {read,refresh:()=>void q.refetch(),loading:q.isFetching,error:q.isError};
 }

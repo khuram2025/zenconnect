@@ -1,3 +1,4 @@
+import { td } from "@/i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { PhoneDetails, PhoneDetailsLink } from "@/components/phone/PhoneDetails";
 import { WorkspaceHome } from "./WorkspaceHome";
@@ -109,7 +110,7 @@ export function PhonePage() {
   return (
     <div className="mx-auto max-w-[1400px] px-3 py-5 sm:px-6 sm:py-6">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">{td(title)}</h1>
         {hasExt && tab!=="details" && <PhoneDetailsLink tid={tid}/>}
       </div>
       {reason === "no_extension" && !hasExt && (

@@ -1,3 +1,5 @@
+import { word } from "@/lib/words";
+import { fromServer } from "@/i18n";
 import { displayZone, zoneName } from "@/lib/zone";
 import { answerRate } from "@server/lib/call-outcome";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -143,7 +145,7 @@ function Active({calls,tid}:{calls:LiveCall[];tid:string}){
     <div className="ov-scroll">
     {calls.map(c=><div key={c.call_uuid} className="ov-live-row">
       <b dir="auto">{c.caller_id_number||c.caller_name||"Unknown caller"}</b>
-      <span>{c.direction}</span>
+      <span>{word(c.direction)}</span>
       <span>{[c.queue&&clean(c.queue),c.agent_extension&&"Ext "+c.agent_extension].filter(Boolean).join(" · ")||"—"}</span>
       <span className={"ov-pill "+(c.state==="talking"?"ov-good":"ov-warn")}>{states[c.state]}</span>
       <time title="Time since call started">{duration((now-c.started_at)/1000)}</time>
@@ -244,7 +246,7 @@ function Company({data,tid,admin,monitor}:{data?:Overview;tid:string;admin:boole
       </div>}
       {admin&&<Link className="ov-setup" to={tenantPath(tid,"email")}><span><b>SMTP &amp; email · {mail.data??"Settings"}</b><small>Provisioning, password resets and notifications</small></span><ChevronRight size={16}/></Link>}
       {admin&&next&&<Link className="ov-setup" data-testid="setup-card" to={tenantPath(tid,"overview/getting-started")}>
-        <span><b>Finish setup · {setup.done}/{setup.required}</b><small>Next · {next.title}</small></span><ChevronRight size={16}/>
+        <span><b>Finish setup · {setup.done}/{setup.required}</b><small>Next · {fromServer(next.title)}</small></span><ChevronRight size={16}/>
       </Link>}
       <details className="ov-meta"><summary>Company details</summary>
         <div>Created {new Date(data.tenant.created_at).toLocaleDateString(undefined, { timeZone: displayZone() })}</div>

@@ -6,8 +6,9 @@ import postcss from "postcss";
 import { createRequire } from "node:module";
 import { rewrite } from "../../web/i18n/plugin.ts";
 import { findMessages, identityTexts, jsxText } from "../../web/i18n/messages.ts";
-import { problems } from "../../scripts/i18n.ts";
-import { _d, _t, _x, dateLocale, t, useTexts as setTexts } from "../../web/src/i18n/index.ts";
+import { problems, screenTexts } from "../../scripts/i18n.ts";
+import { serverTexts } from "../../web/i18n/server-texts.ts";
+import { fromServer, _d, _t, _x, dateLocale, t, useTexts as setTexts } from "../../web/src/i18n/index.ts";
 
 const keys = (code: string, identity = new Set<string>()) => findMessages(code, "a.tsx", identity).messages.map((m) => m.key);
 const built = (code: string, identity = new Set<string>()) => rewrite(code, "a.tsx", identity)?.toString().replace(/^import .*? from "@\/i18n"; /, "") ?? code;
@@ -25,7 +26,7 @@ describe("texts found by the build", () => {
   });
   it("wraps sentences outside JSX, templates and joined strings", () => {
     expect(built("toast.success(`Saved ${name} for later`);")).toBe(`toast.success((_t("Saved {0} for later", name)));`);
-    expect(built(`const s = a + b + " calls left";`, new Set())).toBe(`const s = a + b + " calls left";`);
+    expect(built(`const s = a + b + " rows here";`, new Set())).toBe(`const s = a + b + " rows here";`);
     expect(built(`const x = <p title={(a) + b + " calls left"} />;`)).toBe(`const x = <p title={(_t("{0} calls left", (a) + b))} />;`);
   });
   it("keeps the English of texts under @i18n-keep, and still lists them for translation", () => {
@@ -33,6 +34,12 @@ describe("texts found by the build", () => {
     expect(built(code)).toContain(`const samples = ["Show my queues"];`);
     expect(built(code)).toContain(`_t("Show my calls")`);
     expect(findMessages(code, "a.tsx", new Set()).kept.map((k) => k.key)).toContain("Show my queues");
+  });
+  it("finds a number with its unit, steps in a list and words inside a value", () => {
+    expect(built("const min = (n) => `${n} min`;")).toBe(`const min = (n) => (_t("{0} min", n));`);
+    expect(built("const w = `${n}ms`, d = `M ${x} h ${y}`;")).toBe("const w = `${n}ms`, d = `M ${x} h ${y}`;");
+    expect(built(`const a = <ol>{["Scan the code", "agent"].map((s) => <li>{s}</li>)}</ol>;`)).toBe(`const a = <ol>{[_t("Scan the code"), "agent"].map((s) => <li>{s}</li>)}</ol>;`);
+    expect(built("const a = <Tile sub={`${goal ? \"Target\" : \"Reference\"} ${n}%`} />;")).toContain(`_t("Target")`);
   });
   it("leaves data alone", () => {
     for (const code of [
@@ -95,5 +102,27 @@ describe("right-to-left styles", () => {
   it("keeps centring and marked rules", () => {
     expect(css(".left-1\\/2{left:50%}")).toBe(".left-1\\/2{left:50%}");
     expect(css(".a{/* physical */left:3px}")).toBe(".a{/* physical */left:3px}");
+  });
+});
+
+describe("what the server says", () => {
+  it("finds the texts of its answers, not its codes and queries", () => {
+    const code = "throw conflict('room_exists', `Room ${n} already exists`); throw notFound('Queue'); z.string().min(3, 'Enter a name');"
+      + "db.query('SELECT a FROM b'); reply.send({ detail: ok ? 'All good here' : null, code: 'not_ready' });";
+    expect(serverTexts(code, "a.ts")).toEqual(["Room {0} already exists", "Queue not found", "Enter a name", "All good here"]);
+  });
+  it("translates an answer with names and numbers in it, and leaves an unknown one in English", () => {
+    const server = { "Room {0} already exists": "الغرفة {0} موجودة", "{0} not found": "{0}: غير موجود", "{0} in the last 30 days": "{0} في آخر 30 يومًا" };
+    setTexts("ar", { ...server, "{0} calls": "{0, plural, two {مكالمتان} few {# مكالمات} other {# مكالمة}}", "Call not found": "المكالمة غير موجودة" }, Object.keys(server));
+    expect(fromServer("Call not found")).toBe("المكالمة غير موجودة");
+    expect(fromServer("Room 7002 already exists")).toBe("الغرفة 7002 موجودة");
+    expect(fromServer("5 calls in the last 30 days")).toBe("5 مكالمات في آخر 30 يومًا");
+    expect(fromServer("The fax is on fire")).toBe("The fax is on fire");
+    expect(fromServer(undefined)).toBe(undefined);
+    setTexts("en", server, Object.keys(server));
+    expect(fromServer("Room 7002 already exists")).toBe("Room 7002 already exists");
+  });
+  it("has the web-admin server's texts in the list to translate", () => {
+    expect(screenTexts().get("You cannot delete your own account")?.files).toContain("server/routes/users.ts");
   });
 });
