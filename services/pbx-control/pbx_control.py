@@ -2535,7 +2535,6 @@ class Control:
             return err
         # Set first: a recording that starts while this runs sees it and masks itself (mask_if_paused).
         if pause:
-            await self.publish(tid, "payment_pause", {"call_id": call_id, "paused": True, "at": now_iso()}, call_id)
             await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused true")
         rec = await self.esl.api(f"uuid_getvar {call_id} zen_recording")
         masked = False
@@ -2553,9 +2552,24 @@ class Control:
                 st, _ = await self.gw("POST", f"/streams/{sid}/resume", {})
             n += st == 200
         if not pause:
-            await self.publish(tid, "payment_pause", {"call_id": call_id, "paused": False, "at": now_iso()}, call_id)
             await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused false")
         return {"ok": True, "recording_masked": masked, "streams": n}
+
+    async def payment_step(self, tid, req, pause):
+        """pci_pause and pci_resume, then call.payment_pause for the screen recorder. The event waits for NATS, so it
+        goes out only after everything that hides the payment. A pause is announced with the time it was asked for,
+        and also when pci() failed on the way: the payment may go on all the same."""
+        at, out = now_iso(), None
+        try:
+            out = await self.pci(tid, req, pause)
+            return out
+        finally:
+            call_id = req.get("call_id")
+            known = isinstance(call_id, str) and UUID_RE.match(call_id)
+            refused = out is not None and out.get("code") in ("invalid", "call_gone", "tenant_mismatch")
+            if known and not refused and (pause or out is not None):
+                await self.publish(tid, "payment_pause", {"call_id": call_id, "paused": pause,
+                                                          "at": at if pause else now_iso()}, call_id)
 
     async def parties(self, tid, req):
         """Who is on a call now, for the screen recorder: an agent who passed the call on is no longer recorded."""
@@ -3208,9 +3222,9 @@ class Control:
             elif (area, action) == ("call", "media_stream_stop"):
                 reply = await self.media_stream_stop(tid, req)
             elif (area, action) == ("call", "pci_pause"):
-                reply = await self.pci(tid, req, True)
+                reply = await self.payment_step(tid, req, True)
             elif (area, action) == ("call", "pci_resume"):
-                reply = await self.pci(tid, req, False)
+                reply = await self.payment_step(tid, req, False)
             elif (area, action) == ("call", "recording"):
                 reply = await self.recording(tid, req)
             elif (area, action) == ("call", "dial"):

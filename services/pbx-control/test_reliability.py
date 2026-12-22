@@ -228,21 +228,44 @@ class PaymentPause(Base):
 
     async def test_the_screen_recorder_is_told_when_a_payment_begins_and_ends(self):
         before = pc.now_iso()
-        await self.ctl.pci(TID, {"call_id": CALL}, True)
+        await self.ctl.payment_step(TID, {"call_id": CALL}, True)
         self.assertEqual([(p["call_id"], p["paused"]) for p in self.pauses()], [(CALL, True)])
         self.assertGreaterEqual(self.pauses()[0]["at"], before)
-        await self.ctl.pci(TID, {"call_id": CALL}, False)
+        await self.ctl.payment_step(TID, {"call_id": CALL}, False)
         self.assertEqual([p["paused"] for p in self.pauses()], [True, False])
 
-    async def test_the_pause_is_announced_before_anything_that_can_fail(self):
+    async def test_a_slow_nats_does_not_hold_up_the_payment_pause(self):
+        self.esl.vars[CALL]["zen_recording"] = REC
+        steps, pci, publish = [], self.ctl.pci, self.ctl.publish
+
+        async def slow(*a):
+            steps.append(("event", bool(self.esl.sent(f"uuid_setvar {CALL} zc_pci_paused true")), bool(self.esl.sent(f"uuid_record {CALL} mask "))))
+            await publish(*a)
+
+        async def hidden(*a):
+            out = await pci(*a)
+            steps.append("all of pci() is done")
+            return out
+        self.ctl.publish, self.ctl.pci = slow, hidden
+        await self.ctl.payment_step(TID, {"call_id": CALL}, True)
+        self.assertEqual(steps, ["all of pci() is done", ("event", True, True)])
+
+    async def test_a_pause_that_fails_on_the_way_is_announced_and_a_resume_is_not(self):
         async def broken(cmd):
             if "uuid_getvar" in cmd:
                 return TID
             raise ConnectionError
         self.esl.api = broken
-        with self.assertRaises(ConnectionError):
-            await self.ctl.pci(TID, {"call_id": CALL}, True)
+        for pause in (True, False):
+            with self.assertRaises(ConnectionError):
+                await self.ctl.payment_step(TID, {"call_id": CALL}, pause)
         self.assertEqual([p["paused"] for p in self.pauses()], [True])
+
+    async def test_a_pause_of_a_call_of_another_company_is_not_announced(self):
+        self.esl.vars[CALL]["zc_tenant_id"] = "cccccccc-0000-4000-8000-000000000009"
+        self.assertEqual((await self.ctl.payment_step(TID, {"call_id": CALL}, True))["code"], "tenant_mismatch")
+        self.assertEqual((await self.ctl.payment_step(TID, {"call_id": 7}, True))["code"], "invalid")
+        self.assertEqual(self.pauses(), [])
 
     async def test_the_screen_recorder_can_ask_who_is_on_the_call_now(self):
         call = self.ctl.calls[CALL] = pc.Call(TID, "inbound")
