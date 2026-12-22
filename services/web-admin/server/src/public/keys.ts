@@ -26,7 +26,7 @@ export const SCOPES: Record<string, string> = {
 };
 
 /**
- * The scope of a key made by approving an outside AI tool (ADR 0037). It opens /api/public/mcp and no REST call,
+ * The scope of a key made by approving an outside AI tool (ADR 0174). It opens /api/public/mcp and no REST call,
  * and is left out of SCOPES so that nobody can pick it for an ordinary key.
  */
 export const AI_SCOPE = "ai_tools:read";

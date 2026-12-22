@@ -7,7 +7,7 @@ import {
 import type { ApiKeyPrincipal } from "./keys.js";
 
 /**
- * What an approved outside AI tool can do (ADR 0037). One list for the server (mcp.ts), the approval screen
+ * What an approved outside AI tool can do (ADR 0174). One list for the server (mcp.ts), the approval screen
  * and its API (routes/ai-tools.ts). `kind` is how the administrator sees it:
  *   overview  figures and the staff directory: no caller, no phone number of a customer
  *   personal  answers hold customers' names and phone numbers

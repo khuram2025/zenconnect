@@ -1,4 +1,4 @@
-# ADR 0037: A wider public API, and outside AI tools through MCP
+# ADR 0174: A wider public API, and outside AI tools through MCP
 
 - Status: Proposed (improvement plan Phase 6)
 - Date: 2026-12-22

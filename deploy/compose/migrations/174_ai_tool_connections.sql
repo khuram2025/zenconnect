@@ -1,4 +1,4 @@
--- 174: outside AI tools a company approved (improvement plan Phase 6, ADR 0037).
+-- 174: outside AI tools a company approved (improvement plan Phase 6, ADR 0174).
 -- Owner: services/web-admin (/api/public/mcp and Integrations > API & webhooks).
 -- Applied by deploy/compose/migrate.sh inside a transaction.
 --

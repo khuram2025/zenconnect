@@ -9,7 +9,7 @@ import type { ApiKeyPrincipal } from "./keys.js";
 
 /**
  * What outside systems can read and change, in one place, so the public REST API (api.ts, ADR 0028) and the
- * tools for outside AI (mcp.ts, ADR 0037) give the same answers under the same rules. Each function takes
+ * tools for outside AI (mcp.ts, ADR 0174) give the same answers under the same rules. Each function takes
  * the key that asks and runs under that key's company (RLS); checking what the key may do is the caller's job.
  */
 

@@ -1,4 +1,4 @@
--- 173: moving over from another phone system (improvement plan phase 6, ADR 0036).
+-- 173: moving over from another phone system (improvement plan phase 6, ADR 0173).
 -- Applied by deploy/compose/migrate.sh inside a transaction. Owner: services/web-admin (server/src/switchover).
 --
 -- One row per import. `source` is what the uploaded 3CX or Genesys files said, in ZenConnect's own shape:

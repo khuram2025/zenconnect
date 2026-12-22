@@ -4,7 +4,7 @@ import { AI_TOOLS } from "../src/public/ai-tools.js";
 import { LEGACY, MODERN } from "../src/public/mcp.js";
 import { CALLS, seeded, type Seeded } from "./public-seed.js";
 
-// Plan phase 6, ADR 0037: approved outside AI tools work with ZenConnect through the open MCP standard.
+// Plan phase 6, ADR 0174: approved outside AI tools work with ZenConnect through the open MCP standard.
 type Json = Record<string, any>;
 const suite = ADMIN_URL ? describe : describe.skip;
 const NS = "io.modelcontextprotocol/";

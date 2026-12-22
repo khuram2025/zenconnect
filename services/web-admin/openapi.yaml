@@ -699,7 +699,7 @@ paths:
   /tenants/{tid}/ai-tools:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
-      summary: "Outside AI tools the company approved (tenant_admin, ADR 0037): {items:[{id, name, key_hint, allowed[], expires_at, last_used_at, created_at, approved_by, status active|ended|expired}], permissions:[{name, title, kind overview|personal|change, description}], path, ai_off}. The tools themselves connect to /api/public/mcp."
+      summary: "Outside AI tools the company approved (tenant_admin, ADR 0174): {items:[{id, name, key_hint, allowed[], expires_at, last_used_at, created_at, approved_by, status active|ended|expired}], permissions:[{name, title, kind overview|personal|change, description}], path, ai_off}. The tools themselves connect to /api/public/mcp."
       responses: { "200": { description: OK } }
     post:
       summary: "Approves an AI tool {name, allowed[], expires_in_days?}. The answer carries `key` once; it opens /api/public/mcp and nothing else. Audited ai_tool.approved."
@@ -717,7 +717,7 @@ paths:
   /tenants/{tid}/switchover/formats:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
-      summary: "Export files that can be read from 3CX and Genesys, how to make each, and how far reading it was checked (tenant_admin, ADR 0036)."
+      summary: "Export files that can be read from 3CX and Genesys, how to make each, and how far reading it was checked (tenant_admin, ADR 0173)."
       responses: { "200": { description: OK } }
   /tenants/{tid}/switchover:
     parameters: [{ $ref: "#/components/parameters/tid" }]

@@ -45,7 +45,7 @@ needs a long-lived credential it can be given, limited and taken away.
   and v1 stays for at least 12 months. Every answer carries `ZenConnect-Api-Version: 1`.
 - The ACD does not yet place the callback; the request and its webhook are the contract it will consume.
 
-Reading people, queues and calls was added in API 1.1, and an address for outside AI tools: ADR 0037.
+Reading people, queues and calls was added in API 1.1, and an address for outside AI tools: ADR 0174.
 
 ### 3. One OpenAPI file for the API, the portal and the tests
 

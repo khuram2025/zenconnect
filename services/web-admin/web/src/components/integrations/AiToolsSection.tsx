@@ -14,7 +14,7 @@ import { Select } from "@/components/ui/select";
 import { CopyField, EmptyState, Skeleton } from "@/components/ui/misc";
 
 /**
- * Outside AI tools (ADR 0037): an administrator approves an AI tool that speaks the open Model Context Protocol
+ * Outside AI tools (ADR 0174): an administrator approves an AI tool that speaks the open Model Context Protocol
  * and chooses what it may see and do. Each gets its own key, shown once (/tenants/:tid/ai-tools).
  */
 interface Permission { name: string; title: string; kind: "overview" | "personal" | "change"; description: string }

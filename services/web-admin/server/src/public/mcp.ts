@@ -6,7 +6,7 @@ import { AI_TOOLS, aiOff, type AiTool } from "./ai-tools.js";
 import { AI_SCOPE, type ApiKeyPrincipal } from "./keys.js";
 
 /**
- * ZenConnect as a server of the open Model Context Protocol, for AI tools the company approved (ADR 0037):
+ * ZenConnect as a server of the open Model Context Protocol, for AI tools the company approved (ADR 0174):
  *   POST /api/public/mcp      one JSON-RPC message, one JSON answer
  *
  * Speaks the 2026-07-28 version, where every request stands alone, and answers the handshake of the versions

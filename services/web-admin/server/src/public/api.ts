@@ -15,7 +15,7 @@ import { PUBLIC_SPEC } from "./spec.gen.js";
  *   GET  /docs                     developer portal, rendered from openapi-public.json
  *   GET  /v1/openapi.json          the same OpenAPI document
  *   /v1/me, /v1/people, /v1/queues, /v1/calls, /v1/callbacks   API-key calls (Authorization: Bearer zck_...)
- *   /mcp                           tools for approved outside AI (mcp.ts, ADR 0037)
+ *   /mcp                           tools for approved outside AI (mcp.ts, ADR 0174)
  * No session cookie and no CSRF header: the key is the only credential, and the API never answers
  * CORS preflights, so a browser on another site cannot call it with a key it does not hold.
  */

@@ -9,7 +9,7 @@ import { AI_TOOLS, aiOff } from "../public/ai-tools.js";
 import { AI_SCOPE, newKey, type ApiKeyAuth } from "../public/keys.js";
 
 /**
- * Outside AI tools a company approved (ADR 0037): administrators approve a tool, choose what it may do, change
+ * Outside AI tools a company approved (ADR 0174): administrators approve a tool, choose what it may do, change
  * that, and end the connection. Each has its own key for /api/public/mcp, shown once.
  */
 

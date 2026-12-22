@@ -12,7 +12,7 @@ import { build, readState, type Choices, type Created } from "../switchover/prev
 import { readFiles } from "../switchover/read.js";
 
 /**
- * Moving over from 3CX or Genesys (improvement plan phase 6, ADR 0036): upload export files, look at a
+ * Moving over from 3CX or Genesys (improvement plan phase 6, ADR 0173): upload export files, look at a
  * preview, choose, then create. Nothing is created before the administrator approves the exact preview they
  * saw: apply takes the preview's revision and refuses when the company or the choices changed since.
  * Company administrators only.
