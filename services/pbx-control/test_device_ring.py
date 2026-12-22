@@ -67,7 +67,9 @@ class Callback(Several):
             "target": {"type": "extension", "value": "1001"}})
         self.assertEqual(rep, {"ok": True})  # which phone becomes the call is not known yet
         self.assertNotIn("origination_uuid", self.command())
-        self.assertIn("process_cdr=false,execute_on_answer='set process_cdr=true'", self.command())
+        self.assertIn("process_cdr=false,", self.command())
+        # only the phone that wins runs this; execute_on_answer would run on every phone that answers
+        self.assertTrue(self.command().endswith("'set:process_cdr=true,transfer:1099 XML acme.test' inline"), self.command())
 
     async def test_phone_that_is_gone_does_not_stop_the_others(self):
         await self.start()
