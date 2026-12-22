@@ -2242,8 +2242,12 @@ class Control:
             return await self.esl.bgapi(f"originate {{origination_uuid={x},{vars_}}}user/{ext}@{dom} {destination}")
         self.rings[x] = {"tid": tid, "seconds": seconds, "legs": {}, "now": None, "cancelled": False, "over": False}
         try:
-            return await self.esl.bgapi(f"originate {{zc_ring={x},process_cdr=false,execute_on_answer='set process_cdr=true',"
-                                        f"{vars_}}}user/{ext}@{dom} {destination}")
+            # Only the phone that wins runs the destination, so only its call record is switched on, also without us.
+            # Not with execute_on_answer: phones that answer at the same moment all run it, and originate then sets
+            # its variables on the winner again (process_cdr=false).
+            app = destination[1:].replace("(", ":", 1).rstrip(")") if destination.startswith("&") else f"transfer:{destination}"
+            return await self.esl.bgapi(f"originate {{zc_ring={x},process_cdr=false,{vars_}}}user/{ext}@{dom} "
+                                        f"'set:process_cdr=true,{app}' inline")
         except BaseException:
             self.rings.pop(x, None)
             raise
@@ -2323,7 +2327,7 @@ class Control:
         legs = ring["legs"]
         if leg:
             try:
-                await self.esl.api(f"uuid_setvar {leg} process_cdr true")  # normally done by execute_on_answer
+                await self.esl.api(f"uuid_setvar {leg} process_cdr true")  # normally done by the destination
             except Exception as ex:  # noqa: BLE001
                 log.warning("call %s: call record not confirmed: %s", leg, type(ex).__name__)
         else:  # prefer a phone that really rang to one that could not be reached
