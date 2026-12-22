@@ -99,7 +99,7 @@ export function allCallsSql(where: string[], tail: string): string {
     SELECT y.* FROM y ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ${tail}`;
 }
 
-type Row = {
+export type CallRow = {
   id: string; call_uuid: string; caller_id_number: string | null; destination_number: string | null; start_stamp: Date;
   answer_stamp: Date | null; end_stamp: Date; duration: number; billsec: number; hangup_cause: string | null; call_class: string | null;
   recorded: boolean; caller_id_name: string | null; answered_by_extension: string | null; queue_id: string | null;
@@ -134,7 +134,7 @@ export interface CallItem {
   recorded: boolean;
 }
 
-function toItem(r: Row): CallItem {
+export function toItem(r: CallRow): CallItem {
   const callerName = r.from_dir ?? (r.caller_id_name && r.caller_id_name !== r.caller_id_number ? r.caller_id_name : null);
   return {
     id: String(r.id),
@@ -160,8 +160,8 @@ function toItem(r: Row): CallItem {
   };
 }
 
-const encodeKey = (sk: string, id: string) => Buffer.from(`${sk}.${id}`).toString("base64url");
-function decodeKey(c: unknown): { sk: string; id: string } | null {
+export const encodeKey = (sk: string, id: string) => Buffer.from(`${sk}.${id}`).toString("base64url");
+export function decodeKey(c: unknown): { sk: string; id: string } | null {
   if (typeof c !== "string" || !c) return null;
   const m = /^(-?\d{1,20})\.(\d{1,19})$/.exec(Buffer.from(c, "base64url").toString());
   return m ? { sk: m[1]!, id: m[2]! } : null;
@@ -173,7 +173,7 @@ const bad = (detail: string) => new Problem(422, "invalid", "Invalid filter", de
  * Filters shared by the list, the totals and the export. Parameters are appended to args. A supervisor limited to
  * their own queues (migration 115) sees calls through those queues or answered by their agents.
  */
-function filters(qs: Q["Querystring"], args: unknown[], scope: SupervisorScope | null = null): string[] {
+export function filters(qs: Q["Querystring"], args: unknown[], scope: SupervisorScope | null = null): string[] {
   const where: string[] = [];
   const arg = (v: unknown) => { args.push(v); return `$${args.length}`; };
   if (scope) where.push(`(queue_id = ANY (${arg([...scope.queueIds])}::uuid[]) OR answered_by_extension = ANY (${arg([...scope.extensions])}::text[]))`);
@@ -266,7 +266,7 @@ export async function analyticsCallRoutes(api: FastifyInstance, ctx: Ctx) {
 
     if (qs.format === "csv") {
       const rows = await ctx.db.tenant(tid, async (c) => {
-        const r = await c.query<Row>(allCallsSql(where, `ORDER BY sk ${asc ? "ASC" : "DESC"}, id ${asc ? "ASC" : "DESC"} LIMIT ${EXPORT_MAX}`), args);
+        const r = await c.query<CallRow>(allCallsSql(where, `ORDER BY sk ${asc ? "ASC" : "DESC"}, id ${asc ? "ASC" : "DESC"} LIMIT ${EXPORT_MAX}`), args);
         await audit(c, tid, principal.id, "calls.export", "calls", { rows: r.rowCount, filters: { ...qs, cursor: undefined, format: undefined } });
         return r.rows;
       });
@@ -285,7 +285,7 @@ export async function analyticsCallRoutes(api: FastifyInstance, ctx: Ctx) {
     if (cursor) listWhere.push(`(sk, id) ${asc ? ">" : "<"} (${arg(cursor.sk)}::bigint, ${arg(cursor.id)}::bigint)`);
     const limit = limitOf(qs.limit);
     const tail = `ORDER BY sk ${asc ? "ASC" : "DESC"}, id ${asc ? "ASC" : "DESC"} LIMIT ${arg(limit + 1)}`;
-    const r = await ctx.db.tenant(tid, (c) => c.query<Row>(allCallsSql(listWhere, tail), args));
+    const r = await ctx.db.tenant(tid, (c) => c.query<CallRow>(allCallsSql(listWhere, tail), args));
     const rows = r.rows.slice(0, limit);
     const last = rows[rows.length - 1];
     return { items: rows.map(toItem), next_cursor: r.rows.length > limit && last ? encodeKey(last.sk, last.id) : null };

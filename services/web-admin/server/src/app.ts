@@ -58,6 +58,7 @@ import type { LiveHub } from "./live/hub.js";
 import { Site } from "./lib/site.js";
 import { siteRoutes } from "./routes/site.js";
 import { apiKeyRoutes } from "./routes/api-keys.js";
+import { aiToolRoutes } from "./routes/ai-tools.js";
 import { publicApiRoutes } from "./public/api.js";
 import { ApiKeyAuth } from "./public/keys.js";
 
@@ -256,6 +257,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     await askRoutes(api, ctx);
     await adminAssistant(api, ctx);
     await apiKeyRoutes(api, { ...ctx, apiKeys });
+    await aiToolRoutes(api, { ...ctx, apiKeys });
     await mobileRoutes(api, ctx);
     await phoneAppRoutes(api, ctx);
     await mailRoutes(api, ctx);

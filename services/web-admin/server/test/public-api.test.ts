@@ -5,6 +5,7 @@ import { ApiKeyAuth, CACHE_MS, hasScope, KEY_RE, newKey } from "../src/public/ke
 import { REGISTERED } from "../src/public/api.js";
 import { renderDocs, markdown } from "../src/public/docs.js";
 import { PUBLIC_SPEC } from "../src/public/spec.gen.js";
+import { check, responseSchema } from "./openapi-check.js";
 // @ts-expect-error plain ES module script without types
 import { render, SOURCE, TARGET } from "../scripts/gen-public-spec.mjs";
 
@@ -15,44 +16,6 @@ import { render, SOURCE, TARGET } from "../scripts/gen-public-spec.mjs";
  */
 
 type Json = Record<string, any>;
-
-/** Checks a value against the subset of JSON Schema the public spec uses; returns the first problem. */
-function check(schema: Json, v: unknown, path = "$"): string | null {
-  if (schema.$ref) return check(schema.$ref.replace(/^#\//, "").split("/").reduce((o: Json, k: string) => o[k], PUBLIC_SPEC), v, path);
-  for (const part of schema.allOf ?? []) {
-    const e = check(part, v, path);
-    if (e) return e;
-  }
-  const types: string[] = schema.type ? (Array.isArray(schema.type) ? schema.type : [schema.type]) : [];
-  const actual = v === null ? "null" : Array.isArray(v) ? "array" : typeof v === "number" && Number.isInteger(v) ? "integer" : typeof v;
-  if (types.length && !types.some((t) => t === actual || (t === "number" && actual === "integer"))) return `${path}: ${actual} is not ${types.join("|")}`;
-  if (schema.enum && !schema.enum.includes(v)) return `${path}: ${String(v)} not in enum`;
-  if (schema.const !== undefined && schema.const !== v) return `${path}: not ${schema.const}`;
-  if (actual === "object") {
-    for (const r of schema.required ?? []) if (!(r in (v as Json))) return `${path}.${r}: missing`;
-    for (const [k, s] of Object.entries(schema.properties ?? {})) {
-      if (k in (v as Json)) { const e = check(s as Json, (v as Json)[k], `${path}.${k}`); if (e) return e; }
-    }
-    if (schema.additionalProperties === false) {
-      for (const k of Object.keys(v as Json)) if (!(k in (schema.properties ?? {}))) return `${path}.${k}: not in schema`;
-    }
-  }
-  if (actual === "array" && schema.items) {
-    for (let i = 0; i < (v as unknown[]).length; i++) { const e = check(schema.items, (v as unknown[])[i], `${path}[${i}]`); if (e) return e; }
-  }
-  return null;
-}
-
-/** The documented schema for an answer: operation by method and path, then status and content type. */
-function responseSchema(method: string, path: string, status: number): Json | null {
-  const op = PUBLIC_SPEC.paths[path]?.[method];
-  if (!op) throw new Error(`${method} ${path} is not in openapi-public.json`);
-  let r = op.responses[String(status)];
-  if (!r) throw new Error(`${method} ${path} answered ${status}, which openapi-public.json does not list`);
-  if (r.$ref) r = r.$ref.replace(/^#\//, "").split("/").reduce((o: Json, k: string) => o[k], PUBLIC_SPEC);
-  const c = r.content?.["application/json"] ?? r.content?.["application/problem+json"];
-  return c?.schema ?? null;
-}
 
 describe("public API spec and portal (no database)", () => {
   it("spec.gen.ts is generated from openapi-public.json", () => {
@@ -130,8 +93,8 @@ suite("public API with API keys (P3-13)", () => {
     });
     const json = res.body ? JSON.parse(res.body) : null;
     const sp = specPath ?? path.split("?")[0]!.replace(/\/[0-9a-f-]{36}/, "/{callback_id}");
-    const schema = responseSchema(method.toLowerCase(), sp, res.statusCode);
-    if (schema) expect(check(schema, json), `${method} ${path} ${res.statusCode}`).toBeNull();
+    const schema = responseSchema(PUBLIC_SPEC, method.toLowerCase(), sp, res.statusCode);
+    if (schema) expect(check(PUBLIC_SPEC, schema, json), `${method} ${path} ${res.statusCode}`).toBeNull();
     return { status: res.statusCode, body: json, headers: res.headers };
   };
   const makeKey = async (c: Awaited<ReturnType<typeof as>>, tid: string, body: Json) => {

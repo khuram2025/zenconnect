@@ -19,8 +19,17 @@ const TOUCH_MS = 60_000;
 export const SCOPES: Record<string, string> = {
   "callbacks:read": "Read callback requests",
   "callbacks:write": "Create and cancel callback requests",
+  "directory:read": "Read people and their extensions",
+  "queues:read": "Read queues and their live figures",
+  "calls:read": "Read the call list with callers' numbers, and call totals",
   "directory:write": "Directory sync (SCIM 2.0): create, change and disable people and groups",
 };
+
+/**
+ * The scope of a key made by approving an outside AI tool (ADR 0037). It opens /api/public/mcp and no REST call,
+ * and is left out of SCOPES so that nobody can pick it for an ordinary key.
+ */
+export const AI_SCOPE = "ai_tools:read";
 
 export function hasScope(scopes: readonly string[], need: string): boolean {
   if (scopes.includes(need)) return true;
