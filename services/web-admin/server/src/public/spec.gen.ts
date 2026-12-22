@@ -4,9 +4,9 @@ export const PUBLIC_SPEC: Record<string, any> = {
   "openapi": "3.1.0",
   "info": {
     "title": "ZenConnect public API",
-    "version": "1.0.0",
-    "summary": "Create and follow callback requests from your own systems; receive signed webhooks.",
-    "description": "The public API lets your own systems work with ZenConnect: a web form, a CRM or a script can ask for a customer to be called back, and your systems get signed webhooks when things happen.\n\n**Base address.** Every path below starts with `/api/public/v1` on your ZenConnect server, for example `https://zenconnect.example.com/api/public/v1/callbacks`.\n\n**API keys.** A company administrator or developer creates a key in the console under Integrations, API keys, and picks its scopes and its limit per minute. The key is shown once. Send it on every request:\n\n```\nAuthorization: Bearer zck_<prefix>_<secret>\n```\n\nA key only reaches its own company. A revoked or expired key stops working within 60 seconds. The console shows when each key was last used.\n\n**Scopes.** `callbacks:read` reads callback requests; `callbacks:write` creates and cancels them (and also reads).\n\n**Rate limits.** Each key has its own limit per minute (120 unless the administrator set another). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`. Over the limit the answer is 429 with `Retry-After` in seconds.\n\n**Errors.** Errors are RFC 9457 problem documents (`application/problem+json`) with a stable `code`, and `errors` listing each field that needs attention.\n\n**Versions.** The version is in the path (`/v1`). Within v1, fields and endpoints are only added, never removed or changed in meaning, so ignore fields you do not know. A breaking change becomes `/v2`, and v1 keeps working alongside it for at least 12 months. Every answer carries `ZenConnect-Api-Version: 1`.\n\n**Webhooks.** An administrator subscribes a URL to events under Integrations, Webhooks. Deliveries follow Standard Webhooks: headers `webhook-id`, `webhook-timestamp` and `webhook-signature`, where the signature is `v1,` and the base64 HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<body>`, keyed with the base64-decoded part of the signing secret after `whsec_`. Check the signature and that the timestamp is within 5 minutes, and use `webhook-id` to ignore a delivery you already handled. Answer 2xx within 10 seconds; anything else is retried for 24 hours (after 10 s, 30 s, 2 min, 10 min, 30 min, then hourly). The events are listed under Webhooks below.\n\nChecking a signature in Node.js:\n\n```\nimport { createHmac, timingSafeEqual } from \"node:crypto\";\nfunction verify(secret, headers, body) {\n  const key = Buffer.from(secret.slice(\"whsec_\".length), \"base64\");\n  const id = headers[\"webhook-id\"], ts = headers[\"webhook-timestamp\"];\n  if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false;\n  const want = createHmac(\"sha256\", key).update(`${id}.${ts}.${body}`).digest();\n  return headers[\"webhook-signature\"].split(\" \").some((s) => {\n    const got = Buffer.from(s.replace(/^v1,/, \"\"), \"base64\");\n    return got.length === want.length && timingSafeEqual(got, want);\n  });\n}\n```\n\nChecking a signature in Python:\n\n```\nimport base64, hashlib, hmac, time\ndef verify(secret, headers, body: bytes) -> bool:\n    key = base64.b64decode(secret.removeprefix(\"whsec_\"))\n    msg_id, ts = headers[\"webhook-id\"], headers[\"webhook-timestamp\"]\n    if abs(time.time() - int(ts)) > 300:\n        return False\n    want = base64.b64encode(hmac.new(key, f\"{msg_id}.{ts}.\".encode() + body, hashlib.sha256).digest()).decode()\n    return any(hmac.compare_digest(s.removeprefix(\"v1,\"), want) for s in headers[\"webhook-signature\"].split())\n```"
+    "version": "1.1.0",
+    "summary": "Read people, queues and calls, ask for callbacks and receive signed webhooks, from your own systems.",
+    "description": "The public API lets your own systems work with ZenConnect: a web form, a CRM or a script can look up people, queues and calls, ask for a customer to be called back, and get signed webhooks when things happen.\n\n**Base address.** Every path below starts with `/api/public/v1` on your ZenConnect server, for example `https://zenconnect.example.com/api/public/v1/callbacks`.\n\n**API keys.** A company administrator or developer creates a key in the console under Integrations, API keys, and picks its scopes and its limit per minute. The key is shown once. Send it on every request:\n\n```\nAuthorization: Bearer zck_<prefix>_<secret>\n```\n\nA key only reaches its own company. A revoked or expired key stops working within 60 seconds. The console shows when each key was last used.\n\n**Scopes.** Give a key only what its system needs:\n\n- `directory:read` reads people and their extensions\n- `queues:read` reads queues and their live figures\n- `calls:read` reads the call list, with callers' numbers, and call totals\n- `callbacks:read` reads callback requests; `callbacks:write` creates and cancels them (and also reads)\n- `directory:write` is for directory sync (SCIM 2.0), a separate address described in the administrator guide\n\n**Lists.** Long lists come in pages. Send `limit` (1 to 200, 50 without it) and, for the next page, `cursor` with the `next_cursor` of the page you have. The last page has `next_cursor` null.\n\n**Times** are ISO 8601 with a zone, for example `2027-01-31T08:00:00Z`; answers are in UTC. Phone numbers are given as the phone system saw them: an outside number usually starts with `+`, an extension is 3 to 6 digits.\n\n**Rate limits.** Each key has its own limit per minute (120 unless the administrator set another). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`. Over the limit the answer is 429 with `Retry-After` in seconds.\n\n**Errors.** Errors are RFC 9457 problem documents (`application/problem+json`) with a stable `code`, and `errors` listing each field that needs attention.\n\n**Versions.** The version is in the path (`/v1`). Within v1, fields and endpoints are only added, never removed or changed in meaning, so ignore fields you do not know. A breaking change becomes `/v2`, and v1 keeps working alongside it for at least 12 months. Every answer carries `ZenConnect-Api-Version: 1`.\n\n**Outside AI tools.** An AI assistant can use ZenConnect through the open Model Context Protocol (MCP) at `/api/public/mcp`. It needs its own key, which an administrator makes by approving the tool under Integrations, API & webhooks; the keys above do not work there and its key does not work here.\n\n**Webhooks.** An administrator subscribes a URL to events under Integrations, Webhooks. Deliveries follow Standard Webhooks: headers `webhook-id`, `webhook-timestamp` and `webhook-signature`, where the signature is `v1,` and the base64 HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<body>`, keyed with the base64-decoded part of the signing secret after `whsec_`. Check the signature and that the timestamp is within 5 minutes, and use `webhook-id` to ignore a delivery you already handled. Answer 2xx within 10 seconds; anything else is retried for 24 hours (after 10 s, 30 s, 2 min, 10 min, 30 min, then hourly). The events are listed under Webhooks below.\n\nChecking a signature in Node.js:\n\n```\nimport { createHmac, timingSafeEqual } from \"node:crypto\";\nfunction verify(secret, headers, body) {\n  const key = Buffer.from(secret.slice(\"whsec_\".length), \"base64\");\n  const id = headers[\"webhook-id\"], ts = headers[\"webhook-timestamp\"];\n  if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false;\n  const want = createHmac(\"sha256\", key).update(`${id}.${ts}.${body}`).digest();\n  return headers[\"webhook-signature\"].split(\" \").some((s) => {\n    const got = Buffer.from(s.replace(/^v1,/, \"\"), \"base64\");\n    return got.length === want.length && timingSafeEqual(got, want);\n  });\n}\n```\n\nChecking a signature in Python:\n\n```\nimport base64, hashlib, hmac, time\ndef verify(secret, headers, body: bytes) -> bool:\n    key = base64.b64decode(secret.removeprefix(\"whsec_\"))\n    msg_id, ts = headers[\"webhook-id\"], headers[\"webhook-timestamp\"]\n    if abs(time.time() - int(ts)) > 300:\n        return False\n    want = base64.b64encode(hmac.new(key, f\"{msg_id}.{ts}.\".encode() + body, hashlib.sha256).digest()).decode()\n    return any(hmac.compare_digest(s.removeprefix(\"v1,\"), want) for s in headers[\"webhook-signature\"].split())\n```"
   },
   "servers": [
     {
@@ -23,6 +23,18 @@ export const PUBLIC_SPEC: Record<string, any> = {
     {
       "name": "Keys",
       "description": "The key you are using."
+    },
+    {
+      "name": "People",
+      "description": "The company's people and extensions."
+    },
+    {
+      "name": "Queues",
+      "description": "Queues and what is happening in them now."
+    },
+    {
+      "name": "Calls",
+      "description": "Calls that have ended, and totals."
     },
     {
       "name": "Callbacks",
@@ -71,6 +83,627 @@ export const PUBLIC_SPEC: Record<string, any> = {
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
+    "/people": {
+      "get": {
+        "operationId": "listPeople",
+        "tags": [
+          "People"
+        ],
+        "summary": "List people and their extensions",
+        "description": "By extension, lowest first. People marked hidden in the company directory are left out. Scope `directory:read`.",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "The start of an extension, or part of a name or e-mail address",
+            "schema": {
+              "type": "string",
+              "maxLength": 60
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "next_cursor from the previous page",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of people",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonList"
+                }
+              }
+            },
+            "headers": {
+              "X-RateLimit-Limit": {
+                "description": "Requests this key may make per minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests left in the current minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current minute ends",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "description": "A filter is not valid (see errors)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
+    "/people/{extension}": {
+      "get": {
+        "operationId": "getPerson",
+        "tags": [
+          "People"
+        ],
+        "summary": "One extension",
+        "description": "Scope `directory:read`.",
+        "parameters": [
+          {
+            "name": "extension",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The extension and who has it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              }
+            },
+            "headers": {
+              "X-RateLimit-Limit": {
+                "description": "Requests this key may make per minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests left in the current minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current minute ends",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "No such extension, or its owner is hidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
+    "/queues": {
+      "get": {
+        "operationId": "listQueues",
+        "tags": [
+          "Queues"
+        ],
+        "summary": "List queues with their live figures",
+        "description": "`live` holds the figures at this moment, and is null while the queue service cannot be reached. Asking more than once every 2 seconds gives the same figures. Scope `queues:read`.",
+        "responses": {
+          "200": {
+            "description": "Every queue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueList"
+                }
+              }
+            },
+            "headers": {
+              "X-RateLimit-Limit": {
+                "description": "Requests this key may make per minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests left in the current minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current minute ends",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
+    "/queues/{queue_number}": {
+      "get": {
+        "operationId": "getQueue",
+        "tags": [
+          "Queues"
+        ],
+        "summary": "One queue with its live figures",
+        "description": "Scope `queues:read`.",
+        "parameters": [
+          {
+            "name": "queue_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The queue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Queue"
+                }
+              }
+            },
+            "headers": {
+              "X-RateLimit-Limit": {
+                "description": "Requests this key may make per minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests left in the current minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current minute ends",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "No queue has this number",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
+    "/calls": {
+      "get": {
+        "operationId": "listCalls",
+        "tags": [
+          "Calls"
+        ],
+        "summary": "List calls, newest first",
+        "description": "A call is listed once it has ended. The answers hold callers' phone numbers, so give this scope only to systems that need them. Scope `calls:read`.",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Start of the period. Without it, 7 days before `to`",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "End of the period. Without it, now. At most 92 days after `from`",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "direction",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "inbound",
+                "outbound",
+                "internal"
+              ]
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "answered",
+                "menu_only",
+                "missed",
+                "no_answer",
+                "busy",
+                "failed"
+              ]
+            }
+          },
+          {
+            "name": "extension",
+            "in": "query",
+            "description": "Calls this extension made, was called on or answered",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "queue_number",
+            "in": "query",
+            "description": "Calls that went through this queue",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "next_cursor from the previous page",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of calls",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallList"
+                }
+              }
+            },
+            "headers": {
+              "X-RateLimit-Limit": {
+                "description": "Requests this key may make per minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests left in the current minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current minute ends",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "description": "A filter is not valid (see errors)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
+    "/calls/summary": {
+      "get": {
+        "operationId": "getCallSummary",
+        "tags": [
+          "Calls"
+        ],
+        "summary": "Count calls",
+        "description": "Totals for the same filters as the call list, in all and for each queue. Holds no phone numbers. Scope `calls:read`.",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Start of the period. Without it, 7 days before `to`",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "End of the period. Without it, now. At most 92 days after `from`",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "direction",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "inbound",
+                "outbound",
+                "internal"
+              ]
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "answered",
+                "menu_only",
+                "missed",
+                "no_answer",
+                "busy",
+                "failed"
+              ]
+            }
+          },
+          {
+            "name": "extension",
+            "in": "query",
+            "description": "Calls this extension made, was called on or answered",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "queue_number",
+            "in": "query",
+            "description": "Calls that went through this queue",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The totals",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallSummary"
+                }
+              }
+            },
+            "headers": {
+              "X-RateLimit-Limit": {
+                "description": "Requests this key may make per minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests left in the current minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current minute ends",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "description": "A filter is not valid (see errors)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
+    "/calls/{call_id}": {
+      "get": {
+        "operationId": "getCall",
+        "tags": [
+          "Calls"
+        ],
+        "summary": "One call",
+        "description": "`id` is also the `call_id` in the call events your webhooks receive. Scope `calls:read`.",
+        "parameters": [
+          {
+            "name": "call_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The call",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Call"
+                }
+              }
+            },
+            "headers": {
+              "X-RateLimit-Limit": {
+                "description": "Requests this key may make per minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Requests left in the current minute",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Reset": {
+                "description": "Seconds until the current minute ends",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "No such call for this company, or it has not ended",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
@@ -886,13 +1519,489 @@ export const PUBLIC_SPEC: Record<string, any> = {
                   },
                   "source": {
                     "type": "string",
-                    "const": "public_api"
+                    "enum": [
+                      "public_api",
+                      "ai_tool"
+                    ],
+                    "description": "`ai_tool`: asked for by an outside AI tool the company approved"
                   }
                 }
               }
             }
           }
         ]
+      },
+      "Person": {
+        "type": "object",
+        "required": [
+          "extension",
+          "name",
+          "email",
+          "departments"
+        ],
+        "properties": {
+          "extension": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "departments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "PersonList": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Person"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `cursor` for the next page; null on the last page"
+          }
+        }
+      },
+      "Queue": {
+        "type": "object",
+        "required": [
+          "number",
+          "name",
+          "enabled",
+          "answer_target_seconds",
+          "live"
+        ],
+        "properties": {
+          "number": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "answer_target_seconds": {
+            "type": "integer",
+            "description": "Calls answered within this time count towards the service level"
+          },
+          "live": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Figures at this moment; null while they cannot be read",
+            "required": [
+              "waiting",
+              "longest_wait_seconds",
+              "agents_signed_in",
+              "agents_available",
+              "agents_on_call",
+              "offered_today",
+              "answered_today",
+              "abandoned_today",
+              "service_level_pct",
+              "average_wait_seconds",
+              "at"
+            ],
+            "properties": {
+              "waiting": {
+                "type": "integer"
+              },
+              "longest_wait_seconds": {
+                "type": "integer"
+              },
+              "agents_signed_in": {
+                "type": "integer"
+              },
+              "agents_available": {
+                "type": "integer"
+              },
+              "agents_on_call": {
+                "type": "integer"
+              },
+              "offered_today": {
+                "type": "integer"
+              },
+              "answered_today": {
+                "type": "integer"
+              },
+              "abandoned_today": {
+                "type": "integer"
+              },
+              "service_level_pct": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "average_wait_seconds": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          }
+        }
+      },
+      "QueueList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Queue"
+            }
+          }
+        }
+      },
+      "Call": {
+        "type": "object",
+        "required": [
+          "id",
+          "started_at",
+          "answered_at",
+          "ended_at",
+          "direction",
+          "status",
+          "duration_seconds",
+          "talk_seconds",
+          "ring_seconds",
+          "from",
+          "to",
+          "company_number",
+          "queue",
+          "answered_by",
+          "recorded"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "answered_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "inbound",
+              "outbound",
+              "internal"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "answered",
+              "menu_only",
+              "missed",
+              "no_answer",
+              "busy",
+              "failed"
+            ],
+            "description": "`menu_only`: the caller reached the phone menu and nobody else"
+          },
+          "duration_seconds": {
+            "type": "integer"
+          },
+          "talk_seconds": {
+            "type": "integer"
+          },
+          "ring_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "from": {
+            "type": "object",
+            "description": "Who called",
+            "required": [
+              "number",
+              "name",
+              "extension"
+            ],
+            "properties": {
+              "number": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "extension": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "to": {
+            "type": "object",
+            "description": "Who was called",
+            "required": [
+              "number",
+              "name",
+              "extension"
+            ],
+            "properties": {
+              "number": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "extension": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "company_number": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The company number the caller dialled, when the call went on to another number"
+          },
+          "queue": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "number",
+              "name"
+            ],
+            "properties": {
+              "number": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "answered_by": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "extension",
+              "name"
+            ],
+            "properties": {
+              "extension": {
+                "type": "string"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "recorded": {
+            "type": "boolean"
+          }
+        }
+      },
+      "CallList": {
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Call"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `cursor` for the next page; null on the last page"
+          }
+        }
+      },
+      "CallSummary": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "total",
+          "answered",
+          "menu_only",
+          "missed",
+          "no_answer",
+          "busy",
+          "failed",
+          "inbound",
+          "outbound",
+          "internal",
+          "talk_seconds",
+          "average_talk_seconds",
+          "average_ring_seconds",
+          "by_queue"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "total": {
+            "type": "integer"
+          },
+          "answered": {
+            "type": "integer"
+          },
+          "menu_only": {
+            "type": "integer"
+          },
+          "missed": {
+            "type": "integer"
+          },
+          "no_answer": {
+            "type": "integer"
+          },
+          "busy": {
+            "type": "integer"
+          },
+          "failed": {
+            "type": "integer"
+          },
+          "inbound": {
+            "type": "integer"
+          },
+          "outbound": {
+            "type": "integer"
+          },
+          "internal": {
+            "type": "integer"
+          },
+          "talk_seconds": {
+            "type": "integer"
+          },
+          "average_talk_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "average_ring_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "by_queue": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "number",
+                "name",
+                "total",
+                "answered",
+                "missed"
+              ],
+              "properties": {
+                "number": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "total": {
+                  "type": "integer"
+                },
+                "answered": {
+                  "type": "integer"
+                },
+                "missed": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
       }
     }
   }

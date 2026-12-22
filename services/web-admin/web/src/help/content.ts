@@ -64,6 +64,20 @@ export const TASKS: HelpTask[] = [
     check: "The person is in the Users list with their extension, and can sign in.",
   },
   {
+    id: "move-from-another-system",
+    title: "Move from 3CX or Genesys",
+    steps: [
+      "On the old system, export what you have. 3CX: Users > Export for people (CSV), and the configuration API's answers for Queues, RingGroups and Receptionists (JSON). Genesys Cloud: the CX as Code export (genesyscloud.tf.json), the people CSV and each inbound call flow as YAML.",
+      "Open Administration > Overview > \"Continue setup\" and press \"Coming from 3CX or Genesys?\". Pick the language your phone menus speak, press \"Choose files\" and pick all the files together.",
+      "Look through the preview. Nothing exists yet. \"Only items to check\" shows what needs your eye: numbers that change, keys that can't be moved, recordings to upload again.",
+      "Type another number where one is marked \"Needs a number\", and untick what you don't want. Queues here have numbers from 8000 to 8099; phone menus have four digits.",
+      "Press \"Create\". Save the first passwords right away: they are shown once.",
+      "If something could not be created, press \"Create the rest\" later. Nothing is made twice, and what was already here is never changed.",
+      "Work down the move-over checklist: phones, business hours, recordings, phone lines, a trial with a few people, and last of all your main numbers. Keep the old system running for two weeks.",
+    ],
+    check: "The import says \"Moved\", every line of the checklist is ticked, and a call to each of your numbers reaches the right place.",
+  },
+  {
     id: "connect-a-phone-line",
     title: "Connect a phone line from your carrier",
     steps: [
@@ -182,6 +196,17 @@ export const TASKS: HelpTask[] = [
       "Under \"Users\" link each agent to their user in that system, so actions are recorded in their name.",
     ],
     check: "An incoming call from a known customer shows their record on the agent desktop.",
+  },
+  {
+    id: "approve-ai-tool",
+    title: "Let an outside AI assistant answer from ZenConnect",
+    steps: [
+      "Open Contact center > Integrations > API & webhooks and press \"Approve an AI tool\" under \"Outside AI tools\".",
+      "Name the tool and leave \"Figures and colleagues\" ticked. Tick \"Customer details\" or \"Changes\" only if your company agrees that the maker of the AI tool may receive or do that.",
+      "Press \"Approve\". Copy the address and the key into the AI tool's MCP settings; the key is shown once.",
+      "Use \"Change\" to add or take away a permission, and \"End\" when the tool is no longer used.",
+    ],
+    check: "Ask the AI tool how many callers are waiting. The answer matches the wallboard, and the audit log shows \"Outside AI tool asked\".",
   },
   {
     id: "add-messaging-channel",
@@ -348,7 +373,7 @@ export const GUIDES: Guide[] = [
     id: "admin",
     title: "Administrator guide",
     intro: "For company admins setting up ZenConnect. These are the ten most common tasks in the order a new system needs them, plus messaging, customer data and sign-in security. Each one is done in the console; nothing needs the command line.",
-    tasks: ["follow-getting-started", "add-a-user", "connect-a-phone-line", "route-a-number", "set-business-hours", "create-a-queue", "build-an-ivr", "turn-on-recording", "add-ai-keys", "set-up-ai-agent", "add-knowledge", "connect-crm", "add-messaging-channel", "keep-customer-data", "secure-sign-in"],
+    tasks: ["follow-getting-started", "move-from-another-system", "add-a-user", "connect-a-phone-line", "route-a-number", "set-business-hours", "create-a-queue", "build-an-ivr", "turn-on-recording", "add-ai-keys", "set-up-ai-agent", "add-knowledge", "connect-crm", "approve-ai-tool", "add-messaging-channel", "keep-customer-data", "secure-sign-in"],
   },
   {
     id: "supervisor",
@@ -377,6 +402,9 @@ export const PAGES: PageHelp[] = [
   { path: "overview", title: "Overview", menu: "Administration > Overview", audience: ["admin", "supervisor"], tasks: [],
     summary: "The state of the system at a glance: lines, extensions, queues, recent calls and anything that needs attention.",
     tips: ["Answered means a person or an AI agent took the call. A caller who only reached the phone menu or the closed message is counted apart as \"menu only\", and answer rates leave those calls out."] },
+  { path: "overview/move-over", title: "Move from another phone system", menu: "Administration > Overview > Continue setup > Coming from 3CX or Genesys?", audience: ["admin"], tasks: ["move-from-another-system"],
+    summary: "Brings people, queues, ring groups and phone menus over from 3CX or Genesys export files, with a preview before anything is created and a checklist afterwards.",
+    tips: ["Passwords and PINs in the files are never read. Office hours, music and recordings are not moved: the checklist reminds you.", "The readers were built from the vendors' published formats and have not been tried with every version's real files. Check the preview against the old system.", "Export files hold names and numbers of your people: delete them from your computer when you are done."] },
   { path: "overview/getting-started", title: "Getting started", menu: "Administration > Overview > Continue setup", audience: ["admin"], tasks: ["follow-getting-started"],
     summary: "The four steps from a new appliance to live calls (install, connect lines and systems, teach AI agents, go live), worked out from what is already set up." },
   { path: "extensions", title: "Extensions", menu: "Administration > Extensions", audience: ["admin"], tasks: ["add-a-user"],
@@ -402,7 +430,7 @@ export const PAGES: PageHelp[] = [
     summary: "A receptionist that callers talk to instead of pressing keys; it routes them by what they say." },
   { path: "hours", title: "Business hours", menu: "Routing > Business hours", audience: ["admin", "supervisor"], tasks: ["set-business-hours"],
     summary: "Opening hours, breaks, public holidays and one-off closures, used by IVRs and queues." },
-  { path: "integrations", title: "Integrations", menu: "Contact center > Integrations", audience: ["admin"], tasks: ["connect-crm"],
+  { path: "integrations", title: "Integrations", menu: "Contact center > Integrations", audience: ["admin"], tasks: ["connect-crm", "approve-ai-tool"],
     summary: "Connections to your CRM and business systems, the actions people and AI may run there, and the record of every run." },
   { path: "ai", title: "AI models and keys", menu: "Services > AI models and keys", audience: ["admin"], tasks: ["add-ai-keys"],
     summary: "The AI providers' keys and which model each AI task uses. Company admins only." },

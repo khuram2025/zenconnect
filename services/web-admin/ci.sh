@@ -132,6 +132,10 @@ npx tsx e2e/two-step.e2e.ts
 # light/dark at 320/768/1440. Stubbed API.
 npx tsx e2e/users-password.e2e.ts
 
+# Move from another phone system (ADR 0173): made-up 3CX files read by the real readers, the preview, a number that
+# clashes, creating, first passwords shown once and the move-over checklist, axe light/dark at 320/768/1440. Stubbed API.
+npx tsx e2e/move-over.e2e.ts
+
 # Browser end-to-end tests (real app + Chromium with fake cameras); they need the database above.
 if [ -n "${TEST_PG_ADMIN_URL:-}" ]; then
   if [ "${CI:-}" = "true" ] && [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then

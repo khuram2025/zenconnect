@@ -1,0 +1,36 @@
+{
+  "queues": {
+    "@odata.context": "https://pbx.example.com/xapi/v1/$metadata#Queues",
+    "value": [
+      { "Id": 1, "Number": "800", "Name": "Sales", "PollingStrategy": "RingAll", "RingTimeout": 25, "MasterTimeout": 90, "MaxCallersInQueue": 10, "SLATime": 20, "WrapUpTime": 15,
+        "Recording": "AllowToOptOut", "EnableIntro": true, "IntroFile": "sales-hello.wav", "OnHoldFile": "onhold.wav",
+        "Agents": [{ "Number": "102", "Name": "Bruno Costa" }, { "Number": "103", "Name": "Chen Wei" }, { "Number": "199", "Name": "Left last year" }],
+        "Managers": [{ "Number": "101", "Name": "Amal Haddad" }],
+        "ForwardNoAnswer": { "To": "VoiceMail", "Number": "101" } },
+      { "Id": 2, "Number": "8001", "Name": "Support", "PollingStrategy": "LongestWaiting", "RingTimeout": 20, "MasterTimeout": 0,
+        "Agents": [{ "Number": "105" }], "Managers": [], "ForwardNoAnswer": { "To": "Queue", "Number": "800" } },
+      { "Id": 3, "Number": "802", "Name": "Night line", "PollingStrategy": "HuntBy3s", "Agents": [], "Managers": [], "ForwardNoAnswer": { "To": "IVR", "Number": "810" } }
+    ]
+  },
+  "groups": { "value": [
+    { "Id": 4, "Number": "600", "Name": "Reception", "RingStrategy": "Hunt", "RingTime": 15, "Members": [{ "Number": "101" }, { "Number": "104" }], "ForwardNoAnswer": { "To": "Extension", "Number": "102" } },
+    { "Id": 5, "Number": "601", "Name": "All speakers", "RingStrategy": "Paging", "Members": [{ "Number": "101" }] }
+  ] },
+  "receptionists": { "value": [
+    { "Id": 6, "Number": "810", "Name": "Main menu", "PromptFilename": "welcome.wav", "Timeout": 8, "IVRType": "Default",
+      "TimeoutForwardType": "RingGroup", "TimeoutForwardDN": "600", "InvalidKeyForwardDN": "600",
+      "OutOfOfficeRoute": { "Route": { "To": "IVR", "Number": "811" } },
+      "Forwards": [
+        { "Id": 1, "Input": "Key1", "ForwardType": "Queue", "ForwardDN": "800" },
+        { "Id": 2, "Input": "Key2", "ForwardType": "Queue", "ForwardDN": "8001" },
+        { "Id": 3, "Input": "Key3", "ForwardType": "Extension", "ForwardDN": "101" },
+        { "Id": 4, "Input": "Key4", "ForwardType": "IVR", "ForwardDN": "811" },
+        { "Id": 5, "Input": "Key5", "ForwardType": "CallByName" },
+        { "Id": 6, "Input": "Key6", "ForwardType": "VoiceMail", "ForwardDN": "102" },
+        { "Id": 7, "Input": "Key7", "ForwardType": "Extension", "ForwardDN": "199" },
+        { "Id": 8, "Input": "Key9", "ForwardType": "RepeatPrompt" }
+      ] },
+    { "Id": 7, "Number": "811", "Name": "Closed", "PromptFilename": "closed.wav", "Timeout": 2, "IVRType": "Default", "TransferEnable": false, "TimeoutForwardType": "EndCall", "Forwards": [] },
+    { "Id": 8, "Number": "812", "Name": "Wake-up", "IVRType": "Wakeup", "Forwards": [] }
+  ] }
+}

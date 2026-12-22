@@ -5,7 +5,7 @@ import { audit } from "../lib/audit.js";
 import { isUuid } from "../lib/db.js";
 import { conflict, notFound } from "../lib/problem.js";
 import { parse, z } from "../lib/validate.js";
-import { newKey, SCOPES, type ApiKeyAuth } from "../public/keys.js";
+import { AI_SCOPE, newKey, SCOPES, type ApiKeyAuth } from "../public/keys.js";
 
 /**
  * API keys for the public REST API (build plan P3-13, migration 085, ADR 0028): a company's
@@ -35,6 +35,9 @@ interface KeyOut {
   expires_at: Date | null; revoked_at: Date | null; last_used_at: Date | null; created_at: Date; created_by: string | null;
 }
 
+/** Keys of approved AI tools are the administrator's, on their own list (routes/ai-tools.ts). */
+const ORDINARY = `NOT ('${AI_SCOPE}' = ANY (scopes))`;
+
 const status = (k: KeyOut) =>
   k.revoked_at ? "revoked" : k.expires_at && k.expires_at.getTime() <= Date.now() ? "expired" : "active";
 const out = ({ prefix: _p, ...k }: KeyOut) => ({ ...k, status: status({ prefix: _p, ...k }) });
@@ -48,7 +51,7 @@ export async function apiKeyRoutes(app: FastifyInstance, ctx: Ctx & { apiKeys: A
     const { tid } = req.params;
     await requireTenant(req, ctx.db, tid, MANAGERS);
     const rows = await ctx.db.tenant(tid, (c) =>
-      c.query<KeyOut>(`SELECT ${COLS} FROM api_keys ORDER BY created_at DESC LIMIT 500`));
+      c.query<KeyOut>(`SELECT ${COLS} FROM api_keys WHERE ${ORDINARY} ORDER BY created_at DESC LIMIT 500`));
     return { items: rows.rows.map(out), next_cursor: null };
   });
 
@@ -81,10 +84,10 @@ export async function apiKeyRoutes(app: FastifyInstance, ctx: Ctx & { apiKeys: A
     const row = await ctx.db.tenant(tid, async (c) => {
       const r = await c.query<KeyOut>(
         `UPDATE api_keys SET name = coalesce($2, name), rate_per_minute = coalesce($3, rate_per_minute)
-          WHERE id = $1 AND revoked_at IS NULL RETURNING ${COLS}`, [id, b.name ?? null, b.rate_per_minute ?? null]);
+          WHERE id = $1 AND revoked_at IS NULL AND ${ORDINARY} RETURNING ${COLS}`, [id, b.name ?? null, b.rate_per_minute ?? null]);
       const x = r.rows[0];
       if (!x) {
-        const e = await c.query("SELECT 1 FROM api_keys WHERE id = $1", [id]);
+        const e = await c.query(`SELECT 1 FROM api_keys WHERE id = $1 AND ${ORDINARY}`, [id]);
         throw e.rowCount ? conflict("revoked", "A revoked key cannot be changed") : notFound("API key");
       }
       await audit(c, tid, principal.id, "api_key.updated", id, b);
@@ -100,11 +103,11 @@ export async function apiKeyRoutes(app: FastifyInstance, ctx: Ctx & { apiKeys: A
     if (!isUuid(id)) throw notFound("API key");
     const row = await ctx.db.tenant(tid, async (c) => {
       const r = await c.query<KeyOut>(
-        `UPDATE api_keys SET revoked_at = now(), revoked_by = $2 WHERE id = $1 AND revoked_at IS NULL RETURNING ${COLS}`,
+        `UPDATE api_keys SET revoked_at = now(), revoked_by = $2 WHERE id = $1 AND revoked_at IS NULL AND ${ORDINARY} RETURNING ${COLS}`,
         [id, principal.id]);
       const x = r.rows[0];
       if (!x) {
-        const e = await c.query<KeyOut>(`SELECT ${COLS} FROM api_keys WHERE id = $1`, [id]);
+        const e = await c.query<KeyOut>(`SELECT ${COLS} FROM api_keys WHERE id = $1 AND ${ORDINARY}`, [id]);
         if (!e.rows[0]) throw notFound("API key");
         return e.rows[0]; // already revoked: same answer again
       }

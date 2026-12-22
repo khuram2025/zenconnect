@@ -696,6 +696,58 @@ paths:
     post:
       summary: "Revokes a key: refused at once by this server and within 30 seconds by any other. Revoking again answers the same. Audited api_key.revoked."
       responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-tools:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Outside AI tools the company approved (tenant_admin, ADR 0174): {items:[{id, name, key_hint, allowed[], expires_at, last_used_at, created_at, approved_by, status active|ended|expired}], permissions:[{name, title, kind overview|personal|change, description}], path, ai_off}. The tools themselves connect to /api/public/mcp."
+      responses: { "200": { description: OK } }
+    post:
+      summary: "Approves an AI tool {name, allowed[], expires_in_days?}. The answer carries `key` once; it opens /api/public/mcp and nothing else. Audited ai_tool.approved."
+      responses: { "201": { description: Created }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-tools/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    patch:
+      summary: "Changes what the tool may do {allowed[]}; counts from its next request. 409 when the connection has ended. Audited ai_tool.changed."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-tools/{id}/revoke:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Ends the connection: refused at once by this server and within 30 seconds by any other. Again answers the same. Audited ai_tool.ended."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/switchover/formats:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Export files that can be read from 3CX and Genesys, how to make each, and how far reading it was checked (tenant_admin, ADR 0173)."
+      responses: { "200": { description: OK } }
+  /tenants/{tid}/switchover:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Imports of this company, newest first."
+      responses: { "200": { description: OK } }
+    post:
+      summary: "Reads files {files:[{name, content}]} (8 MB in all) and answers with a preview. Creates nothing in the phone system; passwords and PINs in the files are dropped unread. Audited admin.system_import_read."
+      responses: { "201": { description: Created }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/switchover/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      summary: "One import: its preview, worked out again now, or what was created and the move-over checklist."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+    patch:
+      summary: "Leaves items out or gives them another number; answers with the new preview."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+    delete:
+      summary: "Forgets the import. What it created stays. Audited admin.system_import_removed."
+      responses: { "204": { description: Removed } }
+  /tenants/{tid}/switchover/{id}/apply:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Creates what the preview shows {revision}. 409 when anything changed since that preview. First passwords are in this answer only. Audited admin.system_import_applied."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/switchover/{id}/checklist:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Ticks a step of the move-over checklist {step, done}."
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/agent/sip:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:

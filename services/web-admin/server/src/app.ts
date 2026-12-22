@@ -24,6 +24,7 @@ import { auditRoutes } from "./routes/audit.js";
 import { extensionRoutes } from "./routes/extensions.js";
 import { extensionSettingsRoutes } from "./routes/extension-settings.js";
 import { bulkUserRoutes } from "./routes/users-bulk.js";
+import { switchoverRoutes } from "./routes/switchover.js";
 import { trunkRoutes } from "./routes/trunks.js";
 import { trunkHealthRoutes } from "./routes/trunk-health.js";
 import { userRoutes } from "./routes/users.js";
@@ -57,6 +58,7 @@ import type { LiveHub } from "./live/hub.js";
 import { Site } from "./lib/site.js";
 import { siteRoutes } from "./routes/site.js";
 import { apiKeyRoutes } from "./routes/api-keys.js";
+import { aiToolRoutes } from "./routes/ai-tools.js";
 import { publicApiRoutes } from "./public/api.js";
 import { ApiKeyAuth } from "./public/keys.js";
 
@@ -229,6 +231,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     await trunkHealthRoutes(api, ctx);
     await userRoutes(api, ctx);
     await bulkUserRoutes(api, ctx);
+    await switchoverRoutes(api, ctx);
     await liveRoutes(api, ctx);
     await aiAgentRoutes(api, ctx);
     await wallboardRoutes(api, ctx);
@@ -254,6 +257,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     await askRoutes(api, ctx);
     await adminAssistant(api, ctx);
     await apiKeyRoutes(api, { ...ctx, apiKeys });
+    await aiToolRoutes(api, { ...ctx, apiKeys });
     await mobileRoutes(api, ctx);
     await phoneAppRoutes(api, ctx);
     await mailRoutes(api, ctx);

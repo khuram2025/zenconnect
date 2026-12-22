@@ -21,6 +21,7 @@ export function GettingStartedPage() {
       <PageHeader
         title="Getting started"
         description="Four steps from a new appliance to live calls. Each line ticks itself once the setting is in place."
+        actions={<Link to={tenantPath(tid, "overview/move-over")} className="text-[13px] font-medium text-primary hover:underline">Coming from 3CX or Genesys?</Link>}
       />
       {g.error ? (
         <p role="alert" className="text-danger">{errorText(g.error)}</p>

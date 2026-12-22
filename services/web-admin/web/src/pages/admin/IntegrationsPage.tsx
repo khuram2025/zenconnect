@@ -143,7 +143,7 @@ export function IntegrationsPage() {
         />
         {tab === "overview" && <IntegrationsOverview tid={tid} canConnect={isAdmin} onConnect={() => setTab("catalogue")} />}
         {tab === "actions" && <ActionsTab tid={tid} isAdmin={isAdmin} />}
-        {tab === "developers" && isDeveloper && <DevelopersTab tid={tid} isAdmin={isAdmin} />}
+        {tab === "developers" && isDeveloper && <DevelopersTab tid={tid} isAdmin={isAdmin} isCompanyAdmin={rolesIn(me).has("tenant_admin")} />}
         {tab === "connected" && (
           <ConnectedTab
             tid={tid}

@@ -1,0 +1,21 @@
+{
+  "resource": {
+    "genesyscloud_user": {
+      "erin_example_com": { "email": "erin@example.com", "name": "Erin Park", "state": "active", "password": "not-read",
+        "addresses": [{ "phone_numbers": [{ "extension": "2001", "media_type": "PHONE", "type": "WORK" }, { "number": "+15550100120", "media_type": "PHONE", "type": "MOBILE" }] }],
+        "routing_skills": [{ "skill_id": "${genesyscloud_routing_skill.returns.id}", "proficiency": 4 }] },
+      "farid_example_com": { "email": "farid@example.com", "name": "Farid Aziz", "state": "inactive" }
+    },
+    "genesyscloud_routing_queue": {
+      "Returns_desk": { "name": "Returns desk", "acw_timeout_ms": 30000, "skill_evaluation_method": "BEST",
+        "media_settings_call": [{ "alerting_timeout_sec": 12, "service_level_percentage": 0.8, "service_level_duration_ms": 20000 }],
+        "members": [{ "user_id": "${genesyscloud_user.farid_example_com.id}", "ring_num": 2 }, { "user_id": "${genesyscloud_user.erin_example_com.id}", "ring_num": 1 }],
+        "queue_flow_id": "${genesyscloud_flow.waiting.id}" },
+      "Orders": { "name": "Orders", "media_settings_call": [{ "alerting_timeout_sec": 8 }], "members": [{ "user_id": "${genesyscloud_user.erin_example_com.id}" }] }
+    },
+    "genesyscloud_architect_ivr": {
+      "Shop": { "name": "Shop line", "dnis": ["+15550100200", "+15550100201"], "open_hours_flow_id": "${genesyscloud_flow.INBOUNDCALL_Shop.id}", "closed_hours_flow_id": "${genesyscloud_flow.closed.id}" }
+    },
+    "genesyscloud_flow": { "INBOUNDCALL_Shop": { "filepath": "Shop.yaml" } }
+  }
+}
