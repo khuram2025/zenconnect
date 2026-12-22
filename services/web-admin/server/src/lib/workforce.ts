@@ -49,7 +49,7 @@ export function actualOf(state: string | null | undefined, reason: string | null
     case "available": return "working";
     case "reserved": case "on_call": case "wrap_up": return "on_call";
     case "away":
-      if (reason === "break" || reason === "lunch") return "break";
+      if (reason === "break" || reason === "lunch" || reason === "prayer") return "break";
       if (reason === "meeting" || reason === "training") return "meeting";
       if (reason === "outbound") return "working"; // making outgoing calls
       if (reason === "offline" || reason === "unregistered") return "signed_out"; // the phone is not connected

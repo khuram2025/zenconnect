@@ -61,7 +61,7 @@ period applies to the past at once, and there is no second copy of agents' behav
 - No recorded state means signed out. Away because the phone lost its registration counts as signed out.
 - Adherence is time kept over time planned. "Time worked" is time on queue over the time planned for it.
 
-Away reasons the code does not know count as plain away, so company-defined reasons work without a change here, but
+Lunch and prayer count as breaks. Away reasons the code does not know count as plain away, so company-defined reasons work without a change here, but
 count as off schedule while the plan says "on queue".
 
 ### 6. Time off lies over shifts

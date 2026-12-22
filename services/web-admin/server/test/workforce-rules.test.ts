@@ -20,6 +20,7 @@ describe("what counts as keeping to the plan", () => {
     expect(actualOf("available", null)).toBe("working");
     expect(actualOf("wrap_up", null)).toBe("on_call");
     expect(actualOf("away", "lunch")).toBe("break");
+    expect(actualOf("away", "prayer")).toBe("break");
     expect(actualOf("away", "training")).toBe("meeting");
     expect(actualOf("away", "outbound")).toBe("working");
     expect(actualOf("away", "no_answer")).toBe("away");
