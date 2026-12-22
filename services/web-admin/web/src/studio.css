@@ -1,9 +1,10 @@
 /* Shared workspace for the web client and desktop shell. */
 .studio-login, .zc-shell[data-workspace=user] {
-  --primary:221 82% 53%; --ring:221 82% 53%; --success:163 85% 26%;
   --sidebar:223 46% 13%; --sidebar-muted:219 36% 84%; --sidebar-active:223 40% 22%;
 }
+/* Light only: in dark the workspace keeps the dark theme's brighter primary and success, which read on dark surfaces. */
 html:not(.dark) :is(.studio-login,.zc-shell[data-workspace=user]){
+  --primary:221 82% 53%; --ring:221 82% 53%; --success:163 85% 24%;
   --bg:222 43% 97%;--fg:222 47% 11%;--border:220 25% 90%;--muted-fg:218 18% 39%;--subtle:222 43% 97%;
 }
 .studio-word {display:flex;align-items:center;gap:10px;line-height:1.2;letter-spacing:-.4px;font-weight:700;font-size:17px}

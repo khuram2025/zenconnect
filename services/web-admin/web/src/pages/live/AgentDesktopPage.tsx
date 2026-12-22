@@ -1,8 +1,8 @@
 import {Guide,CallerExcerpt,ContactHistory} from "@/components/AgentAssist";
-import { publicPilot } from "@/lib/pilot";
+import { displayQueue, publicPilot } from "@/lib/pilot";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { ArrowRightLeft, Bot, Check, Coffee, Globe, Headset, Lightbulb, Mic, MicOff, Pause, Phone, PhoneIncoming, PhoneOff, Play, Sparkles, User, Clock, BookOpen, Zap, PhoneForwarded } from "lucide-react";
+import { ArrowRightLeft, Bot, Check, Coffee, Globe, Headset, Lightbulb, Mic, MicOff, Pause, Phone, PhoneIncoming, PhoneOff, Play, Sparkles, User, Clock, BookOpen, Zap, PhoneForwarded, RefreshCw, TriangleAlert } from "lucide-react";
 import { useMe, useTenantId, rolesIn } from "@/lib/session";
 import { useLive, useNow, type LiveCall, type Segment, type Suggestion } from "@/lib/live";
 import { useAiFeature } from "@/lib/ai-features";
@@ -32,6 +32,19 @@ import { PreviewDialer } from "@/components/PreviewDialer";
 import { AskForHelp, type HelpCall } from "@/components/collab/AskForHelp";
 
 const LANG_NAME: Record<string, string> = { en: "English", ar: "Arabic" };
+
+/** How long the browser phone may take to show a call that the queue rings here before the page says it is missing. */
+const BROWSER_RING_MS = 4000;
+
+/** "customer_service" as people read it: "Customer service". */
+const topicText = (t: string) => {
+  const s = displayQueue(t);
+  return s.slice(0, 1).toUpperCase() + s.slice(1);
+};
+
+/** Callers still waiting in a queue: the one that rings here is not counted (the ACD counts it until somebody answers). */
+const waitingIn = (q: { id?: string | null; name: string; waiting: number }, ringing: LiveCall | undefined) =>
+  Math.max(0, q.waiting - (ringing && (ringing.queue_id ? ringing.queue_id === q.id : ringing.queue === q.name) ? 1 : 0));
 
 export function AgentDesktopPage() {
   const tid = useTenantId();
@@ -98,6 +111,7 @@ export function AgentDesktopPage() {
   const state = agent?.state ?? "offline";
   const busy = !!call && (call.state !== "ended" || state === "wrap_up");
   const showPhone = !busy && sp && !sp.call && !simulated;
+  const ringing = call?.state === "ringing" ? call : undefined;
 
   return (
     <div className="zc-agent flex h-full flex-col" data-busy={busy}>
@@ -119,13 +133,16 @@ export function AgentDesktopPage() {
       />
       {live.queues.size > 0 && <div className="studio-queues" aria-label="Live queues">
         <strong>Queues</strong>
-        {[...live.queues.values()].map(q=><span key={q.name} data-busy={q.waiting>0}>{q.name.replace(/_/g," ")} <b>{q.waiting} waiting</b></span>)}
+        {[...live.queues.values()].map((q) => {
+          const n = waitingIn(q, ringing);
+          return <span key={q.name} data-busy={n > 0}>{displayQueue(q.name)} <b>{n} waiting</b></span>;
+        })}
       </div>}
       <div className={cn("studio-agent-body grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-[minmax(280px,32%)_minmax(0,1fr)]",busy&&"xl:grid-cols-[272px_minmax(0,1fr)_330px]")}>
         <div className="studio-queue-list flex min-h-0 flex-col gap-4">
 
           <PreviewDialer tid={tid} ext={ext} />
-          {showPhone ? <HomePhone tid={tid} extension={ext} /> : <QueueColumn live={live} now={now} />}
+          {showPhone ? <HomePhone tid={tid} extension={ext} /> : <QueueColumn live={live} now={now} ringing={ringing} />}
         </div>
         <div className={showPhone ? "studio-standby" : "contents"}>
         <ActiveColumn key={call?.call_uuid ?? "idle"} tid={tid} call={call} state={state} now={now} simulated={simulated} phone={sp} control={control} onEvent={onEvent} agents={[...live.agents.values()].filter((a) => a.extension !== ext)} />
@@ -189,8 +206,8 @@ function StatusBar(p: {
 }
 
 /** How long callers wait in the agent's queues. Who they are stays private until a call rings here. */
-function QueueColumn({ live, now }: { live: NonNullable<ReturnType<typeof useLive>["live"]>; now: number }) {
-  const queues = [...live.queues.values()].filter((q) => q.waiting > 0).sort((a, b) => (a.longest_wait_since ?? now) - (b.longest_wait_since ?? now));
+function QueueColumn({ live, now, ringing }: { live: NonNullable<ReturnType<typeof useLive>["live"]>; now: number; ringing?: LiveCall }) {
+  const queues = [...live.queues.values()].map((q) => ({ ...q, waiting: waitingIn(q, ringing) })).filter((q) => q.waiting > 0).sort((a, b) => (a.longest_wait_since ?? now) - (b.longest_wait_since ?? now));
   const waiting = queues.reduce((n, q) => n + q.waiting, 0);
 
   const avail = [...live.agents.values()].filter((a) => a.state === "available").length;
@@ -278,6 +295,15 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
 
   const wrapping = state === "wrap_up";
   const browserRinging = sp?.call?.direction === "incoming" && sp.call.state === "ringing";
+  // The queue rings this extension but the browser phone shows no call: say so instead of "pick up your phone".
+  const ringsElsewhere = call?.state === "ringing" && !simulated && !!sp?.enabled && !sp.call;
+  const [browserMissed, setBrowserMissed] = useState(false);
+  useEffect(() => {
+    setBrowserMissed(false);
+    if (!ringsElsewhere) return;
+    const t = setTimeout(() => setBrowserMissed(true), BROWSER_RING_MS);
+    return () => clearTimeout(t);
+  }, [ringsElsewhere]);
   const draftSummary = useMemo(() => {
     if (!call) return "";
     const titles = sugs.filter((s) => s.kind === "next_action").map((s) => s.title.toLowerCase());
@@ -355,8 +381,8 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
   return (
     <>
       <Card className="studio-session flex min-h-0 flex-col overflow-hidden">
-        {/* Caller header */}
-        <div className="flex flex-wrap items-center gap-4 border-b border-border px-5 py-4">
+        {/* Caller header: a dark surface in both themes (studio.css), so it takes the dark theme's colours */}
+        <div className="dark flex flex-wrap items-center gap-4 border-b border-border px-5 py-4">
           <div className={cn("rounded-full", call.state === "ringing" && "animate-ring")}>
             <Avatar name={call.caller_name ?? "?"} size={46} />
           </div>
@@ -364,14 +390,14 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="truncate text-[17px] font-semibold tracking-tight">{call.caller_name ?? phone(call.caller_id_number)}</h2>
               <Badge tone="info" className="dark:text-blue-300"><Globe className="h-3 w-3" />{LANG_NAME[call.language] ?? call.language}</Badge>
-              {call.queue && <Badge>{call.queue}</Badge>}
+              {call.queue && <Badge>{displayQueue(call.queue)}</Badge>}
               {!simulated && (call.state === "talking" || call.state === "held") && <RecordingControls tid={tid} callId={call.call_uuid} />}
             </div>
             <div className="mt-0.5 font-mono text-[12.5px] text-muted-fg">{phone(call.caller_id_number)}</div>
           </div>
           <div className="text-right">
             <div className="text-[11.5px] font-medium uppercase tracking-wide text-muted-fg">
-              {call.state === "ringing" ? "Incoming" : call.state === "held" ? "On hold" : wrapping ? "Call ended" : "In call"}
+              {call.state === "ringing" ? (call.queued_at ? "Caller waiting" : "Incoming") : call.state === "held" ? "On hold" : wrapping ? "Call ended" : "In call"}
             </div>
             <div className="font-mono text-[22px] font-semibold tabular">{call.state === "ringing" ? duration((now - (call.queued_at ?? call.started_at)) / 1000) : duration(call.ended_at && call.answered_at ? (call.ended_at - call.answered_at) / 1000 : talkSecs)}</div>
           </div>
@@ -381,8 +407,8 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
         {call.state === "ringing" && (
           <div className="flex flex-1 flex-col items-center justify-center gap-6 bg-gradient-to-b from-st-ringing/[0.06] to-transparent p-10 text-center">
             <div>
-              <div className="inline-flex items-center gap-2 text-[13px] font-medium text-st-ringing"><PhoneIncoming className="h-4 w-4 animate-pulse" />Incoming call from the {call.queue} queue</div>
-              {call.topic && !brief && <p className="mt-2 text-[13.5px] text-muted-fg">AI intent: <span className="font-medium text-fg">{call.topic}</span></p>}
+              <div className="inline-flex items-center gap-2 text-[13px] font-medium text-st-ringing"><PhoneIncoming className="h-4 w-4 animate-pulse" />{call.queue ? `Incoming call from the ${displayQueue(call.queue)} queue` : "Incoming call"}</div>
+              {call.topic && !brief && <p className="mt-2 text-[13.5px] text-muted-fg">{call.ai_handoff_at ? "AI intent" : "Reason for calling"}: <span className="font-medium text-fg">{topicText(call.topic)}</span></p>}
             </div>
             {brief && <AiBriefCard brief={brief} now={now} />}
             {/* P1-08: who is calling, loaded while it rings */}
@@ -400,8 +426,18 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
               <p className="text-sm text-muted-fg">Answer in the call panel or press <Kbd>A</Kbd>.</p>
             ) : (
               <>
+                {browserMissed && (
+                  <div role="alert" data-testid="browser-phone-missed" className="flex w-full max-w-md items-start gap-3 rounded-xl border border-warning/40 bg-warning/10 p-4 text-left text-[13px]">
+                    <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-warning" aria-hidden />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-medium">This call is not ringing in this browser</p>
+                      <p className="mt-0.5 text-muted-fg">Answer it on another phone signed in to your extension. Reconnect the browser phone to get the next ring here.</p>
+                      <Button size="sm" variant="secondary" className="mt-2.5" onClick={() => sp?.retry()}><RefreshCw className="h-4 w-4" />Reconnect browser phone</Button>
+                    </div>
+                  </div>
+                )}
                 <div className="inline-flex items-center gap-2.5 rounded-xl border border-st-ringing/40 bg-card px-5 py-3 text-[14px] font-medium"><Phone className="h-5 w-5 text-st-ringing" />Pick up your phone to answer</div>
-                <p className="text-[12px] text-muted-fg">If you don't answer, the call goes to the next agent and you are set to Away.</p>
+                <p className="text-[12px] text-muted-fg">If you don't answer, the call goes back to the queue. Some queues then set you to Away.</p>
               </>
             )}
           </div>
@@ -476,8 +512,8 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
             <Customer360Card tid={tid} number={call.caller_id_number} />
             <Row icon={<Phone />} label="Number" value={<span className="font-mono">{phone(call.caller_id_number)}</span>} />
             <Row icon={<Globe />} label="Language" value={LANG_NAME[call.language] ?? call.language} />
-            <Row icon={<Zap />} label="Intent" value={call.topic ?? "Unknown"} />
-            <Row icon={<Clock />} label={brief ? "Waited after the AI" : "Waited"} value={call.answered_at && call.queued_at ? shortDuration((call.answered_at - call.queued_at) / 1000) : "–"} />
+            <Row icon={<Zap />} label={call.ai_handoff_at ? "AI intent" : "Reason"} value={call.topic ? topicText(call.topic) : "Unknown"} />
+            <Row icon={<Clock />} label={brief ? "Waited after the AI" : "Waited"} value={call.queued_at ? shortDuration(Math.max(0, (call.answered_at ?? call.ended_at ?? now) - call.queued_at) / 1000) : "–"} />
             <div className="flex items-center justify-between border-t border-border pt-3"><span className="text-muted-fg">Sentiment</span><SentimentBar score={call.sentiment} /></div>
             <ContactHistory tid={tid} number={call.caller_id_number??""}/>
           </CardBody>
@@ -493,6 +529,7 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
               <p className="py-4 text-center text-[12.5px] text-muted-fg">
                 {assist.state === "off" ? "AI assist is turned off. The call works as usual."
                   : assist.state === "unavailable" ? "AI assist is not available right now. The call works as usual."
+                  : call.state === "ringing" ? "Suggestions start when you answer."
                   : "Listening for something to help with…"}
               </p>
             )}
