@@ -218,7 +218,7 @@ export function MobileAppTab({ tid, userId, name, extension, appsAllowed, canEdi
         <Card>
           <CardHeader title="Connect ZenConnect Mobile" />
           <CardBody>
-            <a className="mb-4 inline-flex rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white" href="/api/v1/me/android-app" download>Download Android APK</a>
+            <a className="mb-4 inline-flex rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-fg" href="/api/v1/me/android-app" download>Download Android APK</a>
             <ol className="space-y-3 text-[13px]">
               {["Install or update ZenConnect for Android (1.1).", "If signed out, scan the QR or enter your one-time setup code. Keep it private.", "In Account, turn on Background calls. Allow notifications, microphone access and full-screen alerts. Look for the ZenConnect is ready notification. Reopen the app after a force stop." ].map((t, i) => (
                 <li key={i} className="flex gap-3"><span className="grid h-6 w-6 flex-none place-items-center rounded-full bg-primary/10 text-[12px] font-bold text-primary">{i + 1}</span><span className="pt-0.5">{t}</span></li>

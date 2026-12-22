@@ -633,7 +633,7 @@ function ShiftCard({ m, now, onOpen }: { m: WallModel; now: number; onOpen: (uui
               <td><div className="flex items-center gap-2"><Avatar name={a.name} size={30}/><div><b dir="auto">{a.name}</b><small>Ext {a.extension}</small></div></div></td>
               <td><span className={cn("inline-flex items-center rounded-md border px-2 py-1 text-xs font-medium",SHIFT_STYLE[a.group].chip)}>{a.state==="ringing"?"Ringing":SHIFT_LABEL[a.group]}</span></td>
               <td className="tabular">{duration(Math.max(0,now-a.since)/1000)}</td>
-              <td>{a.callId&&<button type="button" className="zc-link" aria-label={"Open call with "+a.name} onClick={()=>onOpen(a.callId!)}>Monitor</button>}</td>
+              <td>{a.callId&&<button type="button" className="zc-link" aria-label={"Monitor call with "+a.name} onClick={()=>onOpen(a.callId!)}>Monitor</button>}</td>
             </tr>)}</tbody>
           </table>
         </div>
