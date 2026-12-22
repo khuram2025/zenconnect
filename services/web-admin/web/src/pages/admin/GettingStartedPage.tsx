@@ -60,7 +60,7 @@ function StepCard({ step, n, tid }: { step: SetupStep; n: number; tid: string })
             <li key={i.key} className="flex items-center gap-3 px-5 py-3" data-testid={`setup-item-${i.key}`} data-done={i.done}>
               {i.done ? <CheckCircle2 className="h-5 w-5 shrink-0 text-success" aria-label="Done" /> : <Circle className="h-5 w-5 shrink-0 text-muted-fg" aria-label={i.optional ? "Optional" : "To do"} />}
               <div className="min-w-0 flex-1">
-                <div className="text-[13.5px] font-medium">{fromServer(i.title)}{i.optional && <span className="ml-2 text-[12px] font-normal text-muted-fg">Optional</span>}</div>
+                <div className="text-[13.5px] font-medium">{fromServer(i.title)}{i.optional && " "}{i.optional && <span className="ml-1 text-[12px] font-normal text-muted-fg">Optional</span>}</div>
                 <div className="text-[12.5px] text-muted-fg">{fromServer(i.detail)}</div>
               </div>
               <Link to={tenantPath(tid, i.to)} className="inline-flex shrink-0 items-center gap-1 text-[12.5px] font-medium text-primary hover:underline">

@@ -54,6 +54,7 @@ const looksLikeClasses = (s: string) => /[-:[\]/]/.test(s) && s.trim().split(/\s
 const looksHuman = (s: string) => {
   const x = s.replace(/\{\d+(:s)?\}/g, "").trim();
   if (/^[A-Z]{2,}s$/.test(x)) return true; // plural of an abbreviation, such as IVRs
+  if (/^[A-Z][a-z]+ \(\)$/.test(x)) return true; // a tab with its count: "Away ({0})"
   if (!/[A-Za-z]{2}/.test(x) || looksLikeClasses(x)) return false;
   if (/^[A-Z][a-z]+([ ’'-][A-Za-z]|$|[.?!…:,])/.test(x)) return true;
   return /^\W*[A-Z0-9“]/.test(x) && /[A-Za-z]{2,}[^\w]* \S*[A-Za-z]/.test(x) && !/^[A-Z]+ \//.test(x);

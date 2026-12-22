@@ -21,3 +21,7 @@
 [dir="rtl"] :is([class*="tracking-"], .uppercase) { letter-spacing: normal; }
 [lang="ar"] body { line-height: 1.6; }
 [dir="rtl"] .italic { font-style: normal; }
+
+/* A small note right after a word ("Two-step sign-in Optional") is a word of its own: without this the last Arabic
+   letter before it is drawn joined to the note's first one. */
+[dir="rtl"] :is(span, b, strong):is([class*="ml-"], [class*="mr-"]) { unicode-bidi: isolate; }
