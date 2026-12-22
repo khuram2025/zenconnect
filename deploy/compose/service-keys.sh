@@ -83,6 +83,8 @@ CALLER_SERVICES="conv-intel channels ivr-studio reporting"
 for s in $CALLER_SERVICES; do
   python3 caller-keys.py ensure "$s" "$(caller_env "$s")"
   chmod 600 "$(caller_env "$s")"
+  # the services that read it run as another user, and a restored backup leaves every site file at 600
+  chmod 644 "secrets/ai-gateway-callers/$s.json"
 done
 
 # Voice agent (P0-10): its own signing key, trusted through service-jwks.json by the AI gateway and conv-intel.

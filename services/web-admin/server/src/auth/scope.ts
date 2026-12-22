@@ -24,6 +24,12 @@ export function callInScope(s: SupervisorScope, c: { queue_id?: string | null; a
   return (!!c.queue_id && s.queueIds.has(c.queue_id)) || (!!c.agent_extension && s.extensions.has(c.agent_extension));
 }
 
+/** The same rule as SQL, for a call record `c` of `cdrs`. bind() adds a query argument and returns its place. */
+export function callInScopeSql(s: SupervisorScope, bind: (v: unknown) => string): string {
+  return `EXISTS (SELECT 1 FROM rpt_calls sc WHERE sc.tenant_id = c.tenant_id AND sc.call_id = c.call_uuid::text
+    AND (sc.queue_id = ANY (${bind([...s.queueIds])}::uuid[]) OR sc.answered_by_extension = ANY (${bind([...s.extensions])}::text[])))`;
+}
+
 type Snap = {
   calls: Array<{ call_uuid: string; queue_id?: string | null; agent_extension: string | null }>;
   agents: Array<{ extension: string }>;

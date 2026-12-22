@@ -24,6 +24,21 @@ ACL="$CONF/autoload_configs/acl.conf.xml"
 grep -q 'name="zen_edge"' "$ACL" \
   || sed -i "s|<network-lists>|<network-lists>\n    <list name=\"zen_edge\" default=\"deny\">\n      <node type=\"allow\" cidr=\"${SIP_IP}/32\"/>\n    </list>|" "$ACL"
 
+# Size of the phone system (docs/ops/sizing.md). A call between two phones is two sessions and takes two audio
+# ports (even numbers) for each.
+SW="$CONF/autoload_configs/switch.conf.xml"
+sed -i -E \
+  -e "s|(<param name=\"max-sessions\" value=\")[0-9]+|\1${FS_MAX_SESSIONS:-1000}|" \
+  -e "s|(<param name=\"sessions-per-second\" value=\")[0-9]+|\1${FS_SESSIONS_PER_SECOND:-30}|" \
+  -e "s|(<param name=\"rtp-start-port\" value=\")[0-9]+|\1${FS_RTP_PORT_MIN:-20000}|" \
+  -e "s|(<param name=\"rtp-end-port\" value=\")[0-9]+|\1${FS_RTP_PORT_MAX:-21999}|" "$SW"
+
+# Registrations are stored under this name. A pair of servers needs the same one on both, so that the standby
+# knows where the phones are (docs/adr/0046-standby-server.md). Empty: the machine's name.
+if [ -n "${FS_SWITCHNAME:-}" ]; then
+  sed -i -E "s|(<!-- )?<param name=\"switchname\" value=\"[^\"]*\"/>( -->)?|<param name=\"switchname\" value=\"${FS_SWITCHNAME}\"/>|" "$SW"
+fi
+
 # CDRs to PostgreSQL.
 sed -e "s|__DB_NAME__|${POSTGRES_DB}|" -e "s|__DB_PASSWORD__|${FS_CDR_DB_PASSWORD}|" \
   "$CONF/autoload_configs/cdr_pg_csv.conf.xml.tpl" > "$CONF/autoload_configs/cdr_pg_csv.conf.xml"
@@ -37,5 +52,11 @@ mkdir -p /var/lib/freeswitch/storage /var/lib/freeswitch/recordings /var/log/fre
 chown -R freeswitch:freeswitch /var/lib/freeswitch /var/log/freeswitch /var/run/freeswitch
 # /etc/freeswitch/zen is a read-only mount of generated config; leave it alone.
 find /etc/freeswitch -path /etc/freeswitch/zen -prune -o -exec chown freeswitch:freeswitch {} +
+
+# FreeSWITCH also writes every call record as a file. The database has them: keep a day for looking into problems.
+(while :; do
+  find /var/log/freeswitch/xml_cdr /var/log/freeswitch/cdr-csv -type f -mmin +1440 -delete 2>/dev/null || true
+  sleep 3600
+done) &
 
 exec freeswitch -u freeswitch -g freeswitch -nonat -nf -nc

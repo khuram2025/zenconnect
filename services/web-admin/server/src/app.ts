@@ -57,6 +57,7 @@ import type { LiveHub } from "./live/hub.js";
 import { Site } from "./lib/site.js";
 import { siteRoutes } from "./routes/site.js";
 import { apiKeyRoutes } from "./routes/api-keys.js";
+import { statusPageRoutes } from "./routes/status-page.js";
 import { publicApiRoutes } from "./public/api.js";
 import { ApiKeyAuth } from "./public/keys.js";
 
@@ -257,6 +258,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     await mobileRoutes(api, ctx);
     await phoneAppRoutes(api, ctx);
     await mailRoutes(api, ctx);
+    await statusPageRoutes(api, ctx);
   }, { prefix: "/api/v1" });
 
   await app.register(async (pub) => publicApiRoutes(pub, { ...ctx, apiKeys }), { prefix: "/api/public" });

@@ -26,6 +26,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/ops/internal/auth"
 	"github.com/khuram2025/zenconnect/services/ops/internal/bundle"
 	"github.com/khuram2025/zenconnect/services/ops/internal/cfgsync"
+	"github.com/khuram2025/zenconnect/services/ops/internal/history"
 	"github.com/khuram2025/zenconnect/services/ops/internal/licence"
 	"github.com/khuram2025/zenconnect/services/ops/internal/logs"
 	"github.com/khuram2025/zenconnect/services/ops/internal/metrics"
@@ -44,6 +45,7 @@ type Server struct {
 	Licence      *licence.Manager
 	Backups      *probe.BackupSource
 	Config       *cfgsync.Service
+	StatusPage   *history.Status
 	Log          *slog.Logger
 	Version      string
 	Hostname     string
@@ -174,9 +176,17 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	mux.HandleFunc("GET /readyz", s.readyz)
 	mux.HandleFunc("GET /metrics", s.metrics)
+	// No sign-in: web-admin passes it on to anybody while an administrator has the page turned on.
+	mux.HandleFunc("GET /public/status", s.publicStatus)
 
 	t := "/api/v1/tenants/{tenant_id}/"
 	mux.HandleFunc("GET "+t+"system/status", s.authed(supervisors, s.status))
+	mux.HandleFunc("GET "+t+"system/metrics", s.authed(siteView, s.metricHistory))
+	mux.HandleFunc("GET "+t+"system/status-page", s.authed(siteView, s.statusPageGet))
+	mux.HandleFunc("PUT "+t+"system/status-page", s.authed(siteAdmins, s.statusPagePut))
+	mux.HandleFunc("POST "+t+"system/status-page/notices", s.authed(siteAdmins, s.noticeSave))
+	mux.HandleFunc("PUT "+t+"system/status-page/notices/{id}", s.authed(siteAdmins, s.noticeSave))
+	mux.HandleFunc("DELETE "+t+"system/status-page/notices/{id}", s.authed(siteAdmins, s.noticeDelete))
 	mux.HandleFunc("GET "+t+"system/alerts", s.authed(supervisors, s.alertList))
 	mux.HandleFunc("POST "+t+"system/alerts/{id}/ack", s.authed(supervisors, s.alertAck))
 	mux.HandleFunc("GET "+t+"system/alert-rules", s.authed(supervisors, s.alertRules))
@@ -308,6 +318,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	out["alerts_firing"] = open
 	if site {
 		out["services"] = snap.Services
+		out["load"], out["standby"] = snap.Load, snap.Pair
 		out["postgres"], out["nats"], out["disks"], out["certificates"] = snap.Postgres, snap.NATS, snap.Disks, snap.Certs
 		out["backups"], out["licence"] = snap.Backups, snap.Licence
 		out["collect_errors"] = snap.CollectErrors

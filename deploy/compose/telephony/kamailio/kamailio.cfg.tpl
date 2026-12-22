@@ -17,8 +17,10 @@
 debug=2
 log_stderror=yes
 log_facility=LOG_LOCAL0
-children=4
-tcp_children=4
+children=__CHILDREN__
+# 16 waits at the gate, the way to FreeSWITCH and 3 more tries there
+max_branches=20
+tcp_children=__TCP_CHILDREN__
 auto_aliases=no
 listen=udp:__SIP_IP__:5060
 listen=tcp:__SIP_IP__:5060
@@ -64,6 +66,7 @@ loadmodule "topoh.so"
 loadmodule "permissions.so"
 loadmodule "jsonrpcs.so"
 loadmodule "sipdump.so"
+loadmodule "async.so"
 modparam("sipdump", "enable", 1)
 modparam("sipdump", "mode", 2)
 event_route[sipdump:msg] {
@@ -92,6 +95,14 @@ modparam("pike", "remove_latency", 4)
 modparam("htable", "htable", "ipban=>size=8;autoexpire=300;")
 modparam("htable", "htable", "authfail=>size=8;autoexpire=600;")
 modparam("htable", "htable", "acctban=>size=8;autoexpire=600;")
+
+# Gate for new calls while the phone system is updated (zenctl rollout, docs/adr/0045-updates-without-dropped-calls.md):
+# mode=hold: new calls wait here, with "100 Trying", for the seconds a part restarts; mode=refuse: new calls get
+# 503 so that the calls in progress can end. Emergency numbers (zcemerg, number@domain) pass "refuse".
+# Both expire by themselves, so an update that dies cannot leave the gate shut; the updater renews them.
+modparam("htable", "htable", "zcgate=>size=2;autoexpire=45;")
+modparam("htable", "htable", "zcemerg=>size=6;autoexpire=300;")
+modparam("async", "workers", 2)
 
 # Digest auth against PostgreSQL (role zen_kamailio, read-only, RLS policy edge_auth_read).
 modparam("auth", "secret", "__AUTH_SECRET__")
@@ -208,10 +219,73 @@ request_route {
 		exit;
 	}
 
-	if (is_method("INVITE")) route(RTP_TO_PBX);
 	if ((proto == WS || proto == WSS) && is_method("INVITE|SUBSCRIBE|REFER")) add_contact_alias();
+	route(TO_PBX);
+}
+
+# A new request for FreeSWITCH, from a phone or a carrier.
+route[TO_PBX] {
+	if (is_method("INVITE")) {
+		route(GATE);
+		if (!route(RTP_TO_PBX)) {
+			# RTPEngine is out of ports or down: say so now instead of connecting a call without audio
+			xlog("L_ERR", "ZEN-NOMEDIA no audio relay for $fu -> $ru ($ci)\n");
+			append_to_reply("Retry-After: 30\r\n");
+			send_reply("503", "No audio channel available");
+			exit;
+		}
+		t_on_failure("PBX_SILENT");
+	}
 	$du = "sip:__SIP_IP__:__FS_PORT__";
 	route(RELAY);
+}
+
+route[GATE] {
+	if ($sht(zcgate=>mode) == $null) return;
+	# No answer at all: this edge restarts in a moment, and the phone repeats the request until
+	# the new one answers. (A held call would be lost with this process.)
+	if ($sht(zcgate=>mode) == "silent") exit;
+	if ($sht(zcgate=>mode) == "refuse") {
+		$var(em) = $rU + "@" + $rd;
+		# with one digit in front, for companies that dial 9 or 0 for a line
+		$var(em1) = $(rU{s.substr,1,0}) + "@" + $rd;
+		if ($sht(zcemerg=>$var(em)) != $null || $sht(zcemerg=>$var(em1)) != $null) return;
+		append_to_reply("Retry-After: 120\r\n");
+		send_reply("503", "Update in progress");
+		exit;
+	}
+	if ($avp(held) == $null) $avp(held) = 0;
+	$avp(held) = $avp(held) + 1;
+	# Each wait uses up one of the call's branches (max_branches): 5 of 1 s, then 11 of 3 s, 38 s in all.
+	if ($avp(held) > 16) {
+		append_to_reply("Retry-After: 30\r\n");
+		send_reply("503", "Update in progress");
+		exit;
+	}
+	if ($avp(held) > 5) async_route("HELD", "3");
+	else async_route("HELD", "1");
+	exit;
+}
+
+route[HELD] {
+	route(TO_PBX);
+}
+
+# FreeSWITCH did not answer at all (it is restarting): ask again, up to 15 s more. A refusal is passed on.
+failure_route[PBX_SILENT] {
+	if (t_is_canceled()) exit;
+	if (t_branch_timeout() && !t_any_replied()) {
+		if ($avp(pbxtry) == $null) $avp(pbxtry) = 0;
+		if ($avp(pbxtry) < 3) {
+			$avp(pbxtry) = $avp(pbxtry) + 1;
+			$du = "sip:__SIP_IP__:__FS_PORT__";
+			t_on_failure("PBX_SILENT");
+			t_on_reply("RTP_REPLY");
+			t_relay();
+			exit;
+		}
+		rtpengine_delete();
+	}
 }
 
 # WebSocket client relayed by the web console's TLS proxy (nginx on the host, 127.0.0.1 -> :8088)
@@ -264,9 +338,7 @@ route[CARRIER] {
 		$var(dv) = $(hdr(Diversion){re.subst,/^[^<]*<?(sips?|tel):([^@;>]+).*$/\2/});
 		if ($var(dv) =~ "^\+?[0-9]{3,16}$") append_hf("X-Zen-Diversion: $var(dv)\r\n");
 	}
-	route(RTP_TO_PBX);
-	$du = "sip:__SIP_IP__:__FS_PORT__";
-	route(RELAY);
+	route(TO_PBX);
 }
 
 # A trunk's REGISTER (FreeSWITCH gateway -> carrier, ADR 0014): the carrier must send calls to this
@@ -479,13 +551,14 @@ route[WITHINDLG] {
 # FreeSWITCH gets plain RTP from RTPEngine on loopback.
 # Note: RTPEngine wants the answer's direction= pair in the reverse order of the offer's.
 route[RTP_TO_PBX] {
-	if (!has_body("application/sdp")) return;
+	if (!has_body("application/sdp")) return 1;
 	$avp(rtpcommon) = "trust-address replace-origin replace-session-connection";
 	$avp(rtpanswer) = "direction=priv direction=pub " + $avp(rtpcommon);
 	# browsers: one telephone-event (8000) per call; see RTP_FROM_PBX
 	if (proto == WS || proto == WSS) $avp(rtpcommon) = $avp(rtpcommon) + " codec-strip=telephone-event/48000";
-	rtpengine_offer("direction=pub direction=priv $avp(rtpcommon) ICE=remove rtcp-mux-demux transport-protocol=RTP/AVP");
 	t_on_reply("RTP_REPLY");
+	if (!rtpengine_offer("direction=pub direction=priv $avp(rtpcommon) ICE=remove rtcp-mux-demux transport-protocol=RTP/AVP")) return -1;
+	return 1;
 }
 
 # FreeSWITCH -> endpoint offer: match what the endpoint registered with.

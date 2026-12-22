@@ -329,6 +329,14 @@ paths:
         "206": { description: Part of the recording (Range) }
         "403": { description: Not the caller's call }
         "404": { description: "No such call, not recorded (not_recorded) or file missing (recording_missing)" }
+  /status-page:
+    get:
+      summary: The public status page's content (services/ops, ADR 0170), without signing in. 404 while the page is off
+      security: []
+      responses:
+        "200": { description: The parts of the product with their state and 90 days of history, and notices }
+        "404": { description: The page is off }
+        "503": { description: The monitoring service does not answer }
   /services:
     get: { summary: "Which ZenConnect services this console can reach ({items: [{name, available}]})", responses: { "200": { description: OK } } }
   /svc/{service}/{path}:

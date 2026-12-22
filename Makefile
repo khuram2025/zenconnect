@@ -11,7 +11,7 @@ P1M_CHECKS  ?=
 P1N_CHECKS  ?=
 P1O_CHECKS  ?=
 
-.PHONY: up down test test-phase0 test-phase1 test-phase1b test-phase1c test-phase1d test-phase1e test-phase1l test-phase1m test-phase1n test-phase1o test-phase1p test-phase2a test-phase2b test-phase2c test-phase2d test-phase2e test-phase2f test-phase2g test-phase2h test-phase2i test-phase2j test-phase2k test-phase2l test-phase2m test-phase2n test-phase2p test-kb-scale test-phase2q test-phase2r test-phase4a test-phase6a test-phase2o test-phase4b test-phase2w test-phase3a test-phase3b test-phase2s test-phase2t test-phase3c test-phase5a test-phase6c test-phase6d test-phase4c test-phase4d test-phase5b test-phase2u test-phase2v test-phase6e test-phase6f test-phase6g test-phase6h test-phase6i test-phase6j test-phase6k test-phase6l test-phase6m test-phase6n test-phase6o test-phase7a test-phase7b test-phase9a test-phase9c test-journeys ps logs env migrate provision demo demo-reset demo-remove demo-status test-demo
+.PHONY: up down test test-phase0 test-phase1 test-phase1b test-phase1c test-phase1d test-phase1e test-phase1l test-phase1m test-phase1n test-phase1o test-phase1p test-phase2a test-phase2b test-phase2c test-phase2d test-phase2e test-phase2f test-phase2g test-phase2h test-phase2i test-phase2j test-phase2k test-phase2l test-phase2m test-phase2n test-phase2p test-kb-scale test-phase2q test-phase2r test-phase4a test-phase6a test-phase2o test-phase4b test-phase2w test-phase3a test-phase3b test-phase2s test-phase2t test-phase3c test-phase5a test-phase6c test-phase6d test-phase4c test-phase4d test-phase5b test-phase2u test-phase2v test-phase6e test-phase6f test-phase6g test-phase6h test-phase6i test-phase6j test-phase6k test-phase6l test-phase6m test-phase6n test-phase6o test-phase7a test-phase7b test-phase9a test-phase9c test-journeys test-load test-rollout test-pair ps logs env migrate provision demo demo-reset demo-remove demo-status test-demo
 
 env:
 	bash $(COMPOSE_DIR)/gen-env.sh
@@ -277,6 +277,18 @@ test-phase0:
 
 test-phase1:
 	bash tests/phase1_test.sh $(P1_CHECKS)
+
+# Only on a test system of its own: these fill the machine with calls, or restart and switch off the phone system.
+# They refuse to start without the word below, e.g. LOAD_TEST_ISOLATED=yes make test-load ARGS="--levels 50,100".
+test-load:
+	python3 tests/load/calls.py $(ARGS)
+
+test-rollout:
+	bash tests/rollout_test.sh $(CHECKS)
+
+# Two servers and a witness on one machine; needs root and PAIR_TEST_ISOLATED=yes.
+test-pair:
+	bash deploy/appliance/test/pair.sh $(STEPS)
 
 ps:
 	$(COMPOSE) ps

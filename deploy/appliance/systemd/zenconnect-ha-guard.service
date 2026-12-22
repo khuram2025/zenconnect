@@ -1,0 +1,15 @@
+# Stops the phone system on this server when its lease ran out and the agent did not act (it crashed or hangs),
+# so that the two servers never work at the same time. On purpose not tied to the agent's service.
+[Unit]
+Description=ZenConnect pair guard
+After=docker.service
+
+[Service]
+Environment=ZC_ROOT=/opt/zenconnect
+ExecStart=/usr/local/sbin/zenctl ha guard
+Restart=always
+RestartSec=1
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

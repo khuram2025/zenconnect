@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -34,6 +35,9 @@ type RunFile struct {
 
 const RunFormat = "zenconnect-backup-run/v1"
 
+// What zenctl reports: a backup, the monthly drill in a scratch database, a restore of the whole server.
+var runKinds = map[string]bool{"backup": true, "restore_test": true, "restore": true}
+
 var sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // BackupSource reads zenctl's status files into ops_backup_runs and summarises the runs.
@@ -60,7 +64,7 @@ func (b *BackupSource) Ingest(ctx context.Context) error {
 				continue
 			}
 			var r RunFile
-			if json.Unmarshal(raw, &r) != nil || r.Format != RunFormat || !store.IsUUID(r.ID) || (r.Kind != "backup" && r.Kind != "restore_test") || r.StartedAt.IsZero() {
+			if json.Unmarshal(raw, &r) != nil || r.Format != RunFormat || !store.IsUUID(r.ID) || !runKinds[r.Kind] || r.StartedAt.IsZero() {
 				bad = append(bad, filepath.Base(f))
 				continue
 			}
@@ -83,11 +87,35 @@ func (b *BackupSource) Ingest(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := b.ingestTakeover(ctx); err != nil {
+		return err
+	}
 	if len(bad) > 0 {
 		sort.Strings(bad)
 		return fmt.Errorf("unreadable status files: %v", bad)
 	}
 	return nil
+}
+
+// ingestTakeover keeps the last change of the server at work, with the time nobody could call.
+func (b *BackupSource) ingestTakeover(ctx context.Context) error {
+	p, err := ReadPair(b.Dir)
+	if err != nil || p == nil || p.Last == nil || p.Last.Reason == "start" || p.Last.At.IsZero() {
+		return nil // an unreadable file is reported by the check of the pair
+	}
+	t := p.Last
+	// The same change always gets the same id, from whichever server it is read.
+	h := sha256.Sum256(fmt.Appendf(nil, "takeover %s %d %s", t.To, t.Epoch, t.At.UTC().Format(time.RFC3339Nano)))
+	h[6], h[8] = h[6]&0x0f|0x80, h[8]&0x3f|0x80 // version 8: made by a rule of our own
+	id := fmt.Sprintf("%x-%x-%x-%x-%x", h[0:4], h[4:6], h[6:8], h[8:10], h[10:16])
+	ms := int64(max(t.Seconds, 0) * 1000)
+	rep, _ := json.Marshal(map[string]any{"from": t.From, "to": t.To, "reason": t.Reason})
+	return b.DB.Tx(ctx, store.Scope{Site: true}, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO ops_backup_runs (id, kind, started_at, finished_at, ok, duration_ms, report)
+			VALUES ($1, 'takeover', $2, $3, true, $4, $5) ON CONFLICT (id) DO NOTHING`,
+			id, t.At.Add(-time.Duration(ms)*time.Millisecond), t.At, ms, rep)
+		return err
+	})
 }
 
 func clipS(s string, n int) string {
@@ -143,6 +171,9 @@ func (b *BackupSource) Summary(ctx context.Context) (Backups, error) {
 		if rok != nil {
 			t := rok.StartedAt
 			out.LastRestoreOK = &t
+		}
+		if out.LastRecovery, err = latest("restore", true); err != nil {
+			return err
 		}
 		out.Configured = out.LastBackup != nil
 		return nil

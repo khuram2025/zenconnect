@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/khuram2025/zenconnect/deploy/appliance/zenctl/internal/rollout"
 )
 
 const ConfigName = "appliance.json"
@@ -50,6 +52,19 @@ type Config struct {
 	AddressKeys []string `json:"address_keys"`
 	// ToolService is the compose service whose image provides tar for volume backups.
 	ToolService string `json:"tool_service"`
+	// Rollout sorts the services by what replacing them does to calls (default: the ones of the
+	// ZenConnect stack).
+	Rollout *rollout.Plan `json:"rollout,omitempty"`
+	// RollingBlocked is set by a release whose database changes the release before it cannot work
+	// with. It says why; such a release only installs with the stack stopped.
+	RollingBlocked string `json:"rolling_blocked,omitempty"`
+}
+
+func (c *Config) RolloutPlan() rollout.Plan {
+	if c.Rollout != nil {
+		return *c.Rollout
+	}
+	return rollout.DefaultPlan()
 }
 
 func LoadConfig(stackDir string) (*Config, error) {

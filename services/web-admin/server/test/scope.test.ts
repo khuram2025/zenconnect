@@ -82,7 +82,7 @@ suite("Supervisors scoped by queue (P6-05)", () => {
 
   beforeAll(async () => {
     dbi = await freshDatabase();
-    h = await makeApp(dbi);
+    h = await makeApp(dbi, { sharedAnswerMs: 60_000 }); // as in production, where people share the start page's figures
     const creds = await bootstrapAdmin(h.db);
     root = client(h.app);
     expect((await root.login(creds.email, creds.password)).status).toBe(200);
@@ -152,6 +152,80 @@ suite("Supervisors scoped by queue (P6-05)", () => {
     // Administrators, including one who is also a supervisor, still see everything.
     expect(await list("boss")).toHaveLength(4);
     expect(await list("admin")).toHaveLength(4);
+  });
+
+  it("limits the start page and the call list the same way, also while others share an answer", async () => {
+    const calls = async (who: string) => {
+      const o = await c[who]!.get(`/tenants/${acme}/overview?time_zone=UTC`);
+      const l = await c[who]!.get(`/tenants/${acme}/cdrs?metrics=1`);
+      expect([o.status, l.status]).toEqual([200, 200]);
+      const ids = (items: any[]) => items.map((i) => i.id).sort();
+      expect(ids(o.body.recent_calls)).toEqual(ids(l.body.items));
+      expect(o.body.hourly.reduce((n: number, x: any) => n + x.calls, 0)).toBe(l.body.items.length);
+      expect(o.body.today.calls).toBeLessThanOrEqual(l.body.items.length); // the calls are an hour old
+      expect(l.body.metrics.total).toBe(l.body.items.length);
+      return ids(l.body.items);
+    };
+    const all = Object.values(cdr).sort();
+    const saras = [cdr.salesQueue, cdr.bobDirect, cdr.saraOwn].sort();
+    expect(await calls("admin")).toEqual(all);
+    expect(await calls("sara")).toEqual(saras);
+    expect(await calls("sam")).toEqual([]);
+    expect(await calls("boss")).toEqual(all);
+    expect((await c.bob!.get(`/tenants/${acme}/overview`)).status).toBe(403);
+    expect((await c.bob!.get(`/tenants/${acme}/cdrs`)).status).toBe(403);
+  });
+
+  it("limits call costs, usage, quotas, blocks and call alerts to their agents", async () => {
+    for (const [i, [type, id]] of ([["extension", "1002"], ["extension", "1003"], ["company", ""]] as const).entries()) {
+      await dbi.admin.query("INSERT INTO call_usage VALUES ($1, $2, $3, 'day', (now() AT TIME ZONE 'Asia/Dubai')::date, 'mobile', 1, 60, 1)", [acme, type, id]);
+      await dbi.admin.query("INSERT INTO call_quotas (tenant_id, name, subject_type, subject_id, period, max_minutes) VALUES ($1, $2, $3, $4, 'day', 100)", [acme, `Quota ${i}`, type, id]);
+      await dbi.admin.query("INSERT INTO call_policy_blocks (tenant_id, subject_type, subject_id, reason, message) VALUES ($1, $2, $3, 'manual', 'Stopped')", [acme, type, id]);
+      await dbi.admin.query("INSERT INTO call_policy_alerts (tenant_id, kind, subject_type, subject_id, dedupe_key, message) VALUES ($1, 'blocked', $2, $3, $4, 'Stopped')", [acme, type, id, `k${i}`]);
+      if (type === "company") continue;
+      await dbi.admin.query(
+        `INSERT INTO call_charges (cdr_id, tenant_id, call_uuid, start_stamp, extension, dialed_e164, call_class, billsec, billed_seconds, cost, currency)
+         VALUES ($1, $2, gen_random_uuid(), now(), $3, '+971500000009', 'mobile', 60, 60, 1, 'AED')`, [9000 + i, acme, id]);
+      // A refused call, for the report's "denied" part.
+      await dbi.admin.query(
+        `INSERT INTO cdrs (tenant_id, call_uuid, caller_id_number, caller_extension, destination_number, context, start_stamp, end_stamp, duration, billsec, hangup_cause, route_tag)
+         VALUES ($1, gen_random_uuid(), $2, $2, '900', 'default', now(), now(), 0, 0, 'CALL_REJECTED', $3)`, [acme, id, `denied_${id}`]);
+    }
+    const day = `from=${encodeURIComponent(new Date(Date.now() - 3600e3).toISOString())}&to=${encodeURIComponent(new Date(Date.now() + 3600e3).toISOString())}`;
+    const seen = async (who: string) => {
+      const get = async (path: string) => {
+        const r = await c[who]!.get(`/tenants/${acme}/call-rules/${path}`);
+        expect([path, r.status]).toEqual([path, 200]);
+        return r.body;
+      };
+      const subjects = (rows: any[]) => rows.map((x) => x.subject_id).sort();
+      const report = await get(`report?${day}&group_by=extension`);
+      const alerts = await get("alerts");
+      return {
+        charges: (await get("charges")).items.map((x: any) => x.extension).sort(),
+        asked: (await get("charges?extension=1003")).items.length,
+        report: report.rows.map((x: any) => x.key).sort(),
+        days: (await get(`report?${day}&group_by=day`)).rows.reduce((n: number, x: any) => n + x.calls, 0),
+        denied: report.denied.map((x: any) => x.reason).sort(),
+        usage: subjects((await get("usage?period=day")).rows),
+        quotas: subjects((await get("quotas")).items),
+        blocks: subjects((await get("blocks")).items),
+        alerts: subjects(alerts.items),
+        unacknowledged: alerts.unacknowledged,
+      };
+    };
+    const all = {
+      charges: ["1002", "1003"], asked: 1, report: ["1002", "1003"], days: 2, denied: ["denied_1002", "denied_1003"],
+      usage: ["", "1002", "1003"], quotas: ["", "1002", "1003"], blocks: ["", "1002", "1003"], alerts: ["", "1002", "1003"], unacknowledged: 3,
+    };
+    const none = { charges: [], asked: 0, report: [], days: 0, denied: [], usage: [], quotas: [], blocks: [], alerts: [], unacknowledged: 0 };
+    expect(await seen("admin")).toEqual(all);
+    expect(await seen("boss")).toEqual(all);
+    expect(await seen("sara")).toEqual({
+      charges: ["1002"], asked: 0, report: ["1002"], days: 1, denied: ["denied_1002"], usage: ["1002"], quotas: ["1002"], blocks: ["1002"], alerts: ["1002"], unacknowledged: 1,
+    });
+    expect(await seen("sam")).toEqual(none);
+    await dbi.admin.query("DELETE FROM cdrs WHERE route_tag LIKE 'denied_%'"); // the call lists below count calls
   });
 
   it("lets a limited supervisor play only in-scope recordings", async () => {

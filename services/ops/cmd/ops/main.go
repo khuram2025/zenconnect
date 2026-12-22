@@ -32,6 +32,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/ops/internal/auth"
 	"github.com/khuram2025/zenconnect/services/ops/internal/cfgsync"
 	"github.com/khuram2025/zenconnect/services/ops/internal/events"
+	"github.com/khuram2025/zenconnect/services/ops/internal/history"
 	"github.com/khuram2025/zenconnect/services/ops/internal/licence"
 	"github.com/khuram2025/zenconnect/services/ops/internal/logs"
 	"github.com/khuram2025/zenconnect/services/ops/internal/probe"
@@ -303,7 +304,7 @@ func run(log *slog.Logger, logStore *logs.Store) error {
 		Targets: targets, DB: db, NATSMonitorURL: os.Getenv("OPS_NATS_MONITOR_URL"),
 		ValkeyPassword: os.Getenv("VALKEY_PASSWORD"), Disks: disks, CertsDir: os.Getenv("OPS_CERTS_DIR"), Queues: queues,
 		Trunks: trunks, Host: host,
-		Backups: backups.Summary,
+		Backups: backups.Summary, PairDir: backups.Dir,
 		Licence: func(ctx context.Context) (probe.LicenceInfo, error) {
 			st, err := lic.Status(ctx)
 			if err != nil {
@@ -352,6 +353,7 @@ func run(log *slog.Logger, logStore *logs.Store) error {
 	if d, err := time.ParseDuration(os.Getenv("OPS_INTERVAL")); err == nil && d >= time.Second {
 		interval = d
 	}
+	recorder, statusPage := &history.Recorder{DB: db}, &history.Status{DB: db}
 	var checked atomic.Bool
 	var lastDur atomic.Int64
 	go func() {
@@ -365,6 +367,10 @@ func run(log *slog.Logger, logStore *logs.Store) error {
 			if _, err := engine.Evaluate(ctx, snap); err != nil {
 				log.Warn("alert evaluation", "err", err)
 			}
+			if err := recorder.Add(ctx, snap); err != nil {
+				log.Warn("metrics history", "err", err)
+			}
+			statusPage.Observe(snap)
 			checked.Store(true)
 			if time.Since(lastPurge) > 24*time.Hour {
 				lastPurge = time.Now()
@@ -387,7 +393,7 @@ func run(log *slog.Logger, logStore *logs.Store) error {
 	own := []string{"ai-gateway", "voice-agent"}
 	srv := &server.Server{
 		Verifier: ver, DB: db, Collector: col, Engine: engine, Alerts: pg, Logs: logStore, Licence: lic, Backups: backups,
-		Config: &cfgsync.Service{DB: db}, Log: log, Version: env("ZC_VERSION", version), Hostname: hostname,
+		Config: &cfgsync.Service{DB: db}, StatusPage: statusPage, Log: log, Version: env("ZC_VERSION", version), Hostname: hostname,
 		Deployment: deployment, SiteCompany: os.Getenv("ZC_SITE_COMPANY_ID"),
 		MetricsToken: os.Getenv("OPS_METRICS_TOKEN"), OwnMetrics: own,
 		Ready: checked.Load, LastCollect: func() time.Duration { return time.Duration(lastDur.Load()) },

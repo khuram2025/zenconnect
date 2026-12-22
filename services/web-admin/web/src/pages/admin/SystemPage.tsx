@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import {
   Activity, AlertTriangle, Archive, BellRing, CheckCircle2, CircleDashed, Database, Download, FileKey2, HardDrive,
-  History, LifeBuoy, RotateCcw, Search, ServerCog, ShieldCheck, Trash2, Upload, XCircle,
+  History, LifeBuoy, RotateCcw, Search, ServerCog, ShieldCheck, Timer, Trash2, Upload, XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiError, errorText } from "@/lib/api";
@@ -21,6 +21,8 @@ import { Switch } from "@/components/ui/switch";
 import { Dialog } from "@/components/ui/dialog";
 import { EmptyState, PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 import { ConfirmDelete, Tabs } from "@/components/admin";
+import { CapacityTab, StandbyCard, TAKEOVER_REASON, type Standby } from "./SystemCapacity";
+import { StatusPageTab } from "./SystemStatusPage";
 
 // ---- shapes (services/ops/openapi.yaml) ----
 
@@ -31,7 +33,7 @@ interface Alert {
   summary: string; value?: string; started_at: string; last_seen_at: string; resolved_at?: string | null; acked_by?: string; acked_at?: string | null;
 }
 interface BackupRun {
-  id: string; kind: "backup" | "restore_test"; started_at: string; finished_at?: string | null; ok: boolean; error?: string; file_name?: string;
+  id: string; kind: "backup" | "restore_test" | "takeover" | "restore"; started_at: string; finished_at?: string | null; ok: boolean; error?: string; file_name?: string;
   size_bytes?: number; sha256?: string; encrypted?: boolean | null; duration_ms?: number; report?: Record<string, unknown>;
 }
 interface Status {
@@ -46,8 +48,9 @@ interface Status {
   connectors: Array<{ id: string; name: string; kind: string; status: string; detail?: string }>;
   ai_providers: Array<{ id: string; name: string; provider: string; status: string }>;
   alerts_firing: Alert[];
+  standby?: Standby | null;
   licence?: { state: string; message?: string };
-  backups?: { configured: boolean; last_backup?: BackupRun; last_success?: string; last_restore_test?: BackupRun; last_restore_ok?: string };
+  backups?: { configured: boolean; last_backup?: BackupRun; last_success?: string; last_restore_test?: BackupRun; last_restore_ok?: string; last_recovery?: BackupRun };
   collect_errors?: string[];
 }
 interface Rule { id: string; severity: string; area: string; title: string; when: string; for: string; action: string }
@@ -157,6 +160,8 @@ function StatusTab({ tid, st }: { tid: string; st: Status }) {
           </ul>
         </Card>
       )}
+
+      {st.standby && <StandbyCard s={st.standby} />}
 
       {st.services && (
         <Card>
@@ -525,22 +530,35 @@ function LogsTab({ tid }: { tid: string }) {
 
 // ---- Backups ----
 
+const RUN_KIND: Record<BackupRun["kind"], string> = { backup: "Backup", restore_test: "Restore drill", takeover: "Takeover by the standby server", restore: "Server restored from a backup" };
+const RESTORE_STEP: Record<string, string> = { unpack: "unpack", stop: "stop services", files: "files", database: "database", checks: "checks", start: "start services" };
+const span = (ms = 0) => { const s = Math.max(1, Math.round(ms / 1000)); return s < 120 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; };
+/** The parts of a restore with their times, from zenctl's report. */
+function RestoreSteps({ report }: { report?: BackupRun["report"] }) {
+  const steps = (report?.steps ?? []) as { name: string; seconds: number }[];
+  if (!Array.isArray(steps) || steps.length === 0) return null;
+  return <div className="mt-0.5 text-[12px] text-muted-fg">{steps.map((s) => `${RESTORE_STEP[s.name] ?? s.name} ${Math.round(s.seconds)} s`).join(", ")}</div>;
+}
+
 function BackupsTab({ tid }: { tid: string }) {
   const res = useQuery({ queryKey: ["ops", tid, "backups"], queryFn: () => ops<{ summary: Status["backups"]; runs: BackupRun[]; status_dir_mounted: boolean }>(tid, "system/backups") });
   const runs = res.data?.runs ?? [];
   const sum = res.data?.summary;
   const drill = sum?.last_restore_test;
+  const recovery = sum?.last_recovery;
   return (
     <div className="space-y-4">
-      <div className="grid gap-3 sm:grid-cols-3">
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Tile icon={<Archive className="h-4 w-4" />} label="Last backup" value={sum?.last_backup ? relative(sum.last_backup.started_at) : "None"}
           tone={!sum?.last_backup ? "neutral" : sum.last_backup.ok ? "success" : "danger"} sub={sum?.last_backup ? (sum.last_backup.ok ? `${bytes(sum.last_backup.size_bytes)}, encrypted` : `Failed: ${sum.last_backup.error}`) : "Set up scheduled backups (runbook below)"} />
         <Tile icon={<RotateCcw className="h-4 w-4" />} label="Last restore drill" value={drill ? relative(drill.started_at) : "None"}
-          tone={!drill ? "neutral" : drill.ok ? "success" : "danger"} sub={drill ? (drill.ok ? `Restored and checked in ${Math.round((drill.duration_ms ?? 0) / 1000)} s (target 2 h)` : `Failed: ${drill.error}`) : "Runs monthly once backups are set up"} />
+          tone={!drill ? "neutral" : drill.ok ? "success" : "danger"} sub={drill ? (drill.ok ? `Restored and checked in ${span(drill.duration_ms)} (target ${Number(drill.report?.target_minutes ?? 120)} min)` : `Failed: ${drill.error}`) : "Runs monthly once backups are set up"} />
+        <Tile icon={<Timer className="h-4 w-4" />} label="Time to recover the server" value={recovery ? span(recovery.duration_ms) : "Not measured"} tone={recovery ? "success" : "neutral"}
+          sub={recovery ? `Whole server restored ${relative(recovery.started_at)}, calls possible after this time` : "Restore a backup onto a spare server twice a year"} />
         <Tile icon={<ShieldCheck className="h-4 w-4" />} label="Where backups go" value="Your storage" sub="Daily, encrypted, kept 7 days and 3 months" />
       </div>
       <Card>
-        <CardHeader title="Runs" description="Backups and restore drills reported by the appliance. A failed or missing backup raises an alert. Setting up, and restoring onto new hardware: docs/runbooks/backup-restore.md." />
+        <CardHeader title="Runs" description="Backups, restore drills, restores and takeovers reported by the appliance. Took is how long a restore needed, or how long nobody could call. A failed or missing backup raises an alert. Setting up, and restoring onto new hardware: docs/runbooks/backup-restore.md." />
         {runs.length === 0 ? <EmptyState icon={<Database />} title="No scheduled backup has run yet" description="Write /opt/zenconnect/backup-policy.json and turn on the zenconnect-backup and zenconnect-restore-test timers." /> : (
           <div className="overflow-x-auto">
             <Table aria-label="Backup runs">
@@ -549,11 +567,13 @@ function BackupsTab({ tid }: { tid: string }) {
                 {runs.map((r) => (
                   <tr key={r.id}>
                     <Td className="whitespace-nowrap text-muted-fg">{dateTime(r.started_at)}</Td>
-                    <Td>{r.kind === "backup" ? "Backup" : "Restore drill"}</Td>
+                    <Td>{RUN_KIND[r.kind]}</Td>
                     <Td>{r.ok ? <Badge tone="success">passed</Badge> : <Badge tone="danger">failed</Badge>}{r.error && <div className="mt-0.5 text-[12px] text-danger">{r.error}</div>}
-                      {r.kind === "restore_test" && r.ok && r.report && <div className="mt-0.5 text-[12px] text-muted-fg">{String(r.report.tables ?? "?")} tables, {String(r.report.rows_counted ?? 0)} rows checked</div>}</Td>
+                      {r.kind === "takeover" && <div className="mt-0.5 text-[12px] text-muted-fg">From {String(r.report?.from ?? "?")} to {String(r.report?.to ?? "?")}, {TAKEOVER_REASON[String(r.report?.reason)] ?? "started"}</div>}
+                      {r.kind === "restore_test" && r.ok && r.report && <div className="mt-0.5 text-[12px] text-muted-fg">{String(r.report.tables ?? "?")} tables, {String(r.report.rows_counted ?? 0)} rows checked</div>}
+                      {(r.kind === "restore_test" || r.kind === "restore") && <RestoreSteps report={r.report} />}</Td>
                     <Td className="font-mono text-[12px]">{r.file_name}{r.size_bytes ? <span className="block text-muted-fg">{bytes(r.size_bytes)}{r.encrypted ? " · encrypted" : ""}</span> : null}</Td>
-                    <Td className="whitespace-nowrap text-muted-fg">{r.duration_ms ? `${Math.max(1, Math.round(r.duration_ms / 1000))} s` : ""}</Td>
+                    <Td className="whitespace-nowrap text-muted-fg">{r.duration_ms ? span(r.duration_ms) : ""}</Td>
                   </tr>
                 ))}
               </tbody>
@@ -827,8 +847,8 @@ function TransferTab({ tid }: { tid: string }) {
 
 // ---- page ----
 
-type Tab = "status" | "alerts" | "logs" | "backups" | "licence" | "history" | "transfer";
-const TABS: Tab[] = ["status", "alerts", "logs", "backups", "licence", "history", "transfer"];
+type Tab = "status" | "capacity" | "alerts" | "logs" | "backups" | "licence" | "history" | "transfer" | "public";
+const TABS: Tab[] = ["status", "capacity", "alerts", "logs", "backups", "licence", "history", "transfer", "public"];
 
 export function SystemPage() {
   const tid = useTenantId();
@@ -847,10 +867,12 @@ export function SystemPage() {
   const firing = status.data?.alerts_firing.length ?? 0;
   const tabs: Array<{ id: Tab; label: ReactNode }> = [
     { id: "status", label: "Status" },
+    ...(site ? [{ id: "capacity" as Tab, label: "Capacity" }] : []),
     { id: "alerts", label: <>Alerts{firing > 0 && <span className="rounded-full bg-danger px-1.5 text-[11px] text-white">{firing}</span>}</> },
     ...(site && admin ? [{ id: "logs" as Tab, label: "Logs" }] : []),
     ...(site ? [{ id: "backups" as Tab, label: "Backups" }, { id: "licence" as Tab, label: "Licence" }] : []),
     ...(admin ? [{ id: "history" as Tab, label: "Change history" }, { id: "transfer" as Tab, label: "Export and import" }] : []),
+    ...(site && admin ? [{ id: "public" as Tab, label: "Public page" }] : []),
   ];
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
@@ -860,6 +882,8 @@ export function SystemPage() {
         {tab === "status" && (status.isLoading ? <Skeleton className="h-64" /> : status.data ? <StatusTab tid={tid} st={status.data} /> : (
           <Card><EmptyState icon={<FileKey2 />} title="Status is not available yet" description={status.error ? errorText(status.error) : undefined} /></Card>
         ))}
+        {tab === "capacity" && <CapacityTab tid={tid} />}
+        {tab === "public" && <StatusPageTab tid={tid} />}
         {tab === "alerts" && <AlertsTab tid={tid} admin={admin} site={site} />}
         {tab === "logs" && <LogsTab tid={tid} />}
         {tab === "backups" && <BackupsTab tid={tid} />}

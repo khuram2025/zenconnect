@@ -59,7 +59,7 @@ export async function freshDatabase(): Promise<{ name: string; admin: pg.Client;
   };
 }
 
-export async function makeApp(dbInfo: { name: string; host: string; port: number }, opts: { simulate?: boolean; deployment?: "appliance" | "multi"; siteCompany?: string; livekit?: boolean; webRoot?: string } = {}) {
+export async function makeApp(dbInfo: { name: string; host: string; port: number }, opts: { simulate?: boolean; deployment?: "appliance" | "multi"; siteCompany?: string; livekit?: boolean; webRoot?: string; sharedAnswerMs?: number } = {}) {
   const cfg = loadConfig({
     NODE_ENV: "test",
     PGHOST: process.env.TEST_PGHOST ?? dbInfo.host,
@@ -76,6 +76,7 @@ export async function makeApp(dbInfo: { name: string; host: string; port: number
     // Meetings: point at a LiveKit (or a test stand-in) given by the test's environment.
     ...(opts.livekit ? { LIVEKIT_URL: process.env.LIVEKIT_URL, LIVEKIT_API_KEY: process.env.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: process.env.LIVEKIT_API_SECRET } : {}),
   });
+  if (opts.sharedAnswerMs !== undefined) cfg.sharedAnswerMs = opts.sharedAnswerMs;
   const db = new Db(cfg.db);
   const sessions = new MemorySessions(3600);
   const { issuer } = await TokenIssuer.create(null);
