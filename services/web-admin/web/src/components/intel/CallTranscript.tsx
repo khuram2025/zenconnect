@@ -59,7 +59,7 @@ export function CallTranscript({ d, pb, evidence, focus, embedded }: {
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
-  if (d.call.placeholder) return <EmptyState icon={<Languages/>} title="Legacy speech markers" description="No usable words were stored. Reprocess the original recording if available."/>;
+  if (d.call.placeholder) return <EmptyState icon={<Languages/>} title="No real transcript for this call" description="Speech-to-text was not set up when this call was processed, so its words were not written down. Once an administrator has set it up, the recording can be processed again."/>;
   if (lines.length === 0) {
     const why = d.call.processing==="failed"?"Transcription failed. An administrator can retry the recording.":d.call.processing==="done"?"No speech was detected in the recording.":d.call.handled_by === "none" ? "Nobody spoke to the customer on this call."
       : d.parts.some((p) => p.post_call_status !== "done" && p.post_call_status !== "none") ? "The transcript is still being written. It appears here when it is ready."

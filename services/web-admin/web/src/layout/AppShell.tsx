@@ -365,7 +365,7 @@ function TeamBadge() {
   const c = useCollab();
   if (!c?.enabled || c.unread === 0) return null;
   return (
-    <span className={cn("ml-auto min-w-[20px] rounded-full px-1.5 text-center text-[11px] font-semibold leading-[18px] text-white", c.mentions > 0 ? "bg-danger" : "bg-primary")}>
+    <span className={cn("ml-auto min-w-[20px] rounded-full px-1.5 text-center text-[11px] font-semibold leading-[18px]", c.mentions > 0 ? "bg-danger text-white" : "bg-primary text-primary-fg")}>
       {c.unread > 99 ? "99+" : c.unread}
     </span>
   );

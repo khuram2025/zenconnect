@@ -102,11 +102,13 @@ export function CallerExcerpt({tid,id}:{tid:string;id:string}){
 
 export function ContactHistory({tid,number}:{tid:string;number:string}){
  const value=number.trim();
- const valid=/^\+?\d{3,16}$/.test(value) && !!pilotPrefix && ![0,1,2].some(n=>value.endsWith(pilotPrefix.slice(1)+n));
+ // The pilot's three shared trunk numbers stand for many callers. Other sites have no such numbers.
+ const shared=!!pilotPrefix && [0,1,2].some(n=>value.endsWith(pilotPrefix.slice(1)+n));
+ const valid=/^\+?\d{3,16}$/.test(value) && !shared;
  const past=useCallsWith(tid,valid?value:null,4);
  return <div className="border-t pt-3">
   <b>Previous calls on your extension</b>
-  {!valid?<p className="mt-2 text-muted-fg">No distinct caller number supplied. Shared trunk history is hidden.</p>:past.isError?<p>History unavailable</p>:past.isLoading?<p>Checking call history…</p>:!past.data?.items?.length?<p className="mt-1 text-muted-fg">No previous calls with this number.</p>:past.data.items.map(c=><div key={c.id} className="flex justify-between gap-2 border-b py-2 text-xs"><span>{STATUS_LABEL[c.status]}</span><span>{relative(c.started_at)}</span></div>)}
+  {!valid?<p className="mt-2 text-muted-fg">{shared?"No distinct caller number supplied. Shared trunk history is hidden.":"No caller number on this call."}</p>:past.isError?<p>History unavailable</p>:past.isLoading?<p>Checking call history…</p>:!past.data?.items?.length?<p className="mt-1 text-muted-fg">No previous calls with this number.</p>:past.data.items.map(c=><div key={c.id} className="flex justify-between gap-2 border-b py-2 text-xs"><span>{STATUS_LABEL[c.status]}</span><span>{relative(c.started_at)}</span></div>)}
   <Link className="zc-link mt-2" to={tenantPath(tid,"phone?tab=calls")}>My call history</Link>
  </div>
 }

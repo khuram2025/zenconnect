@@ -26,6 +26,9 @@ What an operator has to know before installing this release over the December 20
 - **Agent workspace.** When a queue call rings but the browser phone does not get it, the page says so and offers to
   reconnect that phone. Somebody who called before without reaching a person is no longer shown as a new caller.
   Previous calls show on every site, queues have readable names, and the call that rings is not counted as waiting.
+- **Calls without a real transcript** say so, instead of "Legacy speech markers". They were processed without a
+  speech-to-text service, and need one before they can be processed again.
+- **Dark theme.** Labels, badges and buttons that were hard to read have more contrast.
 
 ## Alerts
 
