@@ -23,9 +23,16 @@ class Monitoring(Base):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.sent_events, self.channels = [], []
+        self.broken = []  # (start of a command, reply or exception): what FreeSWITCH does not do as asked
         real = self.esl.api
 
         async def api(cmd):
+            for prefix, reply in self.broken:
+                if cmd.startswith(prefix):
+                    self.esl.cmds.append(cmd)
+                    if isinstance(reply, str):
+                        return reply
+                    raise reply()
             if cmd == "show channels as json":
                 self.esl.cmds.append(cmd)
                 return json.dumps({"rows": self.channels})
@@ -95,11 +102,14 @@ class Monitoring(Base):
         rep = await self.start()
         self.assertEqual((rep["ok"], rep["state"], rep["mode"]), (True, "ringing", "listen"))
         cmd, = self.esl.sent("bgapi originate")
-        self.assertTrue(cmd.endswith(f"user/2001@acme.test &eavesdrop({AGENT_LEG})"))
-        for v in ("eavesdrop_whisper_aleg=false", "eavesdrop_whisper_bleg=false", "eavesdrop_enable_dtmf=false", "process_cdr=false",
+        self.assertTrue(cmd.endswith("user/2001@acme.test &park()"))
+        for v in ("eavesdrop_enable_dtmf=false", "process_cdr=false",
                   "absolute_codec_string=^^:PCMA:PCMU,"):
             self.assertIn(v, cmd)
-        await self.answered()
+        self.assertEqual(self.esl.sent("uuid_transfer"), [])
+        leg = await self.answered()
+        self.assertEqual((self.esl.vars[leg]["eavesdrop_whisper_aleg"], self.esl.vars[leg]["eavesdrop_whisper_bleg"]), ("false", "false"))
+        self.assertEqual(self.esl.sent("uuid_transfer"), [f"uuid_transfer {leg} eavesdrop:{AGENT_LEG} inline"])
         self.assertEqual(self.states(), [("active", "listen", None)])
         self.assertEqual(self.sent_events[0][:2], (TID, "monitor.leg"))
 
@@ -109,8 +119,8 @@ class Monitoring(Base):
         self.esl.vars[lost] = {"read_rate": "48000"}
         self.ctl.agent_legs = {lost: record, AGENT_LEG: record}
         self.assertTrue((await self.start())["ok"])
-        self.assertTrue(self.esl.sent("bgapi originate")[0].endswith(f"&eavesdrop({AGENT_LEG})"))
-        await self.answered()
+        leg = await self.answered()
+        self.assertEqual(self.esl.sent("uuid_transfer"), [f"uuid_transfer {leg} eavesdrop:{AGENT_LEG} inline"])
         await self.ev("CHANNEL_HANGUP_COMPLETE", lost)  # the losing phone's end is not the agent's end
         self.assertEqual(self.states(), [("active", "listen", None)])
 
@@ -139,7 +149,7 @@ class Monitoring(Base):
         self.assertEqual((v["eavesdrop_whisper_aleg"], v["eavesdrop_whisper_bleg"], v["zc_monitor_mode"]), ("false", "true", "whisper"))
         self.assertTrue((await self.start(mode="barge"))["ok"])
         self.assertEqual((v["eavesdrop_whisper_aleg"], v["eavesdrop_whisper_bleg"]), ("true", "true"))
-        self.assertEqual(self.esl.sent("uuid_transfer"), [f"uuid_transfer {leg} eavesdrop:{AGENT_LEG} inline"] * 2)
+        self.assertEqual(self.esl.sent("uuid_transfer"), [f"uuid_transfer {leg} eavesdrop:{AGENT_LEG} inline"] * 3)
         self.assertEqual([m for _, m, _ in self.states()], ["listen", "whisper", "barge"])
         self.assertEqual(len(self.esl.sent("bgapi originate")), 1)
 
@@ -170,7 +180,7 @@ class Monitoring(Base):
         await self.hung_up(browser, "LOSE_RACE")
         self.assertEqual(self.states(), [("active", "listen", None)])
         self.assertTrue((await self.start(mode="whisper"))["ok"])
-        self.assertEqual(self.esl.sent("uuid_transfer"), [f"uuid_transfer {desk} eavesdrop:{AGENT_LEG} inline"])
+        self.assertEqual(self.esl.sent("uuid_transfer"), [f"uuid_transfer {desk} eavesdrop:{AGENT_LEG} inline"] * 2)
         await self.hung_up(desk)
         self.assertEqual(self.states()[-1], ("ended", "whisper", "hung_up"))
 
@@ -195,7 +205,7 @@ class Monitoring(Base):
         await self.job(f"+OK {late}\n")  # or it was answered in that moment
         self.assertEqual(len(self.esl.sent(f"uuid_kill {late}")), 2)
         self.assertEqual(self.states(), [("ended", "listen", "stopped")])
-        self.assertEqual((self.ctl.monitors.live, self.ctl.monitors.gone), ({}, set()))
+        self.assertEqual((self.ctl.monitors.live, self.ctl.monitors.stopping), ({}, {}))
 
     async def test_an_answer_counts_when_the_result_of_the_job_is_lost(self):
         monitor.JOB_LATE_S, late = 0, monitor.JOB_LATE_S
@@ -271,7 +281,7 @@ class Monitoring(Base):
         await self.start()
         leg = await self.answered()
         self.esl.vars[leg] = {"zc_tenant_id": TID, "zc_monitor_call": CALL, "zc_monitor_target": AGENT_LEG, "zc_monitor_mode": "whisper",
-                              "zc_monitor_sup": "2001", "zc_monitor_agent": "1001"}
+                              "zc_monitor_sup": "2001", "zc_monitor_agent": "1001", "zc_monitor_notify": "true", "zc_monitor_checked": "true"}
         self.channels = [{"uuid": leg, "presence_data": f"zcmon:{MID}", "callstate": "ACTIVE"},
                          {"uuid": "44444444-2222-4333-8444-555555555555", "presence_data": f"zcmon:{MID2}", "callstate": "ACTIVE"},
                          {"uuid": AGENT_LEG, "presence_data": ""}]
@@ -286,7 +296,230 @@ class Monitoring(Base):
         self.ctl.calls[CALL] = c
         self.ctl.agent_legs.clear()
         await self.start(agent_extension="1002")
-        self.assertTrue(self.esl.sent("bgapi originate")[0].endswith(f"&eavesdrop({CALL})"))
+        leg = await self.answered()
+        self.assertEqual(self.esl.sent("uuid_transfer"), [f"uuid_transfer {leg} eavesdrop:{CALL} inline"])
+
+    # --- what cannot be confirmed ends the session, never the customer's call
+    def customer_call_untouched(self):
+        self.assertEqual(self.esl.sent(f"uuid_kill {CALL}") + self.esl.sent(f"uuid_kill {AGENT_LEG}"), [])
+
+    def assert_off(self, *legs, reason):
+        self.assertEqual(self.ctl.monitors.live, {})
+        self.assertEqual([x for x in self.states() if x[0] == "ended"], [("ended", "listen", reason)])
+        for leg in legs:
+            self.assertTrue(self.esl.sent(f"uuid_kill {leg}"))
+        self.customer_call_untouched()
+
+    async def settle(self):
+        for _ in range(40):
+            await asyncio.sleep(0)
+
+    def no_waiting(self):
+        before, monitor.RETRY_S = monitor.RETRY_S, 0
+        self.addCleanup(setattr, monitor, "RETRY_S", before)
+
+    async def test_joining_ends_when_a_check_or_the_notice_is_not_confirmed(self):
+        for prefix, reply in ((f"uuid_getvar {CALL} zc_pci_paused", TimeoutError), ("uuid_displace", TimeoutError),
+                              ("uuid_displace", "-ERR Cannot locate session!"), ("uuid_exists", TimeoutError),
+                              ("uuid_setvar", TimeoutError), ("uuid_setvar", "-ERR refused"), ("uuid_transfer", "-ERR refused"),
+                              ("uuid_transfer", ConnectionError)):
+            with self.subTest(prefix=prefix, reply=reply):
+                self.sent_events.clear()
+                self.esl.cmds.clear()
+                self.broken = []
+                self.assertTrue((await self.start())["ok"])
+                leg = await self.rings()
+                self.broken = [(prefix, reply)]
+                await self.answered(leg=leg)
+                self.assert_off(leg, reason="failed")
+                if prefix != "uuid_transfer":
+                    self.assertEqual(self.esl.sent("uuid_transfer"), [])  # so the supervisor never heard anything
+                self.assertEqual(self.ctl.monitors.stopping, {})
+
+    async def test_joining_ends_when_nobody_can_be_told(self):
+        async def down(*_):
+            raise ConnectionError
+        await self.start()
+        self.ctl.publish_core = down
+        leg = await self.answered()
+        self.assertEqual(self.ctl.monitors.live, {})
+        self.assertTrue(self.esl.sent(f"uuid_kill {leg}"))
+        self.customer_call_untouched()
+
+    async def test_a_payment_during_the_checks_wins(self):
+        await self.start()
+        leg = await self.rings()
+        real = self.ctl.getvar
+
+        async def slow(uid, name):
+            v = await real(uid, name)
+            if name == "zc_pci_paused":  # the pause comes right after the check
+                self.ctl.getvar = real
+                await self.ctl.pci(TID, {"call_id": CALL}, True)
+            return v
+        self.ctl.getvar = slow
+        await self.answered(leg=leg)
+        self.assert_off(leg, reason="payment")
+        self.assertEqual(self.esl.sent("uuid_transfer"), [])
+
+    async def two_supervisors(self):
+        await self.start()
+        first = await self.answered()
+        await self.start(monitor_id=MID2, supervisor_extension="2002")
+        second = await self.answered(MID2)
+        self.sent_events.clear()
+        return first, second
+
+    async def test_a_payment_that_cannot_silence_one_supervisor_ends_that_one_and_silences_the_next(self):
+        self.esl.vars[CALL]["zen_recording"] = "/rec/x.wav"
+        for reply in (TimeoutError, "-ERR refused"):
+            with self.subTest(reply=reply):
+                first, second = await self.two_supervisors()
+                self.broken = [(f"uuid_transfer {first} playback", reply)]
+                rep = await self.ctl.pci(TID, {"call_id": CALL}, True)
+                self.assertEqual((rep["ok"], rep["recording_masked"]), (True, True))
+                self.assertTrue(self.esl.sent(f"uuid_kill {first}"))
+                self.assertTrue(self.esl.sent(f"uuid_transfer {second} playback"))
+                self.assertEqual(list(self.ctl.monitors.live), [MID2])
+                self.assertEqual([x[0] for x in self.states()], ["ended", "paused"])
+                self.customer_call_untouched()
+                self.broken = []
+                await self.ctl.monitors.stop(TID, {"monitor_id": MID2})
+                await self.ctl.pci(TID, {"call_id": CALL}, False)
+
+    async def test_a_payment_says_so_while_a_supervisor_may_still_hear(self):
+        await self.start()
+        leg = await self.answered()
+        self.no_waiting()
+        self.broken = [(f"uuid_transfer {leg}", TimeoutError), (f"uuid_kill {leg}", TimeoutError)]
+        for _ in range(2):  # a repeated pause does not hide it
+            rep = await self.ctl.pci(TID, {"call_id": CALL}, True)
+            self.assertEqual((rep["ok"], rep.get("code")), (False, "monitored"))
+        self.assert_off(leg, reason="payment")
+        self.broken = []
+        await self.settle()
+        self.assertEqual(self.ctl.monitors.stopping, {})
+        self.assertTrue((await self.ctl.pci(TID, {"call_id": CALL}, True))["ok"])
+
+    async def test_a_pause_that_fails_itself_still_silences_the_supervisor(self):
+        for prefix in (f"uuid_getvar {CALL} zc_tenant_id", f"uuid_setvar {CALL} zc_pci_paused"):
+            with self.subTest(prefix=prefix):
+                await self.start()
+                leg = await self.answered()
+                self.broken = [(prefix, TimeoutError)]
+                with self.assertRaises(TimeoutError):
+                    await self.ctl.pci(TID, {"call_id": CALL}, True)
+                self.assertTrue(self.esl.sent(f"uuid_transfer {leg} playback:silence"))
+                self.broken = []
+                await self.ctl.monitors.stop(TID, {"monitor_id": MID})
+                self.esl.vars[CALL].pop("zc_pci_paused", None)
+
+    async def test_a_resume_that_fails_ends_the_session(self):
+        await self.start()
+        leg = await self.answered()
+        await self.ctl.pci(TID, {"call_id": CALL}, True)
+        self.broken = [(f"uuid_transfer {leg} eavesdrop", TimeoutError)]
+        self.assertTrue((await self.ctl.pci(TID, {"call_id": CALL}, False))["ok"])
+        self.assert_off(leg, reason="failed")
+
+    async def test_a_hangup_that_is_not_confirmed_is_repeated_for_every_phone(self):
+        await self.start()
+        legs = [await self.rings(), await self.rings()]
+        self.no_waiting()
+        self.broken = [("uuid_kill", TimeoutError)]
+        self.assertEqual((await self.ctl.monitors.stop(TID, {"monitor_id": MID}))["code"], "failed")
+        self.assert_off(*legs, reason="stopped")
+        self.assertEqual(set(self.ctl.monitors.stopping), set(legs))
+        self.broken = []
+        await self.settle()
+        self.assertEqual(self.ctl.monitors.stopping, {})
+        self.assertTrue((await self.ctl.monitors.stop(TID, {"monitor_id": MID}))["ok"])
+
+    async def test_a_change_that_is_not_confirmed_ends_the_session(self):
+        for prefix in ("uuid_setvar", "uuid_transfer"):
+            with self.subTest(prefix=prefix):
+                await self.start()
+                leg = await self.answered()
+                self.broken = [(prefix, TimeoutError)]
+                self.assertEqual((await self.start(mode="barge"))["code"], "failed")
+                self.assertEqual(self.ctl.monitors.live, {})
+                self.assertTrue(self.esl.sent(f"uuid_kill {leg}"))
+                self.customer_call_untouched()
+                self.broken = []
+        await self.start()
+        await self.answered()
+        self.broken = [("uuid_transfer", "-ERR refused")]  # refused: the old mode goes on
+        self.assertEqual((await self.start(mode="barge"))["code"], "failed")
+        self.assertEqual(self.ctl.monitors.live[MID]["mode"], "listen")
+
+    async def test_an_originate_without_an_answer_leaves_no_phone_behind(self):
+        async def lost(_cmd):
+            raise TimeoutError
+        self.esl.bgapi = lost
+        self.assertEqual((await self.start())["code"], "failed")
+        leg = await self.rings()  # FreeSWITCH had carried it out
+        self.assert_off(leg, reason="failed")
+
+    # --- a new event socket
+    def channel(self, leg, mid=None, up=True):
+        return {"uuid": leg, "presence_data": f"zcmon:{mid}" if mid else "", "callstate": "ACTIVE" if up else "RINGING"}
+
+    async def reconnect(self):
+        self.ctl.monitors.connected()
+        await self.settle()
+
+    async def test_after_a_reconnect_the_sessions_are_compared_with_the_phones(self):
+        _, second = await self.two_supervisors()
+        orphan = "44444444-2222-4333-8444-555555555555"
+        self.channels = [self.channel(CALL), self.channel(AGENT_LEG), self.channel(second, MID2),
+                         self.channel(orphan, "55555555-2222-4333-8444-555555555555")]
+        await self.reconnect()
+        self.assertEqual(self.states(), [("ended", "listen", "hung_up")])  # the first hung up meanwhile
+        self.assertEqual(list(self.ctl.monitors.live), [MID2])
+        self.assertTrue(self.esl.sent(f"uuid_kill {orphan}"))
+        self.assertEqual(self.esl.sent(f"uuid_kill {second}"), [])
+        self.esl.vars[CALL]["zc_pci_paused"] = "true"  # a payment began meanwhile
+        await self.reconnect()
+        self.assertEqual(self.states()[-1], ("paused", "listen", None))
+        self.assertTrue(self.esl.sent(f"uuid_transfer {second} playback:silence"))
+        self.broken = [(f"uuid_getvar {CALL} zc_pci_paused", TimeoutError)]
+        await self.reconnect()
+        self.assertEqual(self.states()[-1], ("ended", "listen", "failed"))
+        self.assertTrue(self.esl.sent(f"uuid_kill {second}"))
+        self.customer_call_untouched()
+
+    async def test_after_a_reconnect_the_agents_leg_is_gone(self):
+        await self.start()
+        leg = await self.answered()
+        self.channels = [self.channel(CALL), self.channel(leg, MID)]
+        self.no_waiting()
+        self.broken = [("show channels", TimeoutError)]  # asked again until FreeSWITCH says
+        await self.reconnect()
+        self.assertIn(MID, self.ctl.monitors.live)
+        self.broken = []
+        await self.settle()
+        self.assert_off(leg, reason="call_ended")
+
+    async def test_a_phone_answered_while_the_socket_was_lost_is_checked_first(self):
+        await self.start()
+        leg = await self.rings()
+        self.channels = [self.channel(CALL), self.channel(AGENT_LEG), self.channel(leg, MID)]
+        await self.reconnect()
+        self.assertEqual(self.states(), [("active", "listen", None)])
+        self.assertEqual(len(self.esl.sent("uuid_displace")), 1)
+
+    async def test_a_restart_before_the_checks_were_done_drops_the_phone(self):
+        await self.start()
+        leg = await self.answered()
+        self.esl.vars[leg] = {"zc_tenant_id": TID, "zc_monitor_call": CALL, "zc_monitor_target": AGENT_LEG, "zc_monitor_mode": "listen",
+                              "zc_monitor_sup": "2001", "zc_monitor_agent": "1001", "zc_monitor_notify": "true"}
+        self.channels = [self.channel(leg, MID)]
+        self.ctl.monitors = monitor.Monitors(self.ctl)
+        self.broken = [("show channels", TimeoutError)]
+        self.assertFalse((await self.ctl.monitors.list(TID, {}))["ok"])  # not known: the console must not close its records
+        self.broken = []
+        self.assertEqual((await self.ctl.monitors.list(TID, {}))["monitors"], [])
+        self.assertTrue(self.esl.sent(f"uuid_kill {leg}"))
 
 
 if __name__ == "__main__":

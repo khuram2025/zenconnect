@@ -36,6 +36,11 @@ supervisor's own phone and, when it is answered, attaches it to the **agent's** 
 | barge | yes | yes |
 
 - The session ends when the agent leaves the call, also when the call moves on to somebody else.
+- Nothing is heard before it is allowed. The phone that answers is parked in silence and attached only when FreeSWITCH has
+  confirmed that no payment is being taken and has played the notice to an agent who must be told.
+- Whatever cannot be confirmed (a refusal, a timeout, a lost event socket) ends the session, never the customer's call. A
+  hangup of the supervisor's phone that is not confirmed is repeated until it is; until then `pci_pause` answers
+  `monitored` instead of ok. After every new event socket the sessions are compared with FreeSWITCH.
 - During a payment pause the supervisor hears silence and cannot speak; a session cannot start then.
 - Keys on the supervisor's phone do nothing. The way changes only through the console, so every change is recorded.
 - All registered phones of the supervisor ring, each on its own channel. The result of the originate job names the one that

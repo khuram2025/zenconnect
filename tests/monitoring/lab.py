@@ -165,6 +165,11 @@ async def main():
     await ctl.monitors.start(TID, {**req, "monitor_id": mid2, "mode": "listen"})
     await asyncio.sleep(1.5)
     leg2 = ctl.monitors.live[mid2]["leg"]
+    # the event socket is lost and comes back: the session goes on, and one that ended meanwhile is closed
+    ctl.esl.on_connect = lambda: ctl.monitors.connected()
+    ctl.esl.writer.close()
+    await asyncio.sleep(4.5)
+    check(pc.STATE["esl"] and ctl.monitors.sockets == 1 and list(ctl.monitors.live) == [mid2] and await ctl.alive(leg2), "the session outlives a lost event socket")
     await api(f"uuid_kill {agent_leg}")
     await asyncio.sleep(1)
     check(not await ctl.alive(leg2) and mid2 not in ctl.monitors.live, "the agent left: the supervisor is off the call")

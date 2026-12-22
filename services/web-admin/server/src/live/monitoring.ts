@@ -212,9 +212,8 @@ export class LiveMonitoring {
   /** Takes a supervisor off the call. */
   async leave(tid: string, id: string, reason: string): Promise<void> {
     if (!this.live.simulatedFor(tid)) {
-      try {
-        await this.ask(tid, "monitor_stop", { monitor_id: id }, 3000);
-      } catch {
+      const res = await this.ask(tid, "monitor_stop", { monitor_id: id }, 3000).catch(() => null);
+      if (res?.ok !== true) {
         // Not known to be off: the row stays open and the check of every minute finds out.
         throw new Problem(503, "phone_system_unavailable", "Phone system did not answer", "The phone system did not answer. Hang up your phone to leave the call.");
       }

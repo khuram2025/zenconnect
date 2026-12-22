@@ -148,7 +148,7 @@ function Row({ r, rule, mine, join, ownExtension }: { r: TeamRow; rule: MonitorR
 const REASON: Record<string, string> = {
   stopped: "Left the call", hung_up: "Hung up", call_ended: "The call ended", payment: "A payment started", replaced: "Joined another call",
   not_allowed: "No longer allowed", unregistered: "Phone not connected", no_answer: "Phone not answered", busy: "Phone busy", rejected: "Declined on the phone",
-  no_reply: "Phone system did not answer", lost: "The phone system no longer had it", own_call: "Own call", agent_left: "The agent had left", call_gone: "The call had ended",
+  no_reply: "Phone system did not answer", failed: "Ended for safety: the phone system did not confirm a step", lost: "The phone system no longer had it", own_call: "Own call", agent_left: "The agent had left", call_gone: "The call had ended",
 };
 
 interface Session {
