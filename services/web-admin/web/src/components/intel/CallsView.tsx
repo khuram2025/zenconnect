@@ -1,3 +1,5 @@
+import { td as shown } from "@/i18n";
+import { word } from "@/lib/words";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useInfiniteQuery, useQuery, keepPreviousData } from "@tanstack/react-query";
@@ -112,7 +114,7 @@ export function CallsView({ viewSwitch }: { viewSwitch?: ReactNode }) {
     ...(options.data?.agents ?? []).map((a) => ({ value: `ext:${a.extension}`, label: a.name })),
   ];
   const who = f.ai_agent ? `ai:${f.ai_agent}` : f.extension ? `ext:${f.extension}` : "all";
-  const periodLabel = PERIODS.find((p) => p.value === f.period)!.title.toLowerCase();
+  const periodLabel = PERIODS.find((p) => p.value === f.period)!.title; // "Last 7 days"
 
   const chips: Array<[string, Partial<CallFilters>]> = [];
   if (f.topic) chips.push([`Reason: ${f.topic}`, { topic: "" }]);
@@ -155,7 +157,7 @@ export function CallsView({ viewSwitch }: { viewSwitch?: ReactNode }) {
     <div className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6" data-testid="ci-calls">
       {header}
 
-      <div className="mb-2 flex items-center justify-between gap-3 text-xs text-muted-fg"><span>{narrowed?"Filtered results":"All calls"} · {periodLabel}</span><Button variant="secondary" size="sm" disabled={exporting||!total} onClick={()=>void download()}>{exporting?"Exporting…":"Export filtered CSV"}</Button></div>
+      <div className="mb-2 flex items-center justify-between gap-3 text-xs text-muted-fg"><span>{narrowed?"Filtered results":"All calls"} · {shown(periodLabel)}</span><Button variant="secondary" size="sm" disabled={exporting||!total} onClick={()=>void download()}>{exporting?"Exporting…":"Export filtered CSV"}</Button></div>
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <StatTile testId="tile-calls" label="Calls" icon={<PhoneCall />} loading={period.isLoading} value={num(P?.total)}
           hint={P ? `${num(P.answered)} answered by people · ${num(P.not_answered)} not answered${P.menu_only ? ` · ${num(P.menu_only)} menu only` : ""}` : undefined} />
@@ -186,7 +188,7 @@ export function CallsView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 pt-4 sm:px-5">
           <h2 className="text-[14px] font-semibold tracking-tight">Calls</h2>
           <span className="text-[12.5px] text-muted-fg" aria-live="polite" data-testid="ci-count">
-            {total === undefined ? "" : `${total.toLocaleString()} ${total === 1 ? "call" : "calls"}${narrowed ? total===1?" matches":" match" : ""} · ${periodLabel}`}
+            {total === undefined ? "" : `${total.toLocaleString()} ${total === 1 ? "call" : "calls"}${narrowed ? total===1?" matches":" match" : ""} · ${shown(periodLabel)}`}
           </span>
           {narrowed && (
             <button type="button" className="ml-auto inline-flex items-center gap-1 text-[12.5px] font-medium text-primary hover:underline"
@@ -299,7 +301,7 @@ function CallsTable({ rows, open, tid, dim }: { rows: CallRow[]; open: (c: CallR
                       <Link to={tenantPath(tid, `intelligence/calls/${c.call_id}`)} onClick={(e) => { e.preventDefault(); e.stopPropagation(); open(c); }}
                         className="block truncate text-[13px] font-semibold leading-tight hover:underline">{name}</Link>
                       <span className="block truncate text-[11.5px] leading-tight text-muted-fg">
-                        {c.direction} · #{c.id}
+                        {word(c.direction)} · #{c.id}
                       </span>
                       <span className="mt-1 block md:hidden">
                         <MoodPill mood={c.mood} estimated={c.tone_estimated} />

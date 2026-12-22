@@ -1,3 +1,4 @@
+import { word } from "@/lib/words";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
@@ -249,7 +250,7 @@ function Tiles({ m, board, now, loading, cols }: { m: WallModel; board: Board | 
   );
   const aiTile = (
     <Tile label="Resolved by AI agents" tone="violet" icon={<Bot />} loading={loading} value={t ? fmt(t.ai) : "–"}
-      sub={t ? (t.ai_share_pct !== null ? <><b className="font-semibold text-success dark:text-emerald-300">{pctText(Math.round(t.ai_share_pct))}</b> of answered{m.noun === "calls" ? " calls" : ""}</> : `No answered ${m.noun} yet`) : "–"} />
+      sub={t ? (t.ai_share_pct !== null ? <><b className="font-semibold text-success dark:text-emerald-300">{pctText(Math.round(t.ai_share_pct))}</b> of answered{m.noun === "calls" ? " calls" : ""}</> : `No answered ${word(m.noun)} yet`) : "–"} />
   );
   const overLimit = m.queuesOverLimit > 0;
   const abandonedTile = (
@@ -339,7 +340,7 @@ function QueuesCard({ m, now, loading }: { m: WallModel; now: number; loading: b
       right={<StatusPill>{n} {n === 1 ? "queue" : "queues"}</StatusPill>}
       sub={ai
         ? "Counts since midnight. What AI agents took for each queue, and how it ended."
-        : `Counts since midnight. AI share is the part of answered ${m.noun} finished without a person.`}
+        : `Counts since midnight. AI share is the part of answered ${word(m.noun)} finished without a person.`}
     >
       <div className="overflow-x-auto scroll-thin" tabIndex={0} role="region" aria-label="Queues table">
         <table className="w-full border-collapse">
@@ -655,11 +656,11 @@ function definitions(view: BoardView, noun: string, board: Board | undefined): A
     ["Answered today", `${noun === "calls" ? "Calls" : "Conversations"} that an AI agent finished or a person answered, of everything offered. Offered also counts those still in progress. A caller who only reached the phone menu counts as neither: "menu only" on the Abandoned tile.`],
     ["Resolved by AI agents", `${noun === "calls" ? "Calls" : "Conversations"} an AI agent finished without a person, and their share of everything answered.`],
     ["Abandoned", "Customers who gave up: hung up in a queue or with an AI agent before anything was resolved, or a message nobody answered before it closed. The limit is the queues' own abandon limits weighted by their calls; the tile turns red when a queue is over its own limit."],
-    ["AI share", `Per queue: of the ${noun} answered for it, the part an AI agent finished without a person. A conversation an AI agent finished counts for the queue that AI agent hands over to (for callers of that language, from the last 30 days).`],
+    ["AI share", `Per queue: of the ${word(noun)} answered for it, the part an AI agent finished without a person. A conversation an AI agent finished counts for the queue that AI agent hands over to (for callers of that language, from the last 30 days).`],
     ["On calls / In progress", "Calls of the queue a person is talking on now (held calls included), with messaging conversations a person answered in the last 30 minutes."],
     ["Below target", "From 10 contacts today, a queue under its service level goal or over its abandon limit. Supervisors see the banner at once."],
     ["Live conversations", "Every conversation in progress: with an AI agent, or with a person. Mood is the customer's: on calls the live sentiment reading of the transcript, in messaging a reading of the customer's latest messages. Conversations at risk come first. Click a person's call to read it and listen, whisper or barge."],
-    ["By hour and forecast", `Each hour so far by how its ${noun} ended. Grey: what the coming hours usually bring, the average of the same weekday in the past ${board?.forecast.weeks_used || 8} weeks (at least 4 weeks of history).`],
+    ["By hour and forecast", `Each hour so far by how its ${word(noun)} ended. Grey: what the coming hours usually bring, the average of the same weekday in the past ${board?.forecast.weeks_used || 8} weeks (at least 4 weeks of history).`],
     ["AI alerts", "Calls the supervisor AI flags while they are in progress (an angry customer, a risk of cancelling, a missed compliance line). The AI alerts button appears next to Definitions while such a call is in progress."],
     ["Agents on shift", "Everyone signed in: on a call (ringing included), available, in wrap-up or away. Agents available is those free for the next call, of everyone on shift."],
   ];

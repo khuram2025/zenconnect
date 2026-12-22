@@ -1,3 +1,4 @@
+import { word } from "@/lib/words";
 import { displayZone } from "@/lib/zone";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -149,7 +150,7 @@ function StatusTab({ tid, st }: { tid: string; st: Status }) {
           <ul className="divide-y divide-border" aria-label="Alerts firing">
             {firing.map((a) => (
               <li key={a.id} className="flex flex-wrap items-center gap-2 px-5 py-2.5 text-[13px]">
-                <Badge tone={SEV_TONE[a.severity]}>{a.severity}</Badge>
+                <Badge tone={SEV_TONE[a.severity]}>{word(a.severity)}</Badge>
                 <span className="min-w-[12rem] flex-1">{a.summary}</span>
                 <span className="text-muted-fg">since {relative(a.started_at)}</span>
               </li>
@@ -192,7 +193,7 @@ function StatusTab({ tid, st }: { tid: string; st: Status }) {
             {st.trunks.map((t) => (
               <li key={t.id} className="flex items-center gap-2 px-5 py-2">
                 <Dot tone={t.state === "up" ? "success" : t.state === "down" || t.state === "failed" ? "danger" : "neutral"} />
-                <span className="flex-1">Trunk {t.name}</span><span className="text-muted-fg">{t.state}{t.detail ? `: ${t.detail}` : ""}</span>
+                <span className="flex-1">Trunk {t.name}</span><span className="text-muted-fg">{word(t.state)}{t.detail ? `: ${t.detail}` : ""}</span>
               </li>
             ))}
             {st.queues.map((q) => (
@@ -458,7 +459,7 @@ function AlertsTab({ tid, admin, site }: { tid: string; admin: boolean; site: bo
               {(rules.data?.items ?? []).map((r) => (
                 <tr key={r.id}>
                   <Td><div className="font-medium">{r.title}</div><div className="font-mono text-[11.5px] text-muted-fg">{r.id}</div></Td>
-                  <Td><Badge tone={SEV_TONE[r.severity as keyof typeof SEV_TONE] ?? "neutral"}>{r.severity}</Badge></Td>
+                  <Td><Badge tone={SEV_TONE[r.severity as keyof typeof SEV_TONE] ?? "neutral"}>{word(r.severity)}</Badge></Td>
                   <Td className="min-w-[16rem] text-[12.5px]">{r.when}<div className="mt-0.5 text-muted-fg">{r.action}</div></Td>
                   <Td className="whitespace-nowrap text-muted-fg">{r.for}</Td>
                 </tr>

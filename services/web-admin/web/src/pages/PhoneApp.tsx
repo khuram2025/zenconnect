@@ -1,3 +1,4 @@
+import { word } from "@/lib/words";
 import { displayZone } from "@/lib/zone";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -188,7 +189,7 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
           const Arrow=c.direction==="incoming"?ArrowDownLeft:ArrowUpRight;
           const number=c.party.number||c.party.extension;
           return <div className="zp-row" key={c.id}><Arrow size={21} className={c.status==="missed"?"text-danger":"text-primary"}/>
-            <button className="min-w-0 flex-1 text-left" onClick={()=>inspect(c)}><b>{c.party.name||number||"Unknown"}</b><small>{c.status} · {new Date(c.started_at).toLocaleString(undefined, { timeZone: displayZone(), month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}</small></button>
+            <button className="min-w-0 flex-1 text-left" onClick={()=>inspect(c)}><b>{c.party.name||number||"Unknown"}</b><small>{word(c.status)} · {new Date(c.started_at).toLocaleString(undefined, { timeZone: displayZone(), month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}</small></button>
             <button className="zp-icon" disabled={!number||!ready} aria-label={"Call back "+number} onClick={()=>number&&dial(number,c.party.name??undefined)}><Phone size={18}/></button></div>;
         })}</>)}
       {view==="people" && <><h2>People</h2><input type="search" aria-label="Search people" placeholder="Name or extension" className="mb-3 w-full rounded-xl border border-border bg-card p-3" value={search} onChange={e=>find(e.target.value)}/>

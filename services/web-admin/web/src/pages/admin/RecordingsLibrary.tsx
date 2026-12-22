@@ -1,3 +1,4 @@
+import { word } from "@/lib/words";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
@@ -364,7 +365,7 @@ function Row({ i, on, onSelect, canPlay }: { i: LibraryItem; on: boolean; onSele
               <span className="shrink-0 font-mono text-[12px] tabular text-muted-fg">{i.seconds != null ? duration(i.seconds) : "–"}</span>
             </div>
             <div className="mt-0.5 truncate text-[11.5px] text-muted-fg">
-              <span className="sr-only">{i.direction} call, </span>
+              <span className="sr-only">{word(i.direction)} call, </span>
               {when.toLocaleDateString(undefined, { timeZone: displayZone(), day: "numeric", month: "short" })} {when.toLocaleTimeString(undefined, { timeZone: displayZone(), hour: "2-digit", minute: "2-digit" })}
               {i.agent && <> · {i.agent.name ?? `Ext ${i.agent.extension}`}</>}
               {i.queue?.name && <> · {i.queue.name}</>}
@@ -467,7 +468,7 @@ function RecordingPane({ tid, item: i, find, canPlay, privileged, admin, canDele
               {i.customer.name && i.customer.number && <span className="font-mono text-[13px] font-normal text-muted-fg">{i.customer.number}</span>}
             </h2>
             <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted-fg">
-              <span className="inline-flex items-center gap-1 capitalize"><Dir className="h-3.5 w-3.5" aria-hidden />{i.direction}</span>
+              <span className="inline-flex items-center gap-1 capitalize"><Dir className="h-3.5 w-3.5" aria-hidden />{word(i.direction)}</span>
               <span aria-hidden>·</span>
               <span>{when.toLocaleString(undefined, { timeZone: displayZone(), weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
               <span aria-hidden>·</span>

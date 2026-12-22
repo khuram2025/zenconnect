@@ -1,3 +1,4 @@
+import { fromServer } from "@/i18n";
 import { isPhoneApp } from "./phone-app";
 // Fetch wrapper for the web-admin API: same-origin cookie session, CSRF header,
 // RFC 9457 problem responses turned into ApiError.
@@ -56,7 +57,8 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
   if (res.status === 401 && !path.startsWith("/auth/login")) onUnauthorized?.();
   const data = await readJson(res,path);
   if (!res.ok) {
-    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? res.statusText, data?.detail, Array.isArray(data?.errors) ? data.errors : [], data);
+    throw new ApiError(res.status, data?.code ?? "error", fromServer(data?.title ?? res.statusText), fromServer(data?.detail),
+      Array.isArray(data?.errors) ? data.errors.map((e: FieldError) => ({ ...e, message: fromServer(e.message) })) : [], data);
   }
   return data as T;
 }

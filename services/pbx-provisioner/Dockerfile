@@ -5,5 +5,8 @@ COPY render.py groups.py features.py pbx_provisioner.py vm_deposit.lua ./
 # Runs as the VM's ubuntu user (uid 1000) so it can write the generated config and the
 # 600 credentials file it shares with the host.
 USER 1000:1000
+# recorded system prompts and the Arabic phrases, copied to the generated config where FreeSWITCH and pbx-control read them
+COPY sounds ./sounds
+COPY lang ./lang
 ENV PYTHONDONTWRITEBYTECODE=1
 CMD ["python", "-u", "pbx_provisioner.py"]

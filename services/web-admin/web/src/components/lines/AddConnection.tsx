@@ -1,3 +1,4 @@
+import { fromServer } from "@/i18n";
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ArrowLeft, BadgeCheck, Building2, Cable, Cloud, ExternalLink, MessageCircle, Router, Shield, Users } from "lucide-react";
@@ -36,7 +37,7 @@ export function AddConnectionDialog({ tid, countryCode, onPick, onClose }: {
       open
       wide
       onOpenChange={(v) => !v && onClose()}
-      title={kind ? `Add a connection: ${KIND_LABEL[kind]}` : "Add a connection"}
+      title={kind ? `Add a connection: ${fromServer(KIND_LABEL[kind])}` : "Add a connection"}
       description={kind ? "Pick a template. It fills in what is the same for everyone; you add your own details next." : "What are you connecting?"}
     >
       {!kind ? (
@@ -64,11 +65,11 @@ export function AddConnectionDialog({ tid, countryCode, onPick, onClose }: {
               <button key={t.id} type="button" disabled={!!t.unavailable} onClick={() => onPick(t)} data-testid={`template-${t.id}`}
                 className={cn("rounded-xl border border-border p-4 text-left transition-colors", t.unavailable ? "cursor-not-allowed opacity-60" : "hover:border-primary hover:bg-primary/5")}>
                 <span className="flex flex-wrap items-center gap-2">
-                  <span className="text-[14px] font-medium">{t.name}</span>
+                  <span className="text-[14px] font-medium">{fromServer(t.name)}</span>
                   {t.verified ? <Badge tone="success"><BadgeCheck className="h-3 w-3" />Tested</Badge> : <Badge>Not tested with a live account yet</Badge>}
                   {iso && t.countries.includes(iso) && <Badge tone="info">Your country</Badge>}
                 </span>
-                <span className="mt-1 block text-[12.5px] text-muted-fg">{t.description}</span>
+                <span className="mt-1 block text-[12.5px] text-muted-fg">{fromServer(t.description)}</span>
                 {t.unavailable && <span className="mt-1 block text-[12.5px] text-warning">{t.unavailable}</span>}
                 {t.docs_url && (
                   <a href={t.docs_url} target="_blank" rel="noreferrer noopener" onClick={(e) => e.stopPropagation()} className="mt-1 inline-flex items-center gap-0.5 text-[12px] text-primary hover:underline">

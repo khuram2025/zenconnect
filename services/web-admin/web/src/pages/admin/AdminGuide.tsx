@@ -3,8 +3,11 @@ import { helpFor, taskById } from "@/help/content";
 import { ChevronRight, Search, X } from "lucide-react";
 import { Link } from "react-router-dom";
 import { tenantPath } from "@/lib/session";
+import { td } from "@/i18n";
 
 type Template = [string, string, string];
+// The assistant reads these requests in English, so they are only translated where they are shown.
+// @i18n-keep
 const tasks: Template[] = [
   ["user", "Create a user", "Create user {Full name} with email {Email} and extension {New extension}"],
   ["extension", "Create an extension", "Create extension {New extension} named {Display name}"],
@@ -114,6 +117,7 @@ const tasks: Template[] = [
   ["mailbox", "Mailbox storage limit", "Set company voicemail mailbox limit to {Limit} MB"],
   ["channel", "Change a messaging channel", "{Disable|Enable} channel {Channel name}"],
 ];
+// @i18n-keep
 const reads: Record<string, string[]> = {
   "Live operations": [
     "Active agents",
@@ -183,8 +187,8 @@ export function ActionsMenu({
   close: () => void;
 }) {
   const [search, set] = useState("");
-  const match = (v: string) => v.toLowerCase().includes(search.toLowerCase());
-  const listed = tasks.filter((t) => match(t.join(" ")));
+  const match = (v: string) => `${v} ${td(v)}`.toLowerCase().includes(search.toLowerCase());
+  const listed = tasks.filter((t) => match(t.join(" ")) || match(t[1]));
   return (
     <div className="aa-tools">
       <div className="flex items-center gap-2">
@@ -208,11 +212,11 @@ export function ActionsMenu({
         ([k, v]) =>
           v.some(match) && (
             <div key={k}>
-              <h4>{k}</h4>
+              <h4>{td(k)}</h4>
               <div className="aa-chips">
                 {v.filter(match).map((x) => (
                   <button key={x} onClick={() => send(x)}>
-                    {x}
+                    {td(x)}
                   </button>
                 ))}
               </div>
@@ -223,7 +227,7 @@ export function ActionsMenu({
       <div className="aa-tasks">
         {listed.map((t) => (
           <button key={t[1]} onClick={() => open(t)}>
-            {t[1]}
+            {td(t[1])}
             <ChevronRight size={14} />
           </button>
         ))}
@@ -256,7 +260,7 @@ export function TaskForm({
       }}
     >
       <div className="flex items-center justify-between">
-        <b>{title}</b>
+        <b>{td(title)}</b>
         <button type="button" aria-label="Close form" onClick={close}>
           <X size={16} />
         </button>
@@ -267,12 +271,12 @@ export function TaskForm({
           const caption = opts.length > 1 ? (opts[0] === "queue" ? "Target type" : "Choose option") : name;
           return (
             <label key={name}>
-              {caption}
+              {td(caption)}
               {opts.length > 1 ? (
                 <select required value={fields[name] ?? ""} onChange={(e) => replace(name, e.target.value)}>
                   <option value="">Select…</option>
                   {opts.map((o) => (
-                    <option key={o}>{o}</option>
+                    <option key={o} value={o}>{td(o)}</option>
                   ))}
                 </select>
               ) : (
@@ -281,7 +285,7 @@ export function TaskForm({
                   maxLength={120}
                   dir="auto"
                   type={name === "Email" ? "email" : name === "Date" ? "date" : "text"}
-                  placeholder={labels[name] ?? name}
+                  placeholder={td(labels[name] ?? name)}
                   value={fields[name] ?? ""}
                   onChange={(e) => replace(name, e.target.value)}
                 />
@@ -290,7 +294,7 @@ export function TaskForm({
           );
         })}
       </div>
-      <p className="my-3 text-sm text-muted-fg">{draft}</p>
+      <p dir="ltr" className="my-3 text-sm text-muted-fg">{draft}</p>
       <button
         className="rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-fg disabled:opacity-50"
         disabled={draft.includes("…")}
@@ -323,6 +327,7 @@ export function NextSteps({
   onOpen?: () => void;
 }) {
   const page = helpFor(link?.split("?")[0] ?? "");
+  // @i18n-keep
   const prompts: Record<string, string[]> = {
     help: ["Show company overview", "Run a health check"],
     agent: ["Active agents", "Registered extensions"],
@@ -371,13 +376,13 @@ export function NextSteps({
         <div className="aa-chips">
           {(choices ?? prompts[r] ?? []).map((x) => (
             <button key={x} onClick={() => actions.send(x)}>
-              {x}
+              {td(x)}
             </button>
           ))}
           {!choices &&
             related.map((t) => (
               <button key={t[1]} onClick={() => actions.open(t)}>
-                {t[1]}
+                {td(t[1])}
               </button>
             ))}
         </div>
@@ -391,6 +396,7 @@ export function NextSteps({
   );
 }
 
+// @i18n-keep
 const steps: Record<string, [string, string, string]> = {
   setup: [
     "Plan the call center",
@@ -510,15 +516,15 @@ export function WorkflowSteps({
           <article key={resource}>
             <h4>
               <span>{i + 1}</span>
-              {title}
+              {td(title)}
             </h4>
-            <p>{summary}</p>
+            <p>{td(summary)}</p>
             {actions && (
               <div className="aa-chips">
-                {q && <button onClick={() => actions.send(q)}>{q}</button>}
+                {q && <button onClick={() => actions.send(q)}>{td(q)}</button>}
                 {related.slice(0, 2).map((t) => (
                   <button key={t[1]} onClick={() => actions.open(t)}>
-                    {t[1]}
+                    {td(t[1])}
                   </button>
                 ))}
               </div>

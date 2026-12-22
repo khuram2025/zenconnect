@@ -1,3 +1,4 @@
+import { td } from "@/i18n";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { CircleHelp } from "lucide-react";
@@ -68,7 +69,7 @@ export function PageHelp({ base }: { base: string }) {
         </button>
       )}
       <Dialog open={open} onOpenChange={setOpen} wide
-        title={help ? `${help.title}: help` : "Help"}
+        title={help ? `${td(help.title)}: help` : "Help"}
         description={help ? help.summary : "There is no help for this page yet. The guides cover every task."}
         footer={<>
           <Button variant="secondary" onClick={() => setOpen(false)}>Close</Button>
@@ -78,7 +79,7 @@ export function PageHelp({ base }: { base: string }) {
           {help && <p className="text-[12.5px] text-muted-fg">In the menu: {help.menu}</p>}
           {tasks.map((t) => (
             <section key={t.id} aria-labelledby={`help-${t.id}`}>
-              <h3 id={`help-${t.id}`} className="text-[14px] font-semibold">{t.title}</h3>
+              <h3 id={`help-${t.id}`} className="text-[14px] font-semibold">{td(t.title)}</h3>
               <ol className="mt-1.5 list-decimal space-y-1 pl-5 leading-relaxed">
                 {t.steps.map((s, i) => <li key={i}>{s}</li>)}
               </ol>

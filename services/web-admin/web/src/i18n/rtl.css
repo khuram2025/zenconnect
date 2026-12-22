@@ -1,0 +1,27 @@
+/* What a mirrored page needs beyond web/logical-css.cjs. Only for right-to-left languages: English never matches. */
+
+/* Arrows point the way people read. `scale` leaves any rotation a component sets alone. */
+[dir="rtl"] :is(.lucide-chevron-right, .lucide-chevron-left, .lucide-chevrons-right, .lucide-chevrons-left, .lucide-arrow-right, .lucide-arrow-left, .lucide-arrow-up-right, .lucide-arrow-right-left, .lucide-panel-left, .lucide-panel-left-close, .lucide-panel-left-open, .lucide-panel-right, .lucide-panel-right-close, .lucide-panel-right-open, .lucide-log-out, .lucide-log-in, .lucide-reply, .lucide-forward, .lucide-corner-down-right, .lucide-corner-up-left, .lucide-undo-2, .lucide-redo-2, .lucide-send, .lucide-send-horizontal, .lucide-list, .lucide-list-ordered, .lucide-external-link, .lucide-move-right, .lucide-move-left, .lucide-align-left, .lucide-text-quote, .lucide-message-square-text) { scale: -1 1; }
+/* Drawn charts and diagrams run left to right, as in Arabic reports. Not on the svg itself: its own direction decides
+   which side its margins and position are on. */
+[dir="rtl"] svg * { direction: ltr; }
+/* A switch slides the other way (components/ui/switch.tsx). */
+[dir="rtl"] [role="switch"] > span { --tw-translate-x: -0.125rem; }
+[dir="rtl"] [role="switch"] > span[data-state="checked"] { --tw-translate-x: -18px; }
+
+/* Numbers, addresses and code read from the left but sit on the reader's side. */
+[dir="rtl"] :is(input[type="tel"], input[type="email"], input[type="url"], input[type="number"], input[type="password"], input[type="time"], input[type="date"], input[type="datetime-local"], input[inputmode="tel"], input[inputmode="numeric"], input[inputmode="decimal"]) { unicode-bidi: plaintext; text-align: right; }
+[dir="rtl"] :is(code, kbd, samp, .font-mono) { unicode-bidi: plaintext; }
+[dir="rtl"] pre { direction: ltr; text-align: left; }
+[dir="rtl"] :is(td, th, input, div, p).font-mono { text-align: right; }
+[dir="rtl"] :is(td, th, input, div, p).font-mono.text-right { text-align: left; }
+[dir="rtl"] .font-mono.text-center { text-align: center; }
+
+/* Arabic letters join, so they are never spaced out, and they need a little more height than Latin capitals. */
+[dir="rtl"] :is([class*="tracking-"], .uppercase) { letter-spacing: normal; }
+[lang="ar"] body { line-height: 1.6; }
+[dir="rtl"] .italic { font-style: normal; }
+
+/* A small note right after a word ("Two-step sign-in Optional") is a word of its own: without this the last Arabic
+   letter before it is drawn joined to the note's first one. */
+[dir="rtl"] :is(span, b, strong):is([class*="ml-"], [class*="mr-"]) { unicode-bidi: isolate; }

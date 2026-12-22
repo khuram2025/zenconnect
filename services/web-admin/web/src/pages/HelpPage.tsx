@@ -1,3 +1,4 @@
+import { td } from "@/i18n";
 import { Card } from "@/components/ui/card";
 import { PageHeader } from "@/components/ui/misc";
 import { GUIDES, PAGES, taskById, type HelpTask } from "@/help/content";
@@ -14,12 +15,12 @@ export function HelpPage() {
         {GUIDES.map((g) => (
           <Card key={g.id}>
             <section id={`guide-${g.id}`} aria-labelledby={`guide-${g.id}-title`} className="p-6" data-testid={`guide-${g.id}`}>
-              <h2 id={`guide-${g.id}-title`} className="text-[18px] font-semibold tracking-tight">{g.title}</h2>
+              <h2 id={`guide-${g.id}-title`} className="text-[18px] font-semibold tracking-tight">{td(g.title)}</h2>
               <p className="mt-1 text-[13.5px] text-muted-fg">{g.intro}</p>
               <ol className="mt-4 space-y-5">
                 {g.tasks.map(taskById).filter((t): t is HelpTask => !!t).map((t, n) => (
                   <li key={t.id} id={`${g.id}-${t.id}`}>
-                    <h3 className="text-[14.5px] font-semibold">{n + 1}. {t.title}</h3>
+                    <h3 className="text-[14.5px] font-semibold">{n + 1}. {td(t.title)}</h3>
                     <ol className="mt-1.5 list-decimal space-y-1 pl-5 text-[13.5px] leading-relaxed">{t.steps.map((s, i) => <li key={i}>{s}</li>)}</ol>
                     {t.check && <p className="mt-1.5 text-[12.5px] text-muted-fg"><span className="font-medium text-fg">Done when: </span>{t.check}</p>}
                   </li>
@@ -28,7 +29,7 @@ export function HelpPage() {
               <h3 className="mt-6 text-[14.5px] font-semibold">Pages</h3>
               <dl className="mt-2 space-y-1.5 text-[13px]">
                 {PAGES.filter((p) => p.audience.includes(g.id) && p.path !== "help" && p.path !== "system").map((p) => (
-                  <div key={p.path}><dt className="inline font-medium">{p.title}</dt> <dd className="inline text-muted-fg">({p.menu}): {p.summary}</dd></div>
+                  <div key={p.path}><dt className="inline font-medium">{td(p.title)}</dt> <dd className="inline text-muted-fg">({p.menu}): {p.summary}</dd></div>
                 ))}
               </dl>
             </section>

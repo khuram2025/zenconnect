@@ -26,6 +26,7 @@ import {
 import { useMe, useTenantId, tenantPath } from "@/lib/session";
 import { post, ApiError, errorText } from "@/lib/api";
 import { displayZone } from "@/lib/zone";
+import { td, fromServer } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import "./assistant.css";
 
@@ -51,6 +52,7 @@ type Reply = {
   credential?: string;
   credentialKind?: string;
 };
+// @i18n-keep
 const samples = [
   [
     Users,
@@ -79,6 +81,8 @@ const samples = [
   ],
   [Scale, "Call rules & costs", "Show outbound call rules", "Show call costs for the last 30 days"],
 ] as const;
+// @i18n-keep
+const quick = ["Active agents", "Registered extensions", "Run a health check", "Show calls today"];
 const field = (s: string) => s.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
 function value(v: unknown): string {
   if (typeof v === "boolean") return v ? "Yes" : "No";
@@ -198,7 +202,7 @@ function Review({
         )}
         <Settings title="Proposed values" data={res.after ?? {}} />
       </div>
-      <p className="mt-3 text-sm text-muted-fg">{res.warning}</p>
+      <p className="mt-3 text-sm text-muted-fg">{fromServer(res.warning)}</p>
       {left > 0 && res.challenge && (
         <label className="mt-3 block text-sm">
           Type <b dir="auto">{res.challenge}</b> to confirm the target
@@ -313,7 +317,7 @@ export function Workspace({
       if (r.thread) setThread(r.thread);
       setLog((l) => [...l, r]);
     } catch (e) {
-      if (e instanceof ApiError && /conversation has expired/.test(errorText(e))) setThread(undefined);
+      if (e instanceof ApiError && /conversation has expired/.test(String(e.problem?.detail))) setThread(undefined);
       setLog((l) => [
         ...l,
         {
@@ -411,7 +415,7 @@ export function Workspace({
               <article key={title}>
                 <h3>
                   <Icon size={17} />
-                  {title}
+                  {td(title)}
                 </h3>
                 {[q, change].map((s, i) => (
                   <button
@@ -420,7 +424,7 @@ export function Workspace({
                   >
                     <span>
                       {i === 0
-                        ? s
+                        ? td(s)
                         : (
                             {
                               "People & phones": "Create a user",
@@ -441,9 +445,9 @@ export function Workspace({
         )}
         {!log.length && (
           <div className="aa-chips aa-quick">
-            {["Active agents", "Registered extensions", "Run a health check", "Show calls today"].map((s) => (
+            {quick.map((s) => (
               <button key={s} disabled={busy} onClick={() => void send(s)}>
-                {s}
+                {td(s)}
               </button>
             ))}
           </div>
@@ -458,14 +462,14 @@ export function Workspace({
             if (isQuestion)
               return (
                 <div key={i} className="aa-you">
-                  <div dir="auto">{m.title}</div>
+                  <div dir="auto">{td(m.title)}</div>
                 </div>
               );
             if (old)
               return (
                 <details className="aa-card mb-3" key={i}>
                   <summary className="cursor-pointer text-sm font-medium">
-                    Reviewed proposal · {m.title}
+                    Reviewed proposal · {fromServer(m.title)}
                   </summary>
                   <div className="aa-stategrid">
                     {m.before && Object.keys(m.before).length > 0 && (
@@ -505,8 +509,8 @@ export function Workspace({
                               ? "Guidance · no changes"
                               : "Live ZCC data"}
                 </div>
-                {m.title && <h3 dir="auto">{m.title}</h3>}
-                {m.summary && <p className="text-sm text-muted-fg">{m.summary}</p>}
+                {m.title && <h3 dir="auto">{fromServer(m.title)}</h3>}
+                {m.summary && <p className="text-sm text-muted-fg">{fromServer(m.summary)}</p>}
                 {m.detail && <p className="mt-2 text-sm">{m.detail}</p>}
                 {m.rows && <Results rows={m.rows} />}
                 {review && <Review res={m} busy={busy} decide={decide} />}

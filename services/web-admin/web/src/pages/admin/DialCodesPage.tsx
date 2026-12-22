@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardHeader } from "@/components/ui/card";
 import { Field, Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
+import { SpokenLanguageCard } from "@/components/SpokenLanguageCard";
 import { Switch } from "@/components/ui/switch";
 import { PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 
@@ -47,6 +48,7 @@ export function DialCodesPage() {
         <CodesCard tid={tid} admin={admin} />
         <RoomsCard tid={tid} admin={admin} />
         <VoicemailCard tid={tid} admin={admin} />
+        <SpokenLanguageCard tid={tid} admin={admin} />
       </div>
     </div>
   );

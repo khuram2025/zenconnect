@@ -1,3 +1,4 @@
+import { LanguageChoice } from "@/components/LanguageChoice";
 import { useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -197,6 +198,7 @@ export function LoginPage() {
             Need access? Contact your system administrator.
           </div>
           </>)}
+          <LanguageChoice className="mt-6" />
         </div>
       </main>
     </div>

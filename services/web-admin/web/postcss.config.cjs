@@ -1,1 +1,1 @@
-module.exports = { plugins: { tailwindcss: { config: __dirname + "/tailwind.config.cjs" }, autoprefixer: {} } };
+module.exports = { plugins: [require("tailwindcss")({ config: __dirname + "/tailwind.config.cjs" }), require("./logical-css.cjs")(), require("autoprefixer")()] };

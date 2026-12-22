@@ -12,6 +12,8 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Logo } from "@/components/Logo";
+import { Languages } from "lucide-react";
+import { locale, LOCALES, setLocale } from "@/i18n";
 import { Avatar, Kbd } from "@/components/ui/misc";
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
@@ -272,6 +274,7 @@ export function AppShell({ me }: { me: Me }) {
               </MenuItem>
             )}
             <MenuItem icon={<Moon />} onSelect={toggle}>Toggle dark mode</MenuItem>
+            {LOCALES.filter((l) => l.id !== locale()).map((l) => <MenuItem key={l.id} icon={<Languages />} onSelect={() => setLocale(l.id)}><span lang={l.id}>{l.name}</span></MenuItem>)}
             <MenuSeparator />
             <SignOutItem />
           </MenuContent>

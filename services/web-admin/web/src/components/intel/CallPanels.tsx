@@ -1,3 +1,4 @@
+import { fromServer } from "@/i18n";
 import { displayZone } from "@/lib/zone";
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
@@ -382,12 +383,12 @@ export function JourneyPanel({ d, onSeek }: { d: CallRecordData; onSeek: (ms: nu
               <span className={cn("relative z-[1] inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full ring-4 ring-card", STEP_TONE[s.tone])}><I className="h-3 w-3" aria-hidden /></span>
               <span className="min-w-0 flex-1 text-[12.5px]">
                 <span className="flex items-baseline gap-2">
-                  <span className="min-w-0 flex-1 font-medium leading-snug">{s.title}</span>
+                  <span className="min-w-0 flex-1 font-medium leading-snug">{fromServer(s.title)}</span>
                   <button type="button" onClick={() => onSeek(off)} className="shrink-0 tabular text-[11px] text-muted-fg underline-offset-2 hover:text-primary hover:underline"
                     aria-label={`Go to ${clock(off)} in the call`} title={new Date(s.at).toLocaleTimeString("en-GB", { timeZone: displayZone() })}>{clock(off)}</button>
                 </span>
                 {(s.detail || s.seconds !== null) && (
-                  <span className="block leading-snug text-muted-fg">{[s.detail, s.seconds !== null && s.kind !== "start" && s.kind !== "end" ? shortDuration(s.seconds) : null].filter(Boolean).join(" · ")}</span>
+                  <span className="block leading-snug text-muted-fg">{[fromServer(s.detail), s.seconds !== null && s.kind !== "start" && s.kind !== "end" ? shortDuration(s.seconds) : null].filter(Boolean).join(" · ")}</span>
                 )}
               </span>
             </li>

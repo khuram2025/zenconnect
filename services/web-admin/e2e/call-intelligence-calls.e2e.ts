@@ -227,7 +227,7 @@ try {
     check((await text(page, '[data-testid="tile-score"]')).includes("89.8") && (await text(page, '[data-testid="tile-score"]')).includes("1,342 below pass · all calls"), "tile: quality score", await text(page, '[data-testid="tile-score"]'));
     check((await text(page, '[data-testid="tile-mood"]')).includes("640") && (await text(page, '[data-testid="tile-mood"]')).includes("8,888 calls with tone data"), "tile: negative tone", await text(page, '[data-testid="tile-mood"]'));
     check((await text(page, '[data-testid="tile-review"]')).includes("275"), "tile: to review");
-    check((await text(page, '[data-testid="ci-count"]')).includes("9,323 calls · last 7 days"), "count of the period", await text(page, '[data-testid="ci-count"]'));
+    check((await text(page, '[data-testid="ci-count"]')).includes("9,323 calls · Last 7 days"), "count of the period", await text(page, '[data-testid="ci-count"]'));
     const first = await text(page, '[data-testid="ci-row"]');
     // Who handled the call is on the record (checked below), not in the list, since the list shows From → To.
     check(["Incoming call", "Fatima Mansour (+971555555306) → +97145550100", "inbound · #999", "3:30 · Arabic", "Delivery delay", "Order arrived late", "🙂", "Positive", "91 out of 100, passed", "Ready", "From transcript", "Answered", "Review"].every((s) => first.includes(s)), "row: from and to, length, language, topic, summary, tone, score, analysis, outcome", first);
@@ -249,10 +249,10 @@ try {
     check(await page.getByTestId("tile-ai").getAttribute("aria-pressed") === "true", "the pressed tile says so");
     check((await text(page, '[data-testid="ci-count"]')).includes("1 call match"), "count follows the filters", await text(page, '[data-testid="ci-count"]'));
     const narrowedTile = await text(page, '[data-testid="tile-calls"]');
-    check(/^Calls 1 /.test(narrowedTile) && (await text(page, "main")).includes("Filtered results · last 7 days"), "tiles count the narrowed list, and the page says so", narrowedTile);
+    check(/^Calls 1 /.test(narrowedTile) && (await text(page, "main")).includes("Filtered results · Last 7 days"), "tiles count the narrowed list, and the page says so", narrowedTile);
     await page.getByTestId("tile-ai").click();
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="ci-row"]').length >= 4);
-    check((await text(page, '[data-testid="tile-calls"]')).includes("9,323") && (await text(page, "main")).includes("All calls · last 7 days"), "tiles return to the period's totals when the filter is off", await text(page, '[data-testid="tile-calls"]'));
+    check((await text(page, '[data-testid="tile-calls"]')).includes("9,323") && (await text(page, "main")).includes("All calls · Last 7 days"), "tiles return to the period's totals when the filter is off", await text(page, '[data-testid="tile-calls"]'));
     await page.getByTestId("ci-topics").getByRole("button", { name: /Refund status/ }).click();
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="ci-row"]').length === 1);
     check(new URL(page.url()).searchParams.get("topic") === "Refund status" && (await text(page, '[data-testid="ci-row"]')).includes("Jose Murphy"), "a reason chip narrows the list", page.url());

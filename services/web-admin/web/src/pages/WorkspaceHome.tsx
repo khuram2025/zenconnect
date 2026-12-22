@@ -1,3 +1,4 @@
+import { td } from "@/i18n";
 import { displayZone, partsOf, zoneName } from "@/lib/zone";
 import { answerRate } from "@server/lib/call-outcome";
 import { useQueryClient } from "@tanstack/react-query";
@@ -298,7 +299,7 @@ export function WorkspaceHome(props:Props & {speedDial?:React.ReactNode}){
     </div>
     {manager && <div className="zc-viewtabs">{[["My day",Users],["Supervision",Activity],["Management",ChartColumn]].map(([name,Icon])=>{
       const I=Icon as typeof Users;
-      return <button key={String(name)} aria-pressed={name===choice} onClick={()=>setChoice(String(name))}><I size={16}/>{String(name)}</button>
+      return <button key={String(name)} aria-pressed={name===choice} onClick={()=>setChoice(String(name))}><I size={16}/>{td(String(name))}</button>
     })}</div>}
     <div className={showDial&&choice==="My day"&&!phone.call?"studio-grid":""}>
     {showDial&&choice==="My day"&&!phone.call&&<div className="studio-stack"><HomePhone tid={tid} extension={me.user.extension!}/>{props.speedDial}</div>}

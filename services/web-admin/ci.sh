@@ -59,6 +59,9 @@ npx tsx e2e/handover-brief.e2e.ts
 # target banner and flags with live clear, the page without its board, approvals, axe. Stubbed stream and board.
 npx tsx e2e/wallboard.e2e.ts
 
+# The console in Arabic: switching under Account, direction, menu side, kept after a reload, no sideways scroll.
+npx tsx e2e/arabic.e2e.ts
+
 # Audit log (P3-05): chain card, Check now (pass and fail), AI action rows, search/category/date filters
 # and the export link, axe. Stubbed API.
 npx tsx e2e/audit.e2e.ts
