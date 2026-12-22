@@ -51,10 +51,10 @@ import { DIAL_SCHEMES, extractNumber, findDialArg, parseDialUri } from "./dial";
 import { isServerOrigin, normalizeServerUrl, ServerAddressError, hostnameOf } from "./server-url";
 import { describeCert, pickOfferedCa, sha256Hex, splitPems, verifyChain, normalizeFingerprint } from "./trust";
 import { probeServer } from "./probe";
-import { mayAskForScreen, shareQuestion } from "./screen-share";
 import { NO_PHONE, canRestartForUpdate, sanitizeState, trayView, wantsRingAlert, type HostCommand, type HostCommandResult, type HostPhoneState, type TrayView } from "./phone-state";
 import { initLog, log } from "./log";
 import { launchedAtLogin, setOpenAtLogin } from "./autostart";
+import { mayAskForScreen, shareQuestion } from "./screen-share";
 import { checkNow, onUpdateStatus, restartToUpdate, startUpdater, updateStatus } from "./updater";
 
 const TEST = !!process.env.ZC_TEST;

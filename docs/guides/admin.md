@@ -14,14 +14,13 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 6. [Create a queue and add agents](#create-a-queue)
 7. [Build a phone menu (IVR)](#build-an-ivr)
 8. [Record calls and choose what AI does with them](#turn-on-recording)
-9. [Record agents' screens during calls](#turn-on-screen-recording)
-10. [Give the AI a model to use](#add-ai-keys)
-11. [Set up an AI agent that answers calls or chats](#set-up-ai-agent)
-12. [Add knowledge for AI agents and the agent copilot](#add-knowledge)
-13. [Connect your CRM or business system](#connect-crm)
-14. [Take web chat, WhatsApp or e-mail](#add-messaging-channel)
-15. [Set how long customer data is kept, and erase a customer on request](#keep-customer-data)
-16. [Secure sign-in: two-step sign-in, single sign-on, and who can do what](#secure-sign-in)
+9. [Give the AI a model to use](#add-ai-keys)
+10. [Set up an AI agent that answers calls or chats](#set-up-ai-agent)
+11. [Add knowledge for AI agents and the agent copilot](#add-knowledge)
+12. [Connect your CRM or business system](#connect-crm)
+13. [Take web chat, WhatsApp or e-mail](#add-messaging-channel)
+14. [Set how long customer data is kept, and erase a customer on request](#keep-customer-data)
+15. [Secure sign-in: two-step sign-in, single sign-on, and who can do what](#secure-sign-in)
 
 <a id="follow-getting-started"></a>
 ## Follow the getting started checklist
@@ -106,20 +105,10 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 1. Open Services > Recording and AI.
 2. Under "Call recording" choose what to "Record" (all calls, queues only, or by extension) and "Keep recordings for (days)".
 3. Press "Save recording policy".
-4. Under "Transcripts, summaries and scoring" choose whether to "Analyse calls" and when the "Transcript after the call" is made, then "Save".
+4. To record agents' screens as well, check the law and your agreements with staff first. Then under "Screen recording" choose whose screens and for how many days, read the "Notice" your agents must agree to, and press "Save". It needs "Encrypted storage" to be on for recordings.
+5. Under "Transcripts, summaries and scoring" choose whether to "Analyse calls" and when the "Transcript after the call" is made, then "Save".
 
 **Done when:** New calls show a recording (and, when analysed, a transcript) in Team call history.
-
-<a id="turn-on-screen-recording"></a>
-## Record agents' screens during calls
-
-1. Check what the law and your agreements with staff ask for. Recordings must be stored encrypted first; "Encrypted storage" on the same page shows whether they are.
-2. Open Services > Recording and AI and find "Screen recording".
-3. Under "Record screens" choose whose screens to record, and how many days to keep them.
-4. Read the "Notice" and write it in the languages your agents read. Changed words ask everybody again.
-5. Press "Save". "Answers" on the same card shows who agreed.
-
-**Done when:** After an agent agrees and shares their screen, the call record of their next recorded call shows "Screen" next to the sound.
 
 <a id="add-ai-keys"></a>
 ## Give the AI a model to use

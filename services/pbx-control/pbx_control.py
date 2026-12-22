@@ -2403,8 +2403,8 @@ class Control:
                 st, _ = await self.gw("POST", f"/streams/{sid}/resume", {})
             n += st == 200
         if not pause:
-            await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused false")
             await self.publish(tid, "payment_pause", {"call_id": call_id, "paused": False, "at": now_iso()}, call_id)
+            await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused false")
         return {"ok": True, "recording_masked": masked, "streams": n}
 
     async def parties(self, tid, req):
@@ -3043,6 +3043,8 @@ class Control:
                 reply = await self.cancel_bridge(tid, req)
             elif (area, action) == ("call", "queue_media"):
                 reply = await self.cmd_queue_media(tid, req)
+            elif (area, action) == ("call", "parties"):
+                reply = await self.parties(tid, req)
             elif (area, action) == ("call", "callback"):
                 reply = await self.callback(tid, req)
             elif (area, action) == ("call", "queue_notify"):
@@ -3059,8 +3061,6 @@ class Control:
                 reply = await self.pci(tid, req, True)
             elif (area, action) == ("call", "pci_resume"):
                 reply = await self.pci(tid, req, False)
-            elif (area, action) == ("call", "parties"):
-                reply = await self.parties(tid, req)
             elif (area, action) == ("call", "recording"):
                 reply = await self.recording(tid, req)
             elif (area, action) == ("call", "dial"):

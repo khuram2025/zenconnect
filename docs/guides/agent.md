@@ -8,10 +8,9 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 
 1. [Take calls on the agent desktop](#take-calls)
 2. [Use AI assist during a call](#use-ai-assist)
-3. [Let your screen be recorded, or not](#share-your-screen)
-4. [Answer chats, WhatsApp and e-mails](#answer-messages)
-5. [Make calls, use voicemail and find colleagues](#phone-and-voicemail)
-6. [Chat with colleagues, teams and channels](#team-chat)
+3. [Answer chats, WhatsApp and e-mails](#answer-messages)
+4. [Make calls, use voicemail and find colleagues](#phone-and-voicemail)
+5. [Chat with colleagues, teams and channels](#team-chat)
 
 <a id="take-calls"></a>
 ## Take calls on the agent desktop
@@ -20,6 +19,7 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 2. When a call rings press A (or the answer button). H holds and resumes, T transfers, E ends the call.
 3. The "Customer" card shows who is calling and their history; "AI assist" suggests what to say next.
 4. After the call, finish the "Wrap-up" (outcome and notes, already drafted for you) and press Ctrl+Enter (⌘+Enter on a Mac) to become available again.
+5. If your company records screens, a button at the top asks for your answer; you can take calls either way. After "I agree" press "Share my screen" and choose your entire screen, again after each reload. Payments and pauses are not kept. "Turn off screen recording" on the same button stops it.
 
 <a id="use-ai-assist"></a>
 ## Use AI assist during a call
@@ -29,16 +29,6 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 3. "Detected so far" lists what the AI picked up: language, order numbers, mood, a request for a person.
 4. When the AI proposes an action (look up an order, open a ticket), review the fields and run it. Actions that change data need the customer's agreement first.
 5. With translation on, each line shows beneath it in the other language. "Translation on/off" in the transcript header hides it.
-
-<a id="share-your-screen"></a>
-## Let your screen be recorded, or not
-
-1. If your company records screens, a button at the top of the console asks for your answer. You can take calls whatever you answer.
-2. Read the notice and press "I agree" or "No, don't record".
-3. Press "Share my screen" and choose your entire screen. You do this again after you reload the page.
-4. To stop, press the same button and choose "Turn off screen recording".
-
-**Done when:** The button says "Screen is recorded" only while you are on a recorded call. During payments and pauses it says so and nothing is kept.
 
 <a id="answer-messages"></a>
 ## Answer chats, WhatsApp and e-mails

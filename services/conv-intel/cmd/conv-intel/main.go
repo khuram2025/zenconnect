@@ -202,11 +202,11 @@ func run(log *slog.Logger) error {
 		log.Info("MEDIA_TOKEN_KEY not set: using a random key (tokens do not survive a restart)")
 	}
 	eng.TokenKey = []byte(key)
-	eng.MediaURL = os.Getenv("MEDIA_STREAM_URL")
-	eng.RecordingsDir = os.Getenv("RECORDINGS_DIR")
 	if eng.RecordingKeys, err = recfile.ParseKeys(os.Getenv("RECORDING_KEYS")); err != nil {
 		return err
 	}
+	eng.MediaURL = os.Getenv("MEDIA_STREAM_URL")
+	eng.RecordingsDir = os.Getenv("RECORDINGS_DIR")
 	eng.RecordingTenant = os.Getenv("RECORDING_AI_TENANT")
 	if eng.RecordingTenant != "" {
 		from, parseErr := time.Parse(time.RFC3339, os.Getenv("RECORDING_AI_FROM"))
