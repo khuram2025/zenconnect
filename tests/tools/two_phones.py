@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Agent-first calls (call.cmd.callback, call.cmd.originate) to an extension with two registered phones: one row in
-cdrs for the phone that answered, never a second one, written by the FreeSWITCH we ship (mod_cdr_pg_csv).
+"""Calls to an extension with several registered phones: one row in cdrs, written by the FreeSWITCH we ship
+(mod_cdr_pg_csv).
 
-Runs against the compose stack: three SIP phones of this process register through the edge (1001 twice, 1003 once as
-the customer), commands go over NATS, rows are read from PostgreSQL. Needs nats-py (tests/.venv).
+  two_phones.py agent-first   call.cmd.callback and call.cmd.originate to two phones: one row, for the phone that answered
+  two_phones.py queue         a queue call offered to an agent with three phones (call.cmd.bridge with target and with
+                              targets): one row, on the caller's leg. While pbx_control.py lacks process_cdr=false on the
+                              agent legs it is first measured as it is, then with that added in the running container only.
+
+Runs against the compose stack: SIP phones of this process register through the edge (1001 several times, 1003 as the
+customer), commands go over NATS, rows are read from PostgreSQL. Needs nats-py (tests/.venv). The queue part stops the
+ACD and answers for it.
 Env: IP, DOMAIN, TID, CREDS (sip-credentials.json), COMPOSE (docker-compose.yml), POSTGRES_USER, POSTGRES_DB,
 NATS_APP_USER, NATS_APP_PASSWORD; RACES (simultaneous answers per kind of call, default 24).
 Prints a line per check; the last line is {"passed": n, "failed": [...]}."""
@@ -27,6 +33,23 @@ KINDS = ("callback", "originate")
 with open(os.environ["CREDS"]) as f:
     PASSWORDS = {e: v["password"] for e, v in json.load(f)[DOM].items()}
 passed, failed = [], []
+
+
+def digest(status, text, ext, method, uri):
+    """The Authorization header for a 401/407 reply."""
+    def md5(v):
+        return hashlib.md5(v.encode()).hexdigest()
+    p = dict(re.findall(r'(\w+)="?([^",\r\n]+)"?', re.search(r"(?im)^(?:WWW|Proxy)-Authenticate: *Digest (.*)$", text).group(1)))
+    cn, qop = uuid.uuid4().hex[:12], "qop" in p
+    ha1, ha2 = md5(f"{ext}:{p['realm']}:{PASSWORDS[ext]}"), md5(f"{method}:{uri}")
+    resp = md5(f"{ha1}:{p['nonce']}:00000001:{cn}:auth:{ha2}" if qop else f"{ha1}:{p['nonce']}:{ha2}")
+    return (f'{"Authorization" if status == 401 else "Proxy-Authorization"}: Digest username="{ext}", realm="{p["realm"]}", '
+            f'nonce="{p["nonce"]}", uri="{uri}", response="{resp}", algorithm=MD5'
+            + (f', qop=auth, nc=00000001, cnonce="{cn}"' if qop else ""))
+
+
+def values(lines, name):
+    return [x.split(":", 1)[1].strip() for x in lines if re.match(rf"(?i){name} *:", x)]
 
 
 def check(name, ok, detail=None):
@@ -56,7 +79,7 @@ async def sql(q):
 
 async def rows(since):
     """cdrs rows written after row id `since`, all of this tenant."""
-    out = await sql("SELECT coalesce(json_agg(json_build_object('id', id, 'uuid', call_uuid, 'sip', sip_call_id, 'cause', hangup_cause, "
+    out = await sql("SELECT coalesce(json_agg(json_build_object('id', id, 'uuid', call_uuid, 'sip', sip_call_id, 'cause', hangup_cause, 'billsec', billsec, "
                     f"'answered', answer_stamp IS NOT NULL) ORDER BY id), '[]') FROM cdrs WHERE id > {since} AND tenant_id = '{TID}'")
     return json.loads(out)
 
@@ -78,6 +101,7 @@ class Phone(asyncio.DatagramProtocol):
     def __init__(self, ext, port, answer=None):
         self.ext, self.port, self.answer = ext, port, answer
         self.calls, self.reg, self.cseq, self.registered = {}, str(uuid.uuid4()), 0, asyncio.Event()
+        self.out = None  # the call this phone made: {id, st: calling|up|over, ...}
 
     async def start(self):
         self.tr, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: self, local_addr=(IP, self.port))
@@ -100,16 +124,7 @@ class Phone(asyncio.DatagramProtocol):
         if status == 200:
             self.registered.set()
         elif status in (401, 407) and self.cseq < 4:
-            p = dict(re.findall(r'(\w+)="?([^",\r\n]+)"?', re.search(r"(?im)^(?:WWW|Proxy)-Authenticate: *Digest (.*)$", text).group(1)))
-            md5 = lambda s: hashlib.md5(s.encode()).hexdigest()
-            uri, cn = f"sip:{DOM}", uuid.uuid4().hex[:12]
-            ha1 = md5(f"{self.ext}:{p['realm']}:{PASSWORDS[self.ext]}")
-            ha2 = md5(f"REGISTER:{uri}")
-            qop = "qop" in p
-            resp = md5(f"{ha1}:{p['nonce']}:00000001:{cn}:auth:{ha2}" if qop else f"{ha1}:{p['nonce']}:{ha2}")
-            h = "Authorization" if status == 401 else "Proxy-Authorization"
-            self.register(f'{h}: Digest username="{self.ext}", realm="{p["realm"]}", nonce="{p["nonce"]}", uri="{uri}", '
-                          f'response="{resp}", algorithm=MD5' + (f', qop=auth, nc=00000001, cnonce="{cn}"' if qop else ""))
+            self.register(digest(status, text, self.ext, "REGISTER", f"sip:{DOM}"))
 
     def reply(self, m, status, reason, body=""):
         keep = [x for x in m["lines"] if re.match(r"(?i)(via|from|call-id|cseq|record-route) *:", x)]
@@ -128,6 +143,8 @@ class Phone(asyncio.DatagramProtocol):
         if lines[0].startswith("SIP/2.0"):
             if "REGISTER" in cseq:
                 self.on_register_reply(int(lines[0].split()[1]), text)
+            elif "INVITE" in cseq:
+                self.on_dial_reply(int(lines[0].split()[1]), lines, text)
             return
         cid = next(x for x in lines if x.lower().startswith("call-id")).split(":", 1)[1].strip()
         method = lines[0].split()[0]
@@ -149,6 +166,8 @@ class Phone(asyncio.DatagramProtocol):
             self.reply(m, 200, "OK")
             if call:
                 call["st"] = "over"
+            elif self.out and self.out["id"] == cid:
+                self.out["st"] = "over"
         elif method != "ACK":
             self.reply(m, 200, "OK")
 
@@ -169,26 +188,68 @@ class Phone(asyncio.DatagramProtocol):
         for cid, c in self.calls.items():
             if c["st"] == "up":
                 c["st"] = "over"
-                get = lambda n: [x.split(":", 1)[1].strip() for x in c["m"]["lines"] if re.match(rf"(?i){n} *:", x)]  # noqa: B023
-                uri = re.search(r"<([^>]+)>", get("contact")[0]).group(1)
-                out = [f"BYE {uri} SIP/2.0", self.via(), "Max-Forwards: 70", *(f"Route: {r}" for r in get("record-route")),
-                       f"From: {get('to')[0]};tag={c['m']['tag']}", f"To: {get('from')[0]}", f"Call-ID: {cid}", "CSeq: 1 BYE",
+                h = c["m"]["lines"]
+                uri = re.search(r"<([^>]+)>", values(h, "contact")[0]).group(1)
+                out = [f"BYE {uri} SIP/2.0", self.via(), "Max-Forwards: 70", *(f"Route: {r}" for r in values(h, "record-route")),
+                       f"From: {values(h, 'to')[0]};tag={c['m']['tag']}", f"To: {values(h, 'from')[0]}", f"Call-ID: {cid}", "CSeq: 1 BYE",
                        "Content-Length: 0", "", ""]
                 self.tr.sendto("\r\n".join(out).encode(), EDGE)
+
+    def dial(self, number):
+        self.out = {"id": str(uuid.uuid4()), "st": "calling", "uri": f"sip:{number}@{DOM}", "cseq": 0, "tag": uuid.uuid4().hex[:8]}
+        self.invite()
+
+    def invite(self, auth=None):
+        o = self.out
+        o["cseq"] += 1
+        o["via"] = self.via()
+        sdp = (f"v=0\r\no=- 1 1 IN IP4 {IP}\r\ns=-\r\nc=IN IP4 {IP}\r\nt=0 0\r\nm=audio {self.port + 1000} RTP/AVP 8 0\r\n"
+               "a=rtpmap:8 PCMA/8000\r\na=rtpmap:0 PCMU/8000\r\n")
+        self.request("INVITE", o["uri"], o["via"], f"<{o['uri']}>", [f"Contact: <sip:{self.ext}@{IP}:{self.port}>",
+                     "Content-Type: application/sdp", *([auth] if auth else [])], sdp)
+
+    def request(self, method, uri, via, to, more=(), body="", cseq=None):
+        o = self.out
+        self.tr.sendto(("\r\n".join([f"{method} {uri} SIP/2.0", via, "Max-Forwards: 70", f"From: <sip:{self.ext}@{DOM}>;tag={o['tag']}",
+                                     f"To: {to}", f"Call-ID: {o['id']}", f"CSeq: {cseq or o['cseq']} {method}", *more,
+                                     f"Content-Length: {len(body)}", "", ""]) + body).encode(), EDGE)
+
+    def on_dial_reply(self, status, lines, text):
+        o = self.out
+        if not o or values(lines, "call-id") != [o["id"]] or status < 200 or values(lines, "cseq")[0].split()[0] != str(o["cseq"]):
+            return
+        o["to"] = values(lines, "to")[0]
+        if status >= 300:
+            self.request("ACK", o["uri"], o["via"], o["to"])
+            if status == 407 and o["cseq"] == 1:
+                self.invite(digest(status, text, self.ext, "INVITE", o["uri"]))
+            else:
+                o["st"] = "over"
+            return
+        o["target"] = re.search(r"<([^>]+)>", values(lines, "contact")[0]).group(1)
+        o["route"] = [f"Route: {r}" for r in reversed([x.strip() for v in values(lines, "record-route") for x in v.split(",")])]
+        self.request("ACK", o["target"], self.via(), o["to"], o["route"])
+        if o["st"] == "calling":
+            o["st"] = "up"
+
+    def end_dialled(self):
+        o = self.out
+        if o and o["st"] == "up":
+            o["st"] = "over"
+            self.request("BYE", o["target"], self.via(), o["to"], o["route"], cseq=o["cseq"] + 1)
 
     def n(self, st):
         return sum(c["st"] == st for c in self.calls.values())
 
 
 class Lab:
-    async def start(self):
+    async def start(self, phones):
         for ext in (AGENT, CUSTOMER):
             await fs(f"sofia profile internal flush_inbound_reg {ext}@{DOM}")
         await asyncio.sleep(1)
-        self.a = await Phone(AGENT, 27010).start()
-        self.b = await Phone(AGENT, 27012).start()
-        self.cust = await Phone(CUSTOMER, 27014, answer=0.2).start()
-        self.phones = (self.a, self.b)
+        self.phones = [await Phone(AGENT, 27010 + 2 * i).start() for i in range(phones)]
+        self.a, self.b = self.phones[:2]
+        self.cust = await Phone(CUSTOMER, 27020, answer=0.2).start()
         await asyncio.sleep(1)
         self.events = []
         self.nc = await connect()
@@ -201,7 +262,7 @@ class Lab:
         self.first = self.mark = await last_id()
         self.expected = 0
         n = (await fs(f"sofia_contact */{AGENT}@{DOM}")).count("sofia/")
-        check("two phones are registered on one extension", n == 2, n)
+        check(f"{phones} phones are registered on one extension", n == phones, n)
 
     async def cmd(self, action, data, timeout=10):
         subject = f"zc.{TID}.call.cmd.{action}"
@@ -260,6 +321,16 @@ class Lab:
               and len(r) == 1 and r[0]["sip"] == up[0] and r[0]["answered"]
               and (not events or all(v == [r[0]["uuid"]] for v in ids.values())))
         return ok, {"talking": talking, "idle": idle, "up": up, "ringing": ringing, "customer_calls": len(self.cust.calls), "rows": r, "events": ids}
+
+    async def back(self):
+        """Waits until pbx-control answers again after a restart."""
+        for _ in range(60):
+            try:
+                if (await self.cmd("callback", {}, timeout=1)).get("code"):  # refused as invalid
+                    break
+            except Exception:  # noqa: BLE001 - not back yet
+                await asyncio.sleep(1)
+        await asyncio.sleep(3)
 
     async def one_answers(self):
         for kind in KINDS:
@@ -388,13 +459,7 @@ class Lab:
                     await compose("start", "pbx-control")
                 check(f"{kind}: pbx-control stopped before {'both phones answer' if both else 'the answer'}: connected, one row",
                       ok and state not in ("running", ""), {"pbx-control": state, **d})
-                for _ in range(60):
-                    try:
-                        if (await self.cmd("callback", {}, timeout=1)).get("code"):  # refused as invalid: it answers again
-                            break
-                    except Exception:  # noqa: BLE001 - not back yet
-                        await asyncio.sleep(1)
-                await asyncio.sleep(3)
+                await self.back()
 
     async def old_way(self):
         """For comparison, not a check: the command used before 95df7ca, which this test must be able to tell apart."""
@@ -421,10 +486,102 @@ class Lab:
         print(f"     before 95df7ca, both phones answering together: {dict(seen)}", flush=True)
 
 
-async def main():
-    lab = Lab()
-    await lab.start()
-    for part in (lab.one_answers, lab.both_answer, lab.cancelled, lab.cancelled_at_answer, lab.without_pbx_control, lab.old_way):
+class QueueLab(Lab):
+    """A caller in a queue is offered to an agent with three phones. This process answers for the ACD."""
+    QUEUE = "8000"
+
+    async def start(self, phones):
+        await compose("stop", "acd")
+        await super().start(phones)
+        self.enqueued = asyncio.Queue()
+
+        async def on_enqueue(msg):
+            d = json.loads(msg.data).get("data") or {}
+            rep = {"ok": True, "contact_id": str(uuid.uuid4()), "queue_id": str(uuid.uuid4()), "position": 1}
+            await msg.respond(json.dumps(rep).encode())
+            self.enqueued.put_nowait({"call_id": d.get("call_id"), "contact_id": rep["contact_id"], "queue_id": rep["queue_id"]})
+        await self.nc.subscribe(f"zc.{TID}.queue.cmd.enqueue", cb=on_enqueue)
+
+    async def offer(self, group, seconds=15):
+        self.events.clear()
+        for p in self.phones:
+            p.calls.clear()
+        self.cust.dial(self.QUEUE)
+        self.q = await asyncio.wait_for(self.enqueued.get(), 10)
+        target = {"type": "extension", "value": AGENT}
+        r = await self.cmd("bridge", {**self.q, "attempt": 1, "ring_timeout_seconds": seconds,
+                                      **({"targets": [{**target, "attempt": 1}]} if group else {"target": target})})
+        if not (r.get("ok") and await self.wait(lambda: all(p.n("ringing") for p in self.phones), 5)):
+            raise RuntimeError(f"the {len(self.phones)} phones did not ring: {r}")
+
+    def describe(self, r):
+        """Whose leg each row is."""
+        owner = {cid: f"phone {i + 1}" + (" (got the call)" if cid in self.up else "") for i, p in enumerate(self.phones) for cid in p.calls}
+        owner[self.cust.out["id"]] = "caller"
+        return tuple(sorted(f"{owner.get(x['sip'], 'unknown leg')} {x['cause']} {'0 s' if not x['billsec'] else 'talked'}" for x in r))
+
+    async def end(self):
+        self.up = {cid for p in self.phones for cid, c in p.calls.items() if c["st"] == "up"}
+        self.cust.end_dialled()
+        idle = await self.idle()
+        if not idle:
+            await fs("hupall")
+        r = await self.new_rows()
+        self.expected += len(r)
+        return idle, r
+
+    async def measure(self, label, must):
+        """Runs the cases; must: one row, on the caller's leg, is required."""
+        cases = [(f"phone {i + 1} answers", (i,)) for i in range(3)] + [("all three answer together", (0, 1, 2))] * 6 + [("nobody answers", ())]
+        for group in (False, True):
+            way, seen, bad, connected = "ring all" if group else "one agent", collections.defaultdict(collections.Counter), [], 0
+            for name, who in cases:
+                await self.offer(group)
+                for i in who:
+                    self.phones[i].pick()
+                if who:
+                    talking = await self.wait(lambda: any(e == "bridged" for e, _ in self.events) and sum(p.n("up") for p in self.phones) == 1, 5)
+                    await asyncio.sleep(1.2)
+                    connected += talking
+                else:
+                    talking = True
+                    await asyncio.sleep(0.5)
+                idle, r = await self.end()
+                rows_ = self.describe(r)
+                seen[name][rows_] += 1
+                if not (talking and idle and len(r) == 1 and r[0]["uuid"] == self.q["call_id"] and rows_[0].startswith("caller")):
+                    bad.append({"case": name, "talking": talking, "idle": idle, "rows": rows_})
+            for name, c in seen.items():
+                for rows_, k in c.items():
+                    print(f"     {label}, {way}, {name}: {k} x {len(rows_)} row(s): {'; '.join(rows_) or 'none'}", flush=True)
+            if must:
+                check(f"queue, {way}, {label}: every call one row, on the caller's leg", not bad, bad[:3])
+            else:
+                check(f"queue, {way}, {label}: the calls connect", connected == len(cases) - 1, bad[:3])
+
+    async def rows_per_call(self):
+        old, new = "zc_agent_offer={agent},", "zc_agent_offer={agent},process_cdr=false,"
+        code = await compose("exec", "-T", "pbx-control", "cat", "/app/pbx_control.py")
+        if code.count(new) == 2:
+            return await self.measure("as shipped", True)
+        await self.measure("as shipped", False)
+        try:
+            await compose("exec", "-T", "-u", "root", "pbx-control", "sed", "-i", f"s/{old}/{new}/", "/app/pbx_control.py")
+            code = await compose("exec", "-T", "pbx-control", "cat", "/app/pbx_control.py")
+            check("process_cdr=false is added to both queue commands, in the test container only", code.count(new) == 2, code.count(new))
+            await compose("restart", "pbx-control")
+            await self.back()
+            await self.measure("with process_cdr=false", True)
+        finally:
+            await compose("up", "-d", "--no-deps", "--force-recreate", "pbx-control")
+
+
+async def main(which):
+    lab = QueueLab() if which == "queue" else Lab()
+    await lab.start(3 if which == "queue" else 2)
+    parts = (lab.rows_per_call,) if which == "queue" else (
+        lab.one_answers, lab.both_answer, lab.cancelled, lab.cancelled_at_answer, lab.without_pbx_control, lab.old_way)
+    for part in parts:
         print(f"-- {part.__name__}", flush=True)
         try:
             await part()
@@ -437,7 +594,9 @@ async def main():
     total = len(await rows(lab.first))
     check("no row was added later", total == lab.expected, f"{total} rows, {lab.expected} expected")
     await lab.nc.close()
+    if which == "queue":
+        await compose("start", "acd")
     print(json.dumps({"passed": len(passed), "failed": failed}))
 
 
-asyncio.run(main())
+asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else "agent-first"))

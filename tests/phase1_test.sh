@@ -38,7 +38,7 @@ A=acme.local
 G=globex.local
 
 ALL=(edge tls tenant xtenant register echo rtpengine topo srtp webrtc webrtc_console console_phone multi_call ext blindxfer attxfer park pickup
-     ringgroup hunt timecond recording conf voicemail mwi cdr two_phones load flood)
+     ringgroup hunt timecond recording conf voicemail mwi cdr two_phones queue_phones load flood)
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 
 declare -a SUMMARY=(); FAILED=0
@@ -513,16 +513,22 @@ check_cdr() {
 
 # Call records in PostgreSQL when a callback or click-to-call rings two phones of one extension: one row for the phone
 # that answered, also when both answer together, the call is cancelled, or pbx-control is gone (about 6 minutes).
-check_two_phones() {
+phones_test() {  # check part text
   local out
   [ -x "$VENV/bin/python" ] || python3 -m venv "$VENV"
   "$VENV/bin/python" -c "import nats" 2>/dev/null || "$VENV/bin/pip" install -q nats-py==2.10.0 >/dev/null
   IP=$IP DOMAIN=$A TID=$(tenant_id "$A") CREDS=$CREDS COMPOSE="$COMPOSE_DIR/docker-compose.yml" \
-    timeout 1200 "$VENV/bin/python" "$TOOLS/two_phones.py" 2>&1 | tee "$WORK/two_phones.out" | sed 's/^/     /'
-  out=$(tail -1 "$WORK/two_phones.out")
-  if jq -e '.passed > 0 and (.failed | length) == 0' <<<"$out" >/dev/null 2>&1; then
-    pass two_phones "callback and click-to-call to two phones: one cdrs row per answered call, for the phone that got it ($(jq -r .passed <<<"$out") checks)"
-  else fail two_phones "$out"; fi
+    timeout 1200 "$VENV/bin/python" "$TOOLS/two_phones.py" "$2" 2>&1 | tee "$WORK/$1.out" | sed 's/^/     /'
+  out=$(tail -1 "$WORK/$1.out")
+  if jq -e '.passed > 0 and (.failed | length) == 0' <<<"$out" >/dev/null 2>&1; then pass "$1" "$3 ($(jq -r .passed <<<"$out") checks)"
+  else fail "$1" "$out"; fi
+}
+check_two_phones() {
+  phones_test two_phones agent-first "callback and click-to-call to two phones: one cdrs row per answered call, for the phone that got it"
+}
+# The same for a queue call offered to an agent with three phones. Stops the ACD while it runs.
+check_queue_phones() {
+  phones_test queue_phones queue "queue call to an agent with three phones: one cdrs row, on the caller's leg"
 }
 
 check_load() {
