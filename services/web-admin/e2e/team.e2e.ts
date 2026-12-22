@@ -311,7 +311,9 @@ async function main() {
     await page.getByTestId("chat-title").waitFor();
     ok(await page.getByTestId("chat-video").isVisible() && await page.getByTestId("chat-call").isVisible(), "a one-to-one chat has Video and Call (Omar's extension)");
     ok((await page.getByTestId("chat-call").getAttribute("aria-label")) === "Call Omar Khalid", "Call names the colleague");
-    ok(await page.getByTestId("meeting-card").getByRole("link", { name: /Join Customer call prep/ }).or(page.getByTestId("meeting-card").getByRole("button", { name: /Join Customer call prep/ })).isVisible(), "a meeting started in the chat shows as a card with Join");
+    // The messages arrive after the chat's title.
+    const join = page.getByTestId("meeting-card").getByRole("link", { name: /Join Customer call prep/ }).or(page.getByTestId("meeting-card").getByRole("button", { name: /Join Customer call prep/ }));
+    await eventually("a meeting started in the chat shows as a card with Join", () => join.isVisible());
     const msgs = page.getByTestId("chat-message");
     const mineBefore = await msgs.filter({ hasText: "ping me when you're ready" }).getAttribute("data-mine");
     ok(mineBefore === "true", "my messages are marked as mine (right side)", mineBefore);
