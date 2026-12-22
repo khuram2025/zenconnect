@@ -191,6 +191,18 @@ describe.skipIf(!ADMIN_URL)("supervisors on live calls (integration)", () => {
     await boss.post(url("/stop"));
   });
 
+  it("keeps the record open while the phone system has not confirmed that the supervisor is off", async () => {
+    const r = await join(boss);
+    await leg(r.body.id, "active", "listen");
+    const before = answer;
+    answer = (action) => (action === "monitor_stop" ? { ok: false, code: "failed" } : { ok: true });
+    expect((await boss.post(url("/stop"))).status).toBe(503);
+    expect((await rows()).at(-1).state).toBe("active");
+    answer = before;
+    await leg(r.body.id, "ended", "listen", "failed");
+    expect((await rows()).at(-1)).toMatchObject({ state: "ended", end_reason: "failed" });
+  });
+
   it("limits a supervisor to their own queues", async () => {
     await admin.put(`/tenants/${tid}/access-policy`, { supervisors_see: "own_queues" });
     expect((await join(lead, "listen", CALL2)).status).toBe(404);
