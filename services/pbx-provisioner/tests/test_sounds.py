@@ -1,4 +1,5 @@
 """The spoken prompts are complete and match their texts (sounds/build.py makes them)."""
+import os
 import pathlib
 import sys
 import tempfile
@@ -41,10 +42,11 @@ class Sounds(unittest.TestCase):
                 (src / "ar/num/1.wav").write_bytes(b"new")
                 (src / "en/num/1.wav").unlink()
                 self.assertEqual(pp.sync_sounds(src), 1)
-            files = sorted(str(f.relative_to(out)) for f in out.rglob("*") if f.is_file())
+            files = sorted(f.relative_to(out).as_posix() for f in out.rglob("*") if f.is_file())
             self.assertEqual(files, ["sounds/ar/num/1.wav"])
             self.assertEqual((out / files[0]).read_bytes(), b"new")
-            self.assertEqual((out / files[0]).stat().st_mode & 0o777, 0o644)
+            if os.name == "posix":  # FreeSWITCH and pbx-control run as other users
+                self.assertEqual((out / files[0]).stat().st_mode & 0o777, 0o644)
 
 
 if __name__ == "__main__":
