@@ -198,6 +198,17 @@ export const TASKS: HelpTask[] = [
     check: "An incoming call from a known customer shows their record on the agent desktop.",
   },
   {
+    id: "approve-ai-tool",
+    title: "Let an outside AI assistant answer from ZenConnect",
+    steps: [
+      "Open Contact center > Integrations > API & webhooks and press \"Approve an AI tool\" under \"Outside AI tools\".",
+      "Name the tool and leave \"Figures and colleagues\" ticked. Tick \"Customer details\" or \"Changes\" only if your company agrees that the maker of the AI tool may receive or do that.",
+      "Press \"Approve\". Copy the address and the key into the AI tool's MCP settings; the key is shown once.",
+      "Use \"Change\" to add or take away a permission, and \"End\" when the tool is no longer used.",
+    ],
+    check: "Ask the AI tool how many callers are waiting. The answer matches the wallboard, and the audit log shows \"Outside AI tool asked\".",
+  },
+  {
     id: "add-messaging-channel",
     title: "Take web chat, WhatsApp or e-mail",
     steps: [
@@ -362,7 +373,7 @@ export const GUIDES: Guide[] = [
     id: "admin",
     title: "Administrator guide",
     intro: "For company admins setting up ZenConnect. These are the ten most common tasks in the order a new system needs them, plus messaging, customer data and sign-in security. Each one is done in the console; nothing needs the command line.",
-    tasks: ["follow-getting-started", "move-from-another-system", "add-a-user", "connect-a-phone-line", "route-a-number", "set-business-hours", "create-a-queue", "build-an-ivr", "turn-on-recording", "add-ai-keys", "set-up-ai-agent", "add-knowledge", "connect-crm", "add-messaging-channel", "keep-customer-data", "secure-sign-in"],
+    tasks: ["follow-getting-started", "move-from-another-system", "add-a-user", "connect-a-phone-line", "route-a-number", "set-business-hours", "create-a-queue", "build-an-ivr", "turn-on-recording", "add-ai-keys", "set-up-ai-agent", "add-knowledge", "connect-crm", "approve-ai-tool", "add-messaging-channel", "keep-customer-data", "secure-sign-in"],
   },
   {
     id: "supervisor",
@@ -419,7 +430,7 @@ export const PAGES: PageHelp[] = [
     summary: "A receptionist that callers talk to instead of pressing keys; it routes them by what they say." },
   { path: "hours", title: "Business hours", menu: "Routing > Business hours", audience: ["admin", "supervisor"], tasks: ["set-business-hours"],
     summary: "Opening hours, breaks, public holidays and one-off closures, used by IVRs and queues." },
-  { path: "integrations", title: "Integrations", menu: "Contact center > Integrations", audience: ["admin"], tasks: ["connect-crm"],
+  { path: "integrations", title: "Integrations", menu: "Contact center > Integrations", audience: ["admin"], tasks: ["connect-crm", "approve-ai-tool"],
     summary: "Connections to your CRM and business systems, the actions people and AI may run there, and the record of every run." },
   { path: "ai", title: "AI models and keys", menu: "Services > AI models and keys", audience: ["admin"], tasks: ["add-ai-keys"],
     summary: "The AI providers' keys and which model each AI task uses. Company admins only." },

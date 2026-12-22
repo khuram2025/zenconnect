@@ -4,14 +4,23 @@ Build plan task P6-14. Two kinds of API:
 
 ## Public API (for your own systems)
 
-- **What**: `/api/public/v1` on the console's address: request and cancel callbacks, plus signed webhooks for
-  events. Design: [ADR 0028](adr/0028-public-api-and-webhooks.md).
+- **What**: `/api/public/v1` on the console's address: read people, queues and calls, request and cancel
+  callbacks, plus signed webhooks for events. Design: [ADR 0028](adr/0028-public-api-and-webhooks.md) and
+  [ADR 0037](adr/0037-wider-public-api-and-outside-ai-tools.md).
+- **Guide**: [partner-guide.md](partner-guide.md), for companies connecting their product.
 - **Keys**: company admins and developers create keys in **Integrations > API & webhooks**. A key is shown
-  once; give it only the scopes it needs (`callbacks:read`, `callbacks:write`) and an expiry.
+  once; give it only the scopes it needs (`directory:read`, `queues:read`, `calls:read`, `callbacks:read`, `callbacks:write`) and an expiry.
 - **Reference**: the appliance serves the developer portal at `/api/public/docs` and the OpenAPI file at
   `/api/public/v1/openapi.json` (source: `services/web-admin/openapi-public.json`). Both work offline.
 - **Stability**: within v1 fields and endpoints are only added; a breaking change becomes `/v2` and v1 stays
   for at least 12 months. Every answer carries `ZenConnect-Api-Version: 1`.
+
+## Outside AI tools (MCP)
+
+- **What**: `/api/public/mcp` on the console's address, for AI tools that speak the open Model Context Protocol:
+  queues, call totals and colleagues, and if allowed the call list and callbacks.
+- **Approval**: a company administrator approves each tool in **Integrations > API & webhooks > Outside AI tools**
+  and chooses what it may do. It gets its own key. Design: [ADR 0037](adr/0037-wider-public-api-and-outside-ai-tools.md).
 
 ## Directory sync (SCIM 2.0)
 

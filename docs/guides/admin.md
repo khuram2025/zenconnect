@@ -19,9 +19,10 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 11. [Set up an AI agent that answers calls or chats](#set-up-ai-agent)
 12. [Add knowledge for AI agents and the agent copilot](#add-knowledge)
 13. [Connect your CRM or business system](#connect-crm)
-14. [Take web chat, WhatsApp or e-mail](#add-messaging-channel)
-15. [Set how long customer data is kept, and erase a customer on request](#keep-customer-data)
-16. [Secure sign-in: two-step sign-in, single sign-on, and who can do what](#secure-sign-in)
+14. [Let an outside AI assistant answer from ZenConnect](#approve-ai-tool)
+15. [Take web chat, WhatsApp or e-mail](#add-messaging-channel)
+16. [Set how long customer data is kept, and erase a customer on request](#keep-customer-data)
+17. [Secure sign-in: two-step sign-in, single sign-on, and who can do what](#secure-sign-in)
 
 <a id="follow-getting-started"></a>
 ## Follow the getting started checklist
@@ -166,6 +167,16 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 5. Under "Users" link each agent to their user in that system, so actions are recorded in their name.
 
 **Done when:** An incoming call from a known customer shows their record on the agent desktop.
+
+<a id="approve-ai-tool"></a>
+## Let an outside AI assistant answer from ZenConnect
+
+1. Open Contact center > Integrations > API & webhooks and press "Approve an AI tool" under "Outside AI tools".
+2. Name the tool and leave "Figures and colleagues" ticked. Tick "Customer details" or "Changes" only if your company agrees that the maker of the AI tool may receive or do that.
+3. Press "Approve". Copy the address and the key into the AI tool's MCP settings; the key is shown once.
+4. Use "Change" to add or take away a permission, and "End" when the tool is no longer used.
+
+**Done when:** Ask the AI tool how many callers are waiting. The answer matches the wallboard, and the audit log shows "Outside AI tool asked".
 
 <a id="add-messaging-channel"></a>
 ## Take web chat, WhatsApp or e-mail
