@@ -113,5 +113,5 @@ recording state from these.
   set the mode to `on_demand` or `off`. A recording announcement is an IVR prompt (ivr-studio),
   not part of this service.
 - Stereo files give conv-intel customer/agent labels for every recorded call.
-- Not done: encryption of files at rest (use disk encryption on the appliance), compressed
-  storage (WAV only), screen recording, recording of calls answered only by the AI agent.
+- Added later: encryption of files at rest (ADR 0167) and screen recording (ADR 0169).
+- Not done: compressed storage (WAV only), recording of calls answered only by the AI agent.

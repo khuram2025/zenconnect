@@ -146,6 +146,13 @@ if [ -n "${TEST_PG_ADMIN_URL:-}" ]; then
   else
     echo "::warning::no Go toolchain; skipping the Team page end-to-end test (needs the collab service)"
   fi
+  # screen recording: consent, a real capture during a call, nothing kept of a payment, playback with the sound, against
+  # the real recordings service and NATS
+  if command -v go >/dev/null && command -v xvfb-run >/dev/null; then
+    xvfb-run -a -s "-screen 0 1440x900x24" npx tsx e2e/screen-recording.e2e.ts
+  else
+    echo "::warning::no Go toolchain or Xvfb; skipping the screen recording end-to-end test"
+  fi
   # meetings against a real LiveKit server (Docker), when Docker is there
   if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
     npx tsx e2e/meet.e2e.ts

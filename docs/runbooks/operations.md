@@ -155,6 +155,11 @@ failed request; call transcripts live in the database, not in logs.
   nobody who has two-step sign-in can sign in, and a system administrator must reset them with
   `SELECT auth_mfa_remove('<user id>', '<own id>')` in psql.
 
+- Recordings and trunk passwords can be stored encrypted (ADR 0167). The keys are in `secrets/recordings.env` and
+  `secrets/trunk-secrets.env`. Keep a copy away from this host and from the backups: without it the recordings cannot
+  be played, and every trunk password has to be typed in again. Switching on, a new key and the way back:
+  `docs/ops/phase-4-release-notes.md`.
+
 ## Escalating to support
 
 Send: `zenctl status` output, the alert names from **System > Alerts**, the time it started, and

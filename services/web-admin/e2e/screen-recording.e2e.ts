@@ -123,7 +123,7 @@ try {
   });
   const errors: string[] = [];
   const signIn = async (email: string): Promise<Page> => {
-    const page = await (await browser!.newContext({ viewport: { width: 1440, height: 800 }, serviceWorkers: "block" })).newPage();
+    const page = await (await browser!.newContext({ viewport: { width: 1440, height: 800 }, deviceScaleFactor: shots ? 2 : 1, serviceWorkers: "block" })).newPage();
     page.on("pageerror", (e) => errors.push(`${email}: ${e.message}`));
     await page.goto(`${origin}/login`);
     await page.fill("#email", email);
@@ -132,7 +132,11 @@ try {
     await page.waitForURL((u) => u.pathname !== "/login");
     return page;
   };
-  const shot = async (page: Page, name: string) => { if (shots) await page.screenshot({ path: join(shots, `${name}.png`) }); };
+  const shot = async (page: Page, name: string) => {
+    if (!shots) return;
+    await sleep(500); // dialogs fade in
+    await page.screenshot({ path: join(shots, `${name}.png`) });
+  };
 
   step("an administrator turns screen recording on");
   const admin = await signIn("boss@acme.test");
@@ -273,6 +277,7 @@ try {
   await admin.getByTestId("ci-play").click();
   const video = admin.getByTestId("screen-video");
   await video.waitFor();
+  await video.evaluate((v) => v.scrollIntoView({ block: "end" }));
   await sleep(2500);
   const lag = async () => {
     const [clock, t, part] = await Promise.all([admin.getByTestId("ci-timeline").getAttribute("aria-valuenow"), video.evaluate((v: HTMLVideoElement) => v.currentTime), video.getAttribute("data-part")]);
@@ -290,7 +295,6 @@ try {
   await goto(paid + 2500);
   await admin.getByTestId("screen-gap").getByText("Not recorded: the caller was paying.").waitFor();
   await shot(admin, "5-playback-payment");
-  await admin.getByTestId("screen-playback").scrollIntoViewIfNeeded();
   const longest = stored.reduce((a, b) => (b.ended_at.getTime() - b.started_at.getTime() > a.ended_at.getTime() - a.started_at.getTime() ? b : a));
   await goto((longest.started_at.getTime() + longest.ended_at.getTime()) / 2);
   await video.waitFor();

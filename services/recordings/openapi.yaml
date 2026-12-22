@@ -184,6 +184,89 @@ paths:
         "404": { description: Not a live call of the caller }
         "409": { description: "not_recording or wrong_state" }
         "502": { description: The phone system refused }
+  /api/v1/tenants/{tenant_id}/recording-encryption:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: How recordings are stored, and how far a change is (tenant_admin; ADR 0167)
+      responses:
+        "200":
+          description: Counts, never a key
+          content: { application/json: { schema: { type: object, properties: { mode: { type: string, enum: ["off", "on", decrypt] }, total: { type: integer }, encrypted: { type: integer } } } } }
+  /api/v1/tenants/{tenant_id}/screen-policy:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Whose screens are recorded (supervisor, quality, tenant_admin; ADR 0169)
+      responses: { "200": { description: "policy, updated_at, is_default, and available (false while recordings are not encrypted)" } }
+    put:
+      summary: Change it (tenant_admin). Changed notice words ask everybody again.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ScreenPolicy" } } } }
+      responses:
+        "200": { description: The saved policy }
+        "409": { description: Recordings are not stored encrypted }
+  /api/v1/tenants/{tenant_id}/screen-consents:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: The newest answer of each person (tenant_admin)
+      responses: { "200": { description: Answers with time and notice fingerprint } }
+  /api/v1/tenants/{tenant_id}/screen-policy/me:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Whether the caller is covered, the notice, and their answer
+      responses: { "200": { description: The caller's own state } }
+    post:
+      summary: Answer the notice
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [decision, notice_hash], properties: { decision: { type: string, enum: [accepted, declined, withdrawn] }, notice_hash: { type: string } } } } }
+      responses:
+        "200": { description: The caller's own state }
+        "409": { description: notice_changed }
+  /api/v1/tenants/{tenant_id}/screen-call:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: The recorded call the caller is on now, whatever phone they use
+      responses: { "200": { description: "call_id, or null" } }
+  /api/v1/tenants/{tenant_id}/calls/{call_id}/screen:
+    parameters:
+      - { $ref: "#/components/parameters/TenantId" }
+      - { name: call_id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: Whether the caller's screen is to be recorded at this moment
+      responses:
+        "200":
+          description: "until is the moment after which nothing may be kept; now is the server's clock"
+          content: { application/json: { schema: { type: object, properties: { record: { type: boolean }, reason: { type: string }, until: { type: [string, "null"], format: date-time }, now: { type: string, format: date-time } } } } }
+    post:
+      summary: Store one part of the caller's own screen
+      parameters:
+        - { name: id, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: from, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date-time } }
+      requestBody: { required: true, content: { video/webm: { schema: { type: string, format: binary } }, video/mp4: { schema: { type: string, format: binary } } } }
+      responses:
+        "201": { description: Stored encrypted }
+        "409": { description: "Not allowed at that time, for example recording_paused" }
+        "413": { description: Larger than 8 MB }
+  /api/v1/tenants/{tenant_id}/screen-recordings/{call_id}:
+    parameters:
+      - { $ref: "#/components/parameters/TenantId" }
+      - { name: call_id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: Parts and pauses of a call (reviewers; agents only their own screen)
+      responses: { "200": { description: "audio_started_at, parts, pauses, legal_hold, delete_after" }, "404": { $ref: "#/components/responses/Problem" } }
+    delete:
+      summary: Delete the screen recording and keep the call recording (tenant_admin)
+      responses: { "200": { description: Number of parts deleted }, "409": { description: legal_hold } }
+  /api/v1/tenants/{tenant_id}/screen-recordings/{call_id}/parts/{id}:
+    parameters:
+      - { $ref: "#/components/parameters/TenantId" }
+      - { name: call_id, in: path, required: true, schema: { type: string } }
+      - { $ref: "#/components/parameters/Id" }
+    get:
+      summary: One part as video (byte ranges work). The first one of a viewing is written to the audit log.
+      responses:
+        "200": { description: The picture, content: { video/webm: { schema: { type: string, format: binary } } } }
+        "503": { description: recording_locked, the key is missing }
 
 components:
   securitySchemes:
@@ -237,3 +320,14 @@ components:
         deleted_at: { type: [string, "null"], format: date-time }
         deleted_reason: { type: [string, "null"] }
         delete_after: { type: [string, "null"], format: date-time, description: When retention will delete it }
+    ScreenPolicy:
+      type: object
+      required: [mode]
+      properties:
+        mode: { type: string, enum: ["off", selected, always] }
+        queue_ids: { type: array, items: { type: string } }
+        extensions: { type: array, items: { type: string } }
+        retention_days: { type: integer, minimum: 0, maximum: 3650, description: 0 = as long as the call recording }
+        max_height: { type: integer, enum: [720, 1080] }
+        fps: { type: integer }
+        notice: { type: string, maxLength: 2000 }

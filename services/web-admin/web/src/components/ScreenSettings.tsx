@@ -46,7 +46,7 @@ export function EncryptionCard({ tid }: { tid: string }) {
 function Line({ label, what, mode, total, encrypted, problem }: { label: string; what: string; mode: RecordingEncryption["mode"]; total: number; encrypted: number; problem: string | null }) {
   const on = mode === "on";
   const text = on
-    ? encrypted >= total ? `${total ? `All ${n(total)}` : "All new"} ${what} are encrypted.` : `${n(encrypted)} of ${n(total)} ${what} are encrypted. The rest follow by themselves.`
+    ? encrypted >= total ? `All ${total ? "" : "new "}${what} are encrypted${total ? ` (${n(total)})` : ""}.` : `${n(encrypted)} of ${n(total)} ${what} are encrypted. The rest follow by themselves.`
     : mode === "decrypt" ? encrypted ? `Encryption is being taken back: ${n(encrypted)} ${what} left to convert.` : `Encryption was taken back. All ${what} are stored without it.`
     : encrypted ? `Off for new ${what}. ${n(encrypted)} of ${n(total)} are still encrypted and keep working.` : `Not encrypted.`;
   return (

@@ -136,6 +136,29 @@ export const TASKS: HelpTask[] = [
     check: "New calls show a recording (and, when analysed, a transcript) in Team call history.",
   },
   {
+    id: "turn-on-screen-recording",
+    title: "Record agents' screens during calls",
+    steps: [
+      "Check what the law and your agreements with staff ask for. Recordings must be stored encrypted first; \"Encrypted storage\" on the same page shows whether they are.",
+      "Open Services > Recording and AI and find \"Screen recording\".",
+      "Under \"Record screens\" choose whose screens to record, and how many days to keep them.",
+      "Read the \"Notice\" and write it in the languages your agents read. Changed words ask everybody again.",
+      "Press \"Save\". \"Answers\" on the same card shows who agreed.",
+    ],
+    check: "After an agent agrees and shares their screen, the call record of their next recorded call shows \"Screen\" next to the sound.",
+  },
+  {
+    id: "share-your-screen",
+    title: "Let your screen be recorded, or not",
+    steps: [
+      "If your company records screens, a button at the top of the console asks for your answer. You can take calls whatever you answer.",
+      "Read the notice and press \"I agree\" or \"No, don't record\".",
+      "Press \"Share my screen\" and choose your entire screen. You do this again after you reload the page.",
+      "To stop, press the same button and choose \"Turn off screen recording\".",
+    ],
+    check: "The button says \"Screen is recorded\" only while you are on a recorded call. During payments and pauses it says so and nothing is kept.",
+  },
+  {
     id: "add-ai-keys",
     title: "Give the AI a model to use",
     steps: [
@@ -348,7 +371,7 @@ export const GUIDES: Guide[] = [
     id: "admin",
     title: "Administrator guide",
     intro: "For company admins setting up ZenConnect. These are the ten most common tasks in the order a new system needs them, plus messaging, customer data and sign-in security. Each one is done in the console; nothing needs the command line.",
-    tasks: ["follow-getting-started", "add-a-user", "connect-a-phone-line", "route-a-number", "set-business-hours", "create-a-queue", "build-an-ivr", "turn-on-recording", "add-ai-keys", "set-up-ai-agent", "add-knowledge", "connect-crm", "add-messaging-channel", "keep-customer-data", "secure-sign-in"],
+    tasks: ["follow-getting-started", "add-a-user", "connect-a-phone-line", "route-a-number", "set-business-hours", "create-a-queue", "build-an-ivr", "turn-on-recording", "turn-on-screen-recording", "add-ai-keys", "set-up-ai-agent", "add-knowledge", "connect-crm", "add-messaging-channel", "keep-customer-data", "secure-sign-in"],
   },
   {
     id: "supervisor",
@@ -360,7 +383,7 @@ export const GUIDES: Guide[] = [
     id: "agent",
     title: "Agent guide",
     intro: "For agents taking calls and messages: the agent desktop, AI assist, the Inbox and your phone.",
-    tasks: ["take-calls", "use-ai-assist", "answer-messages", "phone-and-voicemail", "team-chat"],
+    tasks: ["take-calls", "use-ai-assist", "share-your-screen", "answer-messages", "phone-and-voicemail", "team-chat"],
   },
 ];
 
@@ -414,12 +437,13 @@ export const PAGES: PageHelp[] = [
       "Answered means a person or an AI agent took the call. A caller who only reached the phone menu or the closed message is counted apart as \"menu only\", and answer rates leave those calls out.",
       "Contact center > Recordings lists only recorded calls. Search by caller or agent, or by \"Words said\" on the call; filter by agent, queue, mood, AI score, why they called, or \"Needs review\" and \"Follow-ups promised\" (press those tiles).",
       "Pick a recording to open its call record: the summary, quality score with evidence, the customer and the call's journey. Switch to \"Waveform and search\" for the waveform, who spoke when and the transcript with \"Find in transcript\" (it opens first after a \"Words said\" search). Keys in that player: Space play or pause, J and L ten seconds back or forward.",
+      "If the agent's screen was recorded, it plays under the sound and follows it. Where there is no picture, it says why, for example a payment.",
       "The link button copies a link to the open recording; it only opens for people allowed to hear the call.",
     ] },
   { path: "quality", title: "Quality", menu: "Contact center > Quality", audience: ["supervisor", "agent"], tasks: ["review-quality"],
     summary: "Scores for every analysed call, topics and reasons for calling, transcript search and coaching. Agents see their own calls and coaching." },
-  { path: "recording", title: "Recording and AI", menu: "Services > Recording and AI", audience: ["admin"], tasks: ["turn-on-recording"],
-    summary: "Which calls are recorded and for how long, and whether calls get transcripts, summaries, scores and trackers." },
+  { path: "recording", title: "Recording and AI", menu: "Services > Recording and AI", audience: ["admin"], tasks: ["turn-on-recording", "turn-on-screen-recording"],
+    summary: "Which calls and screens are recorded and for how long, whether they are stored encrypted, and whether calls get transcripts, summaries, scores and trackers." },
   { path: "audit", title: "Audit log", menu: "Services > Audit log", audience: ["admin"], tasks: [],
     summary: "Who changed what and when, including every AI action. The log is chained, so a removed or edited row shows up.",
     tips: ["\"Receipt\" saves the chain's position and fingerprint. Keep one a month outside the appliance (for example in your auditor's e-mail).", "\"Check a receipt\" shows whether anything up to that position changed, even if someone with database access recomputed the whole chain."] },
@@ -450,7 +474,7 @@ export const PAGES: PageHelp[] = [
     summary: "Outbound calling campaigns run by agents or AI agents, with lists, calling hours, retries and results." },
   { path: "channels", title: "Messaging channels", menu: "Services > Messaging channels", audience: ["admin"], tasks: ["add-messaging-channel"],
     summary: "Web chat, WhatsApp, SMS and e-mail accounts, the queue each one feeds, and reminders." },
-  { path: "agent", title: "Agent desktop", menu: "Workspace > Agent desktop", audience: ["agent"], tasks: ["take-calls", "use-ai-assist"],
+  { path: "agent", title: "Agent desktop", menu: "Workspace > Agent desktop", audience: ["agent"], tasks: ["take-calls", "use-ai-assist", "share-your-screen"],
     summary: "Where agents take queue calls: the caller, the live transcript, AI assist and the wrap-up.",
     tips: ["Shortcuts: A answer, H hold or resume, T transfer, E end, Ctrl+Enter (⌘+Enter) finish the wrap-up."] },
   { path: "team", title: "Team chat", menu: "Collaborate > Team chat", audience: ["agent", "supervisor", "admin"], tasks: ["team-chat"],

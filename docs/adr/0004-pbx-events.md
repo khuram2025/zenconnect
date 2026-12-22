@@ -372,10 +372,17 @@ Request fields: `call_id`.
   `{type: "resume"}`.
 - While paused, no audio frames and no DTMF reach any stream.
 - Reply: `{ok, recording_masked, streams}`.
+- Every change is announced as `call.payment_pause {paused, at}`, whether or not the call is recorded. Screen
+  recording stops on it (ADR 0169).
+
+**`zc.<tid>.call.cmd.parties`**
+
+Request fields: `call_id`. Reply: `{ok, extensions, pci}`: the company's extensions that are on the call at this
+moment, and whether a payment pause holds. Read-only; `not_found` when the call is over.
 
 **`call.recording_ready`**
 
-Data: `{call_id, path, duration_sec, channels}`.
+Data: `{call_id, path, duration_sec, channels, started_at}`. `started_at` is when the sound begins.
 
 - `path` is relative to the named volume `zc_recordings`. FreeSWITCH writes
   it; consumers mount it read-only at `/recordings`.

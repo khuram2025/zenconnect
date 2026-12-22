@@ -14,13 +14,14 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 6. [Create a queue and add agents](#create-a-queue)
 7. [Build a phone menu (IVR)](#build-an-ivr)
 8. [Record calls and choose what AI does with them](#turn-on-recording)
-9. [Give the AI a model to use](#add-ai-keys)
-10. [Set up an AI agent that answers calls or chats](#set-up-ai-agent)
-11. [Add knowledge for AI agents and the agent copilot](#add-knowledge)
-12. [Connect your CRM or business system](#connect-crm)
-13. [Take web chat, WhatsApp or e-mail](#add-messaging-channel)
-14. [Set how long customer data is kept, and erase a customer on request](#keep-customer-data)
-15. [Secure sign-in: two-step sign-in, single sign-on, and who can do what](#secure-sign-in)
+9. [Record agents' screens during calls](#turn-on-screen-recording)
+10. [Give the AI a model to use](#add-ai-keys)
+11. [Set up an AI agent that answers calls or chats](#set-up-ai-agent)
+12. [Add knowledge for AI agents and the agent copilot](#add-knowledge)
+13. [Connect your CRM or business system](#connect-crm)
+14. [Take web chat, WhatsApp or e-mail](#add-messaging-channel)
+15. [Set how long customer data is kept, and erase a customer on request](#keep-customer-data)
+16. [Secure sign-in: two-step sign-in, single sign-on, and who can do what](#secure-sign-in)
 
 <a id="follow-getting-started"></a>
 ## Follow the getting started checklist
@@ -108,6 +109,17 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 4. Under "Transcripts, summaries and scoring" choose whether to "Analyse calls" and when the "Transcript after the call" is made, then "Save".
 
 **Done when:** New calls show a recording (and, when analysed, a transcript) in Team call history.
+
+<a id="turn-on-screen-recording"></a>
+## Record agents' screens during calls
+
+1. Check what the law and your agreements with staff ask for. Recordings must be stored encrypted first; "Encrypted storage" on the same page shows whether they are.
+2. Open Services > Recording and AI and find "Screen recording".
+3. Under "Record screens" choose whose screens to record, and how many days to keep them.
+4. Read the "Notice" and write it in the languages your agents read. Changed words ask everybody again.
+5. Press "Save". "Answers" on the same card shows who agreed.
+
+**Done when:** After an agent agrees and shares their screen, the call record of their next recorded call shows "Screen" next to the sound.
 
 <a id="add-ai-keys"></a>
 ## Give the AI a model to use
@@ -210,7 +222,7 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 - **AI models and keys** (Services > AI models and keys): The AI providers' keys and which model each AI task uses. Company admins only.
 - **Desk phones** (Administration > Desk phones): Desk phones that set themselves up from the system: add a phone by its MAC address and assign it to an extension.
 - **Team call history** (Contact center > Team call history): Every call with its path, outcome and recording; open a call to hear it and read its transcript and summary.
-- **Recording and AI** (Services > Recording and AI): Which calls are recorded and for how long, and whether calls get transcripts, summaries, scores and trackers.
+- **Recording and AI** (Services > Recording and AI): Which calls and screens are recorded and for how long, whether they are stored encrypted, and whether calls get transcripts, summaries, scores and trackers.
 - **Audit log** (Services > Audit log): Who changed what and when, including every AI action. The log is chained, so a removed or edited row shows up.
 - **System** (Audit log > System): The health of the services, backups, the licence and the history of settings changes.
 - **Customer data** (Audit log > Customer data): Erase one customer's data on request, and set how long each kind of customer data is kept. Previews show what would go; only a salted fingerprint of an erasure request is kept.
