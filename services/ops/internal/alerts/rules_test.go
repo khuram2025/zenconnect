@@ -40,6 +40,9 @@ func healthy(at time.Time) *probe.Snapshot {
 		Backups: probe.Backups{Configured: true, LastBackup: &probe.BackupRun{Kind: "backup", OK: true}, LastSuccess: &ok,
 			LastRestoreTest: &probe.BackupRun{Kind: "restore_test", OK: true}, LastRestoreOK: &drill},
 		Licence: probe.LicenceInfo{State: "valid"},
+		Load:    &probe.Load{At: at, CPUPct: 20, MemTotal: 100, MemFree: 60, Calls: 40, PortsUsed: 160, PortsTotal: 1000},
+		Pair: &probe.Pair{At: at, Node: "a", Role: "active", Peer: probe.PairMember{Name: "b", Reachable: true, Role: "standby", Ready: true},
+			Witness: probe.PairMember{Name: "w", Reachable: true}, Last: &probe.Takeover{At: at.Add(-time.Hour), From: "b", To: "a", Reason: "switchover", Seconds: 12}},
 	}
 }
 
@@ -84,6 +87,16 @@ var breakers = map[string]func(s *probe.Snapshot){
 	},
 	"licence_breach":  func(s *probe.Snapshot) { s.Licence = probe.LicenceInfo{State: "grace", Message: "expired"} },
 	"licence_missing": func(s *probe.Snapshot) { s.Licence = probe.LicenceInfo{State: "unlicensed"} },
+	"server_busy":     func(s *probe.Snapshot) { s.Load.CPUPct = 91 },
+	"memory_low":      func(s *probe.Snapshot) { s.Load.MemFree = 5 },
+	"audio_ports_low": func(s *probe.Snapshot) { s.Load.PortsUsed = 850 },
+	"standby_not_ready": func(s *probe.Snapshot) {
+		s.Pair.Peer = probe.PairMember{Name: "b", Reachable: true, Role: "copying"}
+	},
+	"witness_lost":          func(s *probe.Snapshot) { s.Pair.Witness.Reachable = false },
+	"standby_agent_stopped": func(s *probe.Snapshot) { s.Pair.At = s.At.Add(-2 * time.Minute) },
+	"working_alone":         func(s *probe.Snapshot) { s.Pair.Alone = true },
+	"standby_took_over":     func(s *probe.Snapshot) { s.Pair.Last.Reason = "failure" },
 	"audit_chain_broken": func(s *probe.Snapshot) {
 		s.AuditChecks[0] = probe.AuditCheck{TenantID: acme, Problem: "entry 41 changed"}
 	},

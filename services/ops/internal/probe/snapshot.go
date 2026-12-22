@@ -116,7 +116,7 @@ type AuditCheck struct {
 // BackupRun is a scheduled backup or restore drill (ops_backup_runs, written by zenctl on the host).
 type BackupRun struct {
 	ID         string         `json:"id"`
-	Kind       string         `json:"kind"` // backup, restore_test
+	Kind       string         `json:"kind"` // backup, restore_test, takeover
 	StartedAt  time.Time      `json:"started_at"`
 	FinishedAt *time.Time     `json:"finished_at,omitempty"`
 	OK         bool           `json:"ok"`
@@ -186,9 +186,15 @@ type Snapshot struct {
 	AuditChecks []AuditCheck    `json:"audit_checks"`
 	Backups     Backups         `json:"backups"`
 	Licence     LicenceInfo     `json:"licence"`
+	// Load: nil when the host-network helper is not used or does not report.
+	Load *Load `json:"load,omitempty"`
+	// Pair: nil without a standby server.
+	Pair *Pair `json:"pair,omitempty"`
 	// Errors while collecting (a source that could not be read is reported, not guessed).
 	CollectErrors []string `json:"collect_errors,omitempty"`
 	// CompaniesUnread: trunks, connectors, AI providers and audit checks could not be read this time. Their
 	// absence says nothing, so their alerts stay as they are.
 	CompaniesUnread bool `json:"-"`
+	// PairUnread: the same for the pair.
+	PairUnread bool `json:"-"`
 }

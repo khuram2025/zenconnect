@@ -104,123 +104,165 @@ Queue targets themselves are set per queue (service level goal and abandon limit
    - Holds for: 1 minute
    - What to do: The database and recordings stop writing when the disk fills. Free space now (old backups first), then fix the cause.
 
-11. **`certificate_expiring`** (warning) A certificate expires soon.
+11. **`server_busy`** (warning) The server is close to its limit.
+   - When: All processor cores together are 85% busy. Audio starts to break up soon after.
+   - Holds for: 5 minutes
+   - What to do: Compare the calls on System > Capacity with the supported size (docs/ops/sizing.md). Move the appliance to a larger server before you add phones, and pause campaigns meanwhile.
+
+12. **`memory_low`** (warning) Memory nearly used up.
+   - When: 92% of the server's memory is in use (not counting what can be freed).
+   - Holds for: 5 minutes
+   - What to do: When memory runs out the system stops a service, and calls with it. `docker stats` shows which service uses it; make a support bundle and restart that service in a quiet hour, or add memory.
+
+13. **`certificate_expiring`** (warning) A certificate expires soon.
    - When: A certificate the appliance serves expires within 30 days.
    - Holds for: at once
    - What to do: Renew it (deploy/compose/certs.sh for the built-in ones, or install the company's certificate) and restart the edge.
 
-12. **`certificate_expired`** (critical) A certificate has expired.
+14. **`certificate_expired`** (critical) A certificate has expired.
    - When: A certificate the appliance serves is past its expiry date.
    - Holds for: at once
    - What to do: Phones, browsers and trunks refuse expired certificates. Renew it now.
 
-13. **`certificate_unreadable`** (warning) A certificate cannot be read.
+15. **`certificate_unreadable`** (warning) A certificate cannot be read.
    - When: A certificate file is missing or not a valid certificate.
    - Holds for: at once
    - What to do: Check the file in the certs directory; regenerate it with certs.sh.
 
 ### Telephony
 
-14. **`trunk_down`** (critical) A SIP trunk is down.
+16. **`trunk_down`** (critical) A SIP trunk is down.
    - When: A trunk's registration fails, its carrier stopped answering the regular check, or its line has no link. A trunk that still carries calls is not down.
    - Holds for: 2 minutes
    - What to do: Calls over this trunk fail or move to the next one in the fallback order. Check Lines > Trunk health for the carrier's answer (e.g. 403 = credentials).
 
-15. **`trunk_lines_full`** (warning) All lines of a SIP trunk are in use.
+17. **`trunk_lines_full`** (warning) All lines of a SIP trunk are in use.
    - When: The calls on a trunk reach the number the carrier allows (in total, or outgoing).
    - Holds for: 1 minute
    - What to do: New calls on this trunk are refused until one ends. If it happens often, order more channels from the carrier and raise the trunk's limit. Campaigns leave a share free for normal calls (DIALER_TRUNK_RESERVE_PCT).
 
+18. **`audio_ports_low`** (warning) Audio ports nearly used up.
+   - When: 80% of the audio ports are in use. A new call without a free port is refused (503).
+   - Holds for: 30 seconds
+   - What to do: Choose the next size with deploy/compose/size.py and open its port range in the firewall (docs/ops/sizing.md).
+
 ### Contact center
 
-16. **`queue_below_target`** (warning) A queue misses its target.
+19. **`queue_below_target`** (warning) A queue misses its target.
    - When: A queue's service level is below its goal, or its abandon rate above its limit (judged by the queue router from 10 contacts a day).
    - Holds for: at once
    - What to do: See the wallboard: add agents to the queue or move skills. The alert clears when the queue is on target again.
 
-17. **`queue_waiting_high`** (warning) Many contacts waiting.
+20. **`queue_waiting_high`** (warning) Many contacts waiting.
    - When: 10 or more contacts wait in a queue, or the longest has waited 5 minutes.
    - Holds for: 2 minutes
    - What to do: Open the wallboard. Bring agents back from away, or turn on overflow or callbacks for the queue.
 
-18. **`queue_no_agents`** (critical) Contacts waiting with no agent signed in.
+21. **`queue_no_agents`** (critical) Contacts waiting with no agent signed in.
    - When: A queue has contacts waiting and no agent logged in to it.
    - Holds for: 2 minutes
    - What to do: Nobody can answer these contacts. Sign agents in, or set the queue's overflow when no agents.
 
-19. **`queue_updates_stopped`** (critical) A queue with contacts waiting has gone silent.
+22. **`queue_updates_stopped`** (critical) A queue with contacts waiting has gone silent.
    - When: The queue router reported contacts waiting (it does so every 5 seconds) and then nothing for a minute.
    - Holds for: at once
    - What to do: The router may be stuck, and callers may wait without being offered to anyone. Check the acd service and the event bus on System status; `docker compose restart acd` puts waiting calls back in their queues.
 
 ### AI
 
-20. **`ai_provider_failing`** (warning) An AI provider is failing.
+23. **`ai_provider_failing`** (warning) An AI provider is failing.
    - When: An AI provider key fails its test (AI settings).
    - Holds for: at once
    - What to do: AI features fall back to the next model in the list. Check the key and the provider's status in AI settings.
 
 ### Integrations
 
-21. **`connector_down`** (warning) A connected system is unreachable.
+24. **`connector_down`** (warning) A connected system is unreachable.
    - When: A connection's health check fails (unreachable, error or sign-in refused).
    - Holds for: 2 minutes
    - What to do: Screen pops and AI actions on that system stop. Open Integrations for the reason; renew credentials if sign-in was refused.
 
 ### Backups
 
-22. **`backup_failed`** (critical) The last backup failed.
+25. **`backup_failed`** (critical) The last backup failed.
    - When: The latest scheduled backup did not finish.
    - Holds for: at once
    - What to do: See System > Backups for the error (often disk space or the backup target not mounted). Run `zenctl backup --scheduled` by hand once fixed.
 
-23. **`backup_overdue`** (warning) No recent backup.
+26. **`backup_overdue`** (warning) No recent backup.
    - When: No backup has succeeded for 26 hours (backups run daily).
    - Holds for: at once
    - What to do: Check that the backup timer runs (`systemctl list-timers zenconnect-backup`) and that the target is mounted.
 
-24. **`backups_not_configured`** (info) Scheduled backups are not set up.
+27. **`backups_not_configured`** (info) Scheduled backups are not set up.
    - When: No scheduled backup has ever reported to this appliance.
    - Holds for: at once
    - What to do: Set up the backup policy and timers (docs/runbooks/backup-restore.md, section 1).
 
-25. **`restore_test_failed`** (critical) The restore drill failed.
+28. **`restore_test_failed`** (critical) The restore drill failed.
    - When: The latest monthly restore drill could not restore and check the newest backup.
    - Holds for: at once
    - What to do: A backup that does not restore is no backup. See the drill's report on System > Backups, fix it, and run `zenctl restore-test` again.
 
-26. **`restore_test_overdue`** (warning) No restore drill this month.
+29. **`restore_test_overdue`** (warning) No restore drill this month.
    - When: Backups run but no restore drill has passed for 35 days.
    - Holds for: at once
    - What to do: Check the monthly timer (`systemctl list-timers zenconnect-restore-test`) or run `zenctl restore-test`.
 
+### Standby server
+
+30. **`standby_not_ready`** (warning) The standby server could not take over now.
+   - When: The other server of the pair does not answer, or its copy of the data is not up to date.
+   - Holds for: 5 minutes
+   - What to do: Calls go on, but nothing takes over if this server fails. Run `zenctl ha status` on the standby: it says what it waits for (docs/runbooks/standby-server.md).
+
+31. **`witness_lost`** (warning) The witness does not answer.
+   - When: The third machine, which decides when the two servers lose sight of each other, cannot be reached.
+   - Holds for: 5 minutes
+   - What to do: Calls go on, but as long as it is missing the loss of either server stops everything. Start it, or check TCP port 8120 to it.
+
+32. **`standby_agent_stopped`** (critical) The pair's agent does not report.
+   - When: `zenctl ha agent` on the server at work has written no status for a minute.
+   - Holds for: at once
+   - What to do: Without the agent nothing takes over, and this server stops when its lease ends. `systemctl status zenconnect-ha` and `journalctl -u zenconnect-ha`.
+
+33. **`working_alone`** (critical) This server works without the others' agreement.
+   - When: An operator told it to go on with `zenctl ha takeover --force --alone`.
+   - Holds for: at once
+   - What to do: If the other server starts to work too, phones reach either of them. Bring the witness or the other server back: this ends by itself then.
+
+34. **`standby_took_over`** (warning) The standby server took over.
+   - When: The server at work failed or was ill within the last 24 hours, and the other one took its place.
+   - Holds for: at once
+   - What to do: Find out why the first server stopped before you need it again. It becomes the standby by itself when it is back.
+
 ### Licence
 
-27. **`licence_expiring`** (warning) The licence expires soon, or a limit is near.
+35. **`licence_expiring`** (warning) The licence expires soon, or a limit is near.
    - When: The licence expires within 30 days, or 90% of a licensed limit is in use.
    - Holds for: at once
    - What to do: Ask your supplier for a renewed licence and install it in System > Licence.
 
-28. **`licence_breach`** (critical) The licence has expired or a limit is exceeded.
+36. **`licence_breach`** (critical) The licence has expired or a limit is exceeded.
    - When: The licence is past its expiry date, over a limit, or issued for other hardware. Calls continue; after 30 days nothing more can be added.
    - Holds for: at once
    - What to do: Install a new licence in System > Licence. Calls and chats are never cut by the licence.
 
-29. **`licence_missing`** (info) No licence installed.
+37. **`licence_missing`** (info) No licence installed.
    - When: No licence file is installed (evaluation).
    - Holds for: at once
    - What to do: Install the licence file from your supplier in System > Licence.
 
 ### Security
 
-30. **`audit_chain_broken`** (critical) The audit log was changed.
+38. **`audit_chain_broken`** (critical) The audit log was changed.
    - When: The latest audit-chain check found a changed, removed or inserted entry.
    - Holds for: at once
    - What to do: Treat as a security incident: the check names the first bad entry (Audit log page). Keep the database as it is and compare with the published chain heads.
 
 ### Monitoring
 
-31. **`monitoring_source_error`** (warning) Monitoring cannot read a source.
+39. **`monitoring_source_error`** (warning) Monitoring cannot read a source.
    - When: The monitor itself cannot read one of its sources (a table, a status file, the bus).
    - Holds for: 5 minutes
    - What to do: The status shown may be incomplete. The error names the source; check the ops service's logs.

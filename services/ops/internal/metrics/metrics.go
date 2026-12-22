@@ -104,6 +104,25 @@ func Write(w io.Writer, s *probe.Snapshot, x Extra) {
 	m.g("zc_valkey_max_bytes", "The session store's memory limit (0 = none, or not known).", float64(s.Valkey.MaxBytes))
 	m.g("zc_valkey_evicted_total", "Sign-ins the session store removed to make room since it started.", float64(s.Valkey.Evicted))
 
+	if l := s.Load; l != nil {
+		m.g("zc_host_cpu_percent", "Use of all processor cores together.", l.CPUPct)
+		m.g("zc_host_memory_total_bytes", "The server's memory.", float64(l.MemTotal))
+		m.g("zc_host_memory_available_bytes", "Memory that is free or can be freed.", float64(l.MemFree))
+		if l.PortsTotal > 0 {
+			m.g("zc_calls", "Calls with audio through the relay.", float64(l.Calls))
+			m.g("zc_audio_ports_used", "Audio ports in use.", float64(l.PortsUsed))
+			m.g("zc_audio_ports", "Audio ports there are.", float64(l.PortsTotal))
+		}
+	}
+	if p := s.Pair; p != nil {
+		m.g("zc_standby_ready", "1 when the standby server would take over now.", b2f(p.Peer.Reachable && p.Peer.Ready), "server", p.Peer.Name)
+		m.g("zc_standby_witness_up", "1 when the witness of the pair answers.", b2f(p.Witness.Reachable))
+		m.g("zc_standby_agent_timestamp_seconds", "When the pair's agent last reported.", float64(p.At.Unix()))
+		if p.Last != nil {
+			m.g("zc_standby_last_takeover_timestamp_seconds", "When the server at work last changed.", float64(p.Last.At.Unix()), "reason", p.Last.Reason)
+			m.g("zc_standby_last_takeover_seconds", "Time without service at the last change.", p.Last.Seconds, "reason", p.Last.Reason)
+		}
+	}
 	for _, d := range s.Disks {
 		m.g("zc_disk_total_bytes", "Disk size.", float64(d.TotalBytes), "disk", d.Name)
 		m.g("zc_disk_free_bytes", "Free space on the disk.", float64(d.FreeBytes), "disk", d.Name)

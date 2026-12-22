@@ -28,6 +28,7 @@ const HostReportMaxAge = 45 * time.Second
 type HostReport struct {
 	At     time.Time       `json:"at"`
 	Checks []ServiceStatus `json:"checks"`
+	Load   *Load           `json:"load,omitempty"`
 }
 
 // HostTargets are the checks the helper makes. turnAddr is the media relay's address ("" = not used).
@@ -48,13 +49,19 @@ func HostTargets(sipIP, turnAddr string) []Target {
 	return ts
 }
 
-// RunHostChecks checks the targets every interval until ctx ends and hands each report to send.
+// RunHostChecks checks the targets and the load every interval until ctx ends and hands each report to send.
 func RunHostChecks(ctx context.Context, targets []Target, every time.Duration, send func([]byte) error, onErr func(error)) {
 	c := &Collector{}
+	m := &loadMeter{proc: "/proc", ng: "127.0.0.1:2223"}
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		b, _ := json.Marshal(c.HostChecksOnce(ctx, targets))
+		r := c.HostChecksOnce(ctx, targets)
+		var err error
+		if r.Load, err = m.read(ctx, time.Now()); err != nil && onErr != nil {
+			onErr(fmt.Errorf("load: %w", err))
+		}
+		b, _ := json.Marshal(r)
 		if err := send(b); err != nil && onErr != nil {
 			onErr(err)
 		}
@@ -116,6 +123,19 @@ func (h *HostChecks) Get(name string, now time.Time) (st ServiceStatus, ok bool)
 		}
 	}
 	return st, false
+}
+
+// Load returns the server's load; nil without a fresh report that has it.
+func (h *HostChecks) Load(now time.Time) *Load {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if now.Sub(h.last.At) > HostReportMaxAge {
+		return nil
+	}
+	return h.last.Load
 }
 
 // Fresh reports whether the helper is reporting.

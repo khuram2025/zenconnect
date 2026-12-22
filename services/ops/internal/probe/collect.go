@@ -64,6 +64,7 @@ type Collector struct {
 	Queues         QueueSource
 	Trunks         TrunkSource
 	Host           *HostChecks // nil: the host-network helper is not used
+	PairDir        string      // where the pair's agent writes its status ("" = no standby server)
 	Backups        func(ctx context.Context) (Backups, error)
 	Licence        func(ctx context.Context) (LicenceInfo, error)
 	Now            func() time.Time
@@ -127,6 +128,15 @@ func (c *Collector) Collect(ctx context.Context) *Snapshot {
 	}
 	if c.Host != nil && !c.Host.Fresh(c.now()) {
 		addErr("host checks", fmt.Errorf("the ops-host helper has sent no report for %s", HostReportMaxAge))
+	}
+	s.Load = c.Host.Load(c.now())
+	if c.PairDir != "" {
+		p, err := ReadPair(c.PairDir)
+		if err != nil {
+			addErr("standby server", err)
+			s.PairUnread = true
+		}
+		s.Pair = p
 	}
 	if c.Backups != nil {
 		go1(func() {

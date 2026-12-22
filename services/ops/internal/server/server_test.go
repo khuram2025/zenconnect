@@ -22,6 +22,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/ops/internal/auth"
 	"github.com/khuram2025/zenconnect/services/ops/internal/bundle"
 	"github.com/khuram2025/zenconnect/services/ops/internal/cfgsync"
+	"github.com/khuram2025/zenconnect/services/ops/internal/history"
 	"github.com/khuram2025/zenconnect/services/ops/internal/licence"
 	"github.com/khuram2025/zenconnect/services/ops/internal/logs"
 	"github.com/khuram2025/zenconnect/services/ops/internal/probe"
@@ -92,7 +93,7 @@ func setup(t *testing.T) *env {
 		Engine: &alerts.Engine{Rules: alerts.Rules(), T: alerts.DefaultThresholds(), Store: pgs,
 			Notifier: &alerts.ChannelNotifier{DB: db, Hostname: "zcc-test", ConsoleURL: "https://console.test",
 				MailCompany: func(context.Context) string { return acme }}},
-		Config: &cfgsync.Service{DB: db}, Version: "test", Hostname: "zcc-test", Deployment: "appliance",
+		Config: &cfgsync.Service{DB: db}, StatusPage: &history.Status{DB: db}, Version: "test", Hostname: "zcc-test", Deployment: "appliance",
 	}
 	return &env{t: t, srv: s, h: s.Routes(), priv: priv, licKey: licPriv, dir: dir, adminURL: pg.AdminURL}
 }

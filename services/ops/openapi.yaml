@@ -166,6 +166,78 @@ paths:
       responses:
         "200": { description: tar.gz, content: { application/gzip: { schema: { type: string, contentMediaType: application/gzip } } } }
         "403": { $ref: "#/components/responses/Problem" }
+  /public/status:
+    get:
+      summary: What the public status page shows. No sign-in; 404 until an administrator turns the page on
+      security: []
+      responses:
+        "200": { description: Status, content: { application/json: { schema: { $ref: "#/components/schemas/PublicStatus" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/system/metrics:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: The appliance's figures over time (site admins and supervisors). Null = nothing was measured
+      parameters:
+        - { name: range, in: query, schema: { type: string, enum: [1h, 24h, 7d, 30d, 1y], default: 24h } }
+      responses:
+        "200":
+          description: Average and highest value of each step, by figure ("up.<part>" is the share of checks a part worked)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  range: { type: string }
+                  step_seconds: { type: integer }
+                  at: { type: array, items: { type: string, format: date-time } }
+                  avg: { type: object, additionalProperties: { type: array, items: { type: [number, "null"] } } }
+                  max: { type: object, additionalProperties: { type: array, items: { type: [number, "null"] } } }
+                  now: { type: object, additionalProperties: { type: number } }
+                  load: { type: [object, "null"] }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/system/status-page:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    get:
+      summary: Settings and notices of the public status page (site admins and supervisors)
+      responses:
+        "200":
+          description: Settings and notices
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  settings: { $ref: "#/components/schemas/StatusPageSettings" }
+                  notices: { type: array, items: { $ref: "#/components/schemas/StatusNotice" } }
+    put:
+      summary: Turn the page on or off, and name it (site admins)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/StatusPageSettings" } } } }
+      responses:
+        "200": { description: Saved }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/system/status-page/notices:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }]
+    post:
+      summary: Publish a notice (site admins)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/StatusNotice" } } } }
+      responses:
+        "201": { description: Published, content: { application/json: { schema: { $ref: "#/components/schemas/StatusNotice" } } } }
+        "422": { $ref: "#/components/responses/Problem" }
+  /api/v1/tenants/{tenant_id}/system/status-page/notices/{id}:
+    parameters: [{ $ref: "#/components/parameters/TenantId" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    put:
+      summary: Change or end a notice (site admins)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/StatusNotice" } } } }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/StatusNotice" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Remove a notice (site admins)
+      responses:
+        "204": { description: Removed }
+        "404": { $ref: "#/components/responses/Problem" }
   /api/v1/tenants/{tenant_id}/system/backups:
     parameters: [{ $ref: "#/components/parameters/TenantId" }]
     get:
@@ -421,11 +493,47 @@ components:
         service: { type: string }
         level: { type: string, enum: [error, warn, info, debug] }
         message: { type: string }
+    StatusPageSettings:
+      type: object
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+        name_en: { type: string, maxLength: 120, description: Needed to turn the page on }
+        name_ar: { type: string, maxLength: 120 }
+    StatusNotice:
+      type: object
+      required: [kind, title_en]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [maintenance, incident, info] }
+        title_en: { type: string, maxLength: 160 }
+        title_ar: { type: string, maxLength: 160 }
+        body_en: { type: string, maxLength: 2000 }
+        body_ar: { type: string, maxLength: 2000 }
+        starts_at: { type: string, format: date-time, description: Empty = now }
+        ends_at: { type: [string, "null"], format: date-time, description: Null = until further notice }
+    PublicStatus:
+      type: object
+      properties:
+        name_en: { type: string }
+        name_ar: { type: string }
+        checked_at: { type: [string, "null"], format: date-time }
+        state: { type: string, enum: [up, degraded, down, unknown] }
+        components:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, enum: [calls, queues, console, messages, meetings, assistants, reports] }
+              state: { type: string, enum: [up, degraded, down, unknown] }
+              uptime_pct: { type: [number, "null"] }
+              days: { type: array, minItems: 90, maxItems: 90, items: { type: [number, "null"] }, description: Share of each UTC day it worked, oldest first }
+        notices: { type: array, items: { $ref: "#/components/schemas/StatusNotice" } }
     BackupRun:
       type: object
       properties:
         id: { type: string, format: uuid }
-        kind: { type: string, enum: [backup, restore_test] }
+        kind: { type: string, enum: [backup, restore_test, takeover] }
         started_at: { type: string, format: date-time }
         finished_at: { type: [string, "null"], format: date-time }
         ok: { type: boolean }
