@@ -115,12 +115,19 @@ type Queue struct {
 	Skills               []SkillLevel   `json:"skills"`  // Level = min_level
 	Members              []string       `json:"members"` // agent ids in member order
 	// What waiting callers hear and the recording rule (ADR 0005 section 12).
-	IntroPrompt            *string `json:"intro_prompt"`
-	ComfortPrompt          *string `json:"comfort_prompt"`
-	ComfortIntervalSeconds int     `json:"comfort_interval_seconds"`
-	PromptLanguage         string  `json:"prompt_language"`
-	Recording              string  `json:"recording"`
-	OptOutDigit            string  `json:"opt_out_digit"`
+	IntroPrompt            *string  `json:"intro_prompt"`
+	ComfortPrompt          *string  `json:"comfort_prompt"`
+	ComfortIntervalSeconds int      `json:"comfort_interval_seconds"`
+	ComfortPrompts         []string `json:"comfort_prompts"`
+	// Announcements with the built-in phrases (ADR 0005 section 14).
+	AnnouncePosition        bool   `json:"announce_position"`
+	AnnounceWait            bool   `json:"announce_wait"`
+	AnnounceHoldMessage     bool   `json:"announce_hold_message"`
+	AnnounceIntervalSeconds int    `json:"announce_interval_seconds"`
+	AnnounceLanguages       string `json:"announce_languages"`
+	PromptLanguage          string `json:"prompt_language"`
+	Recording               string `json:"recording"`
+	OptOutDigit             string `json:"opt_out_digit"`
 	// Supervisors, notifications, callbacks, chat assignment (ADR 0005 section 13).
 	SupervisorExtensions []string  `json:"supervisor_extensions"`
 	NotifyEmails         []string  `json:"notify_emails"`
@@ -249,6 +256,9 @@ func QueueToEngine(q Queue) engine.QueueConfig {
 		OverflowWhenNoAgents: q.OverflowWhenNoAgents, Overflow: q.Overflow, Enabled: q.Enabled,
 		AutoAnswer: q.AutoAnswer, Skills: map[string]int{}, Members: map[string]bool{}, Channels: map[string]bool{},
 		MemberOrder: append([]string(nil), q.Members...), IntroPrompt: deref(q.IntroPrompt), ComfortPrompt: deref(q.ComfortPrompt),
+		ComfortPrompts: append([]string(nil), q.ComfortPrompts...), AnnouncePosition: q.AnnouncePosition,
+		AnnounceWait: q.AnnounceWait, AnnounceHoldMessage: q.AnnounceHoldMessage,
+		AnnounceIntervalSeconds: q.AnnounceIntervalSeconds, AnnounceLanguages: q.AnnounceLanguages,
 		ComfortIntervalSeconds: q.ComfortIntervalSeconds, PromptLanguage: q.PromptLanguage, Recording: q.Recording,
 		OptOutDigit: q.OptOutDigit, SupervisorExtensions: append([]string(nil), q.SupervisorExtensions...),
 		NotifyEmails: append([]string(nil), q.NotifyEmails...), NotifySupervisors: q.NotifySupervisors,

@@ -2,7 +2,7 @@ FROM python:3.13-alpine
 # psycopg: trunk_events (028), written as zen_pbx_provisioner
 RUN pip install --no-cache-dir nats-py==2.10.0 "psycopg[binary]==3.2.9"
 WORKDIR /app
-COPY trunkmonitor.py sipcapture.py pbx_control.py ivr.py extstatus.py featurecodes.py vmretention.py queuenotify.py csat.py ./
+COPY trunkmonitor.py sipcapture.py pbx_control.py ivr.py extstatus.py featurecodes.py vmretention.py queuenotify.py queueannounce.py csat.py ./
 # mail spool for queue notifications and voicemail e-mail (named volume zc_notify_spool takes this owner)
 RUN mkdir -p /spool && chown 65534:65534 /spool && chmod 700 /spool
 USER 65534:65534

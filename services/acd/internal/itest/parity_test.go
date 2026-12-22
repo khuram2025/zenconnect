@@ -50,6 +50,7 @@ func TestQueueParity(t *testing.T) {
 	for _, bad := range []map[string]any{
 		{"strategy": "random"}, {"sla_seconds": -1}, {"recording": "sometimes"}, {"opt_out_digit": "33"},
 		{"intro_prompt": "Has Spaces"}, {"prompt_language": "english"}, {"comfort_interval_seconds": 4000},
+		{"announce_interval_seconds": 5}, {"announce_languages": "fr"}, {"comfort_prompts": []string{"Bad Name"}},
 	} {
 		body := map[string]any{"name": "bad", "number": "8090"}
 		for k, v := range bad {
@@ -81,6 +82,14 @@ func TestQueueParity(t *testing.T) {
 		t.Fatalf("patched = %v", p)
 	}
 	e.call("PATCH", A+"/queues/"+qid, tok, map[string]any{"comfort_prompt": "support-comfort"}, 200)
+	// Announcements and further comfort recordings (section 14).
+	p = e.call("PATCH", A+"/queues/"+qid, tok, map[string]any{"announce_position": true, "announce_wait": true,
+		"announce_hold_message": true, "announce_interval_seconds": 90, "announce_languages": "both",
+		"comfort_prompts": []string{"support-offers"}, "callback_prompt": "support-callback"}, 200)
+	if p["announce_position"] != true || p["announce_wait"] != true || p["announce_hold_message"] != true ||
+		p["announce_interval_seconds"] != float64(90) || p["announce_languages"] != "both" || p["comfort_prompts"].([]any)[0] != "support-offers" {
+		t.Fatalf("announcements = %v", p)
+	}
 	// Round robin and hunt are accepted too; back to ring_all.
 	e.call("PATCH", A+"/queues/"+qid, tok, map[string]any{"strategy": "round_robin"}, 200)
 	e.call("PATCH", A+"/queues/"+qid, tok, map[string]any{"strategy": "hunt"}, 200)
@@ -88,7 +97,7 @@ func TestQueueParity(t *testing.T) {
 
 	// --- the recordings pbx-provisioner writes for queues ------------------
 	wav := make([]byte, 64)
-	for _, name := range []string{"support-intro", "support-comfort", "unused"} {
+	for _, name := range []string{"support-intro", "support-comfort", "support-offers", "support-callback", "unused"} {
 		if _, err := admin.Exec(ctx, `INSERT INTO ivr_prompts (tenant_id, name, language, audio, sample_rate, duration_ms, sha256, created_by, updated_by)
 		  VALUES ($1, $2, 'en', $3, 8000, 4, repeat('a', 64), 'it', 'it')`, tn.id, name, wav); err != nil {
 			t.Fatal(err)
@@ -113,7 +122,7 @@ func TestQueueParity(t *testing.T) {
 	}
 	rows.Close()
 	_ = tx.Rollback(ctx)
-	if strings.Join(prompts, ",") != "en/support-comfort,en/support-intro" {
+	if strings.Join(prompts, ",") != "en/support-callback,en/support-comfort,en/support-intro,en/support-offers" {
 		t.Fatalf("acd_queue_prompts() = %v", prompts)
 	}
 

@@ -84,7 +84,8 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 3. Under "Agents in this queue" press "Add agent" for each person. "Who gets the next call" decides the order (for example, the longest idle).
 4. Set the "Service level goal" and "Service level time" (for example 80% answered within 20 seconds) and the "Abandon limit".
 5. Choose the "Intro, played once" and the "Comfort message, repeated" callers hear while waiting, and where callers go "After the longest wait".
-6. Save. Point a phone number or an IVR option at the queue.
+6. To tell callers where they stand, switch on "Say the caller's place in line" and "Say the expected wait". They are spoken in Arabic or English, or both.
+7. Save. Point a phone number or an IVR option at the queue.
 
 **Done when:** The queue appears on the Live wallboard and agents in it get its calls.
 

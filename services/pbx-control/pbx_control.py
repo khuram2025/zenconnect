@@ -103,6 +103,7 @@ import extstatus
 import featurecodes
 import vmretention
 import ivr
+import queueannounce
 import queuenotify
 
 log = logging.getLogger("pbx-control")
@@ -125,6 +126,9 @@ QUEUE_PROMPT_DIRS = (  # (as pbx-control sees it, as FreeSWITCH sees it): queue 
     (Path(ENV("ZEN_DIR", "/zen")) / "queue" / "prompts", ENV("FS_QUEUE_DIR", "/etc/freeswitch/zen/queue") + "/prompts"),
     (Path(ENV("ZEN_DIR", "/zen")) / "ivr" / "prompts", ENV("FS_IVR_DIR", "/etc/freeswitch/zen/ivr") + "/prompts"),
 )
+QUEUE_PHRASES_DIR = (Path(ENV("ZEN_DIR", "/zen")) / "queue" / "phrases",
+                     ENV("FS_QUEUE_DIR", "/etc/freeswitch/zen/queue") + "/phrases")  # built-in announcements
+ANNOUNCE_RETRY_S = 10.0  # an agent's phone is ringing for the caller: ask for the place in line again after this
 QUEUE_MEDIA_DELAY = float(ENV("QUEUE_MEDIA_DELAY_S", "0.5"))  # let the hold music start before the intro
 RING_ALL_MAX = 50
 ESL_EVENTS = ("DTMF RELOADXML CHANNEL_HOLD CHANNEL_UNHOLD RECORD_START RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
@@ -1943,30 +1947,77 @@ class Control:
             qm["cb_digit"] = cb
             qm["cb_prompt"] = m.get("callback_prompt") if PROMPT_RE.match(str(m.get("callback_prompt") or "")) else None
         self.qmedia[call_id] = qm
-        intro, comfort = m.get("intro_prompt"), m.get("comfort_prompt")
+        intro = m.get("intro_prompt")
+        more = m.get("comfort_prompts") if isinstance(m.get("comfort_prompts"), list) else []
+        comfort = [p for p in [m.get("comfort_prompt"), *more[:14]] if p]
         every = max(0, min(as_int(m.get("comfort_interval_seconds")), 3600))
-        if intro or comfort:
-            qm["task"] = asyncio.create_task(self._queue_prompts(call_id, qm, intro, comfort, every, langs))
+        ann = m.get("announce") if isinstance(m.get("announce"), dict) else None
+        if intro or comfort or ann:
+            qm["task"] = asyncio.create_task(self._queue_prompts(call_id, qm, intro, comfort, every, langs, ann))
         return {"ok": True}
 
-    async def _queue_prompts(self, call_id, qm, intro, comfort, every, langs):
+    async def _queue_prompts(self, call_id, qm, intro, comfort, every, langs, ann=None):
+        """Everything a waiting caller hears over the hold music, one thing at a time: the intro, then the place in
+        line and expected wait (ann), and the comfort recordings in turn. Intervals count from the end of the last."""
+        now = time.monotonic
         try:
             await asyncio.sleep(QUEUE_MEDIA_DELAY)
             if intro:
                 await self._play_queue_prompt(call_id, qm, self.queue_prompt(qm["tid"], intro, langs))
-            if not comfort:
-                return
-            while self.qmedia.get(call_id) is qm:
-                await asyncio.sleep(every or 0)
+            ann_every = max(0, min(as_int((ann or {}).get("interval_seconds")), 3600))
+            next_ann = now() if ann else None
+            next_comfort, played = now() + every if comfort else None, 0
+            while next_ann is not None or next_comfort is not None:
+                due = min(t for t in (next_ann, next_comfort) if t is not None)
+                await asyncio.sleep(max(0.0, due - now()))
                 if self.qmedia.get(call_id) is not qm:
                     return
-                await self._play_queue_prompt(call_id, qm, self.queue_prompt(qm["tid"], comfort, langs))
-                if not every:
-                    return  # interval 0: the comfort prompt plays once
+                if next_ann is not None and next_ann <= due:
+                    done = await self._announce(call_id, qm, ann, langs)
+                    if done == "later":
+                        next_ann = now() + (min(ann_every, ANNOUNCE_RETRY_S) if ann_every else ANNOUNCE_RETRY_S)
+                    else:
+                        next_ann = now() + ann_every if ann_every and done != "stop" else None
+                    continue
+                await self._play_queue_prompt(call_id, qm, self.queue_prompt(qm["tid"], comfort[played % len(comfort)], langs))
+                played += 1
+                if every:
+                    next_comfort = now() + every
+                else:  # interval 0: each recording plays once
+                    next_comfort = now() if played < len(comfort) else None
         except asyncio.CancelledError:
             pass
         except Exception as ex:  # noqa: BLE001
             log.error("queue prompts for %s failed: %s", call_id, ex)
+
+    async def _announce(self, call_id, qm, ann, langs):
+        """One announcement with the built-in phrases. "later" while an agent's phone rings for this caller or the ACD
+        does not answer, "stop" when the caller is no longer waiting."""
+        place = {}
+        if ann.get("position") is True or ann.get("wait") is True:
+            place = await self.queue_request(qm["tid"], "position", {"call_id": call_id}, call_id)
+            if place is None or place.get("status") == "offered":
+                return "later"
+            if not place.get("ok"):
+                return "stop"
+        if self.qmedia.get(call_id) is not qm:
+            return "stop"
+        said = queueannounce.phrases(ann, place, qm.get("said_position"))
+        if isinstance(place.get("position"), int) and place["position"] > 0:
+            qm["said_position"] = min(place["position"], qm.get("said_position") or place["position"])
+        paths, secs = [], 0.0
+        local, fs = QUEUE_PHRASES_DIR
+        for lang in queueannounce.languages(langs, ann.get("languages") == "both"):
+            for name in said:
+                f = local / lang / f"{name}.wav"
+                if f.exists():
+                    paths.append(f"{fs}/{lang}/{name}.wav")
+                    secs += wav_seconds(f)
+                else:
+                    log.warning("queue phrase %s/%s is missing", lang, name)
+        if paths:
+            await self._play_queue_prompt(call_id, qm, (paths[0] if len(paths) == 1 else "file_string://" + "!".join(paths), secs))
+        return "done"
 
     async def _play_queue_prompt(self, call_id, qm, prompt):
         """Play one recording to the waiting caller in place of the hold music, and wait until it ends."""

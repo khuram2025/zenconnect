@@ -108,6 +108,7 @@ export const TASKS: HelpTask[] = [
       "Under \"Agents in this queue\" press \"Add agent\" for each person. \"Who gets the next call\" decides the order (for example, the longest idle).",
       "Set the \"Service level goal\" and \"Service level time\" (for example 80% answered within 20 seconds) and the \"Abandon limit\".",
       "Choose the \"Intro, played once\" and the \"Comfort message, repeated\" callers hear while waiting, and where callers go \"After the longest wait\".",
+      "To tell callers where they stand, switch on \"Say the caller's place in line\" and \"Say the expected wait\". They are spoken in Arabic or English, or both.",
       "Save. Point a phone number or an IVR option at the queue.",
     ],
     check: "The queue appears on the Live wallboard and agents in it get its calls.",
