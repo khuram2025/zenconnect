@@ -84,9 +84,11 @@ func (f *fakeSys) Healthy(context.Context) error {
 	}
 	return f.sick
 }
-func (f *fakeSys) Busy() bool         { return false }
-func (f *fakeSys) DBSocket() string   { return filepath.Join(f.dir, "none") }
-func (f *fakeSys) PeerSocket() string { return filepath.Join(f.dir, "peer") }
+func (f *fakeSys) Busy() bool       { return false }
+func (f *fakeSys) DBSocket() string { return filepath.Join(f.dir, "none") }
+func (f *fakeSys) PeerSocket() (string, int) {
+	return filepath.Join(f.dir, "peer"), os.Getuid()
+}
 func (f *fakeSys) DBPrimary(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -235,7 +237,12 @@ func (p *pair) start(n string) {
 		p.t.Fatal(err)
 	}
 	p.node[n] = node
-	go func() { defer p.wg.Done(); node.Run(ctx) }()
+	go func() {
+		defer p.wg.Done()
+		if err := node.Run(ctx); err != nil && ctx.Err() == nil {
+			p.t.Errorf("the agent of %s stopped: %v", n, err)
+		}
+	}()
 }
 
 // off is a power cut.

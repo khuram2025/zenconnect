@@ -26,8 +26,6 @@ const (
 )
 
 const (
-	pgUID = 999 // the user of the postgres image
-
 	statusFormat = "zenconnect-ha-status/v1"
 
 	filesEvery   = 10 * time.Second
@@ -60,8 +58,9 @@ type System interface {
 	Busy() bool
 
 	DBSocket() string // of this server's PostgreSQL
-	// PeerSocket is where the agent offers the other server's PostgreSQL to the one here.
-	PeerSocket() string
+	// PeerSocket is where the agent offers the other server's PostgreSQL to the one here,
+	// and the user who may connect there.
+	PeerSocket() (path string, uid int)
 	// DBPrimary makes the database writable: it starts it if needed and ends its following.
 	DBPrimary(ctx context.Context) error
 	DBFollow(ctx context.Context) error
@@ -372,7 +371,8 @@ func (n *Node) Run(ctx context.Context) error {
 	}
 	failed := make(chan error, 1)
 	go func() { failed <- serve(ctx, n.root, n.cfg, &handler{n: n, voter: n.voter, config: n.cfg}) }()
-	if err := n.peer.serveDatabase(ctx, n.sys.PeerSocket(), pgUID); err != nil {
+	socket, uid := n.sys.PeerSocket()
+	if err := n.peer.serveDatabase(ctx, socket, uid); err != nil {
 		return err
 	}
 	go n.watch(ctx)

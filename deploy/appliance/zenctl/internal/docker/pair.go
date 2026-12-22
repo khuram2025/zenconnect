@@ -73,8 +73,11 @@ func (p *Pair) runDir(sub string) string { return filepath.Join(ha.Dir(p.root), 
 
 func (p *Pair) DBSocket() string { return filepath.Join(p.runDir("pg"), ".s.PGSQL.5432") }
 
-// PeerSocket is where the agent offers the other server's database to the one here.
-func (p *Pair) PeerSocket() string { return filepath.Join(p.runDir("peer"), ".s.PGSQL.5432") }
+// PeerSocket is where the agent offers the other server's database to the one here, and the
+// user who may connect there.
+func (p *Pair) PeerSocket() (path string, uid int) {
+	return filepath.Join(p.runDir("peer"), ".s.PGSQL.5432"), pgUID
+}
 
 // stateCopy keeps copies of FreeSWITCH's own small databases (which phones are registered from
 // where, voicemail lists) that can be sent to the standby: the files themselves are in use.
@@ -510,7 +513,8 @@ func (p *Pair) DBCopy(ctx context.Context, keep bool) error {
 	if err != nil {
 		return err
 	}
-	if _, err := p.ask(ctx, p.PeerSocket(), "SELECT count(pg_drop_replication_slot(slot_name)) FROM pg_replication_slots WHERE slot_name = '"+p.slot+"'"); err != nil {
+	socket, _ := p.PeerSocket()
+	if _, err := p.ask(ctx, socket, "SELECT count(pg_drop_replication_slot(slot_name)) FROM pg_replication_slots WHERE slot_name = '"+p.slot+"'"); err != nil {
 		return err
 	}
 	img, err := p.toolImage(ctx)
