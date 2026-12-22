@@ -292,7 +292,7 @@ export function TaskForm({
       </div>
       <p className="my-3 text-sm text-muted-fg">{draft}</p>
       <button
-        className="rounded-lg bg-primary px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
+        className="rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-fg disabled:opacity-50"
         disabled={draft.includes("…")}
       >
         Check request

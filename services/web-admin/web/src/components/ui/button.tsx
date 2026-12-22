@@ -8,8 +8,8 @@ const variants = {
   ghost: "text-fg hover:bg-muted",
   subtle: "bg-muted text-fg hover:bg-muted/70",
   danger: "bg-danger text-white hover:bg-danger/90 shadow-sm",
-  success: "bg-success text-white hover:bg-success/90 shadow-sm",
-  outlineDanger: "border border-danger/40 text-danger hover:bg-danger/10",
+  success: "bg-success text-white hover:bg-success/90 dark:bg-emerald-700 dark:hover:bg-emerald-700/90 shadow-sm",
+  outlineDanger: "border border-danger/40 text-danger hover:bg-danger/10 dark:text-red-300",
 } as const;
 const sizes = {
   sm: "h-8 px-2.5 text-[13px] gap-1.5",

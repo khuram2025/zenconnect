@@ -1,11 +1,11 @@
 /**
  * Console menu checks (build plan P0-03). Serves dist/web with a stubbed API, signs in as an admin and
  * as an agent of a one-company appliance, and checks:
- *   - the admin's workspace has the expected groups and pages,
- *     with AI agents (and its "N live" count) and Integrations in Contact center;
+ *   - the admin's workspace has the expected groups and pages, with Integrations in Contact center, and the
+ *     admin settings menu has its own, with AI agents (and its "N live" count) in Services;
  *   - an agent sees only the pages their role allows, and opening a supervisor page by its URL shows
  *     the access notice instead of the page;
- *   - the breadcrumb, the Ctrl+K search entries and the admin settings menu (Integrations moved out);
+ *   - the breadcrumb, and the Ctrl+K search entries of each view;
  *   - axe (WCAG 2.1 A/AA) on the AI agents page with the menu, light and dark, 320/768/1440 px.
  *
  *   npm run build && npx tsx e2e/navigation.e2e.ts
@@ -26,24 +26,23 @@ const DIST = join(ROOT, "dist/web");
 const TID = "4e4f5254-4857-4e44-8000-000000000001";
 const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".png": "image/png", ".json": "application/json", ".wasm": "application/wasm" };
 
-/** Workspace view of an administrator who is also an agent. */
-const MOCK: Record<string, string[]> = {
-  Workspace: ["Home", "People", "My calls", "Voicemail"],
-  Collaborate: ["Meet", "Team chat", "Inbox"],
-  "Contact center": ["Agent desktop", "Live wallboard", "AI agents", "Campaigns", "Analytics", "Call intelligence", "Reports", "Quality", "Recordings", "Integrations"],
-  Personal: ["Phone settings"],
+/** Workspace view of an administrator who is also an agent (AppShell.tsx sideNav, the console's own names and groups). */
+const WORKSPACE: Record<string, string[]> = {
+  Workspace: ["Home", "Calls", "Chat", "Meetings", "People", "Voicemail"],
+  "Contact center": ["Agent workspace", "Inbox", "Quality", "Team call history", "Recordings", "Integrations"],
+  Supervise: ["Live floor", "Campaigns", "Analytics", "Call intelligence", "Reports"],
+  Personal: ["Devices & QR", "Settings"],
 };
-/**
- * Known difference from the mock, kept on purpose: "Team call history" stays because the live console has it.
- * (Call intelligence joined the menu with its page, P2-15.)
- */
-const NOT_YET = new Set<string>();
-const EXTRA: Record<string, string[]> = { "Contact center": ["Team call history"] };
+/** Admin settings of the same person. AI agents is set up here; Integrations is not: it is in the workspace. */
+const SETTINGS: Record<string, string[]> = {
+  Administration: ["Overview", "Admin assistant", "Extensions", "SMTP & email", "Users", "Departments and groups", "Desk phones"],
+  Routing: ["Voice & chat", "Call rules and costs", "Dial codes and voicemail", "Queues", "Digital receptionist", "Business hours", "IVRs"],
+  Services: ["AI agents", "Messaging channels", "AI models and keys", "Recording and AI", "Audit log"],
+};
 const AGENT: Record<string, string[]> = {
-  Workspace: ["Home", "People", "My calls", "Voicemail"],
-  Collaborate: ["Meet", "Team chat", "Inbox"],
-  "Contact center": ["Agent desktop", "Quality"],
-  Personal: ["Phone settings"],
+  Workspace: ["Home", "Calls", "Chat", "Meetings", "People", "Voicemail"],
+  "Contact center": ["Agent workspace", "Inbox", "Quality"],
+  Personal: ["Devices & QR", "Settings"],
 };
 
 const me = (roles: string[], name: string) => ({
@@ -91,52 +90,56 @@ async function menu(page: Page): Promise<Record<string, string[]>> {
   });
 }
 
+/** Opens the Ctrl+K search, checks that it finds each page, and closes it. */
+async function finds(page: Page, labels: string[], where: string) {
+  await page.keyboard.press("Control+k");
+  const input = page.getByRole("dialog").locator("input").first();
+  await input.waitFor();
+  for (const label of labels) {
+    await input.fill(label);
+    check(await page.getByRole("option", { name: new RegExp(`^${label}`) }).first().isVisible(), `${where} search finds ${label}`, (await page.getByRole("dialog").innerText()).slice(0, 300));
+  }
+  await page.keyboard.press("Escape");
+}
+
 let session: unknown = me(["agent", "tenant_admin", "supervisor"], "Nadia Admin");
 const { url, close } = await serve(() => session);
 const browser = await chromium.launch();
 try {
-  // ---- admin, workspace view ----
+  // ---- admin, workspace view, then admin settings ----
   {
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, reducedMotion: "reduce", bypassCSP: true });
     const page = await ctx.newPage();
     const errors: string[] = [];
     page.on("pageerror", (e) => errors.push(e.message));
-    await page.goto(url + "/ai-agents");
+    await page.goto(url + "/integrations");
     const got = await menu(page);
-    const want: Record<string, string[]> = {};
-    for (const [g, items] of Object.entries(MOCK)) {
-      want[g] = items.filter((i) => !NOT_YET.has(i));
-      for (const x of EXTRA[g] ?? []) want[g]!.splice(want[g]!.indexOf("Recordings"), 0, x);
-    }
     // Group headings are upper-cased by CSS only; the DOM text is the group name.
-    check(same(got, want), "admin menu shows the expected workspace and contact center pages", got);
+    check(same(got, WORKSPACE), "admin menu shows the expected workspace and contact center pages", got);
+    check((await page.locator("[data-workspace]").getAttribute("data-workspace")) === "user", "Integrations opens in the workspace view");
+    check((await page.locator('aside.zc-sidebar a[aria-current="page"]').innerText()).includes("Integrations"), "menu marks Integrations as the current page");
+    const place = (await page.locator("header.zc-bar").innerText()).replace(/\s+/g, " ");
+    check(place.includes("Contact center") && place.includes("Integrations"), "breadcrumb: Contact center > Integrations", place.slice(0, 80));
+    await finds(page, ["Integrations", "Call intelligence"], "workspace");
+
+    // Admin settings has its own menu; Integrations stays in the workspace.
+    await page.getByTestId("view-switch").click();
+    await page.waitForFunction(() => document.querySelector("[data-workspace]")?.getAttribute("data-workspace") === "admin");
+    const adminMenu = await menu(page);
+    check(same(adminMenu, SETTINGS), "admin settings menu keeps settings only", adminMenu);
+    await page.locator("aside.zc-sidebar").getByRole("link", { name: /^AI agents/ }).click();
+    await page.waitForURL(/\/ai-agents$/);
+    await page.getByRole("heading", { name: "AI agents" }).waitFor({ timeout: 5000 }).catch(() => {});
+    check((await page.locator("[data-workspace]").getAttribute("data-workspace")) === "admin", "AI agents opens in admin settings");
     const badge = page.getByTestId("ai-live-count");
     await badge.waitFor({ timeout: 5000 }).catch(() => {});
     check((await badge.textContent().catch(() => null)) === "14 live", "AI agents shows the live count", await badge.textContent().catch(() => null));
     const crumb = (await page.locator("header.zc-bar").innerText()).replace(/\s+/g, " ");
-    check(crumb.includes("Contact center") && crumb.includes("AI agents"), "breadcrumb: Contact center > AI agents", crumb.slice(0, 80));
+    check(crumb.includes("Admin settings") && crumb.includes("AI agents"), "breadcrumb: Admin settings > AI agents", crumb.slice(0, 80));
     check(await page.getByRole("heading", { name: "AI agents" }).isVisible(), "AI agents page renders");
     check(await page.getByText("Noor").first().isVisible(), "AI agents page lists the agents");
     check((await page.locator('aside.zc-sidebar a[aria-current="page"]').innerText()).includes("AI agents"), "menu marks AI agents as the current page");
-    // Ctrl+K search finds the new pages.
-    await page.keyboard.press("Control+k");
-    const input = page.getByRole("dialog").locator("input").first();
-    await input.waitFor();
-    for (const label of ["AI agents", "Integrations"]) {
-      await input.fill(label);
-      check(await page.getByRole("option", { name: new RegExp(`^${label}`) }).first().isVisible(), `search finds ${label}`, (await page.getByRole("dialog").innerText()).slice(0, 300));
-    }
-    await page.keyboard.press("Escape");
-    // Admin settings: Integrations has moved to Contact center, so it is not in the settings menu.
-    await page.getByTestId("view-switch").click();
-    await page.waitForFunction(() => document.querySelector("[data-workspace]")?.getAttribute("data-workspace") === "admin");
-    const adminMenu = await menu(page);
-    const flat = Object.values(adminMenu).flat();
-    check(!flat.includes("Integrations") && !flat.includes("AI agents") && flat.includes("AI models and keys"), "admin settings menu keeps settings only", adminMenu);
-    // Opening Integrations from the workspace menu stays in the workspace view.
-    await page.goto(url + "/integrations");
-    await page.locator("[data-workspace]").waitFor();
-    check((await page.locator("[data-workspace]").getAttribute("data-workspace")) === "user", "Integrations opens in the workspace view");
+    await finds(page, ["AI agents", "AI models and keys"], "admin settings");
     check(errors.length === 0, "no page errors (admin)", errors);
     await ctx.close();
   }

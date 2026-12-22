@@ -203,7 +203,7 @@ export const parties=(c:CallRow)=>party(c.from)+" → "+party(c.to);
 export function voiceName(s:Segment,p:Part,c:CallRow){
  switch(s.speaker){case "caller":return party(c.from);case "recipient":return party(c.to);case "unknown":return "Unknown speaker";case "system":return "System";case "customer":return c.customer.name??"Customer";case "ai":return (p.who??"AI agent")+" (AI agent)";default:return p.who??"Agent"}
 }
-export const phase=(c:CallRow)=>c.processing==="failed"?"Failed":c.processing==="pending"?(c.attempts?"Retrying":"Processing"):c.placeholder?"Legacy placeholder":c.processing==="done"&&!c.has_transcript?"No speech":c.has_transcript&&c.summary?"Ready":c.has_transcript?"Transcript only":c.recorded?"Unprocessed":"No recording";
+export const phase=(c:CallRow)=>c.processing==="failed"?"Failed":c.processing==="pending"?(c.attempts?"Retrying":"Processing"):c.placeholder?"No real transcript":c.processing==="done"&&!c.has_transcript?"No speech":c.has_transcript&&c.summary?"Ready":c.has_transcript?"Transcript only":c.recorded?"Unprocessed":"No recording";
 export function transcriptText(d: CallRecordData): string {
   const who = (s: Segment, p: Part) => voiceName(s,p,d.call);
   const head = [
