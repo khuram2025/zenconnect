@@ -37,6 +37,8 @@ export const CAPABILITIES: Capability[] = [
     probe: { method: "GET", url: "/tenants/:tid/extensions" } },
   { key: "analytics", label: "Call analytics and team call history", roles: ["tenant_admin", "supervisor", "quality"],
     probe: { method: "GET", url: "/tenants/:tid/analytics/calls/summary" } },
+  { key: "workforce", label: "Plan shifts, watch adherence, approve time off and trades", roles: ["tenant_admin", "supervisor"],
+    probe: { method: "GET", url: "/tenants/:tid/workforce/settings" } },
   { key: "coaching", label: "Coach agents, review their calls", roles: ["tenant_admin", "supervisor", "quality"],
     probe: { method: "GET", url: "/tenants/:tid/coaching/moments" } },
   { key: "live", label: "Watch live calls and queues", roles: ["tenant_admin", "supervisor", "agent"],
@@ -143,7 +145,7 @@ export async function accessRoutes(api: FastifyInstance, ctx: Ctx) {
 }
 
 /** What a supervisor limited to their own queues sees cut down, and what they cannot use (ADR 0035 s8). */
-export const LIMITED = ["the wallboard and live calls", "call details and listening in", "team call history", "call recordings", "analytics and reports (queue, agent, call, survey, wrap-up and quality figures; their own exports)", "call intelligence: conversations, transcripts, transcript search, quality evaluations and agent scores, copilot approvals for their agents", "coaching of their agents (moments, clips and plans)", "the messaging inbox (conversations through their queues or with their agents, its figures and actions)", "questions about the numbers (Ask: answered from their queues and agents only)"];
+export const LIMITED = ["the wallboard and live calls", "call details and listening in", "team call history", "call recordings", "analytics and reports (queue, agent, call, survey, wrap-up and quality figures; their own exports)", "call intelligence: conversations, transcripts, transcript search, quality evaluations and agent scores, copilot approvals for their agents", "coaching of their agents (moments, clips and plans)", "workforce: the forecast of their queues, and shifts, adherence, time off and trades of their agents", "the messaging inbox (conversations through their queues or with their agents, its figures and actions)", "questions about the numbers (Ask: answered from their queues and agents only)"];
 export const REFUSED = ["conversation and AI agent figures in reports", "scheduled reports", "the whole-company forecast", "company-wide insights (topics, mood), quality coverage, agreement and calibration", "why-questions in Ask (they read every queue's conversations)", "company-wide messaging surveys and reminders lists, and merging customers"];
 
 const Policy = z.object({ supervisors_see: z.enum(["company", "own_queues"]) }).strict();
