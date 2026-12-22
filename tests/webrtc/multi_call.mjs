@@ -47,6 +47,9 @@ async function plainPhone(ext, password) {
     p.ua.on('newRTCSession', ({ session: s, originator }) => {
       p.s = s;
       p.state = 'ringing';
+      // Chromium only decodes (and measures) sound that is played.
+      const listen = (pc) => pc.addEventListener('track', (e) => { const a = new Audio(); a.srcObject = new MediaStream([e.track]); void a.play(); (p.players ??= []).push(a); });
+      if (s.connection) listen(s.connection); else s.on('peerconnection', (e) => listen(e.peerconnection));
       s.on('confirmed', () => { p.state = 'talking'; });
       s.on('hold', () => { p.held = s.isOnHold().remote; });
       s.on('unhold', () => { p.held = s.isOnHold().remote; });

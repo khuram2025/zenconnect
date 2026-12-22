@@ -322,6 +322,31 @@ async function main() {
     await alice.getByTestId("phone-hangup").click();
     await idle(alice, bob, carol);
 
+    console.log("the phone app on a phone");
+    const qr = await (await dana.request.post(`${ORIGIN}/api/v1/phone-app/my-qr`, { data: {}, headers: { "x-requested-with": "zenconnect" } })).json() as { code: string };
+    await dana.context().close();
+    const mobile = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, permissions: ["microphone"] });
+    const app1 = await mobile.newPage();
+    app1.on("pageerror", (e) => console.log(`  [phone app error] ${e.message}`));
+    await app1.goto(`${ORIGIN}/phone/app/#pair=${qr.code}`);
+    await app1.getByRole("button", { name: /connect/i }).first().click();
+    await eventually("the phone app is ready", () => app1.getByRole("status").filter({ hasText: /ready/i }).first().isVisible(), 20_000);
+    await call(alice, "Dana Support");
+    await answer(app1);
+    await call(carol, "Dana Support");
+    await eventually("a second caller waits in the phone app too", async () => (await app1.getByTestId("waiting-call").textContent())?.includes("Carol Sales"));
+    ok(await app1.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "the call screen fits the phone");
+    await shot(app1, "7-phone-app-waiting");
+    await app1.getByTestId("waiting-answer").click();
+    await eventually("and is answered while Alice holds", async () => (await status(app1).textContent())?.includes("In call") && /Alice Caller.*On hold/s.test((await app1.getByTestId("other-call").textContent()) ?? ""));
+    await app1.reload();
+    await eventually("both calls go on after the app is reloaded", async () => (await status(app1).textContent())?.includes("In call") && /Alice Caller.*On hold/s.test((await app1.getByTestId("other-call").textContent()) ?? ""));
+    await app1.getByTestId("call-transfer").click();
+    await app1.getByTestId("colleague-search").fill("bob");
+    await eventually("the app finds colleagues to transfer to", () => app1.getByRole("button", { name: "Transfer to Bob Reception now" }).isVisible());
+    await app1.getByRole("button", { name: "Transfer to Bob Reception now" }).scrollIntoViewIfNeeded();
+    await shot(app1, "8-phone-app-transfer");
+
     console.log(`\nall ${step} checks passed`);
   } catch (e) {
     if (browser) for (const [i, c] of browser.contexts().entries()) for (const [j, p] of c.pages().entries()) await shot(p, `fail-${i}-${j}`).catch(() => {});

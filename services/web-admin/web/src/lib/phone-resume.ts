@@ -89,6 +89,8 @@ export function rebuild(ua: JsSIP.UA, c: SavedCall): RTCSession {
   return s;
 }
 
+const RECONNECT_TRIES = 4;
+
 /** Sends the rebuilt call's media offer. Resolves when the phone system has taken it. */
 export function reconnect(s: RTCSession, stream: MediaStream, pcConfig: RTCConfiguration, videoLine: boolean): Promise<void> {
   const inner = s as unknown as {
@@ -107,10 +109,20 @@ export function reconnect(s: RTCSession, stream: MediaStream, pcConfig: RTCConfi
     // JsSIP ends the call by itself on a timeout, a lost connection or 481 (the call is gone).
     s.once("ended", () => reject(new PlainError("The call ended while the page was loading")));
     s.once("failed", () => reject(new PlainError("The call ended while the page was loading")));
-    inner._sendReinvite({
-      eventHandlers: { succeeded: resolve, failed: () => reject(new PlainError("The phone system could not reconnect the call")) },
+    // The other end may still be finishing what the old page had started (an answer or a hold), and then
+    // refuses a new offer for a moment.
+    let tries = 0;
+    const offer = () => inner._sendReinvite({
+      eventHandlers: {
+        succeeded: resolve,
+        failed: (r) => {
+          if (r?.status_code && ++tries < RECONNECT_TRIES && !s.isEnded()) setTimeout(() => { if (!s.isEnded()) offer(); }, 1000 * tries);
+          else reject(new PlainError("The phone system could not reconnect the call"));
+        },
+      },
       // An offer keeps every media line the call had, so a call that had video keeps a (receive-only) one.
       rtcOfferConstraints: { offerToReceiveAudio: true, offerToReceiveVideo: videoLine },
     });
+    offer();
   });
 }
