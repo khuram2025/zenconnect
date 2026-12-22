@@ -200,6 +200,28 @@ place (the plan's target is 1.5 s). The translation is stored on the segment (`t
 published as `segment_translated`. With only the offline mock there is no translation and
 `GET .../detected` reports `translation: no_model`; `live_translation: false` turns it off (`off`).
 
+### 12. Voicemail to text (added 2026-12-22, migration 156)
+
+Off until a company turns it on (`pbx_voicemail_policy.transcribe`, console: Dial codes and voicemail). When a
+caller has left a message, pbx-control requests `zc.<tid>.insight.cmd.voicemail_transcribe` with
+`{message_id, extension, path}`, the path being `<profile>/<company domain>/<extension>/msg_<id>.wav` under the
+voicemail volume (mounted read-only, `VOICEMAIL_DIR`). conv-intel refuses a path that is not in that extension's
+box of that company, reads at most ten minutes with the batch speech chain (the AI settings provider first, the
+on-premises rule kept, card numbers masked before the text leaves the stream) and never with the offline mock,
+whose text is a placeholder. Two messages are read at once; more wait.
+
+The reply is `{ok: true, text, language}` or `{ok: false, code}` with `off`, `unavailable` (no provider),
+`no_speech`, `not_found`, `invalid` or `failed`. The text is stored in `voicemail_transcripts`, which web-admin
+joins to the mailbox list (`GET .../me/voicemail`, `transcript`). A second request for the same message gets the
+stored answer.
+
+The voicemail e-mail is in pbx-control's spool before the request is sent and is held for at most 90 seconds, so
+a slow or absent speech service delays the mail and never loses it. A text that comes later is only in the app.
+
+The text lives as long as the message: pbx-control deletes it when the message is deleted in the console, in the
+phone app, after an "attach and delete" e-mail or by voicemail retention, and once a day removes the texts of
+messages deleted from a phone's voicemail menu. pbx-control's database role can delete texts but not read them.
+
 ## Consequences
 
 - The agent desktop and wallboard switch from simulated data to `insight.*`

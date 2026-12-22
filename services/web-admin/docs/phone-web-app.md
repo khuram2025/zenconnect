@@ -26,7 +26,7 @@ Direct calls, ring group calls, queue calls, campaign calls and callbacks can wa
 
 ## Device access
 
-Codes expire after five minutes and work once. The URL fragment is cleared on open. The scoped device cookie expires after 30 days. It provides access to the extension, directory, personal call history and voicemail metadata. It cannot access the administration console. Use **Connected web phones** on the desktop to sign a device out. A connected client checks the session every 20 seconds and on focus. Suspended clients check when they resume.
+Codes expire after five minutes and work once. The URL fragment is cleared on open. The scoped device cookie expires after 30 days. It provides access to the extension, directory, personal call history and the owner's voicemail (list, recording, text, mark as heard, delete). It cannot access the administration console. Use **Connected web phones** on the desktop to sign a device out. A connected client checks the session every 20 seconds and on focus. Suspended clients check when they resume.
 
 ## Deployment and checks
 
