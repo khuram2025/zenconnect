@@ -11,6 +11,7 @@ import { parse, z } from "../lib/validate.js";
 import { makeEvent } from "../events/envelope.js";
 import { parseRange } from "./recordings.js";
 import { serviceUrl } from "./services.js";
+import { AWAY_REASONS } from "../lib/away.js";
 
 /**
  * What a phone user needs beyond the softphone, for the console's Phone page, the desktop app and the
@@ -32,7 +33,7 @@ const CALL_CENTER: Role[] = ["agent", "supervisor", "tenant_admin"];
 const VmAction = z.object({ action: z.enum(["read", "unread"]) });
 const AgentState = z.object({
   state: z.enum(["available", "away", "logged_out"]),
-  reason: z.enum(["break", "lunch", "meeting", "training", "outbound", "other"]).optional(),
+  reason: z.enum(AWAY_REASONS).optional(),
 });
 
 /** One voicemail message as pbx-control lists it. */

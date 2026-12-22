@@ -5,9 +5,9 @@ import { agentStatus } from "@/lib/presence-status";
 export const STATE_META: Record<AgentState, { label: string; dot: string; chip: string }> = {
   available: { label: "Available", dot: "bg-st-available", chip: "bg-st-available/10 text-st-available ring-st-available/25" },
   ringing: { label: "Ringing", dot: "bg-st-ringing", chip: "bg-st-ringing/10 text-st-ringing ring-st-ringing/25" },
-  busy: { label: "On a call", dot: "bg-st-busy", chip: "bg-st-busy/10 text-st-busy ring-st-busy/25" },
+  busy: { label: "On a call", dot: "bg-st-busy", chip: "bg-st-busy/10 text-st-busy dark:text-rose-300 ring-st-busy/25" },
   wrap_up: { label: "Wrap-up", dot: "bg-st-wrap", chip: "bg-st-wrap/10 text-st-wrap ring-st-wrap/30" },
-  away: { label: "Away", dot: "bg-st-away", chip: "bg-st-away/10 text-st-away ring-st-away/25" },
+  away: { label: "Away", dot: "bg-st-away", chip: "bg-st-away/10 text-st-away dark:text-violet-300 ring-st-away/25" },
   offline: { label: "Offline", dot: "bg-st-offline", chip: "bg-st-offline/10 text-muted-fg ring-st-offline/25" },
 };
 
@@ -27,7 +27,7 @@ export function StateChip({ state, reason, className, children }: { state: Agent
 /** Diverging sentiment encoding: red (negative) ← grey (neutral) → green (positive), always with a text label. */
 export function sentimentMeta(s: number | null) {
   if (s === null) return { label: "No reading", tone: "text-muted-fg", bar: "bg-st-offline" };
-  if (s <= -0.5) return { label: "Very negative", tone: "text-danger", bar: "bg-danger" };
+  if (s <= -0.5) return { label: "Very negative", tone: "text-danger dark:text-red-300", bar: "bg-danger" };
   if (s < -0.15) return { label: "Negative", tone: "text-warning", bar: "bg-warning" };
   if (s <= 0.15) return { label: "Neutral", tone: "text-muted-fg", bar: "bg-st-offline" };
   return { label: "Positive", tone: "text-success", bar: "bg-success" };

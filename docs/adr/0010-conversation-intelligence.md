@@ -123,6 +123,9 @@ offered, dispositions limited to the tenant's codes, QA quotes checked against
 the transcript. If the gateway is absent, failing or only the offline mock,
 summaries are extractive and AI scorecard questions are left for a person.
 
+Coaching moments (ADR 0060, migration 161) use `qa-score` too: when the company switched them on, each finished call a
+person handled is read once for a few moments, stored in `insight_coaching` with quotes checked against the transcript.
+
 ### 7. Sentiment and worker scoring
 
 Sentiment is computed from the customer's text only; the code refuses any other

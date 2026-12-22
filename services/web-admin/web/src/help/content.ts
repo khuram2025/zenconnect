@@ -245,8 +245,31 @@ export const TASKS: HelpTask[] = [
     steps: [
       "On the Live wallboard, click the agent's call under \"Customer sentiment · live conversations\", or the agent's initials under \"Agents on shift\".",
       "The \"Live transcript\" shows what is being said as it happens.",
-      "Listening in, speaking to the agent only and joining the call are not available yet.",
+      "\"Listen\", \"Whisper\" and \"Barge\" at the bottom join the call, when your company allows it (see \"Coach an agent during a call\").",
     ],
+  },
+  {
+    id: "coach-live-call",
+    title: "Coach an agent during a call",
+    steps: [
+      "Open Supervise > Live team. Agents who may need help are at the top, with the reason: an alert from the supervisor AI, very negative words from the customer, or a long call, break or wrap-up.",
+      "On the agent's row press \"Listen\" (nobody hears you), \"Whisper\" (only the agent hears you) or \"Barge\" (everyone hears you). Your own phone rings; the browser phone answers by itself, on another phone pick up.",
+      "Press another button to change how you are on the call. The blue bar at the top shows what you are doing.",
+      "Press \"Leave call\" or hang up. You are also taken off when the agent leaves the call. While a customer pays by card you hear nothing.",
+    ],
+    check: "\"Who listened\" shows your session with the agent, the time and what you did.",
+  },
+  {
+    id: "allow-live-listening",
+    title: "Decide who may listen to live calls",
+    steps: [
+      "Open Supervise > Live team and press \"Settings\". Until an administrator switches on \"Allow listening to live calls\", nobody can listen.",
+      "Choose who may listen (supervisors and administrators, or administrators only) and whether they may listen, whisper and barge.",
+      "Leave \"Tell the agent\" on so that agents get a beep and a notice when someone joins. Check your local rules before you switch it off.",
+      "\"Include direct calls\" adds calls that did not come through a queue. Leave it off to keep private calls private.",
+      "Under \"Mark an agent after this many minutes\" set when a call, a break or a wrap-up counts as long on this page.",
+    ],
+    check: "\"Who listened\" lists every session, and the audit log each step of it.",
   },
   {
     id: "approve-copilot-action",
@@ -265,6 +288,8 @@ export const TASKS: HelpTask[] = [
       "Open a call to see the transcript, the score per question and the evidence; change an answer if the AI got it wrong.",
       "\"Find calls by what was said\" searches transcripts in Arabic and English.",
       "On the \"Coaching\" tab, turn flagged moments into clips and plans for the agent.",
+      "\"Write feedback\" drafts a message from the moments you pick. Read it, change it and press \"Send feedback\": nothing is sent before that. The agent can answer.",
+      "An administrator can switch on \"Let the AI look for moments in finished calls\". Each moment shows the exact words it is about. Check them yourself: the AI can be wrong, and it never judges feelings or voice.",
     ],
   },
   {
@@ -295,8 +320,10 @@ export const TASKS: HelpTask[] = [
     title: "Take calls on the agent desktop",
     steps: [
       "Open Workspace > Agent desktop and press \"Go available\". After a missed queue call you are set to Away: press \"Go available\" there, or in your status menu at the top of any page, to get queue calls again.",
+      "Before a break press \"Away\" and pick why (Break, Lunch, Prayer, Meeting, Training and so on). Your supervisor sees the reason, and reports show the time per reason.",
       "When a call rings press A (or the answer button). H holds and resumes, T transfers, E ends the call.",
       "The \"Customer\" card shows who is calling and their history; \"AI assist\" suggests what to say next.",
+      "A beep and a blue bar tell you when a supervisor is on your call, unless your company chose not to show it.",
       "After the call, finish the \"Wrap-up\" (outcome and notes, already drafted for you) and press Ctrl+Enter (⌘+Enter on a Mac) to become available again.",
     ],
   },
@@ -348,13 +375,13 @@ export const GUIDES: Guide[] = [
     id: "admin",
     title: "Administrator guide",
     intro: "For company admins setting up ZenConnect. These are the ten most common tasks in the order a new system needs them, plus messaging, customer data and sign-in security. Each one is done in the console; nothing needs the command line.",
-    tasks: ["follow-getting-started", "add-a-user", "connect-a-phone-line", "route-a-number", "set-business-hours", "create-a-queue", "build-an-ivr", "turn-on-recording", "add-ai-keys", "set-up-ai-agent", "add-knowledge", "connect-crm", "add-messaging-channel", "keep-customer-data", "secure-sign-in"],
+    tasks: ["follow-getting-started", "add-a-user", "connect-a-phone-line", "route-a-number", "set-business-hours", "create-a-queue", "build-an-ivr", "turn-on-recording", "add-ai-keys", "set-up-ai-agent", "add-knowledge", "connect-crm", "add-messaging-channel", "allow-live-listening", "keep-customer-data", "secure-sign-in"],
   },
   {
     id: "supervisor",
     title: "Supervisor guide",
     intro: "For supervisors running the floor: watching queues live, helping agents on calls, approving actions, reviewing quality and running campaigns.",
-    tasks: ["watch-live", "follow-live-call", "approve-copilot-action", "review-quality", "read-reports", "run-campaign"],
+    tasks: ["watch-live", "follow-live-call", "coach-live-call", "approve-copilot-action", "review-quality", "read-reports", "run-campaign"],
   },
   {
     id: "agent",
@@ -433,6 +460,9 @@ export const PAGES: PageHelp[] = [
     summary: "Require two-step sign-in for administrators, reset it for someone who lost their phone, set password and session rules (length, mix, reuse, lock after wrong passwords, idle and longest session) and unlock people, connect single sign-on (Entra ID, Okta, or any OpenID Connect or SAML 2.0 provider) with groups mapped to roles, let a directory add and disable people (SCIM), choose whether supervisors see the whole company or only the queues they supervise, and see who can do what (download it as CSV)." },
   { path: "wallboard", title: "Live wallboard", menu: "Contact center > Live wallboard", audience: ["supervisor"], tasks: ["watch-live", "follow-live-call", "approve-copilot-action"],
     summary: "Queues, agents and AI agents live: waiting callers, service level, sentiment and alerts. Open a call to read its transcript." },
+  { path: "live-team", title: "Live team", menu: "Supervise > Live team", audience: ["supervisor", "admin"], tasks: ["coach-live-call", "allow-live-listening"],
+    summary: "Every agent who is signed in: what they are doing, for how long, why they are away, and which calls are at risk. Join a call to listen, whisper to the agent or barge in.",
+    tips: ["\"Needs attention\" uses the customer's words, alerts and time. Nobody's feelings are read from their voice."] },
   { path: "ai-agents", title: "AI agents", menu: "Contact center > AI agents", audience: ["admin", "supervisor"], tasks: ["set-up-ai-agent"],
     summary: "The AI agents that answer calls and chats: their instructions, versions, who they hand over to, and their live calls." },
   { path: "ai-agents/knowledge", title: "Knowledge", menu: "AI agents > Knowledge base", audience: ["admin", "supervisor"], tasks: ["add-knowledge"],

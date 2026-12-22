@@ -271,9 +271,10 @@ async function main() {
     const rota = page.getByTestId("channel-post").filter({ hasText: "Holiday rota" });
     await rota.waitFor();
     ok((await rota.innerText()).includes("IMPORTANT") || (await rota.innerText()).toLowerCase().includes("important"), "the new post has its subject and the Important flag", await rota.innerText());
-    const saved = (await asSara<{ items: Array<Record<string, any>> }>("GET", `${C}/conversations/${general.id}/messages?posts=true&limit=10`)).items;
-    const rotaMsg = saved.find((m) => m.subject === "Holiday rota");
-    ok(rotaMsg?.priority === "important" && rotaMsg.thread_root === null, "the server stored the post with subject and importance", rotaMsg);
+    // The page shows the post at once ("Posting…"); the server has it a moment later.
+    const rotaMsg = await eventually("the server stored the post with its subject", async () =>
+      (await asSara<{ items: Array<Record<string, any>> }>("GET", `${C}/conversations/${general.id}/messages?posts=true&limit=10`)).items.find((m) => m.subject === "Holiday rota"));
+    ok(rotaMsg?.priority === "important" && rotaMsg.thread_root === null, "the stored post is important and starts a thread", rotaMsg);
 
     // ---- live posts in another channel and Activity ----
     await post(asDaniel, esc.id, { body: `<@${sara}> a caller on 2004 is asking for a manager about order 5521.`, priority: "urgent" });
@@ -311,7 +312,9 @@ async function main() {
     await page.getByTestId("chat-title").waitFor();
     ok(await page.getByTestId("chat-video").isVisible() && await page.getByTestId("chat-call").isVisible(), "a one-to-one chat has Video and Call (Omar's extension)");
     ok((await page.getByTestId("chat-call").getAttribute("aria-label")) === "Call Omar Khalid", "Call names the colleague");
-    ok(await page.getByTestId("meeting-card").getByRole("link", { name: /Join Customer call prep/ }).or(page.getByTestId("meeting-card").getByRole("button", { name: /Join Customer call prep/ })).isVisible(), "a meeting started in the chat shows as a card with Join");
+    // The messages arrive after the chat's title.
+    const join = page.getByTestId("meeting-card").getByRole("link", { name: /Join Customer call prep/ }).or(page.getByTestId("meeting-card").getByRole("button", { name: /Join Customer call prep/ }));
+    await eventually("a meeting started in the chat shows as a card with Join", () => join.isVisible());
     const msgs = page.getByTestId("chat-message");
     const mineBefore = await msgs.filter({ hasText: "ping me when you're ready" }).getAttribute("data-mine");
     ok(mineBefore === "true", "my messages are marked as mine (right side)", mineBefore);

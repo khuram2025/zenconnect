@@ -70,7 +70,7 @@ func (e *Engine) postCallLoop(ctx context.Context) {
 	}
 }
 
-// PostCall writes the summary and the QA evaluations of an ended conversation.
+// PostCall writes the summary, the insights, the QA evaluations and the coaching moments of an ended conversation.
 func (e *Engine) PostCall(ctx context.Context, tid, convID string) error {
 	conv, err := e.Store.ConversationByID(ctx, tid, convID)
 	if err != nil {
@@ -126,6 +126,7 @@ func (e *Engine) PostCall(ctx context.Context, tid, convID string) error {
 	if err := e.evaluate(ctx, tid, conv, segs, st); err != nil {
 		return fmt.Errorf("qa: %w", err)
 	}
+	e.coach(ctx, tid, conv, segs)
 	return nil
 }
 

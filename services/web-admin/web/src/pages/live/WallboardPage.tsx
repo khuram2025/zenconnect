@@ -1,18 +1,18 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { toast } from "sonner";
-import { AlertTriangle, Bell, BookOpen, Bot, Ear, Hourglass, Megaphone, MessagesSquare, Minimize2, Monitor, PhoneForwarded, PhoneIncoming, PhoneMissed, Sparkles, Timer, Users, Volume2 } from "lucide-react";
-import { tenantPath, useTenantId } from "@/lib/session";
+import { AlertTriangle, Bell, BookOpen, Bot, Hourglass, MessagesSquare, Minimize2, Monitor, PhoneForwarded, PhoneIncoming, PhoneMissed, Sparkles, Timer, Users } from "lucide-react";
+import { tenantPath, useMe, useTenantId } from "@/lib/session";
 import { useLive, useNow, type LiveAgent, type LiveCall, type Segment, type Suggestion } from "@/lib/live";
-import { emergencyAlerts, segmentFrom, suggestionFrom } from "@server/live/projection";
+import { emergencyAlerts, segmentFrom, suggestionFrom, type LiveMonitor } from "@server/live/projection";
+import { JoinButtons, useJoinCall, useMonitorRule } from "@/components/JoinCall";
+import { whyNot } from "@/lib/liveTeam";
 import { EmergencyBanner } from "@/components/EmergencyBanner";
 import { BOARD_VIEWS } from "@server/live/board";
-import { api, errorText, post } from "@/lib/api";
+import { api, errorText } from "@/lib/api";
 import { Skeleton, EmptyState, Avatar } from "@/components/ui/misc";
 import { Button } from "@/components/ui/button";
 import { SegmentedControl, StatusPill } from "@/components/ds";
 import { Dialog } from "@/components/ui/dialog";
-import { Tip } from "@/components/ui/tooltip";
 import { SentimentBar } from "@/components/live";
 import { cn } from "@/lib/cn";
 import { duration, phone, time } from "@/lib/format";
@@ -74,6 +74,7 @@ const isView = (v: string | null): v is BoardView => !!v && (BOARD_VIEWS as read
 export function WallboardPage() {
   const tid = useTenantId();
   const { live, status, simulated, lag, onEvent } = useLive(tid);
+  const { data: me } = useMe();
   const now = useNow();
   const [params, setParams] = useSearchParams();
   const view: BoardView = isView(params.get("view")) ? (params.get("view") as BoardView) : "all";
@@ -182,7 +183,7 @@ export function WallboardPage() {
         </div>
       </Dialog>
       <DefinitionsDialog open={defsOpen} onClose={() => setDefsOpen(false)} view={view} noun={nouns} board={board} />
-      <MonitorDialog tid={tid} simulated={simulated} uuid={openCall} onClose={() => setOpenCall(null)} call={openCall ? live.calls.get(openCall) : undefined} agent={openCall ? live.agents.get(live.calls.get(openCall)?.agent_extension ?? "") : undefined} onEvent={onEvent} />
+      <MonitorDialog tid={tid} mine={me ? [...live.monitors.values()].find((x) => x.supervisor_user_id === me.user.id) ?? null : null} uuid={openCall} onClose={() => setOpenCall(null)} call={openCall ? live.calls.get(openCall) : undefined} agent={openCall ? live.agents.get(live.calls.get(openCall)?.agent_extension ?? "") : undefined} onEvent={onEvent} />
     </div>
   );
 }
@@ -702,10 +703,9 @@ function TargetBanner({ items }: { items: QueueRow[] }) {
   );
 }
 
-function MonitorDialog({ tid, simulated, uuid, call, agent, onClose, onEvent }: {
+function MonitorDialog({ tid, mine, uuid, call, agent, onClose, onEvent }: {
   tid: string;
-  /** Listen, whisper and barge exist only on simulated calls until the phone system supports them. */
-  simulated: boolean;
+  mine: LiveMonitor | null;
   uuid: string | null;
   call?: LiveCall;
   agent?: LiveAgent;
@@ -714,14 +714,15 @@ function MonitorDialog({ tid, simulated, uuid, call, agent, onClose, onEvent }: 
 }) {
   const [segs, setSegs] = useState<Segment[]>([]);
   const [sugs, setSugs] = useState<Suggestion[]>([]);
-  const [mode, setMode] = useState<string | null>(null);
+  const rule = useMonitorRule(tid).data;
+  const join = useJoinCall(tid);
+  const { data: me } = useMe();
   const now = useNow();
 
   useEffect(() => {
     if (!uuid) return;
     setSegs([]);
     setSugs([]);
-    setMode(null);
     api<{ transcript: Segment[]; suggestions: Suggestion[] }>(`/tenants/${tid}/live/calls/${uuid}`).then((d) => { setSegs(d.transcript); setSugs(d.suggestions); }).catch(() => {});
     return onEvent((e) => {
       const seg = segmentFrom(e);
@@ -733,16 +734,6 @@ function MonitorDialog({ tid, simulated, uuid, call, agent, onClose, onEvent }: 
 
   const transcript = useMemo(() => segs.slice(-14), [segs]);
 
-  async function monitor(m: "listen" | "whisper" | "barge") {
-    try {
-      await post(`/tenants/${tid}/live/monitor`, { call_uuid: uuid, mode: m });
-      setMode(m);
-      toast.success(m === "listen" ? "Listening in. The agent and caller cannot hear you." : m === "whisper" ? "Whispering. Only the agent can hear you." : "Barged in. Everyone can hear you.");
-    } catch (e) {
-      toast.error(errorText(e));
-    }
-  }
-
   return (
     <Dialog
       open={!!uuid}
@@ -751,12 +742,11 @@ function MonitorDialog({ tid, simulated, uuid, call, agent, onClose, onEvent }: 
       title={call ? `${call.caller_name ?? phone(call.caller_id_number)} with ${agent?.name ?? call.agent_extension ?? "queue"}` : "Call"}
       description={call ? `${call.queue ?? ""} · ${call.topic ?? ""} · ${call.state === "ended" ? "Call ended" : duration((now - (call.answered_at ?? call.started_at)) / 1000)}` : undefined}
       footer={
-        simulated && call && call.state !== "ended" ? (
+        rule && call && (call.state === "talking" || call.state === "held") ? (
           <div className="flex w-full flex-wrap items-center gap-2">
-            <span className="mr-auto text-[12px] text-muted-fg">{mode ? `Mode: ${mode}` : "Join the call"}</span>
-            <Tip label="Hear the call without being heard"><Button variant={mode === "listen" ? "primary" : "secondary"} onClick={() => monitor("listen")}><Ear className="h-4 w-4" />Listen</Button></Tip>
-            <Tip label="Speak to the agent only"><Button variant={mode === "whisper" ? "primary" : "secondary"} onClick={() => monitor("whisper")}><Volume2 className="h-4 w-4" />Whisper</Button></Tip>
-            <Tip label="Join so everyone hears you"><Button variant={mode === "barge" ? "danger" : "outlineDanger"} onClick={() => monitor("barge")}><Megaphone className="h-4 w-4" />Barge</Button></Tip>
+            <span className="mr-auto text-[12px] text-muted-fg">{whyNot(rule) ?? (mine?.call_id === uuid ? mine.agent_notified ? "The agent is told that you are on the call." : "The agent is not told." : "Join the call")}</span>
+            {!whyNot(rule) && <JoinButtons rule={rule} call={call} agentName={agent?.name ?? "the agent"} mine={mine} join={join} ownExtension={me?.user.extension} />}
+            {mine?.call_id === uuid && <Button size="sm" variant="outlineDanger" loading={join.busy === "leave"} onClick={() => void join.leave()}>Leave call</Button>}
           </div>
         ) : undefined
       }

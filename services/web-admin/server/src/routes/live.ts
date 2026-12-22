@@ -2,9 +2,10 @@ import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
 import type { Principal } from "../auth/principal.js";
-import { agentScope, agentSnapshot, callInScope, ownCall, scopeSnapshot, supervisorScope } from "../auth/scope.js";
-import { callIdOf } from "../live/projection.js";
+import { agentScope, agentSnapshot, callInScope, monitorForAgent, monitorInScope, ownCall, scopeSnapshot, supervisorScope } from "../auth/scope.js";
+import { callIdOf, type LiveMonitor } from "../live/projection.js";
 import { CONTROL_ACTIONS } from "../live/hub.js";
+import { AWAY_REASONS } from "../lib/away.js";
 import { Problem, badRequest, forbidden, notFound } from "../lib/problem.js";
 import { isUuid } from "../lib/db.js";
 import { iceServers } from "../lib/turn.js";
@@ -17,13 +18,13 @@ const Control = z.object({
   action: z.enum(CONTROL_ACTIONS),
   call_uuid: z.string().uuid().optional(),
   state: z.enum(["available", "away", "wrap_up", "offline"]).optional(),
+  reason: z.enum(AWAY_REASONS).optional(),
   disposition: z.string().max(60).optional(),
   notes: z.string().max(2000).optional(),
   target: z.string().regex(/^[0-9]{3,6}$/).optional(),
   extension: z.string().regex(/^[0-9]{3,6}$/).optional(),
 });
 const Dial = z.object({ to: z.string().trim().regex(/^\+?[0-9*#]{2,20}$/, "Enter a number or extension (digits, * and # only)") });
-const Monitor = z.object({ call_uuid: z.string().uuid(), mode: z.enum(["listen", "whisper", "barge"]) });
 
 export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
   const viewers = ["tenant_admin", "supervisor", "agent"] as const;
@@ -32,12 +33,13 @@ export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
   // A supervisor limited to their own queues (migration 115) gets those queues, their agents and calls.
   // An agent gets their own calls, their queues' figures and colleagues' states.
   type Snapshot = Awaited<ReturnType<Ctx["live"]["snapshot"]>>;
-  interface View { cut: (s: Snapshot) => Snapshot; sees: (c: { queue_id?: string | null; agent_extension: string | null }) => boolean; extension: string | null }
+  interface View { cut: (s: Snapshot) => Snapshot; sees: (c: { queue_id?: string | null; agent_extension: string | null }) => boolean; extension: string | null;
+    monitor: (m: LiveMonitor, call?: { queue_id?: string | null }) => boolean }
   async function viewOf(tid: string, principal: Principal, roles: string[]): Promise<View | null> {
     const agent = await agentScope(ctx.db, tid, principal, roles);
-    if (agent) return { cut: (s) => agentSnapshot(s, agent), sees: (c) => ownCall(agent, c), extension: agent.extension };
+    if (agent) return { cut: (s) => agentSnapshot(s, agent), sees: (c) => ownCall(agent, c), extension: agent.extension, monitor: (m) => monitorForAgent(agent.extension, m) };
     const scope = await supervisorScope(ctx.db, tid, principal);
-    return scope ? { cut: (s) => scopeSnapshot(s, scope), sees: (c) => callInScope(scope, c), extension: null } : null;
+    return scope ? { cut: (s) => scopeSnapshot(s, scope), sees: (c) => callInScope(scope, c), extension: null, monitor: (m, call) => monitorInScope(scope, m, call) } : null;
   }
 
   api.get<P>("/tenants/:tid/live/snapshot", async (req) => {
@@ -73,6 +75,11 @@ export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
       if (!view) return void res.write(`data: ${JSON.stringify(env)}\n\n`);
       const uuid = callIdOf(env);
       const call = uuid ? ctx.live.callDetail(tid, uuid)?.call : null;
+      if (env.type === "zc.monitor.updated") {
+        // Someone who may not know about it must not notice either: no event and no refresh that gives it away.
+        if (view.monitor(env.data as unknown as LiveMonitor, call ?? undefined)) res.write(`data: ${JSON.stringify(env)}\n\n`);
+        return;
+      }
       if (call && view.sees(call)) res.write(`data: ${JSON.stringify(env)}\n\n`);
       const d = (env.data ?? {}) as { extension?: unknown; agent_extension?: unknown };
       if (view.extension && (d.extension === view.extension || d.agent_extension === view.extension)) {
@@ -182,33 +189,9 @@ export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
     reply.status(202);
     return { accepted: true, call_id: res.call_id ?? null, extension: ext };
   });
-
-  // Supervisor: listen, whisper or barge. Simulated companies only: the phone system cannot join a supervisor to a
-  // call yet, so a real company gets a refusal rather than a false "you are listening".
-  api.post<P>("/tenants/:tid/live/monitor", async (req, reply) => {
-    const { tid } = req.params;
-    const { principal } = await requireTenant(req, ctx.db, tid, ["supervisor", "tenant_admin"]);
-    const b = parse(Monitor, req.body);
-    const call = ctx.live.callDetail(tid, b.call_uuid)?.call;
-    if (!call || call.state === "ended") throw notFound("Call");
-    // Supervisors limited to their own queues listen only to those calls (migration 115).
-    const scope = await supervisorScope(ctx.db, tid, principal);
-    if (scope && !callInScope(scope, call)) throw notFound("Call");
-    if (!ctx.live.simulatedFor(tid)) throw new Problem(501, "not_available", "Not available yet", "Listening to, coaching on or joining a live call is not available yet.");
-    const ev = makeEvent({
-      tenantId: tid,
-      domain: "ai",
-      event: "alert_raised",
-      correlationId: b.call_uuid,
-      data: { severity: "info", call_uuid: b.call_uuid, agent_extension: call.agent_extension, message: `${principal.display_name} started ${b.mode === "listen" ? "listening to" : b.mode === "whisper" ? "whispering on" : "barging into"} the call with ${call.caller_name ?? call.caller_id_number}` },
-    });
-    ctx.bus.publishLocal(ev.subject, ev.envelope);
-    reply.status(202);
-    return { accepted: true, mode: b.mode, simulated: true };
-  });
 }
 
-async function ownExtension(ctx: Ctx, tid: string, subscriberId: string | null): Promise<string | null> {
+export async function ownExtension(ctx: Ctx, tid: string, subscriberId: string | null): Promise<string | null> {
   if (!subscriberId) return null;
   const r = await ctx.db.tenant(tid, (c) => c.query("SELECT username FROM sip_subscribers WHERE id = $1", [subscriberId]));
   return r.rows[0]?.username ?? null;

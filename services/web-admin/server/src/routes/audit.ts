@@ -26,7 +26,7 @@ export const CATEGORIES: Record<string, string[]> = {
   sign_in: ["auth."],
   users: ["admin.user_", "admin."],
   phone: ["pbx.", "trunk.", "did."],
-  calls: ["calls.", "recording."],
+  calls: ["calls.", "recording.", "live.monitor."],
   audit: ["audit."],
 };
 

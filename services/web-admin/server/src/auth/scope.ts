@@ -1,5 +1,6 @@
 import type { Db } from "../lib/db.js";
 import type { Principal } from "./principal.js";
+import type { LiveMonitor } from "../live/projection.js";
 
 /**
  * What a supervisor limited to their own queues may see (migration 115, ADR 0035 s8). null: the whole company
@@ -29,7 +30,15 @@ type Snap = {
   agents: Array<{ extension: string }>;
   queues: Array<{ id?: string }>;
   alerts: Array<{ call_uuid?: string; agent_extension?: string }>;
+  monitors?: LiveMonitor[];
 };
+
+/** Whether a supervisor limited to their queues sees a colleague (or themselves) on a call: only on a call in scope. */
+export const monitorInScope = (s: SupervisorScope, m: LiveMonitor, call?: { queue_id?: string | null }) =>
+  callInScope(s, { queue_id: call?.queue_id, agent_extension: m.agent_extension });
+/** Whether the agent is told that a supervisor is on their call: only when the company tells agents, once they joined. */
+export const monitorForAgent = (extension: string | null, m: LiveMonitor) =>
+  m.agent_notified && !!extension && m.agent_extension === extension && m.state !== "ringing";
 
 /** The live snapshot cut down to the scope: its queues, their agents, their calls and the alerts about those. */
 export function scopeSnapshot<T extends Snap>(snap: T, s: SupervisorScope): T {
@@ -41,6 +50,7 @@ export function scopeSnapshot<T extends Snap>(snap: T, s: SupervisorScope): T {
     agents: snap.agents.filter((a) => s.extensions.has(a.extension)),
     queues: snap.queues.filter((q) => !!q.id && s.queueIds.has(q.id)),
     alerts: snap.alerts.filter((a) => (a.call_uuid && ids.has(a.call_uuid)) || (a.agent_extension && s.extensions.has(a.agent_extension))),
+    ...(snap.monitors ? { monitors: snap.monitors.filter((m) => ids.has(m.call_id) || s.extensions.has(m.agent_extension)) } : {}),
   };
 }
 
@@ -81,6 +91,7 @@ type AgentSnap = {
   agents: Array<{ extension: string; call_uuid: string | null; handled: number; talk_seconds: number; reason?: string | null }>;
   queues: Array<{ id?: string; name: string }>;
   alerts: Array<{ call_uuid?: string; agent_extension?: string }>;
+  monitors?: LiveMonitor[];
 };
 
 /** The live snapshot cut down to one agent. */
@@ -95,6 +106,7 @@ export function agentSnapshot<T extends AgentSnap>(snap: T, s: AgentScope): T {
     agents: snap.agents.map((a) => (a.extension === s.extension ? a : { ...a, call_uuid: null, handled: 0, talk_seconds: 0, reason: null })),
     queues: snap.queues.filter((q) => (q.id ? s.queueIds.has(q.id) : s.queueNames.has(q.name))),
     alerts: snap.alerts.filter((a) => (a.call_uuid && ids.has(a.call_uuid)) || (!!s.extension && a.agent_extension === s.extension)),
+    ...(snap.monitors ? { monitors: snap.monitors.filter((m) => monitorForAgent(s.extension, m)) } : {}),
   };
 }
 

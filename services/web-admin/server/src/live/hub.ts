@@ -75,6 +75,8 @@ export class LiveHub {
       const slim = { ...env, data: { call_id: d.call_id ?? null, session_id: d.session_id ?? null, handed_over_at: d.handed_over_at ?? env.time } } as Envelope;
       this.listeners.get(tid)?.forEach((fn) => fn(slim));
     });
+    // Supervisors on calls (ADR 0060): only what live/monitoring.ts has recorded, never pbx-control's raw events.
+    bus.subscribe("zc.*.monitor.updated", (subject, env) => this.onEvent(subject.split(".")[1]!, env));
     this.pruneTimer = setInterval(() => this.tenants.forEach((t) => t.prune()), 10_000);
   }
 
@@ -130,7 +132,9 @@ export class LiveHub {
     // Real ACD and phone events that arrived before the simulation started (after a restart, before
     // anyone opened a live view) are keyed by ACD queue id; the simulation keys queues by name, so the
     // wallboard would show every queue twice. The simulated company starts from a clean state.
-    this.tenants.set(tid, new TenantLive());
+    const fresh = new TenantLive();
+    fresh.monitors = this.tenant(tid).monitors;
+    this.tenants.set(tid, fresh);
     // Simulated queues are judged against the company's own targets (P1-10), as the ACD does for real ones.
     for (const x of rows) this.tenant(tid).setTargets(x.display_name, x.goal, x.lim);
     // A demo company runs a little below the dev load, so its wallboard shows a well-staffed floor.
@@ -163,6 +167,10 @@ export class LiveHub {
 
   callDetail(tid: string, uuid: string) {
     return this.tenant(tid).callDetail(uuid);
+  }
+
+  monitors(tid: string) {
+    return [...this.tenant(tid).monitors.values()];
   }
 
   agent(tid: string, ext: string) {

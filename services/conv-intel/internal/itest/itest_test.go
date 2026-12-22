@@ -207,6 +207,15 @@ func fakeGateway(realTenant string, bodies chan string) *httptest.Server {
 			out = map[string]any{"reason": "Repeated internet drops", "topics": []string{"Internet Outage", "Engineer Visit", "Internet Outage"},
 				"action_items": []map[string]any{{"owner": "company", "text": "Engineer visit tomorrow 9-11", "due": "tomorrow"}, {"owner": "boss", "text": "x"}}}
 		case "qa-score":
+			if strings.Contains(req.System, "supervisor coach an agent") { // coaching moments (ADR 0060)
+				out = map[string]any{"moments": []map[string]any{
+					{"kind": "improve", "title": "Sent the customer elsewhere", "quote": "you have to write an e-mail for that", "what": "The customer had called three times and was told to write.",
+						"suggestion": "Next time, open the case yourself while the customer is on the line."},
+					{"kind": "improve", "title": "Invented", "quote": "I cannot be bothered", "what": "x", "suggestion": "y"},
+					{"kind": "praise", "title": "Sounded cheerful", "quote": "how can I help", "what": "A warm greeting.", "suggestion": "Keep it up."},
+				}}
+				break
+			}
 			out = map[string]any{"answers": []map[string]any{
 				{"criterion_id": "understood_need", "value": "yes", "quote": "Let me check the router reset steps for you", "reason": "checked"},
 				{"criterion_id": "empathy", "value": "yes", "quote": "I'm sorry to hear that", "reason": "apologised"},

@@ -1608,7 +1608,7 @@ func (e *Engine) setAgentState(a *agent, state AgentState, reason string) StateR
 			reason = "other"
 		}
 		if !AwayReasons[reason] {
-			return StateResult{Code: "invalid", Message: "reason must be one of break, lunch, meeting, training, outbound, other"}
+			return StateResult{Code: "invalid", Message: "reason must be one of break, lunch, prayer, meeting, training, outbound, other"}
 		}
 	default:
 		return StateResult{Code: "invalid", Message: "state must be available, away or logged_out"}

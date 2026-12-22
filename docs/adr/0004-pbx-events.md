@@ -275,6 +275,19 @@ common at first; the dialer treats `unknown` as a live answer.
   bridged to. Anyone else gets `not_your_call`, also an agent who already transferred it away.
 - `answer` is refused (`unsupported`), because the phone answers.
 
+**`zc.<tid>.call.cmd.monitor`** (supervisor listen, whisper, barge; ADR 0060, added 2026-12-22). Only web-admin sends
+it, after it has checked the company's rule and written the record:
+`{monitor_id, call_id, agent_extension, supervisor_extension, mode, notify_agent}`. `mode` is `listen`, `whisper` or `barge`. The
+same `monitor_id` again changes the mode. Answer: `{ok: true, monitor_id, state, mode}`, or `{ok: false, code, message}` with `code`
+`invalid`, `agent_left`, `own_call`, `payment`, `unknown_extension`, `unregistered`, `busy`, `no_answer`, `rejected`, `not_answered`,
+`call_gone` or `failed`, or one of the codes for a call of another company or a finished call (section 4).
+- `zc.<tid>.call.cmd.monitor_stop` `{monitor_id}` takes the supervisor off the call; it is fine to repeat it.
+  `{ok: false, code: "failed"}`: the hangup is not confirmed yet; pbx-control goes on trying.
+- `zc.<tid>.call.cmd.monitor_list` `{}` answers `{ok: true, monitors: [{monitor_id, call_id, state, mode}]}`.
+- `zc.<tid>.monitor.leg` (event, core NATS only) `{monitor_id, call_id, state, mode, reason}`: `state` is `active`, `paused` (a payment) or
+  `ended`. It is not a `call.*` event, because agents' screens follow those and the company decides whether agents are told.
+- The supervisor's leg has no `cdrs` row and no `call.*` events of its own.
+
 **`zc.<tid>.pbx.cmd.device_check_sync`** (desk-phone config push)
 
 Request fields: `extension`, `sip_domain`, `event`. `event` is one of
@@ -376,7 +389,9 @@ Request fields: `call_id`.
 - Every stream on the call gets `{type: "pause", reason: "pci"}`, or
   `{type: "resume"}`.
 - While paused, no audio frames and no DTMF reach any stream.
-- Reply: `{ok, recording_masked, streams}`.
+- A listening supervisor hears silence, or is taken off the call when that is not confirmed (ADR 0060).
+- Reply: `{ok, recording_masked, streams}`. `{ok: false, code: "monitored", ...}` to a pause: the hangup of a supervisor's
+  phone is not confirmed yet, so somebody may still hear the call. Repeat the pause before asking for card details.
 
 **`call.recording_ready`**
 

@@ -27,7 +27,7 @@ export const STATE_PARTS = [
   { key: "wrap_up_seconds", label: "Wrap-up", color: color(4) },
   { key: "away_seconds", label: "Away", color: "hsl(var(--muted-fg))" },
 ];
-const AWAY: Record<string, string> = { break: "Break", lunch: "Lunch", meeting: "Meeting", training: "Training", other: "Other", no_answer: "Missed a call", unregistered: "Phone offline", recovering: "Recovering", outbound: "Outbound calls" };
+const AWAY: Record<string, string> = { break: "Break", lunch: "Lunch", prayer: "Prayer", meeting: "Meeting", training: "Training", other: "Other", no_answer: "Missed a call", unregistered: "Phone offline", recovering: "Recovering", outbound: "Outbound calls" };
 
 type AgentSort = "agent" | "handled" | "aht_seconds" | "avg_talk_seconds" | "offers_missed" | "offer_answer_rate_pct" | "occupancy_pct" | "logged_in_seconds" | "score";
 type ExtSort = "extension" | "calls" | "calls_inbound" | "calls_outbound" | "calls_answered" | "total_call_talk_seconds" | "avg_call_talk_seconds";

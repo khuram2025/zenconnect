@@ -2,7 +2,7 @@ import {Guide,CallerExcerpt,ContactHistory} from "@/components/AgentAssist";
 import { displayQueue, publicPilot } from "@/lib/pilot";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { ArrowRightLeft, Bot, Check, Coffee, Globe, Headset, Lightbulb, Mic, MicOff, Pause, Phone, PhoneIncoming, PhoneOff, Play, Sparkles, User, Clock, BookOpen, Zap, PhoneForwarded, RefreshCw, TriangleAlert } from "lucide-react";
+import { ArrowRightLeft, Bot, Check, ChevronDown, Coffee, Globe, Headset, Lightbulb, Mic, MicOff, Pause, Phone, PhoneIncoming, PhoneOff, Play, Sparkles, User, Clock, BookOpen, Zap, PhoneForwarded, RefreshCw, TriangleAlert } from "lucide-react";
 import { useMe, useTenantId, rolesIn } from "@/lib/session";
 import { useLive, useNow, type LiveCall, type Segment, type Suggestion } from "@/lib/live";
 import { useAiFeature } from "@/lib/ai-features";
@@ -22,6 +22,10 @@ import { Dialog } from "@/components/ui/dialog";
 import { Select } from "@/components/ui/select";
 import { Avatar, EmptyState, Kbd, Skeleton } from "@/components/ui/misc";
 import { LiveIndicator, SentimentBar, StateChip, STATE_META } from "@/components/live";
+import { AWAY_CHOICES } from "@/lib/presence-status";
+import type { AwayReason } from "@server/lib/away";
+import { Menu, MenuContent, MenuItem, MenuLabel, MenuTrigger } from "@/components/ui/menu";
+import { MonitorNotice } from "@/components/MonitorNotice";
 import { cn } from "@/lib/cn";
 import { duration, phone, shortDuration } from "@/lib/format";
 import type { Envelope } from "@server/events/types";
@@ -66,7 +70,7 @@ export function AgentDesktopPage() {
           if(action==="hangup"&&currentPhone?.call){currentPhone.hangup();return true}
           if(action!=="set_state")throw new Error("This control is unavailable in the queue test.");
           if(extra.state==="available" && currentPhone?.status!=="ready")throw new Error("Connect the browser phone first.");
-          await api("/tenants/"+tid+"/agent/state",{method:"PUT",body:{state:extra.state}});
+          await api("/tenants/"+tid+"/agent/state",{method:"PUT",body:{state:extra.state,...(extra.reason?{reason:extra.reason}:{})}});
           return true;
         }
         const result=await post<{accepted:boolean}>(`/tenants/${tid}/agent/control`, { action, ...(me?.user.extension ? {} : { extension: ext }), ...extra });
@@ -128,9 +132,10 @@ export function AgentDesktopPage() {
         status={status}
         lag={lag}
         simulated={simulated}
-        onState={(s) => control("set_state", { state: s })}
+        onState={(s, reason) => control("set_state", { state: s, ...(reason ? { reason } : {}) })}
         helpCall={call ? { call_id: call.call_uuid, number: call.caller_id_number, name: call.caller_name, direction: call.direction, queue: call.queue, started_at: call.started_at } : null}
       />
+      <MonitorNotice monitors={[...live.monitors.values()].filter((m) => m.agent_extension === ext && m.agent_notified)} />
       {live.queues.size > 0 && <div className="studio-queues" aria-label="Live queues">
         <strong>Queues</strong>
         {[...live.queues.values()].map((q) => {
@@ -155,9 +160,13 @@ export function AgentDesktopPage() {
 
 function StatusBar(p: {
   name: string; ext: string; practice: boolean; state: keyof typeof STATE_META; reason: string | null; since: number; now: number; handled: number; talk: number;
-  status: string; lag: number | null; simulated: boolean; onState: (s: string) => void; helpCall: HelpCall | null;
+  status: string; lag: number | null; simulated: boolean; onState: (s: string, reason?: AwayReason) => void; helpCall: HelpCall | null;
 }) {
   const canChange = p.state !== "busy" && p.state !== "ringing";
+  const choice = (on: boolean) => cn(
+    "inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+    on ? "bg-card text-fg shadow-sm" : "text-muted-fg hover:text-fg",
+  );
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-3 border-b border-border bg-card px-3 py-3">
       <div className="flex items-center gap-3">
@@ -170,24 +179,27 @@ function StatusBar(p: {
           <div className="text-[12px] text-muted-fg">Extension {p.ext}</div>
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-1 rounded-xl bg-muted p-1" role="radiogroup" aria-label="Queue status">
+      <div className="flex flex-wrap items-center gap-1 rounded-xl bg-muted p-1" role="group" aria-label="Queue status">
         <span className="px-2 text-xs font-medium text-muted-fg">Queue status</span>
-        {(["available", "away"] as const).map((s) => (
-          <button
-            key={s}
-            role="radio"
-            aria-checked={p.state === s}
-            disabled={!canChange}
-            onClick={() => p.onState(s)}
-            className={cn(
-              "inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60",
-              p.state === s ? "bg-card text-fg shadow-sm" : "text-muted-fg hover:text-fg",
-            )}
-          >
-            {s === "available" ? <Check className="h-4 w-4 text-st-available" /> : <Coffee className="h-4 w-4 text-st-away" />}
-            {s === "available" && p.state === "away" ? "Go available" : STATE_META[s].label}
-          </button>
-        ))}
+        <button type="button" aria-pressed={p.state === "available"} disabled={!canChange} onClick={() => p.onState("available")} className={choice(p.state === "available")}>
+          <Check className="h-4 w-4 text-st-available" />{p.state === "away" ? "Go available" : STATE_META.available.label}
+        </button>
+        {/* Away always says why: the reason shows to supervisors and in reports. Pick again to change it. */}
+        <Menu>
+          <MenuTrigger asChild>
+            <button type="button" aria-pressed={p.state === "away"} disabled={!canChange} className={choice(p.state === "away")} data-testid="go-away">
+              <Coffee className="h-4 w-4 text-st-away" />{STATE_META.away.label}<ChevronDown className="h-3.5 w-3.5" aria-hidden />
+            </button>
+          </MenuTrigger>
+          <MenuContent align="start" className="min-w-[230px]">
+            <MenuLabel>Why are you away?</MenuLabel>
+            {AWAY_CHOICES.map((r) => (
+              <MenuItem key={r.id} onSelect={() => p.onState("away", r.id)}>
+                <span className="flex-1">{r.en}</span><span lang="ar" dir="rtl" className="text-[12.5px] text-muted-fg">{r.ar}</span>
+              </MenuItem>
+            ))}
+          </MenuContent>
+        </Menu>
       </div>
       <div className="flex items-center gap-2 text-[13px]">
         <span className="text-xs text-muted-fg">Queue</span><StateChip state={p.state} reason={p.reason ?? (p.state === "away" ? "other" : null)} />

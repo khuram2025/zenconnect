@@ -53,7 +53,7 @@ gets a call.
 | `reserved` | A contact is ringing at the agent (desktop shows "Ringing") | no |
 | `on_call` | Talking to a contact from a queue | no |
 | `wrap_up` | After-call work; ends after the queue's `wrap_up_seconds` or when the agent says ready | no |
-| `away` | Logged in, not ready. `reason`: `break`, `lunch`, `meeting`, `training`, `outbound` (working a dialer preview or manual outbound record), `other`, or set by the system: `no_answer` (missed an offer), `unregistered` (phone not registered when offered), `recovering` (ACD restarted while the agent was ringing or in wrap-up, or their call could not be matched) | no |
+| `away` | Logged in, not ready. `reason`: `break`, `lunch`, `prayer`, `meeting`, `training`, `outbound` (working a dialer preview or manual outbound record), `other`, or set by the system: `no_answer` (missed an offer), `unregistered` (phone not registered when offered), `recovering` (ACD restarted while the agent was ringing or in wrap-up, or their call could not be matched) | no |
 
 Allowed changes by people (agent for self, supervisor for anyone):
 `logged_out -> available | away`, `available | away | wrap_up -> available | away | logged_out`.

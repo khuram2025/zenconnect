@@ -197,7 +197,7 @@ func build() *Catalog {
 		{Name: "wait_band", Label: "Wait time band", Kind: DimAttribute, Description: "Wait time bucket", Values: WaitBands},
 		{Name: "agent_state", Label: "Agent state", Kind: DimAttribute, Description: "Agent state",
 			Values: []string{"available", "reserved", "on_call", "wrap_up", "away"}},
-		{Name: "away_reason", Label: "Away reason", Kind: DimAttribute, Description: "Reason given for away (break, lunch, meeting, training, other, no_answer, unregistered, recovering)"},
+		{Name: "away_reason", Label: "Away reason", Kind: DimAttribute, Description: "Reason given for away (break, lunch, prayer, meeting, training, other, no_answer, unregistered, recovering)"},
 		{Name: "offer_result", Label: "Offer result", Kind: DimAttribute, Description: "Result of offering a contact to an agent",
 			Values: []string{"answered", "failed", "cancelled", "pending"}},
 		{Name: "offer_failure_cause", Label: "Offer failure cause", Kind: DimAttribute, Description: "Why an offer failed",

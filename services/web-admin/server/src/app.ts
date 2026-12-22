@@ -39,6 +39,7 @@ import { privacyRoutes } from "./routes/privacy.js";
 import { retentionRoutes } from "./routes/retention.js";
 import { gettingStartedRoutes } from "./routes/getting-started.js";
 import { liveRoutes } from "./routes/live.js";
+import { monitoringRoutes } from "./routes/monitoring.js";
 import { aiAgentRoutes } from "./routes/ai-agents.js";
 import { wallboardRoutes } from "./routes/wallboard.js";
 import { aiAgentRegistryRoutes } from "./routes/ai-agent-registry.js";
@@ -230,6 +231,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     await userRoutes(api, ctx);
     await bulkUserRoutes(api, ctx);
     await liveRoutes(api, ctx);
+    await monitoringRoutes(api, ctx);
     await aiAgentRoutes(api, ctx);
     await wallboardRoutes(api, ctx);
     await aiAgentRegistryRoutes(api, ctx);

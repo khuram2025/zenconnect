@@ -28,6 +28,7 @@ function wavOf(secs: number): Buffer {
 suite("Coaching (P2-17)", () => {
   let dbi: Awaited<ReturnType<typeof freshDatabase>>;
   let h: Awaited<ReturnType<typeof makeApp>>;
+  let root: ReturnType<typeof client>;
   let acme = "";
   let globex = "";
   let dir = "";
@@ -40,7 +41,7 @@ suite("Coaching (P2-17)", () => {
     dbi = await freshDatabase();
     h = await makeApp(dbi);
     const creds = await bootstrapAdmin(h.db);
-    const root = client(h.app);
+    root = client(h.app);
     expect((await root.login(creds.email, creds.password)).status).toBe(200);
     acme = (await root.post("/platform/tenants", { name: "Acme", slug: "acme", sip_domain: "acme.test" })).body.id;
     globex = (await root.post("/platform/tenants", { name: "Globex", slug: "globex", sip_domain: "globex.test" })).body.id;
@@ -225,5 +226,57 @@ suite("Coaching (P2-17)", () => {
     expect((await sup.get(`/tenants/${acme}/coaching/clips/${ids.clip}/audio`)).status).toBe(404);
     const plan = (await sup.get(`/tenants/${acme}/coaching/plans`)).body.items[0];
     expect(plan.items[0].clip_id).toBeNull();
+  });
+
+  it("lists the AI's moments; a person sends the feedback, and the agent answers (ADR 0060)", async () => {
+    const C = `/tenants/${acme}/coaching`;
+    const sup = await as("sup@acme.test");
+    const alice = await as("alice@acme.test");
+    // Off until an administrator switches it on.
+    expect((await sup.get(`${C}/settings`)).body).toEqual({ ai_moments: false, can_change: false });
+    expect((await sup.put(`${C}/settings`, { ai_moments: true })).status).toBe(403);
+    expect((await alice.get(`${C}/settings`)).status).toBe(403);
+    expect((await root.put(`${C}/settings`, { ai_moments: true })).body).toEqual({ ai_moments: true, can_change: true });
+    expect((await sup.get(`${C}/settings`)).body.ai_moments).toBe(true);
+
+    const conv = (await dbi.admin.query("SELECT id FROM insight_conversations WHERE call_id = $1", [CALL])).rows[0].id;
+    await dbi.admin.query("INSERT INTO insight_coaching (tenant_id, conversation_id, moments, model) VALUES ($1, $2, $3, 'claude/x')", [acme, conv, JSON.stringify([
+      { kind: "improve", title: "Sent the customer elsewhere", detail: "The customer was told to write.", suggestion: "Next time, open the case yourself.", quote: "you have to write an e-mail", seq: 3, at_ms: 6000 },
+      { kind: "praise", title: "Clear next step", detail: "You named a time.", suggestion: "Keep giving an exact time.", quote: "tomorrow at ten", seq: 5, at_ms: 9000 },
+    ])]);
+    // days=32: flagging runs at most once a minute for the same number of days.
+    const items = (await sup.get(`${C}/moments?days=32`)).body.items.filter((m: { source: string }) => m.source === "ai");
+    expect(items.map((m: { kind: string }) => m.kind).sort()).toEqual(["improve", "praise"]);
+    const improve = items.find((m: { kind: string }) => m.kind === "improve");
+    expect(improve).toMatchObject({ title: "Sent the customer elsewhere", quote: "you have to write an e-mail", suggestion: "Next time, open the case yourself.", at_ms: 6000, agent_user_id: ids["alice@acme.test"], status: "open" });
+    expect((await sup.get(`${C}/moments?days=33`)).body.items.filter((m: { source: string }) => m.source === "ai")).toHaveLength(2);
+
+    const send = (who: typeof sup, b: Record<string, unknown>) => who.post(`${C}/feedback`, { agent_user_id: ids["alice@acme.test"], body: "Hi Alice, next time open the case yourself.", moment_ids: [improve.id], ai_drafted: true, ...b });
+    expect((await send(alice, {})).status).toBe(403);
+    expect((await send(sup, { body: "  " })).status).toBe(422);
+    expect((await send(sup, { agent_user_id: ids["bob@acme.test"] })).body.errors[0].field).toBe("moment_ids"); // another agent's call
+    expect((await send(sup, { agent_user_id: ids["sup@globex.test"], moment_ids: [] })).body.errors[0].field).toBe("agent_user_id");
+    const sent = await send(sup, {});
+    expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+    expect(sent.body).toMatchObject({ agent_name: "alice", created_by_name: "sup", read_at: null, reply: null, ai_drafted: true, moments: [{ id: improve.id, quote: "you have to write an e-mail" }] });
+    expect((await sup.get(`${C}/moments?status=sent`)).body.items.map((m: { id: string }) => m.id)).toEqual([improve.id]);
+
+    expect((await alice.get(`${C}/feedback`)).body.items).toMatchObject([{ id: sent.body.id, about_me: true }]);
+    const bob = await as("bob@acme.test");
+    expect((await bob.get(`${C}/feedback`)).body.items).toHaveLength(0);
+    expect((await bob.post(`${C}/feedback/${sent.body.id}/read`, {})).status).toBe(404);
+    expect((await sup.post(`${C}/feedback/${sent.body.id}/read`, {})).status).toBe(404); // only the agent reads it for themselves
+    expect((await alice.post(`${C}/feedback/${sent.body.id}/read`, {})).body.read_at).not.toBeNull();
+    expect((await alice.post(`${C}/feedback/${sent.body.id}/read`, { reply: "Will do." })).body.reply).toBe("Will do.");
+    expect((await alice.post(`${C}/feedback/${sent.body.id}/read`, { reply: "Again" })).status).toBe(409);
+    expect((await sup.get(`${C}/feedback`)).body.items[0]).toMatchObject({ reply: "Will do.", about_me: false });
+    expect((await (await as("sup@globex.test")).get(`/tenants/${globex}/coaching/feedback`)).body.items).toHaveLength(0);
+    const acts = (await dbi.admin.query("SELECT action FROM audit_log WHERE tenant_id = $1 AND action LIKE 'coaching.%'", [acme])).rows.map((r: { action: string }) => r.action);
+    for (const a of ["coaching.settings.changed", "coaching.feedback.sent", "coaching.feedback.read", "coaching.feedback.answered"]) expect(acts).toContain(a);
+
+    // Erasing the conversation takes the customer's words along; the supervisor's own words stay.
+    await dbi.admin.query("DELETE FROM insight_conversations WHERE id = $1", [conv]);
+    expect((await sup.get(`${C}/feedback`)).body.items[0]).toMatchObject({ body: "Hi Alice, next time open the case yourself.", moments: [] });
+    expect((await dbi.admin.query("SELECT 1 FROM coach_moments WHERE call_id = $1", [CALL])).rowCount).toBe(0);
   });
 });

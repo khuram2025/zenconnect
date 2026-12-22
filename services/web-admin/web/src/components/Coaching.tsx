@@ -1,10 +1,11 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { CheckCircle2, Circle, CircleAlert, Flag, GraduationCap, Headphones, Plus, Scissors, Share2, Trash2, X } from "lucide-react";
+import { CheckCircle2, Circle, CircleAlert, Flag, GraduationCap, Headphones, MessageSquareText, Plus, Scissors, Share2, Sparkles, Trash2, X } from "lucide-react";
 import { api, del, errorText, patch, post, ApiError } from "@/lib/api";
 import { dateTime } from "@/lib/format";
 import { cn } from "@/lib/cn";
+import { FeedbackDialog, FeedbackList } from "@/components/CoachingFeedback";
 import { RecordingPlayer } from "@/components/RecordingPlayer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,16 +14,19 @@ import { Dialog } from "@/components/ui/dialog";
 import { Field, Input, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { EmptyState, Skeleton } from "@/components/ui/misc";
+import { Switch } from "@/components/ui/switch";
 
 /**
  * Coaching (build plan P2-17) on the Quality page. Supervisors see moments flagged from scored calls, cut a clip
- * around one, share it with a team lead or the agent, and assign a plan of steps. Agents see the clips of their
+ * around one, share it with a team lead or the agent, send written feedback, and assign a plan of steps. When an
+ * administrator switches it on, the AI adds moments of its own, always with the words they are about (ADR 0060).
+ * Agents see the clips of their
  * own calls and clips shared with them, and work through their plans. A clip plays only its own part of the call.
  */
 
 interface Moment {
-  id: string; call_id: string; agent_extension: string | null; agent_user_id: string | null; agent_name: string | null; kind: "auto_fail" | "missed" | "manual";
-  title: string; detail: string | null; at_ms: number | null; score_pct: number | null; status: string; occurred_at: string; clip_id: string | null; recorded: boolean;
+  id: string; call_id: string; agent_extension: string | null; agent_user_id: string | null; agent_name: string | null; kind: "auto_fail" | "missed" | "manual" | "improve" | "praise";
+  source: "evaluation" | "manual" | "ai"; title: string; detail: string | null; quote: string | null; suggestion: string | null; at_ms: number | null; score_pct: number | null; status: string; occurred_at: string; clip_id: string | null; recorded: boolean;
 }
 interface Clip {
   id: string; call_id: string; moment_id: string | null; agent_extension: string | null; agent_user_id: string | null; agent_name: string | null; title: string;
@@ -44,6 +48,7 @@ export function Coaching({ tid, coach }: { tid: string; coach: boolean }) {
   return (
     <div className="space-y-5" data-testid="coaching">
       {coach && <Moments tid={tid} />}
+      <FeedbackList tid={tid} coach={coach} />
       <Clips tid={tid} coach={coach} />
       <Plans tid={tid} coach={coach} />
     </div>
@@ -56,6 +61,7 @@ function Moments({ tid }: { tid: string }) {
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["coaching", tid, "moments"], queryFn: () => api<{ items: Moment[] }>(`${base(tid)}/moments`) });
   const [clipFrom, setClipFrom] = useState<Moment | null>(null);
+  const [writeFrom, setWriteFrom] = useState<Moment | null>(null);
   const dismiss = useMutation({
     mutationFn: (id: string) => post(`${base(tid)}/moments/${id}/dismiss`),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["coaching", tid] }),
@@ -65,10 +71,11 @@ function Moments({ tid }: { tid: string }) {
   return (
     <Card>
       <CardHeader title={<span className="flex items-center gap-2"><Flag className="h-4 w-4 text-warning" aria-hidden />Coaching moments</span>}
-        description="Flagged from scored calls in the last 30 days: auto-fails and criteria the agent missed, at the moment it happened." />
+        description="From calls of the last 30 days: auto-fails and criteria the agent missed, and what the AI found when that is on. You decide what to do with each one." />
+      <AiSwitch tid={tid} />
       <div className="px-5 pb-4 pt-3">
         {q.isLoading ? <Skeleton className="h-16" /> : items.length === 0 ? (
-          <EmptyState title="No open moments" description="Calls that fail the scorecard or miss a criterion show up here." />
+          <EmptyState title="No open moments" description="Calls that fail the scorecard, miss a criterion, or that the AI found something in show up here." />
         ) : (
           <ul className="divide-y divide-border/70" data-testid="moments">
             {items.map((m) => (
@@ -76,9 +83,11 @@ function Moments({ tid }: { tid: string }) {
                 <div className="min-w-0 flex-1">
                   <p className="flex flex-wrap items-center gap-2">
                     <b className="font-medium">{m.title}</b>
-                    {m.kind === "auto_fail"
-                      ? <Badge><CircleAlert className="h-3 w-3 text-danger" aria-hidden />Auto-fail</Badge>
-                      : <Badge tone="warning">Missed</Badge>}
+                    {m.kind === "auto_fail" ? <Badge><CircleAlert className="h-3 w-3 text-danger" aria-hidden />Auto-fail</Badge>
+                      : m.kind === "praise" ? <Badge tone="success">Done well</Badge>
+                      : m.kind === "improve" ? <Badge tone="warning">To improve</Badge>
+                      : m.kind === "manual" ? null : <Badge tone="warning">Missed</Badge>}
+                    {m.source === "ai" && <Badge><Sparkles className="h-3 w-3" aria-hidden />Found by AI</Badge>}
                     {m.score_pct != null && <span className="tabular text-muted-fg">{Math.round(m.score_pct)}%</span>}
                   </p>
                   <p className="text-[12.5px] text-muted-fg">
@@ -86,9 +95,12 @@ function Moments({ tid }: { tid: string }) {
                     {m.at_ms != null && <> · at {clock(m.at_ms)}</>}
                   </p>
                   {m.detail && <p className="mt-0.5 text-[12.5px] text-fg/80" dir="auto">{m.detail}</p>}
+                  {m.source === "ai" && m.quote && <q className="mt-0.5 block w-fit text-[12.5px] text-muted-fg" dir="auto">{m.quote}</q>}
                 </div>
-                <div className="flex gap-2">
-                  <Button size="sm" onClick={() => setClipFrom(m)} disabled={!m.recorded} title={m.recorded ? undefined : "This call has no recording"}
+                <div className="flex flex-wrap gap-2">
+                  {m.agent_user_id && <Button size="sm" onClick={() => setWriteFrom(m)} aria-label={`Write feedback: ${m.title}, ${m.agent_name ?? "agent"}`}>
+                    <MessageSquareText className="h-3.5 w-3.5" />Write feedback</Button>}
+                  <Button size="sm" variant="secondary" onClick={() => setClipFrom(m)} disabled={!m.recorded} title={m.recorded ? undefined : "This call has no recording"}
                     aria-label={`Make a clip: ${m.title}, ${m.agent_name ?? "agent"}`}><Scissors className="h-3.5 w-3.5" />Make a clip</Button>
                   <Button size="sm" variant="ghost" onClick={() => dismiss.mutate(m.id)} aria-label={`Dismiss: ${m.title}, ${m.agent_name ?? "agent"}`}>
                     <X className="h-3.5 w-3.5" />Dismiss</Button>
@@ -99,7 +111,33 @@ function Moments({ tid }: { tid: string }) {
         )}
       </div>
       {clipFrom && <ClipDialog tid={tid} moment={clipFrom} onClose={() => setClipFrom(null)} />}
+      {writeFrom && <FeedbackDialog tid={tid} moment={writeFrom} open={items} onClose={() => setWriteFrom(null)} />}
     </Card>
+  );
+}
+
+/** Whether the AI reads finished calls for moments: everyone sees it, administrators change it. */
+function AiSwitch({ tid }: { tid: string }) {
+  const qc = useQueryClient();
+  const key = ["coaching", tid, "settings"];
+  const q = useQuery({ queryKey: key, queryFn: () => api<{ ai_moments: boolean; can_change: boolean }>(`${base(tid)}/settings`) });
+  const save = useMutation({
+    mutationFn: (ai_moments: boolean) => api<{ ai_moments: boolean; can_change: boolean }>(`${base(tid)}/settings`, { method: "PUT", body: { ai_moments } }),
+    onSuccess: (r) => { qc.setQueryData(key, r); toast.success(r.ai_moments ? "The AI looks for moments in new calls from now on" : "The AI no longer looks for moments"); },
+    onError: (e) => toast.error(errorText(e)),
+  });
+  if (!q.data) return null;
+  return (
+    <div className="mx-5 mt-3 flex items-start justify-between gap-4 rounded-xl bg-subtle px-4 py-3">
+      <label htmlFor="coach-ai" className="text-[13px]">
+        <span className="font-medium">Let the AI look for moments in finished calls</span>
+        <span className="block text-[12.5px] text-muted-fg">
+          {q.data.can_change ? "It reads the transcript, picks at most four moments and shows the exact words. It judges words only, never feelings or voice. It uses one more AI request for each call."
+            : q.data.ai_moments ? "Your administrator switched this on. It judges words only, never feelings or voice." : "This is off. An administrator can switch it on."}
+        </span>
+      </label>
+      <Switch id="coach-ai" checked={q.data.ai_moments} disabled={!q.data.can_change || save.isPending} onCheckedChange={(v) => save.mutate(v)} />
+    </div>
   );
 }
 

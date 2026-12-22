@@ -80,7 +80,7 @@ const (
 // unregistered and recovering.
 // "outbound" keeps an agent who is working a preview or manual outbound
 // record away from inbound offers.
-var AwayReasons = map[string]bool{"break": true, "lunch": true, "meeting": true, "training": true, "outbound": true, "other": true}
+var AwayReasons = map[string]bool{"break": true, "lunch": true, "prayer": true, "meeting": true, "training": true, "outbound": true, "other": true}
 
 // Channels a contact can arrive on (ADR 0005 section 11).
 const (

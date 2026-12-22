@@ -501,7 +501,7 @@ func TestACDEndToEnd(t *testing.T) {
 	}
 
 	// --- restart: waiting callers and agent states survive --------------
-	e.call("PUT", A+"/agents/me/state", agentTok, map[string]any{"state": "away", "reason": "lunch"}, 200)
+	e.call("PUT", A+"/agents/me/state", agentTok, map[string]any{"state": "away", "reason": "prayer"}, 200)
 	e.call("PUT", A+"/agents/"+a2["id"].(string)+"/state", adminTok, map[string]any{"state": "away", "reason": "meeting"}, 200)
 	call2 := "6c0c1e0e-1b8a-4b4a-9b8b-" + hex.EncodeToString(sfx) + "0002"
 	msg, err = e.nc.Request("zc."+acme.id+".queue.cmd.enqueue", envelope(acme.id, "queue.cmd.enqueue", map[string]any{"call_id": call2, "queue_name": "sales"}), 2*time.Second)
@@ -537,7 +537,7 @@ func TestACDEndToEnd(t *testing.T) {
 	if today["answered"].(float64) != 1 || today["offered"].(float64) != 2 {
 		t.Fatalf("day counters after restart = %v", today)
 	}
-	if v := e.call("GET", A+"/agents/me", e.token(acme.id, acme.agentUser, "agent"), nil, 200); v["state"] != "away" || v["reason"] != "lunch" {
+	if v := e.call("GET", A+"/agents/me", e.token(acme.id, acme.agentUser, "agent"), nil, 200); v["state"] != "away" || v["reason"] != "prayer" {
 		t.Fatalf("agent after restart = %v", v)
 	}
 	// The waiting caller hangs up: abandoned.

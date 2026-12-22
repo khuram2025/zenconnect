@@ -16,9 +16,11 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 ## Take calls on the agent desktop
 
 1. Open Workspace > Agent desktop and press "Go available". After a missed queue call you are set to Away: press "Go available" there, or in your status menu at the top of any page, to get queue calls again.
-2. When a call rings press A (or the answer button). H holds and resumes, T transfers, E ends the call.
-3. The "Customer" card shows who is calling and their history; "AI assist" suggests what to say next.
-4. After the call, finish the "Wrap-up" (outcome and notes, already drafted for you) and press Ctrl+Enter (⌘+Enter on a Mac) to become available again.
+2. Before a break press "Away" and pick why (Break, Lunch, Prayer, Meeting, Training and so on). Your supervisor sees the reason, and reports show the time per reason.
+3. When a call rings press A (or the answer button). H holds and resumes, T transfers, E ends the call.
+4. The "Customer" card shows who is calling and their history; "AI assist" suggests what to say next.
+5. A beep and a blue bar tell you when a supervisor is on your call, unless your company chose not to show it.
+6. After the call, finish the "Wrap-up" (outcome and notes, already drafted for you) and press Ctrl+Enter (⌘+Enter on a Mac) to become available again.
 
 <a id="use-ai-assist"></a>
 ## Use AI assist during a call

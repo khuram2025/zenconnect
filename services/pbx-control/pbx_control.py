@@ -103,6 +103,7 @@ import extstatus
 import featurecodes
 import vmretention
 import ivr
+import monitor
 import queuenotify
 
 log = logging.getLogger("pbx-control")
@@ -470,6 +471,7 @@ class Esl:
         self.waiting = collections.deque()  # one Future per command sent, in order: FreeSWITCH answers in order
         self.lock = asyncio.Lock()
         self.jobs = {}
+        self.on_connect = None
 
     async def frame(self):
         headers = {}
@@ -548,6 +550,8 @@ class Esl:
                 await self.frame()
                 STATE["esl"] = True
                 log.info("connected to FreeSWITCH event socket")
+                if self.on_connect:
+                    self.on_connect()  # must not wait for replies: they are read below
                 while True:
                     h, body = await self.frame()
                     ct = h.get("Content-Type")
@@ -627,6 +631,9 @@ class Control:
         self.signal_queue = asyncio.Queue(maxsize=1024)
         self.signal_writer = None
         self.callbacks = {}      # callback agent leg uuid -> {tid, contact_id, queue_id, attempt, answered, bridged}
+        self.sip_ip = SIP_IP
+        self.monitors = monitor.Monitors(self)   # supervisor listen / whisper / barge (ADR 0060)
+        self.esl.on_connect = lambda: self.monitors.connected()
         self.rings = {}          # agent-first call id -> several registered phones ringing at once (ring_phones)
         self.mailer = queuenotify.Mailer(self)   # queue notifications and voicemail e-mail (durable spool)
 
@@ -926,6 +933,9 @@ class Control:
                 if early:self.capture.link(e,early[0])
             except Exception:
                 pass
+        if e.get("variable_zc_monitor_id"):  # a supervisor's leg: never a call of its own
+            asyncio.create_task(self.monitors.on_leg(e, name))
+            return
         if name == "CHANNEL_EXECUTE_COMPLETE":
             fut = self.exec_wait.pop(e.get("Application-UUID"), None)
             if fut and not fut.done():
@@ -960,6 +970,7 @@ class Control:
                     log.warning("SIP diagnostic skipped (%s)", type(exc).__name__)
             self.ivr.hangup(u)
             self.drop_queue_media(u)
+            self.monitors.target_gone(u)
             self.forget_bridges(u)  # a repeated bridge command now gets call_gone
             if u in self.callbacks:
                 asyncio.create_task(self.on_callback_hangup(e))
@@ -2528,12 +2539,21 @@ class Control:
 
     async def pci(self, tid, req, pause):
         call_id = req.get("call_id")
-        err = await self.check_call(tid, call_id)
+        try:
+            err = await self.check_call(tid, call_id)
+        except Exception:
+            if pause:
+                await self.monitors.payment(call_id, True, tid)
+            raise
         if err:
             return err
         # Set first: a recording that starts while this runs sees it and masks itself (mask_if_paused).
+        silent = True
         if pause:
-            await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused true")
+            try:
+                await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused true")
+            finally:  # a listening supervisor hears silence, or is taken off the call (never raises)
+                silent = await self.monitors.payment(call_id, True)
         rec = await self.esl.api(f"uuid_getvar {call_id} zen_recording")
         masked = False
         # Unmask only a recording that is meant to be running: an agent's own pause
@@ -2551,6 +2571,10 @@ class Control:
             n += st == 200
         if not pause:
             await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused false")
+            await self.monitors.payment(call_id, False)
+        if not silent:
+            return {"ok": False, "code": "monitored", "message": "a supervisor may still hear this call; try again",
+                    "recording_masked": masked, "streams": n}
         return {"ok": True, "recording_masked": masked, "streams": n}
 
     async def mask_if_paused(self, call_id, path):
@@ -3120,9 +3144,12 @@ class Control:
             state = self.DESK_STATES.get(d.get("state"))
             if not state:
                 return {"ok": False, "code": "invalid", "message": "state must be available, away or offline"}
+            data = {"extension": ext, "state": state}
+            if state == "away" and isinstance(d.get("reason"), str):
+                data["reason"] = d["reason"][:40]  # the ACD knows which reasons exist and refuses others
             body = {"specversion": "1.0", "id": uuid7(), "type": "zc.queue.cmd.agent_state", "source": SOURCE,
                     "time": now_iso(), "tenantid": tid, "datacontenttype": "application/json",
-                    "dataschema": "zc.queue.cmd.agent_state/v1", "data": {"extension": ext, "state": state}}
+                    "dataschema": "zc.queue.cmd.agent_state/v1", "data": data}
             try:
                 m = await self.nc.request(f"zc.{tid}.queue.cmd.agent_state", json.dumps(body).encode(), timeout=2)
                 rep = json.loads(m.data)
@@ -3193,6 +3220,12 @@ class Control:
                 reply = await self.pci(tid, req, True)
             elif (area, action) == ("call", "pci_resume"):
                 reply = await self.pci(tid, req, False)
+            elif (area, action) == ("call", "monitor"):
+                reply = await self.monitors.start(tid, req)
+            elif (area, action) == ("call", "monitor_stop"):
+                reply = await self.monitors.stop(tid, req)
+            elif (area, action) == ("call", "monitor_list"):
+                reply = await self.monitors.list(tid, req)
             elif (area, action) == ("call", "recording"):
                 reply = await self.recording(tid, req)
             elif (area, action) == ("call", "dial"):

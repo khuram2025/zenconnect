@@ -239,12 +239,12 @@ suite("Supervisors scoped by queue (P6-05)", () => {
     expect(all.alerts[0]).toMatchObject({ kind: "emergency", severity: "critical", message: "Emergency call: extension 1003 dialled 999" });
   });
 
-  it("does not claim a command worked when there is no phone system, and offers no listening in", async () => {
+  it("does not claim a command worked when there is no phone system, and refuses listening in until the company allows it", async () => {
     const act = await c.bob!.post(`/tenants/${acme}/agent/control`, { action: "set_state", state: "away" });
     expect([act.status, act.body.code]).toEqual([503, "phone_system_unavailable"]);
     const call = (await c.boss!.get(`/tenants/${acme}/live/snapshot`)).body.calls[0].call_uuid;
     const m = await c.boss!.post(`/tenants/${acme}/live/monitor`, { call_uuid: call, mode: "listen" });
-    expect([m.status, m.body.code]).toEqual([501, "not_available"]);
+    expect([m.status, m.body.code]).toEqual([403, "monitoring_off"]);
   });
 
   it("marks limited supervisors in the access report", async () => {

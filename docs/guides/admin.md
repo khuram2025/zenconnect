@@ -19,8 +19,9 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 11. [Add knowledge for AI agents and the agent copilot](#add-knowledge)
 12. [Connect your CRM or business system](#connect-crm)
 13. [Take web chat, WhatsApp or e-mail](#add-messaging-channel)
-14. [Set how long customer data is kept, and erase a customer on request](#keep-customer-data)
-15. [Secure sign-in: two-step sign-in, single sign-on, and who can do what](#secure-sign-in)
+14. [Decide who may listen to live calls](#allow-live-listening)
+15. [Set how long customer data is kept, and erase a customer on request](#keep-customer-data)
+16. [Secure sign-in: two-step sign-in, single sign-on, and who can do what](#secure-sign-in)
 
 <a id="follow-getting-started"></a>
 ## Follow the getting started checklist
@@ -163,6 +164,17 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 
 **Done when:** A test message appears in the Inbox of an agent in that queue.
 
+<a id="allow-live-listening"></a>
+## Decide who may listen to live calls
+
+1. Open Supervise > Live team and press "Settings". Until an administrator switches on "Allow listening to live calls", nobody can listen.
+2. Choose who may listen (supervisors and administrators, or administrators only) and whether they may listen, whisper and barge.
+3. Leave "Tell the agent" on so that agents get a beep and a notice when someone joins. Check your local rules before you switch it off.
+4. "Include direct calls" adds calls that did not come through a queue. Leave it off to keep private calls private.
+5. Under "Mark an agent after this many minutes" set when a call, a break or a wrap-up counts as long on this page.
+
+**Done when:** "Who listened" lists every session, and the audit log each step of it.
+
 <a id="keep-customer-data"></a>
 ## Set how long customer data is kept, and erase a customer on request
 
@@ -215,6 +227,7 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 - **System** (Audit log > System): The health of the services, backups, the licence and the history of settings changes.
 - **Customer data** (Audit log > Customer data): Erase one customer's data on request, and set how long each kind of customer data is kept. Previews show what would go; only a salted fingerprint of an erasure request is kept.
 - **Sign-in and access** (Audit log > Sign-in and access): Require two-step sign-in for administrators, reset it for someone who lost their phone, set password and session rules (length, mix, reuse, lock after wrong passwords, idle and longest session) and unlock people, connect single sign-on (Entra ID, Okta, or any OpenID Connect or SAML 2.0 provider) with groups mapped to roles, let a directory add and disable people (SCIM), choose whether supervisors see the whole company or only the queues they supervise, and see who can do what (download it as CSV).
+- **Live team** (Supervise > Live team): Every agent who is signed in: what they are doing, for how long, why they are away, and which calls are at risk. Join a call to listen, whisper to the agent or barge in.
 - **AI agents** (Contact center > AI agents): The AI agents that answer calls and chats: their instructions, versions, who they hand over to, and their live calls.
 - **Knowledge** (AI agents > Knowledge base): The articles and documents AI agents and the agent copilot answer from, in knowledge sets with their own audience.
 - **Messaging channels** (Services > Messaging channels): Web chat, WhatsApp, SMS and e-mail accounts, the queue each one feeds, and reminders.
