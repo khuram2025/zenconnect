@@ -7,20 +7,21 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 ## Contents
 
 1. [Follow the getting started checklist](#follow-getting-started)
-2. [Add a person who can sign in and take calls](#add-a-user)
-3. [Connect a phone line from your carrier](#connect-a-phone-line)
-4. [Send calls to a phone number where they should go](#route-a-number)
-5. [Set opening hours and holidays](#set-business-hours)
-6. [Create a queue and add agents](#create-a-queue)
-7. [Build a phone menu (IVR)](#build-an-ivr)
-8. [Record calls and choose what AI does with them](#turn-on-recording)
-9. [Give the AI a model to use](#add-ai-keys)
-10. [Set up an AI agent that answers calls or chats](#set-up-ai-agent)
-11. [Add knowledge for AI agents and the agent copilot](#add-knowledge)
-12. [Connect your CRM or business system](#connect-crm)
-13. [Take web chat, WhatsApp or e-mail](#add-messaging-channel)
-14. [Set how long customer data is kept, and erase a customer on request](#keep-customer-data)
-15. [Secure sign-in: two-step sign-in, single sign-on, and who can do what](#secure-sign-in)
+2. [Move from 3CX or Genesys](#move-from-another-system)
+3. [Add a person who can sign in and take calls](#add-a-user)
+4. [Connect a phone line from your carrier](#connect-a-phone-line)
+5. [Send calls to a phone number where they should go](#route-a-number)
+6. [Set opening hours and holidays](#set-business-hours)
+7. [Create a queue and add agents](#create-a-queue)
+8. [Build a phone menu (IVR)](#build-an-ivr)
+9. [Record calls and choose what AI does with them](#turn-on-recording)
+10. [Give the AI a model to use](#add-ai-keys)
+11. [Set up an AI agent that answers calls or chats](#set-up-ai-agent)
+12. [Add knowledge for AI agents and the agent copilot](#add-knowledge)
+13. [Connect your CRM or business system](#connect-crm)
+14. [Take web chat, WhatsApp or e-mail](#add-messaging-channel)
+15. [Set how long customer data is kept, and erase a customer on request](#keep-customer-data)
+16. [Secure sign-in: two-step sign-in, single sign-on, and who can do what](#secure-sign-in)
 
 <a id="follow-getting-started"></a>
 ## Follow the getting started checklist
@@ -31,6 +32,19 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 4. Certificate, backups and licence show only to the appliance's own administrators; they are read from System status.
 
 **Done when:** The page says "Ready to go live" and the card on the Overview is gone.
+
+<a id="move-from-another-system"></a>
+## Move from 3CX or Genesys
+
+1. On the old system, export what you have. 3CX: Users > Export for people (CSV), and the configuration API's answers for Queues, RingGroups and Receptionists (JSON). Genesys Cloud: the CX as Code export (genesyscloud.tf.json), the people CSV and each inbound call flow as YAML.
+2. Open Administration > Overview > "Continue setup" and press "Coming from 3CX or Genesys?". Pick the language your phone menus speak, press "Choose files" and pick all the files together.
+3. Look through the preview. Nothing exists yet. "Only items to check" shows what needs your eye: numbers that change, keys that can't be moved, recordings to upload again.
+4. Type another number where one is marked "Needs a number", and untick what you don't want. Queues here have numbers from 8000 to 8099; phone menus have four digits.
+5. Press "Create". Save the first passwords right away: they are shown once.
+6. If something could not be created, press "Create the rest" later. Nothing is made twice, and what was already here is never changed.
+7. Work down the move-over checklist: phones, business hours, recordings, phone lines, a trial with a few people, and last of all your main numbers. Keep the old system running for two weeks.
+
+**Done when:** The import says "Moved", every line of the checklist is ticked, and a call to each of your numbers reaches the right place.
 
 <a id="add-a-user"></a>
 ## Add a person who can sign in and take calls
@@ -195,6 +209,7 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 - **Email delivery** (Administration > Email delivery): Configure SMTP delivery and the welcome, mobile setup and password reset templates.
 - **Admin assistant** (Administration > Admin assistant): Ask about your company's current settings or prepare one change in English or Arabic. Check the company name, target and proposed values before confirming.
 - **Overview** (Administration > Overview): The state of the system at a glance: lines, extensions, queues, recent calls and anything that needs attention.
+- **Move from another phone system** (Administration > Overview > Continue setup > Coming from 3CX or Genesys?): Brings people, queues, ring groups and phone menus over from 3CX or Genesys export files, with a preview before anything is created and a checklist afterwards.
 - **Getting started** (Administration > Overview > Continue setup): The four steps from a new appliance to live calls (install, connect lines and systems, teach AI agents, go live), worked out from what is already set up.
 - **Extensions** (Administration > Extensions): Every extension (desk phone, softphone or web phone) with its number, who uses it and its SIP password. Most extensions are made for you when you add a user.
 - **Voice & chat** (Routing > Voice & chat): Your carrier connections (SIP trunks), your phone numbers and where each number's calls go, the dialling rules and emergency calling.

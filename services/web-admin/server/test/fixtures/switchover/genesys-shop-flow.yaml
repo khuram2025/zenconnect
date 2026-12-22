@@ -1,0 +1,95 @@
+inboundCall:
+  name: Shop
+  startUpRef: "/inboundCall/menus/menu[Main_1]"
+  defaultLanguage: en-us
+  supportedLanguages:
+    en-us:
+      defaultLanguageSkill:
+        noValue: true
+  initialGreeting:
+    tts: Thank you for calling the shop.
+  settingsMenu:
+    listenForExtensionDialing:
+      lit: true
+    menuSelectionTimeout:
+      lit:
+        seconds: 6
+    repeatCount:
+      lit: 2
+  tasks:
+    - task:
+        name: Say goodbye
+        refId: Bye_9
+        actions:
+          - playAudio:
+              name: Bye
+              audio:
+                tts: Goodbye
+          - disconnect:
+              name: End
+    - task:
+        name: Look up order
+        refId: Lookup_7
+        actions:
+          - callData:
+              name: Find order
+  menus:
+    - menu:
+        name: Main
+        refId: Main_1
+        audio:
+          tts: Press 1 for orders, 2 for returns, 3 for Erin.
+        settingsMenu:
+          menuSelectionTimeout:
+            noValue: true
+        choices:
+          - menuTransferToAcd:
+              name: Orders
+              dtmf: digit_1
+              targetQueue:
+                lit:
+                  name: Orders
+          - menuJumpToMenu:
+              name: Returns
+              dtmf: digit_2
+              targetMenuRef: "/inboundCall/menus/menu[Returns_2]"
+          - menuTransferToUser:
+              name: Erin
+              dtmf: digit_3
+              targetUser:
+                lit:
+                  name: Erin Park
+          - menuJumpToTask:
+              name: Where is my order
+              dtmf: digit_4
+              targetTaskRef: "/inboundCall/tasks/task[Lookup_7]"
+          - menuJumpToTask:
+              name: Goodbye
+              dtmf: digit_5
+              targetTaskRef: "/inboundCall/tasks/task[Bye_9]"
+          - menuTransferToNumber:
+              name: Courier
+              dtmf: digit_6
+              targetNumber:
+                lit: tel:+15550100300
+    - menu:
+        name: Returns
+        refId: Returns_2
+        audio:
+          exp: Prompt.returns
+        choices:
+          - menuTransferToAcd:
+              name: Returns desk
+              dtmf: digit_1
+              targetQueue:
+                lit:
+                  name: Returns desk
+          - menuJumpToMenu:
+              name: Back
+              dtmf: star
+              targetMenuRef: "/inboundCall/menus/menu[Main_1]"
+          - menuTransferToAcd:
+              name: Billing
+              dtmf: digit_2
+              targetQueue:
+                exp: Flow.queue

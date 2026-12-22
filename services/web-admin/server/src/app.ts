@@ -24,6 +24,7 @@ import { auditRoutes } from "./routes/audit.js";
 import { extensionRoutes } from "./routes/extensions.js";
 import { extensionSettingsRoutes } from "./routes/extension-settings.js";
 import { bulkUserRoutes } from "./routes/users-bulk.js";
+import { switchoverRoutes } from "./routes/switchover.js";
 import { trunkRoutes } from "./routes/trunks.js";
 import { trunkHealthRoutes } from "./routes/trunk-health.js";
 import { userRoutes } from "./routes/users.js";
@@ -229,6 +230,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     await trunkHealthRoutes(api, ctx);
     await userRoutes(api, ctx);
     await bulkUserRoutes(api, ctx);
+    await switchoverRoutes(api, ctx);
     await liveRoutes(api, ctx);
     await aiAgentRoutes(api, ctx);
     await wallboardRoutes(api, ctx);

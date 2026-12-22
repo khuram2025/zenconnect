@@ -49,6 +49,7 @@ const AuditPage = named(() => import("@/pages/admin/AuditPage"), "AuditPage");
 const PrivacyPage = named(() => import("@/pages/admin/PrivacyPage"), "PrivacyPage");
 const SecurityPage = named(() => import("@/pages/admin/SecurityPage"), "SecurityPage");
 const SystemPage = named(() => import("@/pages/admin/SystemPage"), "SystemPage");
+const MoveOverPage = named(() => import("@/pages/admin/MoveOverPage"), "MoveOverPage");
 const GettingStartedPage = named(() => import("@/pages/admin/GettingStartedPage"), "GettingStartedPage");
 const TenantsPage = named(() => import("@/pages/platform/TenantsPage"), "TenantsPage");
 const AdminsPage = named(() => import("@/pages/platform/AdminsPage"), "AdminsPage");
@@ -86,6 +87,7 @@ function companyPages() {
     <Route key="assistant" path="assistant" element={<AdminAssistantPage />} />,
     <Route key="overview" path="overview" element={<OverviewPage />} />,
     <Route key="overview/getting-started" path="overview/getting-started" element={<GettingStartedPage />} />,
+    <Route key="overview/move-over" path="overview/move-over" element={<MoveOverPage />} />,
     <Route key="extensions" path="extensions" element={<ExtensionsPage />} />,
     <Route key="lines" path="lines" element={<TrunksPage />} />,
     <Route key="call-rules" path="call-rules" element={<CallRulesPage />} />,

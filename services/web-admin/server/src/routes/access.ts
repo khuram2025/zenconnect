@@ -3,7 +3,7 @@ import type { Ctx } from "../app.js";
 import { SECURITY_READERS, requireTenant, type Role } from "../auth/principal.js";
 import { audit } from "../lib/audit.js";
 import { parse, z } from "../lib/validate.js";
-import { csvCell } from "./users-bulk.js";
+import { csvCell } from "../lib/csv.js";
 
 // The access report (build plan P6-05, ADR 0035 section 5): who in a company can do what. Each person's roles map to
 // the console's capabilities below, plus what is set per person (recording playback and deletion, two-step sign-in,
