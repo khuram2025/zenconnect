@@ -2,8 +2,8 @@
 expected wait and a "please stay on the line" message, in Arabic and English.
 
 Each phrase is one whole recorded sentence, so numbers sound natural and Arabic keeps its grammar. The recordings
-ship with pbx-provisioner (services/pbx-provisioner/sounds/<lang>/queue/<name>.wav), which copies them to
-queue/phrases/<lang>/ next to the companies' own queue recordings. Pure functions, no I/O.
+ship with pbx-provisioner (services/pbx-provisioner/sounds/<lang>/queue/<name>.wav, made by sounds/build.py), which
+copies them to sounds/<lang>/queue/ in the folder it shares with FreeSWITCH. Pure functions, no I/O.
 """
 LANGUAGES = ("en", "ar")
 POSITION_MAX = 20      # position-1 .. position-20, then position-many

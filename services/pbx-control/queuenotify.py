@@ -148,9 +148,11 @@ class Mailer:
                          (tid, str(uuid.uuid5(uuid.UUID(call_id), "emergency")), json.dumps({"ext": ext, "number": number})))
         await asyncio.to_thread(self.ctl.fc.db.run, enqueue)
 
-    def add(self, job):
-        """Store a job: {kind, to: [..], subject, body, attach?: {local, filename}, delete?: {box, domain, uuid}}."""
-        job = dict(job, company_relay=job.get("tenant") in self.policies, id=str(uuid.uuid4()), created=time.time(), next_at=0, tries=0, sent=[], refused=[])
+    def add(self, job, hold=0):
+        """Store a job: {kind, to: [..], subject, body, attach?: {local, filename}, delete?: {box, domain, uuid}}.
+        hold: seconds it may wait for release(), after which it is sent as it is."""
+        job = dict(job, company_relay=job.get("tenant") in self.policies, id=str(uuid.uuid4()), created=time.time(),
+                   next_at=time.time() + hold if hold else 0, tries=0, sent=[], refused=[])
         self.spool.mkdir(parents=True, exist_ok=True)
         tmp = self.spool / f".{job['id']}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -160,6 +162,20 @@ class Mailer:
         if self.wake:
             self.wake.set()
         return job["id"]
+
+    def release(self, jid, more=None):
+        """Send a held job now, with `more` at the end of its text. Nothing when it has already gone out."""
+        try:
+            job = json.loads((self.spool / f"{jid}.json").read_text())
+        except (OSError, ValueError):
+            return
+        if job["tries"] or job["sent"] or job["refused"]:
+            return  # on its way: every recipient gets the same mail
+        job["body"] += more or ""
+        job["next_at"] = 0
+        self._save(job)
+        if self.wake:
+            self.wake.set()
 
     def _save(self, job):
         p = self.spool / f"{job['id']}.json"
@@ -295,6 +311,8 @@ class Mailer:
         if d and not job["refused"] and not job.get("unattached") and len(job["sent"]) == len(job["to"]):
             out = await self.ctl.esl.api(f"vm_delete {d['box']}@{d['domain']} {d['uuid']}")
             log.info("voicemail %s@%s deleted after every recipient accepted it: %s", d["box"], d["domain"], out[:40])
+            if out.startswith("+OK"):
+                await self.ctl.vmtext.forget(job.get("tenant"), d["uuid"])
         elif d:
             log.info("voicemail %s@%s kept (not every recipient accepted the recording)", d["box"], d["domain"])
         log.info("%s mailed to %d of %d recipients", job["kind"], len(job["sent"]), len(job["to"]))
@@ -457,8 +475,7 @@ class Mailer:
                 job["delete"] = {"box": box, "domain": dom, "uuid": e["VM-UUID"]}
         return job
 
-    def on_voicemail(self, e, tid, owner):
+    def on_voicemail(self, e, tid, owner, hold=0):
+        """The stored job (with its id), or None. hold: see add()."""
         job = self.voicemail_job(e, tid, owner)
-        if job:
-            self.add(job)
-        return job
+        return dict(job, id=self.add(job, hold)) if job else None

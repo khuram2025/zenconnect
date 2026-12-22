@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -203,6 +204,8 @@ func run(log *slog.Logger) error {
 	eng.TokenKey = []byte(key)
 	eng.MediaURL = os.Getenv("MEDIA_STREAM_URL")
 	eng.RecordingsDir = os.Getenv("RECORDINGS_DIR")
+	eng.VoicemailDir = os.Getenv("VOICEMAIL_DIR")
+	eng.VoicemailSpeech = realSpeech(router)
 	eng.RecordingTenant = os.Getenv("RECORDING_AI_TENANT")
 	if eng.RecordingTenant != "" {
 		from, parseErr := time.Parse(time.RFC3339, os.Getenv("RECORDING_AI_FROM"))
@@ -230,6 +233,16 @@ func run(log *slog.Logger) error {
 			defer cancel()
 			return eng.OnVoiceEvent(hctx, ev)
 		})
+	}
+	if bus != nil && eng.VoicemailDir != "" {
+		err := bus.Serve(ctx, "voicemail_transcribe", 2, func(hctx context.Context, tid string, data json.RawMessage) any {
+			hctx, cancel := context.WithTimeout(hctx, 5*time.Minute)
+			defer cancel()
+			return eng.TranscribeVoicemail(hctx, tid, data)
+		})
+		if err != nil {
+			return err
+		}
 	}
 	go eng.Run(ctx)
 
@@ -288,6 +301,20 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	return nil
+}
+
+// realSpeech is the chain without the offline mock, whose placeholder text must never reach a mailbox.
+func realSpeech(r *speech.Router) speech.Recognizer {
+	out := &speech.Router{OnPremOnly: r.OnPremOnly}
+	for _, p := range r.Providers {
+		if _, mock := p.(*speech.Mock); !mock {
+			out.Providers = append(out.Providers, p)
+		}
+	}
+	if len(out.Providers) == 0 {
+		return nil
+	}
+	return out
 }
 
 // natsMedia sends call.cmd.media_stream_start / stop to pbx-control.

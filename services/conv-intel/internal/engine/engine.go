@@ -51,6 +51,9 @@ type Engine struct {
 	RecordingTenant string
 	RecordingFrom   time.Time
 	RecordingSpeech speech.Recognizer
+	// VoicemailDir is the read-only voicemail mount; VoicemailSpeech reads messages out as text (voicemail.go).
+	VoicemailDir    string
+	VoicemailSpeech speech.Recognizer
 	// ModelInterval is the minimum time between model suggestion calls per call.
 	ModelInterval time.Duration
 	// TopicCheckEvery is how often topic surges are checked (P2-14); 0 turns the check off.

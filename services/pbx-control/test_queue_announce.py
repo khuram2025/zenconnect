@@ -45,13 +45,13 @@ class Announce(Base):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         root = Path(TMP) / "queue"
-        for p in (mock.patch.object(pc, "QUEUE_PHRASES_DIR", (root / "phrases", FS + "/phrases")),
+        for p in (mock.patch.object(pc, "SOUNDS_DIR", (root / "sounds", FS + "/sounds")),
                   mock.patch.object(pc, "wav_seconds", lambda _p: 0.01)):
             p.start()
             self.addCleanup(p.stop)
         for lang in qa.LANGUAGES:
             for name in qa.names():
-                wav(root / "phrases" / lang / f"{name}.wav", 0.01)
+                wav(root / "sounds" / lang / "queue" / f"{name}.wav", 0.01)
         for name in ("one", "two"):
             wav(root / "prompts" / TID / "en" / f"{name}.wav", 0.01)
         self.places = []
@@ -73,9 +73,9 @@ class Announce(Base):
         self.places = [{"ok": True, "status": "waiting", "position": 3, "expected_wait_seconds": 200}]
         await self.media(languages=["ar", "en"], announce={"position": True, "wait": True, "hold_message": False,
                                                            "interval_seconds": 0, "languages": "both"})
-        p = FS + "/phrases"
-        self.assertEqual(self.played(), [f"file_string://{p}/ar/position-3.wav!{p}/ar/wait-4.wav"
-                                         f"!{p}/en/position-3.wav!{p}/en/wait-4.wav"])
+        p = FS + "/sounds"
+        self.assertEqual(self.played(), [f"file_string://{p}/ar/queue/position-3.wav!{p}/ar/queue/wait-4.wav"
+                                         f"!{p}/en/queue/position-3.wav!{p}/en/queue/wait-4.wav"])
         self.assertEqual(self.asked, [(TID, "position", {"call_id": CALL})])
 
     async def test_waits_while_a_phone_rings_and_stops_when_the_caller_left(self):
@@ -83,7 +83,7 @@ class Announce(Base):
                        {"ok": True, "status": "waiting", "position": 1, "expected_wait_seconds": 20}]
         with mock.patch.object(pc, "ANNOUNCE_RETRY_S", 0.02):
             await self.media(languages=["en"], announce={"position": True, "wait": True, "interval_seconds": 0})
-        p = FS + "/phrases/en"
+        p = FS + "/sounds/en/queue"
         self.assertEqual(self.played(), [f"file_string://{p}/position-1.wav!{p}/wait-lt1.wav"])
         self.esl.cmds.clear()
         await self.media(languages=["en"], announce={"position": True, "interval_seconds": 20})  # now not_waiting
@@ -92,7 +92,7 @@ class Announce(Base):
 
     async def test_message_needs_no_acd(self):
         await self.media(languages=["en"], announce={"hold_message": True, "interval_seconds": 0})
-        self.assertEqual((self.played(), self.asked), ([FS + "/phrases/en/hold.wav"], []))
+        self.assertEqual((self.played(), self.asked), ([FS + "/sounds/en/queue/hold.wav"], []))
 
     async def test_comfort_recordings_take_turns_after_the_announcement(self):
         self.places = [{"ok": True, "status": "waiting", "position": 2, "expected_wait_seconds": None}]

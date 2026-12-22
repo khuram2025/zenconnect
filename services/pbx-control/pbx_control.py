@@ -106,6 +106,7 @@ import ivr
 import phonealerts
 import queueannounce
 import queuenotify
+import voicemailtext
 
 log = logging.getLogger("pbx-control")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -127,8 +128,8 @@ QUEUE_PROMPT_DIRS = (  # (as pbx-control sees it, as FreeSWITCH sees it): queue 
     (Path(ENV("ZEN_DIR", "/zen")) / "queue" / "prompts", ENV("FS_QUEUE_DIR", "/etc/freeswitch/zen/queue") + "/prompts"),
     (Path(ENV("ZEN_DIR", "/zen")) / "ivr" / "prompts", ENV("FS_IVR_DIR", "/etc/freeswitch/zen/ivr") + "/prompts"),
 )
-QUEUE_PHRASES_DIR = (Path(ENV("ZEN_DIR", "/zen")) / "queue" / "phrases",
-                     ENV("FS_QUEUE_DIR", "/etc/freeswitch/zen/queue") + "/phrases")  # built-in announcements
+SOUNDS_DIR = (Path(ENV("ZEN_DIR", "/zen")) / "sounds",  # built-in prompts, put there by pbx-provisioner
+              ENV("FS_SOUNDS_DIR", "/etc/freeswitch/zen/sounds"))
 ANNOUNCE_RETRY_S = 10.0  # an agent's phone is ringing for the caller: ask for the place in line again after this
 QUEUE_MEDIA_DELAY = float(ENV("QUEUE_MEDIA_DELAY_S", "0.5"))  # let the hold music start before the intro
 RING_ALL_MAX = 50
@@ -399,6 +400,12 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def cmd_envelope(tid, typ, subject, data):
+    """A CloudEvents request to another service."""
+    return {"specversion": "1.0", "id": uuid7(), "type": typ, "source": SOURCE, "time": now_iso(), "tenantid": tid,
+            "subject": subject, "datacontenttype": "application/json", "dataschema": f"{typ}/v1", "data": data}
+
+
 def uuid7():
     ms = time.time_ns() // 1_000_000
     rnd = int.from_bytes(os.urandom(10), "big")
@@ -626,6 +633,8 @@ class Control:
         self.xs = extstatus.ExtStatus(self)   # extension status globals for call handling (023-025, 036)
         self.fc = featurecodes.FeatureCodes(self, uuid7, now_iso)  # *3 status, *62/*63, hot desking (048/049)
         self.vmr = vmretention.Retention(self, vmretention.Db(self.fc.db))  # voicemail retention (057)
+        self.vmtext = voicemailtext.VoicemailText(  # voicemail to text (156)
+            self, voicemailtext.Db(self.fc.db), queuenotify.FS_VOICEMAIL_DIR, cmd_envelope)
         self.registered = {}     # (tid, ext) -> a phone is registered (last state published)
         self.trunk_events = TrunkEvents()
         self.trunk_quiet = {}    # (trunk_id, kind, direction) -> time of the last limit/cps/call_failed row
@@ -2092,12 +2101,12 @@ class Control:
         if isinstance(place.get("position"), int) and place["position"] > 0:
             qm["said_position"] = min(place["position"], qm.get("said_position") or place["position"])
         paths, secs = [], 0.0
-        local, fs = QUEUE_PHRASES_DIR
+        local, fs = SOUNDS_DIR
         for lang in queueannounce.languages(langs, ann.get("languages") == "both"):
             for name in said:
-                f = local / lang / f"{name}.wav"
+                f = local / lang / "queue" / f"{name}.wav"
                 if f.exists():
-                    paths.append(f"{fs}/{lang}/{name}.wav")
+                    paths.append(f"{fs}/{lang}/queue/{name}.wav")
                     secs += wav_seconds(f)
                 else:
                     log.warning("queue phrase %s/%s is missing", lang, name)
@@ -3133,6 +3142,8 @@ class Control:
         out = await self.esl.api(cmd)
         if not out.startswith("+OK"):
             return {"ok": False, "code": "failed", "message": out.strip()[:120]}
+        if action == "delete":
+            await self.vmtext.forget(tid, msg_id)
         msgs = await self.vm_messages(ext, dom)
         log.info("voicemail %s@%s %s %s", ext, dom, action, msg_id)
         return {"ok": True, "extension": ext, "id": msg_id, "action": action,
@@ -3351,6 +3362,7 @@ async def main():
     asyncio.create_task(ctl.xs.run(STATE))
     asyncio.create_task(ctl.fc.run(STATE))
     asyncio.create_task(ctl.vmr.loop(STATE))
+    asyncio.create_task(ctl.vmtext.refresh())
     asyncio.create_task(ctl.mailer.refresh_policies())
     asyncio.create_task(ctl.mailer.run())
     log.info("serving call.cmd.*, pbx.cmd.device_check_sync, pbx.cmd.vm_list|vm_update and pbx.cmd.registrations; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
