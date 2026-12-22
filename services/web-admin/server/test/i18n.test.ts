@@ -28,6 +28,12 @@ describe("texts found by the build", () => {
     expect(built(`const s = a + b + " calls left";`, new Set())).toBe(`const s = a + b + " calls left";`);
     expect(built(`const x = <p title={(a) + b + " calls left"} />;`)).toBe(`const x = <p title={(_t("{0} calls left", (a) + b))} />;`);
   });
+  it("keeps the English of texts under @i18n-keep, and still lists them for translation", () => {
+    const code = `// @i18n-keep\nconst samples = ["Show my queues"];\nconst other = ["Show my calls"];`;
+    expect(built(code)).toContain(`const samples = ["Show my queues"];`);
+    expect(built(code)).toContain(`_t("Show my calls")`);
+    expect(findMessages(code, "a.tsx", new Set()).kept.map((k) => k.key)).toContain("Show my queues");
+  });
   it("leaves data alone", () => {
     for (const code of [
       `const a = <div className="flex items-center" id="Main" data-testid="Big one" />;`,

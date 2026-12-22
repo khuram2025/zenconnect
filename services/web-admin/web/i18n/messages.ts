@@ -19,7 +19,7 @@ const TEXT_PROPS = new Set(["title", "placeholder", "aria-label", "ariaLabel", "
 /** Attributes and properties that never hold a text for people. */
 const NEVER_PROPS = new Set(["className", "class", "id", "type", "name", "value", "defaultValue", "to", "href", "src", "key", "role", "htmlFor", "variant", "size", "side", "align", "tone", "kind", "status", "method", "path", "url", "mode", "color", "fill", "stroke", "d", "viewBox", "transform", "style", "cls", "testid", "autoComplete", "inputMode", "pattern", "accept", "target", "rel", "headers", "queryKey", "code", "lang", "dir", "shortcut", "event", "font", "fontFamily", "sound", "timeZone", "locale", "as", "xmlns", "roles", "icon", "scope", "sort", "order", "op", "field", "metric", "format", "provider", "engine", "voice", "model"]);
 /** Calls whose text arguments are data, not words on the screen. */
-const NEVER_CALLS = new Set(["cn", "clsx", "api", "post", "patch", "del", "fetch", "put", "get", "set", "has", "delete", "includes", "startsWith", "endsWith", "indexOf", "lastIndexOf", "split", "replace", "replaceAll", "match", "test", "getItem", "setItem", "removeItem", "addEventListener", "removeEventListener", "querySelector", "querySelectorAll", "getElementById", "closest", "matches", "createElement", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "navigate", "RegExp", "Event", "CustomEvent", "KeyboardEvent", "Blob", "File", "URL", "Worker", "getContext", "canPlayType", "isTypeSupported", "tenantPath", "log", "warn", "debug", "lazy", "import", "require", "localeCompare", "toLocaleString", "toLocaleDateString", "toLocaleTimeString", "getPropertyValue", "setProperty", "postMessage", "dispatchEvent", "t", "tx", "raw", "td"]);
+const NEVER_CALLS = new Set(["ask", "cn", "clsx", "api", "post", "patch", "del", "fetch", "put", "get", "set", "has", "delete", "includes", "startsWith", "endsWith", "indexOf", "lastIndexOf", "split", "replace", "replaceAll", "match", "test", "getItem", "setItem", "removeItem", "addEventListener", "removeEventListener", "querySelector", "querySelectorAll", "getElementById", "closest", "matches", "createElement", "getAttribute", "setAttribute", "removeAttribute", "hasAttribute", "navigate", "RegExp", "Event", "CustomEvent", "KeyboardEvent", "Blob", "File", "URL", "Worker", "getContext", "canPlayType", "isTypeSupported", "tenantPath", "log", "warn", "debug", "lazy", "import", "require", "localeCompare", "toLocaleString", "toLocaleDateString", "toLocaleTimeString", "getPropertyValue", "setProperty", "postMessage", "dispatchEvent", "t", "tx", "raw", "td"]);
 const LOCALE_CALLS = new Set(["toLocaleString", "toLocaleDateString", "toLocaleTimeString"]);
 const LOCALE_CLASSES = new Set(["DateTimeFormat", "NumberFormat", "RelativeTimeFormat", "ListFormat", "DisplayNames"]);
 /** `{item.label}` and friends: shows a kept text (see Kept) in the reader's language. */
@@ -51,6 +51,7 @@ const looksLikeClasses = (s: string) => /[-:[\]/]/.test(s) && s.trim().split(/\s
 /** Text in a place that may also hold data: a sentence, or a word with a capital. */
 const looksHuman = (s: string) => {
   const x = s.replace(/\{\d+(:s)?\}/g, "").trim();
+  if (/^[A-Z]{2,}s$/.test(x)) return true; // plural of an abbreviation, such as IVRs
   if (!/[A-Za-z]{2}/.test(x) || looksLikeClasses(x)) return false;
   if (/^[A-Z][a-z]+([ ’'-][A-Za-z]|$|[.?!…:,])/.test(x)) return true;
   return /^\W*[A-Z0-9“]/.test(x) && /[A-Za-z]{2,}[^\w]* \S*[A-Za-z]/.test(x) && !/^[A-Z]+ \//.test(x);
@@ -113,6 +114,17 @@ export function identityTexts(code: string, file: string): Set<string> {
   return out;
 }
 
+/** The declarations after an `@i18n-keep` comment: their texts are sent or stored in English, and shown with td(). */
+function keptRanges(program: Node, code: string): [number, number][] {
+  const marks = [...code.matchAll(/@i18n-keep\b/g)].map((m) => m.index);
+  if (!marks.length) return [];
+  const all: Node[] = [];
+  const walk = (n: Node) => { if (n.type === "VariableDeclaration") all.push(n); children(n).forEach(walk); };
+  walk(program);
+  all.sort((a, b) => a.start - b.start);
+  return marks.flatMap((at) => all.find((n) => n.start > at) ?? []).map((n) => [n.start, n.end]);
+}
+
 type Ctx = "text" | "maybe" | "never";
 
 export function findMessages(code: string, file: string, identity: Set<string>): Found {
@@ -160,6 +172,10 @@ export function findMessages(code: string, file: string, identity: Set<string>):
   const wantsText = (s: string, ctx: Ctx, n: Node): boolean => {
     if (ctx === "never" || !s.trim()) return false;
     const key = s.trim();
+    if (keep.some(([from, to]) => n.start >= from && n.end <= to)) {
+      if (looksHuman(s)) found.kept.push({ key, start: n.start });
+      return false;
+    }
     if (ctx === "text") return hasWord(key) && !plainWord(key) && !looksLikeClasses(key);
     if (!looksHuman(s)) return false;
     if (identity.has(s) || identity.has(key)) { found.kept.push({ key, start: n.start }); return false; }
@@ -349,6 +365,8 @@ export function findMessages(code: string, file: string, identity: Set<string>):
     run(inside[0]!.k.start, inside[inside.length - 1]!.k.end, parts, parts.some((p) => typeof p !== "string") ? "_x" : "_t", true);
   };
 
-  visit(parse(code, file), "never");
+  const program = parse(code, file);
+  const keep = keptRanges(program, code);
+  visit(program, "never");
   return found;
 }

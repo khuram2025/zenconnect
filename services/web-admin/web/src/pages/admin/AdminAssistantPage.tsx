@@ -26,6 +26,7 @@ import {
 import { useMe, useTenantId, tenantPath } from "@/lib/session";
 import { post, ApiError, errorText } from "@/lib/api";
 import { displayZone } from "@/lib/zone";
+import { td } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import "./assistant.css";
 
@@ -51,6 +52,7 @@ type Reply = {
   credential?: string;
   credentialKind?: string;
 };
+// @i18n-keep
 const samples = [
   [
     Users,
@@ -79,6 +81,8 @@ const samples = [
   ],
   [Scale, "Call rules & costs", "Show outbound call rules", "Show call costs for the last 30 days"],
 ] as const;
+// @i18n-keep
+const quick = ["Active agents", "Registered extensions", "Run a health check", "Show calls today"];
 const field = (s: string) => s.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
 function value(v: unknown): string {
   if (typeof v === "boolean") return v ? "Yes" : "No";
@@ -411,7 +415,7 @@ export function Workspace({
               <article key={title}>
                 <h3>
                   <Icon size={17} />
-                  {title}
+                  {td(title)}
                 </h3>
                 {[q, change].map((s, i) => (
                   <button
@@ -420,7 +424,7 @@ export function Workspace({
                   >
                     <span>
                       {i === 0
-                        ? s
+                        ? td(s)
                         : (
                             {
                               "People & phones": "Create a user",
@@ -441,9 +445,9 @@ export function Workspace({
         )}
         {!log.length && (
           <div className="aa-chips aa-quick">
-            {["Active agents", "Registered extensions", "Run a health check", "Show calls today"].map((s) => (
+            {quick.map((s) => (
               <button key={s} disabled={busy} onClick={() => void send(s)}>
-                {s}
+                {td(s)}
               </button>
             ))}
           </div>
@@ -458,7 +462,7 @@ export function Workspace({
             if (isQuestion)
               return (
                 <div key={i} className="aa-you">
-                  <div dir="auto">{m.title}</div>
+                  <div dir="auto">{td(m.title)}</div>
                 </div>
               );
             if (old)
