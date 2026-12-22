@@ -9,6 +9,7 @@ self.addEventListener("fetch", event => {
 });
 const pushPath="/api/v1/phone-app/push";
 const phoneHeaders={"X-Zen-Phone":"1","X-Requested-With":"zenconnect"};
+const titles={queue:"Queue call",group:"Group call",campaign:"Campaign call",callback:"Callback"};
 const wait=ms=>new Promise(done=>setTimeout(done,ms));
 async function status(){
   const response=await fetch(pushPath,{headers:phoneHeaders,cache:"no-store",signal:AbortSignal.timeout(3000)});
@@ -29,7 +30,7 @@ self.addEventListener("push", event => {
     const pages=await self.clients.matchAll({type:"window"});
     const visible=pages.some(p=>p.visibilityState==="visible");
     const existing=await self.registration.getNotifications({tag});
-    await self.registration.showNotification(expired?"Recent call":"Incoming call",{
+    await self.registration.showNotification(expired?"Recent call":titles[data.source]||"Incoming call",{
       body:expired?"Open ZenConnect to see recent calls.":"Tap to open ZenConnect and answer.",
       icon,tag,data:{until:data.until},silent:expired||visible||existing.length>0,
       ...(!expired&&!visible&&!existing.length?{vibrate:[400,200,400,200,600]}:{})

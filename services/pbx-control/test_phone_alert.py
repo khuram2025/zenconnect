@@ -21,7 +21,7 @@ class PhoneAlert(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             await c.phone_alert(e, "CHANNEL_EXECUTE", leg)
         c.publish_core.assert_awaited_once_with(tid, "phone", "offer", {
-            "ringing": True, "attempt": attempt, "extension": "1234", "seconds": 28
+            "ringing": True, "attempt": attempt, "extension": "1234", "seconds": 28, "source": "direct"
         }, "extension/1234")
         for event in ("CHANNEL_BRIDGE", "CHANNEL_HANGUP_COMPLETE"):
             await c.phone_alert({}, event, leg)

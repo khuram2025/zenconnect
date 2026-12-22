@@ -140,9 +140,9 @@ suite("phone features for native clients and the console", () => {
     const send=vi.spyOn(push,"sendNotification").mockResolvedValue({statusCode:201,headers:{},body:""});
     try {
       const attempt=randomUUID();
-      const publish=(tenantId:string,extension:string,ringing:boolean,id=attempt)=>{
+      const publish=(tenantId:string,extension:string,ringing:boolean,id=attempt,source?:string)=>{
         const e=makeEvent({tenantId,domain:"phone",event:"offer",source:"service/pbx-control",
-          data:{attempt:id,extension,ringing,seconds:30}});
+          data:{attempt:id,extension,ringing,seconds:30,...(source?{source}:{})}});
         h.bus.publishLocal(e.subject,e.envelope);
       };
       publish(globex,"1001",true);
@@ -153,6 +153,16 @@ suite("phone features for native clients and the console", () => {
       await vi.waitFor(()=>expect(send).toHaveBeenCalledTimes(1));
       expect(send.mock.calls[0]![1]).not.toContain(attempt);
       publish(acme,"1001",false,randomUUID());
+      expect((await phone.get(path,headers)).body.offer.attempt).toBe(attempt);
+      expect(JSON.parse(String(send.mock.calls[0]![1]))).toMatchObject({kind:"call",source:"direct"});
+      // A queue call rings as well: the app shows the latest, and the first one again when that ends.
+      const queue=randomUUID();
+      publish(acme,"1001",true,queue,"queue");
+      await vi.waitFor(()=>expect(send).toHaveBeenCalledTimes(2));
+      expect(Object.keys(JSON.parse(String(send.mock.calls[1]![1]))).sort()).toEqual(["kind","source","until"]);
+      expect(JSON.parse(String(send.mock.calls[1]![1])).source).toBe("queue");
+      expect((await phone.get(path,headers)).body.offer).toMatchObject({attempt:queue,source:"queue"});
+      publish(acme,"1001",false,queue);
       expect((await phone.get(path,headers)).body.offer.attempt).toBe(attempt);
       publish(acme,"1001",false);
       expect((await phone.get(path,headers)).body.offer).toBeNull();

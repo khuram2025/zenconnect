@@ -701,6 +701,9 @@ def render_all():
         "local_bind": tr["local_bind"], "peer_addresses": tr["peer_addresses"],
         "carrier": render.carrier_state(tr, CARRIER_IPS)}
         for tr in trunks}, indent=1, sort_keys=True) + "\n"
+    # for pbx-control: extensions whose web phone app takes alerts (phonealerts.py)
+    lines = {tid: sorted(e["ext"] for e in t["extensions"] if e.get("phone_push")) for tid, t in tenants.items()}
+    wanted[OUT / "phone-lines.json"] = json.dumps({k: v for k, v in lines.items() if v}, indent=1, sort_keys=True) + "\n"
     # for pbx-control: inputs of each extension's status (manual, team chat, office hours)
     doc = ext_status_doc(tenants)
     old = STATE.get("ext_status")
