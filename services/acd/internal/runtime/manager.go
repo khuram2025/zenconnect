@@ -57,6 +57,8 @@ type Manager struct {
 	Log       *slog.Logger
 	// DecisionTime receives routing pass durations (metrics).
 	DecisionTime func(time.Duration)
+	// OnDecision receives the choices predictive routing looked at.
+	OnDecision func(tenantID string, d engine.RoutingDecision)
 
 	mu      sync.Mutex
 	engines map[string]*engine.Engine
@@ -146,6 +148,9 @@ func (m *Manager) load(ctx context.Context, tid string) (*engine.Engine, error) 
 	}
 	e := engine.New(tid, m.clock(), m, cfg)
 	e.DecisionTime = m.DecisionTime
+	if m.OnDecision != nil {
+		e.OnDecision = func(d engine.RoutingDecision) { m.OnDecision(tid, d) }
+	}
 	for qid, d := range live.Day {
 		e.RestoreDay(qid, d)
 	}

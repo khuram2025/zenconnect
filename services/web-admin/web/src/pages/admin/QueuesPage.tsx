@@ -20,6 +20,7 @@ import { StateChip } from "@/components/live";
 import { agentState } from "@server/live/projection";
 import { cn } from "@/lib/cn";
 import { ConfirmDelete, TableCard, Tabs, fe } from "@/components/admin";
+import { PredictiveRouting, type PredictiveSettings } from "@/components/PredictiveRouting";
 import { ALL_CHANNELS, CHANNEL_LABEL, DEFAULT_CAPACITY, type AnyChannel } from "@/lib/channels";
 
 /** "1 call · 3 chats · 2 SMS" for the agents table. */
@@ -35,7 +36,7 @@ interface SkillLevel { skill_id?: string; name: string; level: number }
 interface Skill { id: string; name: string; description: string | null }
 interface Target { type: string; value: string }
 type Recording = "policy" | "off" | "opt_out";
-interface Queue {
+interface Queue extends Partial<PredictiveSettings> {
   id: string; name: string; display_name: string; number: string | null; channels: Channel[]; strategy: string;
   sla_seconds: number; ring_timeout_seconds: number; wrap_up_seconds: number; max_wait_seconds: number; max_waiting: number;
   // Targets (migration 073, P1-10): null = none set.
@@ -316,8 +317,13 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
     callback_max_attempts: queue?.callback_max_attempts ?? 3,
     callback_retry_seconds: queue?.callback_retry_seconds ?? 120,
     chat_assignment: (queue?.chat_assignment ?? "acd") as ChatAssignment,
+    predictive_mode: queue?.predictive_mode ?? "off",
+    predictive_goal: queue?.predictive_goal ?? "resolution",
+    predictive_control_pct: queue?.predictive_control_pct ?? 20,
   }));
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }));
+  // Predictive routing chooses between free agents: calls only, and not when all of them ring.
+  const canPredict = f.channels.includes("voice") && f.strategy !== "ring_all";
   // Suggest the internal name from the display name for new queues.
   useEffect(() => {
     if (!queue) set("name", f.display_name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^[^a-z]+/, "").replace(/_+$/, "").slice(0, 40));
@@ -335,6 +341,7 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
         notify_emails: splitList(emails),
         callback_prompt: f.callback_prompt === NONE ? "" : f.callback_prompt,
         notify_sla_breach: f.sla_seconds > 0 && f.notify_sla_breach,
+        predictive_mode: canPredict ? f.predictive_mode : "off",
         number: f.channels.includes("voice") ? f.number : "",
         overflow: overflow_type === NONE ? null : { type: overflow_type, value: overflow_type === "hangup" ? "" : overflow_value },
         intro_prompt: f.intro_prompt === NONE ? "" : f.intro_prompt,
@@ -422,6 +429,7 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
         <Field label="Agents in this queue" error={fe(err, "members")}>
           <MemberList value={f.members} onChange={(v) => set("members", v)} agents={agents} ordered={ORDERED.has(f.strategy)} />
         </Field>
+        {canPredict && <PredictiveRouting tid={tid} queueId={queue?.id} value={f} onChange={(v) => setF((p) => ({ ...p, ...v }))} error={err} />}
         {f.channels.includes("voice") && (
           <div className="space-y-4 rounded-lg border border-border p-4">
             <div className="text-[13px] font-medium">What callers hear while they wait</div>

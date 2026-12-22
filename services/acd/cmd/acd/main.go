@@ -61,7 +61,7 @@ func run(log *slog.Logger) error {
 		keys = &auth.RemoteJWKS{URL: env("AUTH_JWKS_URL", "http://127.0.0.1:8090/api/v1/auth/jwks.json")}
 	}
 
-	m := &runtime.Manager{Configs: st, Persister: writer, Log: log}
+	m := &runtime.Manager{Configs: st, Persister: writer, Log: log, OnDecision: writer.SaveDecision}
 	var bus *natsio.Bus
 	if url := os.Getenv("NATS_URL"); url != "" {
 		bus, err = natsio.Connect(ctx, url, os.Getenv("NATS_APP_USER"), os.Getenv("NATS_APP_PASSWORD"), log)
@@ -80,6 +80,7 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	go m.Run(ctx, 250*time.Millisecond)
+	go (&runtime.Trainer{Manager: m, Data: st}).Run(ctx, time.Minute)
 	if bus != nil {
 		if _, err := bus.ServeCommands(ctx, m); err != nil {
 			return err

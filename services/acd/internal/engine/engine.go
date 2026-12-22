@@ -123,6 +123,7 @@ type queue struct {
 	removed   bool           // deleted from config; kept until its contacts are gone
 	pos       map[string]int // agent id -> member position (1 = first)
 	rrPos     int            // round_robin: position of the last member offered (0 = none yet)
+	predictor Predictor      // predictive routing model (nil: normal routing)
 	below     string         // targets missed at the last stats ("service_level,abandon"), for below/on target events
 }
 
@@ -157,6 +158,9 @@ type Engine struct {
 	// DecisionTime, if set, receives the duration of every routing pass
 	// (used by tests and metrics).
 	DecisionTime func(time.Duration)
+	// OnDecision, if set, receives every choice predictive routing looked at.
+	// Like a Sink, it must not call back into the engine.
+	OnDecision func(RoutingDecision)
 }
 
 // New builds an engine for a tenant.
@@ -201,6 +205,9 @@ func (e *Engine) applyConfig(cfg Config) {
 		if q == nil {
 			q = &queue{contacts: map[string]*contact{}}
 			e.queues[qc.ID] = q
+		}
+		if q.cfg.PredictiveGoal != qc.PredictiveGoal {
+			q.predictor = nil // learned for another goal
 		}
 		q.cfg, q.removed, q.dirty = qc, false, true
 		q.pos = map[string]int{}
@@ -320,6 +327,13 @@ func normalizeQueue(q QueueConfig) QueueConfig {
 	if q.ChatAssignment != ChatAssignFirstResponder {
 		q.ChatAssignment = ChatAssignACD
 	}
+	if !ValidPredictiveMode(q.PredictiveMode) || q.Strategy == RingAll {
+		q.PredictiveMode = PredictiveOff // everybody rings at once: nobody to choose
+	}
+	if !ValidPredictiveGoal(q.PredictiveGoal) {
+		q.PredictiveGoal = GoalResolution
+	}
+	q.PredictiveControlPct = clamp(q.PredictiveControlPct, 5, 50)
 	if q.Skills == nil {
 		q.Skills = map[string]int{}
 	}
@@ -720,7 +734,7 @@ func (e *Engine) dispatch() {
 			}
 			continue
 		}
-		best := pick(c.q, cands)
+		best := e.predictive(c, cands, pick(c.q, cands), now)
 		e.offer(c, best, now)
 		if !best.hasAnyRoom() {
 			free--

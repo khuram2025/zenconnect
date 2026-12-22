@@ -24,6 +24,10 @@ Go 1.26, one static binary (about 18 MB). Dev port 8093 (ADR 0003).
 | Data | Migrations `deploy/compose/migrations/006_acd.sql` and `009_acd_channels.sql`: nine `acd_*` tables, all with `tenant_id` and FORCE row-level security. Agents point at `sip_subscribers (id, tenant_id)` and `web_users (id, tenant_id)` with composite keys, so they cannot cross tenants. Live state is written through (`acd_agent_status`, `acd_contacts`), and agent state history goes to `acd_agent_state_log`. |
 | Restart | Waiting callers come back in their place; offers in flight are cancelled and re-offered; connected calls come back with their agent still `on_call`, and those that ended meanwhile are closed (see Lost events); other agents who were `reserved`, `on_call` or in `wrap_up` come back `away/recovering`; today's counters are rebuilt from `acd_contacts`. |
 
+Predictive routing (off by default, ADR 0005 section 14): when several agents are free, a queue can learn from its past
+calls who does best with each caller. `internal/predict` is the model, `internal/runtime/predictive.go` trains it,
+`internal/engine/predictive.go` uses it and `GET .../queues/{id}/predictive` measures it against normal routing.
+
 ## Run it
 
 ```sh
@@ -105,6 +109,6 @@ open, and checks the stored contact.
 - Callback in queue and scheduled callbacks (`call.cmd.originate`, ADR 0005 section 6).
 - Agent login and pause feature codes on desk phones (the `queue.cmd.agent_state` command is ready; the dialplan side is not).
 - Tenant time zones for "today" counters (UTC for now) and historical reports beyond the `acd_*` tables.
-- Per-channel queue statistics, AI predictive routing.
+- Per-channel queue statistics.
 - Active/standby ACD with a lease for appliance HA; today one instance serves a tenant.
 - Supervisor monitor, whisper and barge (they belong to `pbx-control` plus the desktop).
