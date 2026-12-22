@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { translateScreens } from "./i18n/plugin.ts";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
 
@@ -33,7 +34,7 @@ function mediapipeAssets(): Plugin {
 
 export default defineConfig({
   root,
-  plugins: [react(), mediapipeAssets()],
+  plugins: [translateScreens(`${root}src`), react(), mediapipeAssets()],
   resolve: { alias: { "@": `${root}src`, "@server": `${root}../server/src` } },
   build: { outDir: `${root}../dist/web`, emptyOutDir: true, sourcemap: true, chunkSizeWarningLimit: 800 },
   css: { postcss: `${root}` },

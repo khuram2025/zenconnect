@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Avatar, PageHeader } from "@/components/ui/misc";
 import { Badge } from "@/components/ui/badge";
 import { TwoStepCard } from "@/components/TwoStep";
+import { LanguageChoice } from "@/components/LanguageChoice";
 import { api, ApiError, errorText, post } from "@/lib/api";
 import { useMe } from "@/lib/session";
 import { MIN_PASSWORD, ROLE_LABEL } from "@/lib/types";
@@ -72,6 +73,9 @@ export function AccountPage() {
             </div>
           </div>
         </CardBody>
+      </Card>
+      <Card className="mt-5">
+        <CardHeader title="Language" description="The language of the console in this browser. Screens that are not translated yet show in English." action={<LanguageChoice />} className="pb-4" />
       </Card>
       {me.user.tenant_id&&me.user.extension&&<details className="my-5 min-w-0" open={new URLSearchParams(location.search).has("mobile")}>
         <summary className="cursor-pointer rounded-xl border border-border bg-surface p-4 text-sm font-semibold text-primary">Mobile app · Set up a phone or manage devices</summary>
