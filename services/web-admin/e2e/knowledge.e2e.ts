@@ -308,7 +308,7 @@ try {
     await page.locator("#kb-q").fill("كم يوم ياخذ الاسترداد؟");
     await page.locator("#kb-as").click();
     await page.getByRole("option", { name: "Billing help" }).click();
-    await page.getByRole("button", { name: "Search" }).click();
+    await page.getByRole("button", { name: "Search", exact: true }).click();
     await page.getByRole("list", { name: "Search results" }).waitFor();
     const last = searches.at(-1);
     check(last?.q === "كم يوم ياخذ الاسترداد؟" && last.agent === "billing_bot" && !last.audience, "search sent as the chosen AI agent", last);

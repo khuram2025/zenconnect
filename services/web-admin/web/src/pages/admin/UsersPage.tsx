@@ -365,7 +365,7 @@ function UserDialog({ open, user, tid, selfId, extensions, onClose, onSaved }: {
                   aria-pressed={on}
                   className={cn("flex items-start gap-3 rounded-xl border p-3 text-left transition-colors disabled:cursor-not-allowed", on ? "border-primary bg-primary/[0.06] ring-1 ring-primary/30" : "border-border hover:bg-subtle")}
                 >
-                  <span className={cn("mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border", on ? "border-primary bg-primary text-white" : "border-input")}>{on && <Check className="h-3 w-3" />}</span>
+                  <span className={cn("mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border", on ? "border-primary bg-primary text-primary-fg" : "border-input")}>{on && <Check className="h-3 w-3" />}</span>
                   <span>
                     <span className="block text-[13px] font-medium">{ROLE_LABEL[role]}</span>
                     <span className="block text-[12px] text-muted-fg">{locked ? "You cannot remove your own admin role" : text}</span>

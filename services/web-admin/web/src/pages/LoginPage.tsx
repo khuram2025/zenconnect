@@ -113,7 +113,7 @@ export function LoginPage() {
           <div className="studio-company">
             <span><Building2 size={19}/></span>
             <div><b>{method==="extension" && askCompany ? tenant.trim() || "Select company" : company?.name || "ZenConnect"}</b><small>{location.host}</small></div>
-            {!mfa && company && <button type="button" aria-label={otherCompany ? "Extension at "+company.name : "Change · Extension in another company?"} onClick={()=>{setError(null);setOtherCompany(!otherCompany);setTenant("");setMethod("extension")}}>{otherCompany ? "Use "+company.name : "Change"}</button>}
+            {!mfa && company && <button type="button" aria-label={otherCompany ? "Use "+company.name+" · Extension at "+company.name : "Change · Extension in another company?"} onClick={()=>{setError(null);setOtherCompany(!otherCompany);setTenant("");setMethod("extension")}}>{otherCompany ? "Use "+company.name : "Change"}</button>}
           </div>
           {mfa ? (
             <MfaSignIn kind={mfa.kind} token={mfa.token} onDone={enter} onRestart={(why) => { setMfa(null); setError(why ?? null); }} />
