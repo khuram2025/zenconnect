@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/khuram2025/zenconnect/services/acd/internal/auth"
+	"github.com/khuram2025/zenconnect/services/acd/internal/engine"
 	"github.com/khuram2025/zenconnect/services/acd/internal/natsio"
 	"github.com/khuram2025/zenconnect/services/acd/internal/runtime"
 	"github.com/khuram2025/zenconnect/services/acd/internal/server"
@@ -69,7 +70,7 @@ func run(log *slog.Logger) error {
 		}
 		defer bus.Close()
 		bus.Start(ctx)
-		m.Publisher, m.Commander = bus, bus
+		m.Publisher, m.Commander, m.Calls = bus, bus, bus
 	} else {
 		log.Warn("NATS_URL not set: events go to the log and calls cannot be bridged")
 		m.Publisher, m.Commander = natsio.LogPublisher{Log: log}, natsio.NoCommander{}
@@ -85,6 +86,7 @@ func run(log *slog.Logger) error {
 		}
 		bus.ConsumeCallEvents(ctx, m)
 		bus.ConsumeConversationEvents(ctx, m)
+		go m.RunCallChecks(ctx, engine.CallCheckInterval)
 	}
 
 	srv := &server.Server{

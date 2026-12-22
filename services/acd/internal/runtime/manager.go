@@ -30,6 +30,15 @@ type Persister interface {
 	SaveAgentStatus(tenantID string, r engine.AgentStatusRecord)
 }
 
+// CallChecker asks pbx-control which calls still exist. ok is false when there
+// is no clear answer.
+type CallChecker interface {
+	CallsAlive(ctx context.Context, tenantID string, callIDs []string) (alive []string, ok bool)
+}
+
+// callsPerCheck is the most calls pbx-control takes in one calls_alive request.
+const callsPerCheck = 200
+
 // Configs loads configuration and live state.
 type Configs interface {
 	TenantsWithConfig(ctx context.Context) ([]string, error)
@@ -43,6 +52,7 @@ type Manager struct {
 	Publisher Publisher
 	Commander Commander
 	Persister Persister
+	Calls     CallChecker // nil: calls are not checked (no NATS)
 	Clock     engine.Clock
 	Log       *slog.Logger
 	// DecisionTime receives routing pass durations (metrics).
@@ -140,14 +150,26 @@ func (m *Manager) load(ctx context.Context, tid string) (*engine.Engine, error) 
 		e.RestoreDay(qid, d)
 	}
 	e.RestoreAnswered(live.Answered)
-	for _, a := range live.Agents {
-		e.RestoreAgent(a)
-	}
 	restored := 0
+	var calls []engine.ContactRecord
 	for _, c := range live.Contacts {
-		if e.RestoreContact(c) {
+		if c.ConnectedCall() {
+			calls = append(calls, c)
+		} else if e.RestoreContact(c) {
 			restored++
 		}
+	}
+	status := make(map[string]engine.AgentStatusRecord, len(live.Agents))
+	for _, a := range live.Agents {
+		status[a.AgentID] = a
+	}
+	for i := len(calls) - 1; i >= 0; i-- { // newest first
+		if e.RestoreCall(calls[i], status[calls[i].AgentID]) {
+			restored++
+		}
+	}
+	for _, a := range live.Agents {
+		e.RestoreAgent(a)
 	}
 	e.Kick()
 	m.Log.Info("tenant loaded", "tenant", tid, "queues", len(cfg.Queues), "agents", len(cfg.Agents), "contacts_restored", restored)
@@ -205,6 +227,58 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 			return
 		case <-t.C:
 			m.Tick()
+		}
+	}
+}
+
+// CheckCalls asks pbx-control about every tenant's calls with agents and closes
+// those that are over although no event said so.
+func (m *Manager) CheckCalls(ctx context.Context) {
+	if m.Calls == nil {
+		return
+	}
+	for _, tid := range m.Tenants() {
+		if e := m.Existing(tid); e != nil {
+			m.checkCalls(ctx, tid, e)
+		}
+	}
+}
+
+func (m *Manager) checkCalls(ctx context.Context, tid string, e *engine.Engine) {
+	var ask []engine.CallCheck
+	for _, k := range e.CallsToCheck() {
+		// pbx-control refuses a whole request with an id that is not a call's.
+		if store.ValidUUID(k.CallID) {
+			ask = append(ask, k)
+		}
+	}
+	for len(ask) > 0 {
+		batch := ask[:min(len(ask), callsPerCheck)]
+		ask = ask[len(batch):]
+		ids := make([]string, len(batch))
+		for i, k := range batch {
+			ids[i] = k.CallID
+		}
+		alive, ok := m.Calls.CallsAlive(ctx, tid, ids)
+		if !ok {
+			m.Log.Warn("call check without a clear answer", "tenant", tid, "calls", len(ids))
+		}
+		if n := e.CallsChecked(batch, alive, ok); n > 0 {
+			m.Log.Warn("closed calls that ended without an event", "tenant", tid, "calls", n)
+		}
+	}
+}
+
+// RunCallChecks checks calls now and then every interval until ctx ends.
+func (m *Manager) RunCallChecks(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		m.CheckCalls(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
 		}
 	}
 }

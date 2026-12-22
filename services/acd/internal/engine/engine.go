@@ -27,6 +27,10 @@ const maxHops = 5
 // a new ring at once (and the ACD and pbx-control do not spin).
 const ringAllPause = 2 * time.Second
 
+// ringAllMax is the most targets pbx-control takes in one bridge command
+// (RING_ALL_MAX). A ring_all queue with more free members rings them in turns.
+const ringAllMax = 50
+
 // phoneBusyPause is how long an agent whose phone was busy is left out of
 // voice routing. The agent did nothing wrong (a direct or outgoing call), so
 // the state stays available and the next offer comes after the pause.
@@ -94,6 +98,14 @@ type contact struct {
 	cbCause       string
 	cbDialing     bool // the agent answered; the caller's number is ringing
 	slaNotified   bool
+	// ring_all with more free members than ringAllMax: the last member of the
+	// latest batch (its position, and its id for members without one).
+	ringPos int
+	ringID  string
+	// Checks against pbx-control (reconcile.go).
+	seenAt      time.Time // the call was last known to exist (zero after a restart)
+	goneAt      time.Time // the first of two checks in a row said it is gone
+	talkUnknown bool      // it ended while nobody watched: no talk time
 }
 
 // ringLeg is one agent ringing in a ring_all round, with its own attempt.
@@ -140,6 +152,7 @@ type Engine struct {
 	byCall   map[string]*contact // by key (call id, or "conv:" + conversation id), active only
 	seq      uint64
 	day      string // YYYY-MM-DD (UTC) the day counters belong to
+	demo     bool   // Config.Demo
 
 	// DecisionTime, if set, receives the duration of every routing pass
 	// (used by tests and metrics).
@@ -179,6 +192,7 @@ func (e *Engine) ApplyConfig(cfg Config) {
 
 func (e *Engine) applyConfig(cfg Config) {
 	now := e.clock.Now()
+	e.demo = cfg.Demo
 	seenQ := map[string]bool{}
 	for _, qc := range cfg.Queues {
 		qc := normalizeQueue(qc)
@@ -697,6 +711,7 @@ func (e *Engine) dispatch() {
 			for i, x := range cands {
 				agents[i] = x.a
 			}
+			agents = c.ringAllBatch(agents)
 			e.offerGroup(c, agents, now)
 			for _, a := range agents {
 				if !a.hasAnyRoom() {
@@ -925,6 +940,27 @@ func callerIDName(c *contact) string {
 	return name
 }
 
+// ringAllBatch cuts a ring_all round to what one bridge command takes. agents
+// are the free members in member order; each round starts after the last member
+// of the round before and wraps round to the top, so everyone gets a turn.
+func (c *contact) ringAllBatch(agents []*agent) []*agent {
+	if len(agents) <= ringAllMax {
+		return agents
+	}
+	q := c.q
+	start := sort.Search(len(agents), func(i int) bool {
+		p := q.memberPos(agents[i])
+		return p > c.ringPos || (p == c.ringPos && agents[i].cfg.ID > c.ringID)
+	})
+	batch := make([]*agent, 0, ringAllMax)
+	for i := 0; i < ringAllMax; i++ {
+		batch = append(batch, agents[(start+i)%len(agents)])
+	}
+	last := batch[len(batch)-1]
+	c.ringPos, c.ringID = q.memberPos(last), last.cfg.ID
+	return batch
+}
+
 // offerGroup rings every agent in agents at once (ring_all): each gets its
 // own attempt, one bridge command carries them all, and the first to answer
 // gets the call (ADR 0005 section 12).
@@ -1118,6 +1154,7 @@ func (e *Engine) CallBridged(callID, contactID string, attempt int, extension st
 func (e *Engine) answered(c *contact, a *agent, now time.Time) {
 	q := c.q
 	c.status, c.answeredAt = StatusConnected, now
+	c.seenAt, c.goneAt = now, time.Time{}
 	wait := now.Sub(c.enqueuedAt)
 	var within any // null when the queue has no service level (and for callbacks)
 	if q.cfg.SLASeconds > 0 && !c.callback {
@@ -1361,6 +1398,12 @@ func (e *Engine) ConversationEnded(convID, contactID, reason string) bool {
 
 // endContact ends a contact because the call or conversation is over.
 func (e *Engine) endContact(c *contact, now time.Time, cause string) {
+	e.endContactAt(c, now, now, cause)
+}
+
+// endContactAt is endContact for a connected call whose end was noticed late:
+// end is when it was over, and the agent's wrap-up still starts now.
+func (e *Engine) endContactAt(c *contact, now, end time.Time, cause string) {
 	q := c.q
 	switch c.status {
 	case StatusWaiting, StatusOffered:
@@ -1408,9 +1451,13 @@ func (e *Engine) endContact(c *contact, now time.Time, cause string) {
 		}
 	case StatusConnected:
 		a := c.agent
-		talk := now.Sub(c.answeredAt)
-		q.day.Completed++
-		q.day.TalkSeconds += talk.Seconds()
+		var talk any // null when nobody knows how long the call lasted
+		if !c.talkUnknown {
+			d := end.Sub(c.answeredAt)
+			q.day.Completed++
+			q.day.TalkSeconds += d.Seconds()
+			talk = secs(d)
+		}
 		c.status = StatusEnded
 		var agentID, ext any
 		if a != nil {
@@ -1418,11 +1465,13 @@ func (e *Engine) endContact(c *contact, now time.Time, cause string) {
 		}
 		e.emit("queue.contact.completed", c, map[string]any{
 			"contact_id": c.id, "queue_id": q.cfg.ID, "agent_id": agentID,
-			"extension": ext, "wait_seconds": secs(c.answeredAt.Sub(c.enqueuedAt)), "talk_seconds": secs(talk),
+			"extension": ext, "wait_seconds": secs(c.answeredAt.Sub(c.enqueuedAt)), "talk_seconds": talk,
 		})
-		e.saveEnd(c, now, OutcomeCompleted, nil, false)
+		e.saveEnd(c, end, OutcomeCompleted, nil, false)
 		switch {
 		case a == nil:
+		case !c.digital() && a.contact != c:
+			// Restored without its agent, who had left it before the restart.
 		case c.digital():
 			// No wrap-up for digital contacts.
 			a.removeDigital(c)
@@ -1787,6 +1836,7 @@ func (e *Engine) overflow(c *contact, now time.Time, t *Target, reason string) b
 		}
 		c.q, c.queueEnteredAt = to, now
 		c.timeoutHandled, c.noAgentsHandled = false, false
+		c.ringPos, c.ringID = 0, ""
 		if c.maxWait > 0 {
 			// The caller's own limit (from the IVR) is spent; the new queue's rules apply.
 			c.maxWait, c.onTimeout = 0, nil
@@ -2115,12 +2165,13 @@ func (e *Engine) AgentBusy(agentID string) bool {
 // ---------------------------------------------------------------------------
 
 // RestoreAgent sets an agent's state from acd_agent_status after a restart.
-// Agents that were mid-contact come back as away/recovering.
+// Agents that were mid-contact come back as away/recovering, except those whose
+// call RestoreCall brought back first.
 func (e *Engine) RestoreAgent(r AgentStatusRecord) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	a := e.agents[r.AgentID]
-	if a == nil || !a.cfg.Enabled {
+	if a == nil || !a.cfg.Enabled || a.contact != nil {
 		return
 	}
 	switch r.State {
@@ -2138,18 +2189,11 @@ func (e *Engine) RestoreAgent(r AgentStatusRecord) {
 	e.markAgentQueuesDirty(a)
 }
 
-// RestoreContact puts a contact that was waiting (or being offered) before a
-// restart back in its queue. Offers in flight are not resumed.
-func (e *Engine) RestoreContact(r ContactRecord) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	q := e.queues[r.QueueID]
+// restored rebuilds a contact from its row, as waiting.
+func (e *Engine) restored(r ContactRecord, q *queue) *contact {
 	ch := r.Channel
 	if ch == "" {
 		ch = ChannelVoice
-	}
-	if q == nil || q.removed || e.byCall[contactKey(ch, r.CallID, r.ConversationID)] != nil {
-		return false
 	}
 	e.seq++
 	c := &contact{
@@ -2172,6 +2216,22 @@ func (e *Engine) RestoreContact(r ContactRecord) bool {
 		if r.CallbackNotBefore != nil {
 			c.notBefore = *r.CallbackNotBefore
 		}
+	}
+	return c
+}
+
+// RestoreContact puts a contact that was waiting (or being offered) before a
+// restart back in its queue. Offers in flight are not resumed. Connected calls
+// come back with RestoreCall.
+func (e *Engine) RestoreContact(r ContactRecord) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	q := e.queues[r.QueueID]
+	if r.ConnectedCall() || q == nil || q.removed || e.byCall[contactKey(r.Channel, r.CallID, r.ConversationID)] != nil {
+		return false
+	}
+	c := e.restored(r, q)
+	if c.callback {
 		if r.Status == StatusOffered {
 			// The ring (or call) may still be on: withdraw it and dial again later.
 			c.cbCallID = r.CallbackCallID
@@ -2196,8 +2256,6 @@ func (e *Engine) RestoreContact(r ContactRecord) bool {
 			a.addDigital(c)
 			e.markAgentQueuesDirty(a)
 		}
-	case r.Status == StatusConnected:
-		return false
 	case r.Status == StatusOffered:
 		// Withdraw an offer that may still be ringing or showing.
 		e.sink.Command(e.tenantID, e.cancelOffer(c))
@@ -2205,6 +2263,58 @@ func (e *Engine) RestoreContact(r ContactRecord) bool {
 	e.addContact(c)
 	q.dirty = true
 	e.save(c)
+	return true
+}
+
+// RestoreCall brings back a call that was with an agent at the restart. st is
+// that agent's stored status: when it names this call the agent is on it again,
+// otherwise the agent had left it (or the row was left behind by an earlier
+// restart) and only the contact comes back. The call ends as usual with
+// call.ended, or through CallsChecked when it is over already. Call this for the
+// newest call first, after RestoreContact and before RestoreAgent.
+func (e *Engine) RestoreCall(r ContactRecord, st AgentStatusRecord) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.demo || !r.ConnectedCall() {
+		return false
+	}
+	callID := r.CallID
+	if r.Callback {
+		callID = r.CallbackCallID // the caller's own call is over
+	}
+	q := e.queues[r.QueueID]
+	if q == nil || q.removed || callID == "" || r.AnsweredAt == nil || e.byCall[callID] != nil {
+		// The queue is gone, or the call is in a queue again: this part of it is over.
+		now := e.clock.Now()
+		r.Status, r.Outcome, r.EndedAt = StatusEnded, OutcomeCompleted, &now
+		e.sink.SaveContact(e.tenantID, r)
+		return false
+	}
+	c := e.restored(r, q)
+	c.status, c.answeredAt = StatusConnected, *r.AnsweredAt
+	if c.callback {
+		c.cbCallID = callID
+	}
+	e.contacts[c.id], q.contacts[c.id], e.byCall[callID] = c, c, c
+	q.dirty = true
+	a := e.agents[r.AgentID]
+	c.agent = a
+	if a == nil || a.contact != nil || st.AgentID != r.AgentID || st.ContactID != r.ID {
+		return true
+	}
+	a.contact = c
+	a.state, a.reason, a.since = OnCall, "", st.Since
+	a.pending, a.pendingReason = st.PendingState, st.PendingReason
+	if !a.cfg.Enabled {
+		a.pending, a.pendingReason = LoggedOut, "disabled"
+	}
+	if st.State != OnCall {
+		// Stopped between the answer and the agent's new state.
+		a.since = c.answeredAt
+		e.emitAgentPrev(a, st.State, c)
+		e.saveAgent(a)
+	}
+	e.markAgentQueuesDirty(a)
 	return true
 }
 
@@ -2295,7 +2405,7 @@ func (e *Engine) saveEnd(c *contact, now time.Time, outcome string, t *Target, s
 		w := now.Sub(c.enqueuedAt).Seconds()
 		r.WaitSeconds = &w
 	}
-	if !c.answeredAt.IsZero() {
+	if !c.answeredAt.IsZero() && !c.talkUnknown {
 		talk := now.Sub(c.answeredAt).Seconds()
 		r.TalkSeconds = &talk
 	}

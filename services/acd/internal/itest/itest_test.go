@@ -104,7 +104,7 @@ func start(t *testing.T, ctx context.Context, priv ed25519.PrivateKey) *env {
 	}
 	bus.Start(cctx)
 	w := store.NewWriter(cctx, st, 1000)
-	m := &runtime.Manager{Configs: st, Persister: w, Publisher: bus, Commander: bus, Log: log}
+	m := &runtime.Manager{Configs: st, Persister: w, Publisher: bus, Commander: bus, Calls: bus, Log: log}
 	if err := m.LoadAll(cctx); err != nil {
 		t.Fatal(err)
 	}

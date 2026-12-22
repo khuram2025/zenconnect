@@ -800,7 +800,7 @@ class Control:
                         "call_id": u, "direction": call.direction, "extensions": list(call.extensions),
                         **call.original_identity, "ended_at": ts(int(end * 1e6)), "duration_sec": int(end - call.t0),
                         "billsec": max(0, int(end - call.t_answered)) if call.t_answered else 0,
-                        "hangup_cause": "NORMAL_UNSPECIFIED", "recording": False, "reconciled": True}, u)
+                        "hangup_cause": "NORMAL_UNSPECIFIED", "reconciled": True}, u)
             finally:
                 self.forget_call(u)
 

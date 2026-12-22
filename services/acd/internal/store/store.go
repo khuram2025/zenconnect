@@ -233,7 +233,7 @@ func (s *Store) LoadConfig(ctx context.Context, tenantID string) (engine.Config,
 		for _, a := range as {
 			cfg.Agents = append(cfg.Agents, AgentToEngine(a))
 		}
-		return nil
+		return tx.QueryRow(ctx, "SELECT coalesce((SELECT demo FROM tenants WHERE id = $1), false)", tenantID).Scan(&cfg.Demo)
 	})
 	return cfg, err
 }
@@ -298,14 +298,14 @@ func (s *Store) LoadLive(ctx context.Context, tenantID string, dayStart time.Tim
 	ls := LiveState{Day: map[string]engine.DayCounters{}, Answered: map[string]int{}}
 	err := s.InTenant(ctx, tenantID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT agent_id::text, state, coalesce(reason, ''), coalesce(pending_state, ''),
-		        coalesce(pending_reason, ''), since FROM acd_agent_status`)
+		        coalesce(pending_reason, ''), since, coalesce(contact_id::text, '') FROM acd_agent_status`)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
 			var r engine.AgentStatusRecord
 			var st, pst string
-			if err := rows.Scan(&r.AgentID, &st, &r.Reason, &pst, &r.PendingReason, &r.Since); err != nil {
+			if err := rows.Scan(&r.AgentID, &st, &r.Reason, &pst, &r.PendingReason, &r.Since, &r.ContactID); err != nil {
 				return err
 			}
 			r.State, r.PendingState = engine.AgentState(st), engine.AgentState(pst)
@@ -320,9 +320,8 @@ func (s *Store) LoadLive(ctx context.Context, tenantID string, dayStart time.Tim
 		        max_wait_seconds, on_timeout, coalesce(preferred_extension, ''), coalesce(preferred_agent_id::text, ''),
 		        sticky_until, status, attempts, hops, enqueued_at, queue_entered_at, coalesce(agent_id::text, ''), answered_at,
 		        callback, callback_requested_at, callback_attempts, callback_not_before, coalesce(callback_call_id, ''),
-		        coalesce(callback_last_cause, '')
-		   FROM acd_contacts WHERE status IN ('waiting', 'offered') OR (status = 'connected' AND channel <> 'voice')
-		  ORDER BY enqueued_at`)
+		        coalesce(callback_last_cause, ''), wait_seconds, within_sla
+		   FROM acd_contacts WHERE status <> 'ended' ORDER BY enqueued_at`)
 		if err != nil {
 			return err
 		}
@@ -333,7 +332,8 @@ func (s *Store) LoadLive(ctx context.Context, tenantID string, dayStart time.Tim
 				&r.CallerName, &r.Language, &r.Intent, &r.Priority, &r.RequiredSkills, &r.MaxWaitSeconds, &onTimeout,
 				&r.PreferredExtension, &r.PreferredAgentID, &r.StickyUntil, &r.Status, &r.Attempts, &r.Hops,
 				&r.EnqueuedAt, &r.QueueEnteredAt, &r.AgentID, &r.AnsweredAt, &r.Callback, &r.CallbackRequestedAt,
-				&r.CallbackAttempts, &r.CallbackNotBefore, &r.CallbackCallID, &r.CallbackLastCause); err != nil {
+				&r.CallbackAttempts, &r.CallbackNotBefore, &r.CallbackCallID, &r.CallbackLastCause, &r.WaitSeconds,
+				&r.WithinSLA); err != nil {
 				return err
 			}
 			if len(onTimeout) > 0 {
@@ -353,7 +353,7 @@ func (s *Store) LoadLive(ctx context.Context, tenantID string, dayStart time.Tim
 		        count(*) FILTER (WHERE outcome = 'abandoned' AND short_abandon),
 		        count(*) FILTER (WHERE outcome = 'overflowed'),
 		        count(*) FILTER (WHERE within_sla),
-		        count(*) FILTER (WHERE outcome = 'completed'),
+		        count(*) FILTER (WHERE outcome = 'completed' AND talk_seconds IS NOT NULL),
 		        coalesce(sum(wait_seconds) FILTER (WHERE answered_at IS NOT NULL), 0),
 		        coalesce(sum(talk_seconds) FILTER (WHERE outcome = 'completed'), 0)
 		   FROM acd_contacts WHERE enqueued_at >= $1 AND queue_id IS NOT NULL GROUP BY queue_id`, dayStart)

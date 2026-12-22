@@ -53,7 +53,7 @@ gets a call.
 | `reserved` | A contact is ringing at the agent (desktop shows "Ringing") | no |
 | `on_call` | Talking to a contact from a queue | no |
 | `wrap_up` | After-call work; ends after the queue's `wrap_up_seconds` or when the agent says ready | no |
-| `away` | Logged in, not ready. `reason`: `break`, `lunch`, `meeting`, `training`, `outbound` (working a dialer preview or manual outbound record), `other`, or set by the system: `no_answer` (missed an offer), `unregistered` (phone not registered when offered), `recovering` (ACD restarted mid-call) | no |
+| `away` | Logged in, not ready. `reason`: `break`, `lunch`, `meeting`, `training`, `outbound` (working a dialer preview or manual outbound record), `other`, or set by the system: `no_answer` (missed an offer), `unregistered` (phone not registered when offered), `recovering` (ACD restarted while the agent was ringing or in wrap-up, or their call could not be matched) | no |
 
 Allowed changes by people (agent for self, supervisor for anyone):
 `logged_out -> available | away`, `available | away | wrap_up -> available | away | logged_out`.
@@ -321,8 +321,18 @@ exists.
 
 Live state (who is waiting, who is reserved) lives in the ACD's memory and is
 written through to `acd_agent_status` and `acd_contacts`. On restart the ACD
-reloads waiting contacts (offers in flight go back to waiting), and agents that
-were `reserved`, `on_call` or `wrap_up` come back as `away` / `recovering`.
+reloads waiting contacts (offers in flight go back to waiting) and connected
+calls. An agent whose saved status names a connected call comes back `on_call`
+on it, with the original time; others that were `reserved`, `on_call` or
+`wrap_up` come back as `away` / `recovering`.
+
+**Lost call events.** At start and every 30 seconds the ACD asks pbx-control
+which of the calls that are with agents still exist: request
+`zc.<tid>.pbx.cmd.calls_alive` `{call_ids}` (at most 200), reply
+`{"ok": true, "alive": [...]}`. A call missing from two answers in a row is
+ended. No answer, or an unclear one, ends nothing. When nobody can tell how long
+such a call lasted, `queue.contact.completed` has `talk_seconds` null.
+
 One ACD instance serves a tenant at a time; active/standby with a lease is
 later work (appliance HA).
 
@@ -399,6 +409,10 @@ after a `cancel_offer`.
 
 Queue statistics stay per queue across channels; a per-channel breakdown is
 later work.
+
+**Large ring_all queues.** pbx-control rings at most 50 targets per bridge
+command. A `ring_all` queue with more free members rings them 50 at a time,
+each round starting after the last member of the round before.
 
 ### 12. Queue targets (build plan P1-10, migration 073)
 

@@ -256,6 +256,7 @@ type AgentConfig struct {
 type Config struct {
 	Queues []QueueConfig
 	Agents []AgentConfig
+	Demo   bool // a made-up company (tenants.demo): pbx-control does not know its calls
 }
 
 // EnqueueRequest is the data of zc.<tid>.queue.cmd.enqueue.
@@ -420,6 +421,11 @@ type ContactRecord struct {
 	CallbackNotBefore   *time.Time
 	CallbackCallID      string
 	CallbackLastCause   string
+}
+
+// ConnectedCall reports whether the row is a call that is with an agent.
+func (r ContactRecord) ConnectedCall() bool {
+	return r.Status == StatusConnected && (r.Channel == "" || r.Channel == ChannelVoice)
 }
 
 // AgentStatusRecord is the persisted current state of an agent.
