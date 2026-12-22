@@ -23,7 +23,7 @@ import wave
 from pathlib import Path
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--agent", default="1001", help="1001: G.711 phone, 1003: Opus phone (queue call only)")
+ap.add_argument("--agent", default="1001", help="1001: G.711 phone, 1003: Opus phone, 1004: two phones, one answers (queue call only)")
 ap.add_argument("--rec", required=True)
 ap.add_argument("--outbound", action="store_true", help="the agent calls the customer, instead of a queue call")
 ap.add_argument("--supervisor", default="2001", help="2001: G.711 phone, 2002: Opus phone (browser)")
@@ -74,14 +74,16 @@ async def main():
     ctl = pc.Control(nats, nats)
     ctl.tenants = {TID: "acme.test"}
     ctl.domain = lambda tid: "acme.test" if tid == TID else None
-    ctl.is_user = lambda dom, ext: ext in ("1001", "1002", "1003", "2001", "2002")
+    ctl.is_user = lambda dom, ext: ext in ("1001", "1002", "1003", "1004", "2001", "2002")
     marks, answered = [], {}
+    offered = set()  # every phone of the agent that was rung
     on_event = ctl.on_event
 
     async def spy(e):
         if e.get("Event-Name") == "CHANNEL_ANSWER" and re.match("sofia/(opus)?phones/", e.get("Channel-Name") or ""):
             answered.setdefault({"8000": "customer", "9000": "1001"}.get(e.get("Caller-Destination-Number"), e.get("Caller-Destination-Number")), time.time())
         await on_event(e)
+        offered.update(ctl.agent_legs)
     ctl.esl.on_event = spy
     asyncio.create_task(ctl.esl.run())
     while not pc.STATE["esl"]:
@@ -114,7 +116,14 @@ async def main():
         call = next(u for u in ctl.calls)
         rep = await ctl.bridge(TID, {"call_id": call, "contact_id": "k1", "queue_id": "q1", "attempt": 1, "target": {"type": "extension", "value": A.agent}})
         check(rep.get("ok"), f"agent is on the call ({rep})")
-    await asyncio.sleep(1)
+    await asyncio.sleep(2 if A.agent == "1004" else 1)
+    if not A.outbound:
+        check(len(offered) == (2 if A.agent == "1004" else 1), f"phones of the agent that rang: {len(offered)}")
+        agent_leg = next(iter(ctl.agent_legs))
+        check(list(ctl.agent_legs) == [ctl.agent_legs[agent_leg].get("winner")] and A.agent in await api(f"uuid_getvar {agent_leg} channel_name")
+              and "ring" not in await api(f"uuid_getvar {agent_leg} channel_name"), "only the phone that answered is left")
+    else:
+        agent_leg = call
     rec = await ctl.recording(TID, {"call_id": call, "action": "start"})
     rec_at = time.time()
     check(rec.get("ok"), "the call is recorded")
@@ -156,7 +165,6 @@ async def main():
     await ctl.monitors.start(TID, {**req, "monitor_id": mid2, "mode": "listen"})
     await asyncio.sleep(1.5)
     leg2 = ctl.monitors.live[mid2]["leg"]
-    agent_leg = call if A.outbound else next(iter(ctl.agent_legs))
     await api(f"uuid_kill {agent_leg}")
     await asyncio.sleep(1)
     check(not await ctl.alive(leg2) and mid2 not in ctl.monitors.live, "the agent left: the supervisor is off the call")

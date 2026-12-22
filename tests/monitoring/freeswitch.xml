@@ -23,15 +23,20 @@
   <extension name="customer"><condition field="destination_number" expression="^customer$">
    <action application="answer"/><action application="set" data="RECORD_READ_ONLY=true"/><action application="record_session" data="/lab/rec/customer.wav"/>
    <action application="playback" data="tone_stream://%(1000,0,400);loops=-1"/></condition></extension>
+  <!-- The agent's other phone: rings and is never picked up. -->
+  <extension name="unanswered"><condition field="destination_number" expression="^ring1004$">
+   <action application="ring_ready"/><action application="sleep" data="60000"/></condition></extension>
+  <extension name="slow" continue="true"><condition field="destination_number" expression="^1004$">
+   <action application="ring_ready"/><action application="sleep" data="1000"/></condition></extension>
   <!-- A phone: answers, sends its own steady tone, and records only what it hears. -->
-  <extension name="p"><condition field="destination_number" expression="^(1001|1002|1003|2001|2002)$">
+  <extension name="p"><condition field="destination_number" expression="^(1001|1002|1003|1004|2001|2002)$">
    <action application="answer"/><action application="set" data="RECORD_READ_ONLY=true"/>
    <action application="record_session" data="/lab/rec/$1.wav"/>
-   <action application="set" data="f_1001=700"/><action application="set" data="f_1002=900"/><action application="set" data="f_1003=700"/><action application="set" data="f_2001=1300"/><action application="set" data="f_2002=1300"/>
+   <action application="set" data="f_1001=700"/><action application="set" data="f_1002=900"/><action application="set" data="f_1003=700"/><action application="set" data="f_1004=700"/><action application="set" data="f_2001=1300"/><action application="set" data="f_2002=1300"/>
    <action application="playback" data="tone_stream://%(1000,0,${f_$1});loops=-1"/></condition></extension>
  </context>
 </section>
 <section name="directory"><domain name="acme.test">
  <params><param name="dial-string" value="{presence_id=${dialed_user}@${dialed_domain}}sofia/internal/${dialed_user}@127.0.0.1:15090"/></params>
- <groups><group name="default"><users><user id="1001"/><user id="1002"/><user id="2001"/><user id="2002"><params><param name="dial-string" value="{presence_id=${dialed_user}@${dialed_domain}}sofia/internal/${dialed_user}@127.0.0.1:15092"/></params></user><user id="1003"><params><param name="dial-string" value="{presence_id=${dialed_user}@${dialed_domain}}sofia/internal/${dialed_user}@127.0.0.1:15092"/></params></user></users></group></groups></domain></section>
+ <groups><group name="default"><users><user id="1001"/><user id="1002"/><user id="2001"/><user id="2002"><params><param name="dial-string" value="{presence_id=${dialed_user}@${dialed_domain}}sofia/internal/${dialed_user}@127.0.0.1:15092"/></params></user><user id="1004"><params><param name="dial-string" value="{presence_id=${dialed_user}@${dialed_domain}}sofia/internal/ring1004@127.0.0.1:15092,sofia/internal/1004@127.0.0.1:15090"/></params></user><user id="1003"><params><param name="dial-string" value="{presence_id=${dialed_user}@${dialed_domain}}sofia/internal/${dialed_user}@127.0.0.1:15092"/></params></user></users></group></groups></domain></section>
 </document>

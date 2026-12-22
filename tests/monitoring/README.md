@@ -26,6 +26,7 @@ ending with the agent; refusals (own call, no phone, agent not on the call); fin
    python lab.py --rec /tmp/lab/rec --supervisor 2002                  # supervisor on a browser phone (Opus)
    python lab.py --rec /tmp/lab/rec --agent 1003 --supervisor 2001     # agent on a browser phone
    python lab.py --rec /tmp/lab/rec --agent 1003 --supervisor 2002     # both
+   python lab.py --rec /tmp/lab/rec --agent 1004                       # agent with two phones, one answers
    ```
 
 Each run takes under a minute and ends with `OK`, or with the tone that was heard where it should not be.
