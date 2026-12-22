@@ -12,7 +12,7 @@ Measured on 22 December 2026, without a model:
 
 | What | Result | 95% range |
 |---|---|---|
-| The right help article is among the first three, 31 questions in nine kinds of Arabic and English | 26 of 31 (84%) | 67 to 93% |
+| The right help article is among the first three, 31 questions in ten kinds of Arabic and in English | 26 of 31 (84%) | 67 to 93% |
 | The passage shown when no model answers states every expected fact | 21 of 31 (68%) | 50 to 81% |
 
 These are written questions about 50 synthetic help articles, with the built-in word matching and no embedding model
