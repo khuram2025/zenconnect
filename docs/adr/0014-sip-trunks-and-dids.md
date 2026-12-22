@@ -46,9 +46,9 @@ The app role never reads a trunk password back. `set_trunk_secret(trunk_id, pass
 sets the password, or clears it when the password is NULL or empty, and writes an audit row
 (`trunk.secret_set` or `trunk.secret_cleared`) without the value. `sip_trunks_with_secret()`
 lists which trunks have one, so forms can say "Saved". FreeSWITCH needs the plain password for
-digest authentication, so it is stored as-is and protected by access control (only the
-provisioner can select it), the same as the subscriber HA1 boundary. Disk encryption on the
-appliance covers it at rest.
+digest authentication, so only the provisioner can select it, the same as the subscriber HA1
+boundary. Since migration 168 it can be stored encrypted: web-admin seals it before
+`set_trunk_secret()` and the provisioner opens it (ADR 0167).
 
 ### 3. Events (subject `zc.<tenant_id>.pbx.<entity>.<event>`, CloudEvents envelope, ADR 0003)
 

@@ -229,7 +229,10 @@ type CallData struct {
 	ChannelRoles []string `json:"channel_roles"`
 	Reason       string   `json:"reason"`
 	AppAnswered  bool     `json:"app_answered"`
-	Origin       *struct {
+	// payment_pause (ADR 0169): a payment step began (true) or ended, and when
+	Paused bool   `json:"paused"`
+	At     string `json:"at"`
+	Origin *struct {
 		Connector string `json:"connector"`
 	} `json:"origin"`
 }
@@ -255,7 +258,8 @@ func ParseCallEvent(subject string, body []byte) (CallEvent, bool) {
 }
 
 // CallSubjects are the call events consumed.
-var CallSubjects = []string{"zc.*.call.answered", "zc.*.call.bridged", "zc.*.call.ended", "zc.*.call.recording_ready"}
+var CallSubjects = []string{"zc.*.call.answered", "zc.*.call.bridged", "zc.*.call.ended", "zc.*.call.recording_ready",
+	"zc.*.call.payment_pause"}
 
 // ConsumeCalls delivers call events from ZC_CALL with durable consumer
 // "recordings-calls" once that stream exists; until then (or without

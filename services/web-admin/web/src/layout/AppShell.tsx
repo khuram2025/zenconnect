@@ -22,6 +22,8 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useCallSummary } from "@/lib/call-history";
 import { PhoneProvider } from "@/lib/phone";
+import { ScreenProvider } from "@/lib/screen";
+import { ScreenRecordingButton } from "@/components/ScreenRecording";
 import { CollabProvider, useCollab, usePresence } from "@/lib/collab";
 import { PresenceDot, StatusButton } from "@/components/collab/presence";
 import { cn } from "@/lib/cn";
@@ -283,6 +285,7 @@ export function AppShell({ me }: { me: Me }) {
   return (
     <PhoneProvider key={me.user.id} me={me} tid={tid}>
     <CollabProvider me={me} tid={tid}>
+    <ScreenProvider tid={tid} userId={me.user.id}>
     <OpenChatListener tid={tid} />
     <div className={cn("zc-shell flex h-dvh overflow-hidden", compact && "zc-compact")} data-workspace={view}>
       <aside className="zc-sidebar hidden w-[244px] shrink-0 lg:block">{sidebar}</aside>
@@ -320,6 +323,7 @@ export function AppShell({ me }: { me: Me }) {
             <button onClick={() => setPaletteOpen(true)} className="rounded-md p-2 text-muted-fg hover:bg-muted md:hidden" aria-label="Search">
               <Search className="h-4 w-4" />
             </button>
+            <ScreenRecordingButton />
             <PhoneDock tid={tid} />
             <StatusButton name={me.user.display_name} />
             <Tip label="Toggle theme" side="bottom">
@@ -344,6 +348,7 @@ export function AppShell({ me }: { me: Me }) {
 
       {tid && <><MeetingRinger tid={tid}/><WorkspaceMeeting key={tid}/></>}
     </div>
+    </ScreenProvider>
     </CollabProvider>
     </PhoneProvider>
   );

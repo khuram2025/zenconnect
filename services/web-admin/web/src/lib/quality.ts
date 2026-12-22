@@ -92,8 +92,24 @@ export interface RecordingRow {
 
 export interface CallRecordingState {
   live: boolean; state: "none" | "recording" | "paused" | "stopped"; recording: RecordingRow | null;
+  /** A payment holds the recording; it goes on by itself when the payment is done. */
+  payment?: boolean;
   controls: { start: boolean; pause: boolean; resume: boolean; stop: boolean };
 }
+
+/** Encryption at rest of the company's call and screen recordings (docs/adr/0167). */
+export interface RecordingEncryption {
+  mode: "off" | "on" | "decrypt"; ready: boolean; total: number; encrypted: number; failed: number; last_error: string | null;
+}
+
+/** Screen recording (docs/adr/0169). Times are the recordings service's clock. */
+export interface ScreenPolicy {
+  mode: "off" | "selected" | "always"; queue_ids: string[]; extensions: string[]; retention_days: number; max_height: number; fps: number; notice: string;
+}
+export interface ScreenConsent { user_id: string; name?: string | null; decision: "accepted" | "declined" | "withdrawn"; notice_hash: string; at: string }
+export interface ScreenPart { id: string; user_id: string; user_name: string | null; extension: string | null; mime: string; started_at: string; ended_at: string; size_bytes: number }
+export interface ScreenPause { kind: "payment" | "agent" | "stopped"; started_at: string; ended_at: string | null }
+export interface ScreenCall { audio_started_at: string; parts: ScreenPart[]; pauses: ScreenPause[]; legal_hold: boolean; delete_after: string | null }
 
 export const SPEAKER_LABEL: Record<Speaker, string> = { customer: "Customer", agent: "Agent", system: "System", unknown: "Speaker" };
 

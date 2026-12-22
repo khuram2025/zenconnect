@@ -4,7 +4,7 @@ Build plan task P6-06. Status: draft for the owner and the customer's data prote
 the code on 2026-12-16 (branch `claude/project-thread-3lxnyd`). Re-check when a connector or provider is added.
 
 ZenConnect runs on the customer's site as one appliance. With every item below switched off, no customer data
-leaves it: calls, recordings, transcripts, chats, reports, logs and backups stay on the appliance's disks.
+leaves it: calls, call and screen recordings, transcripts, chats, reports, logs and backups stay on the appliance's disks.
 Each outside service is used only when a company admin turns it on and enters its account details; the keys are
 kept encrypted in the database (ADR 0016, ADR 0006) and never written to logs (checked by `tests/phase6d_test.sh`).
 

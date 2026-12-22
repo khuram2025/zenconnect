@@ -19,6 +19,7 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 2. When a call rings press A (or the answer button). H holds and resumes, T transfers, E ends the call.
 3. The "Customer" card shows who is calling and their history; "AI assist" suggests what to say next.
 4. After the call, finish the "Wrap-up" (outcome and notes, already drafted for you) and press Ctrl+Enter (⌘+Enter on a Mac) to become available again.
+5. If your company records screens, a button at the top asks for your answer; you can take calls either way. After "I agree" press "Share my screen" and choose your entire screen, again after each reload. Payments and pauses are not kept. "Turn off screen recording" on the same button stops it.
 
 <a id="use-ai-assist"></a>
 ## Use AI assist during a call

@@ -380,12 +380,23 @@ Request fields: `call_id`.
 
 **`call.recording_ready`**
 
-Data: `{call_id, path, duration_sec, channels}`.
+Data: `{call_id, path, duration_sec, channels, started_at}`. `started_at` is when the sound begins.
 
 - `path` is relative to the named volume `zc_recordings`. FreeSWITCH writes
   it; consumers mount it read-only at `/recordings`.
 - FreeSWITCH files are owned by gid 101 with directory mode 750, so consumers
   must use `group_add: ["101"]`.
+
+**`call.payment_pause`** (event)
+
+Data: `{call_id, paused, at}`, for every `pci_pause` and `pci_resume`, whether or not the call is recorded. Screen recording
+(ADR 0169) stops on it. It is sent after everything else the command does, because sending waits for NATS; `at` of a
+pause is when the command arrived. A pause that failed on the way is announced too.
+
+**`zc.<tid>.call.cmd.parties`**
+
+Request fields: `call_id`. Reply: `{ok, extensions, pci}`: the company's extensions that are on the call at this
+moment, and whether a payment pause holds. Read-only; `call_gone` when the call is over.
 
 **`call.transfer` target types (new):**
 

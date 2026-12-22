@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -469,8 +468,7 @@ func (e *Engine) onRecording(ctx context.Context, ev events.CallEvent) error {
 	if !useRecording(st, segs, ev.Data.Channels) {
 		return nil
 	}
-	path, err := safeJoin(e.RecordingsDir, ev.Data.Path)
-	if err != nil {
+	if _, err := safeJoin(e.RecordingsDir, ev.Data.Path); err != nil {
 		e.Log.Warn("recording path rejected", "call_id", conv.CallID, "err", err)
 		return nil
 	}
@@ -485,7 +483,7 @@ func (e *Engine) onRecording(ctx context.Context, ev events.CallEvent) error {
 				return
 			}
 		}
-		if err := e.TranscribeRecording(tctx, ev.TenantID, conv, path, st, roles); err != nil {
+		if err := e.TranscribeRecording(tctx, ev.TenantID, conv, ev.Data.Path, st, roles); err != nil {
 			e.Log.Warn("recording transcription", "call_id", conv.CallID, "err", err)
 		}
 	}()
@@ -543,8 +541,8 @@ func safeJoin(dir, rel string) (string, error) {
 // the transcript and queues the post-call job. roles says what each channel
 // holds, left first (call.recording_ready channel_roles); without it the
 // left channel is the customer.
-func (e *Engine) TranscribeRecording(ctx context.Context, tid string, conv store.Conversation, path string, st store.Settings, roles []string) error {
-	f, err := os.Open(path)
+func (e *Engine) TranscribeRecording(ctx context.Context, tid string, conv store.Conversation, rel string, st store.Settings, roles []string) error {
+	f, err := e.openRecording(rel)
 	if err != nil {
 		return err
 	}

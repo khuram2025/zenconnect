@@ -20,6 +20,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/recordings/internal/auth"
 	"github.com/khuram2025/zenconnect/services/recordings/internal/engine"
 	"github.com/khuram2025/zenconnect/services/recordings/internal/policy"
+	"github.com/khuram2025/zenconnect/services/recordings/internal/recfile"
 	"github.com/khuram2025/zenconnect/services/recordings/internal/store"
 )
 
@@ -105,6 +106,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE "+t+"/recordings/{id}/legal-hold", s.authed(admin, s.clearHold))
 	mux.HandleFunc("DELETE "+t+"/recordings/{id}", s.authed(admin, s.delete))
 
+	mux.HandleFunc("GET "+t+"/recording-encryption", s.authed(admin, s.encryption))
+	s.screenRoutes(mux, t)
+
 	mux.HandleFunc("GET "+t+"/calls/{call_id}/recording", s.authed(people, s.callState))
 	mux.HandleFunc("POST "+t+"/calls/{call_id}/recording", s.authed(people, s.callAction))
 	return mux
@@ -186,8 +190,8 @@ func (s *Server) authed(allow access, h http.HandlerFunc) http.HandlerFunc {
 				s.fail(w, err)
 				return
 			}
-			if strings.Contains(r.Pattern, "/recordings") {
-				deleting := r.Method == http.MethodDelete && strings.HasSuffix(r.Pattern, "/{id}")
+			if strings.Contains(r.Pattern, "/recordings") || strings.Contains(r.Pattern, "/screen-recordings/") {
+				deleting := r.Method == http.MethodDelete && !strings.HasSuffix(r.Pattern, "/legal-hold")
 				if (deleting && !a.Delete) || (!deleting && !a.Playback) {
 					problem(w, 403, "forbidden", "Recording access is disabled for this user", "")
 					return
@@ -527,7 +531,7 @@ func (s *Server) callState(w http.ResponseWriter, r *http.Request) {
 	if a, ok := r.Context().Value(permissionKey{}).(store.UserAccess); ok && !a.Playback {
 		st.Recording = nil
 	}
-	writeJSON(w, 200, map[string]any{"live": st.Live, "state": st.State, "recording": st.Recording, "controls": ctl})
+	writeJSON(w, 200, map[string]any{"live": st.Live, "state": st.State, "payment": st.Payment, "recording": st.Recording, "controls": ctl})
 }
 
 func (s *Server) callAction(w http.ResponseWriter, r *http.Request) {
@@ -585,6 +589,14 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 		problem(w, 503, "phone_system_unavailable", "Phone system not connected", "")
 	case errors.Is(err, engine.ErrCapacity):
 		problem(w, 507, "recording_capacity", "Recording storage unavailable", "Check recording storage in the admin console.")
+	case errors.Is(err, store.ErrPaused):
+		problem(w, 409, "recording_paused", "The recording was paused at that time", "This part of the screen was not stored.")
+	case errors.Is(err, engine.ErrPart):
+		problem(w, 422, "part_refused", "This part of the screen recording was not stored", err.Error())
+	case errors.Is(err, recfile.ErrNoKey):
+		problem(w, 503, "recording_locked", "The recording is encrypted", "This server does not have the key it was encrypted with. Restore RECORDING_KEYS from the backup.")
+	case errors.Is(err, recfile.ErrDamaged):
+		problem(w, 422, "recording_damaged", "The recording is damaged", "The stored file was changed or cut short.")
 	case errors.Is(err, engine.ErrCommand):
 		problem(w, 502, "phone_system_refused", "The phone system did not carry this out", err.Error())
 	default:

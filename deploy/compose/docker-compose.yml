@@ -182,7 +182,12 @@ services:
     # Same owner as the host files it writes (zen-generated/, secrets/), which make env records in .env.
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     network_mode: host
+    env_file:
+      # TRUNK_SECRET_KEYS: opens trunk passwords for the gateway files (service-keys.sh, docs/adr/0167)
+      - path: ./secrets/trunk-secrets.env
+        required: false
     environment:
+      TRUNK_SECRET_ENCRYPTION: ${TRUNK_SECRET_ENCRYPTION:-off}
       NATS_URL: nats://127.0.0.1:4222
       NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
       NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
@@ -372,7 +377,13 @@ services:
         required: false
       - path: ./secrets/company-mail.env
         required: false
+      # opens encrypted recordings, encrypts trunk passwords (service-keys.sh, docs/adr/0167)
+      - path: ./secrets/recordings.env
+        required: false
+      - path: ./secrets/trunk-secrets.env
+        required: false
     environment:
+      TRUNK_SECRET_ENCRYPTION: ${TRUNK_SECRET_ENCRYPTION:-off}
       PORT: "8090"
       HOST: 0.0.0.0
       NODE_ENV: production
@@ -785,7 +796,12 @@ services:
     build: ../../services/recordings
     image: zenconnect/recordings:dev
     restart: unless-stopped
+    env_file:
+      # RECORDING_KEYS: encrypts call and screen recordings (service-keys.sh, docs/adr/0167)
+      - path: ./secrets/recordings.env
+        required: false
     environment:
+      RECORDING_ENCRYPTION: ${RECORDING_ENCRYPTION:-off}
       RECORDINGS_ADDR: ":8108"
       DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
       NATS_URL: nats://nats:4222
@@ -809,7 +825,7 @@ services:
     read_only: true
     ports:
       - "127.0.0.1:8108:8108"
-    mem_limit: 64m
+    mem_limit: 128m
     depends_on:
       postgres:
         condition: service_healthy
@@ -826,6 +842,9 @@ services:
     env_file:
       # AI_GATEWAY_SIGNING_KEY: conv-intel's own key for the AI gateway (service-keys.sh)
       - path: ./secrets/conv-intel.env
+        required: false
+      # RECORDING_KEYS: opens encrypted recordings for transcription (docs/adr/0167)
+      - path: ./secrets/recordings.env
         required: false
     environment:
       CONV_INTEL_ADDR: ":8102"

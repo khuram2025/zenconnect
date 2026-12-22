@@ -26,6 +26,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/kbtext"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/knowledge"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/media"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/recfile"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/server"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/speech"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/store"
@@ -201,6 +202,9 @@ func run(log *slog.Logger) error {
 		log.Info("MEDIA_TOKEN_KEY not set: using a random key (tokens do not survive a restart)")
 	}
 	eng.TokenKey = []byte(key)
+	if eng.RecordingKeys, err = recfile.ParseKeys(os.Getenv("RECORDING_KEYS")); err != nil {
+		return err
+	}
 	eng.MediaURL = os.Getenv("MEDIA_STREAM_URL")
 	eng.RecordingsDir = os.Getenv("RECORDINGS_DIR")
 	eng.RecordingTenant = os.Getenv("RECORDING_AI_TENANT")

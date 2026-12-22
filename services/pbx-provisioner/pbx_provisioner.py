@@ -36,6 +36,7 @@ from nats.js.errors import NotFoundError
 
 import groups
 import render
+import trunksecrets
 
 log = logging.getLogger("pbx-provisioner")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -58,6 +59,11 @@ EDGE = f"{SIP_IP}:5060"
 KAM_RPC = ENV("KAMAILIO_RPC_URL", "http://127.0.0.1:8088/RPC")
 TRIGGER_DURABLE = "pbx-provisioner-trunk-did"
 TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*", "zc.*.pbx.group.*", "zc.*.pbx.routing.*")
+# trunk passwords stored encrypted (168): off = as they are, on = encrypt, decrypt = the way back
+TRUNK_KEYS = trunksecrets.Keys(ENV("TRUNK_SECRET_KEYS", ""))
+TRUNK_ENC = ENV("TRUNK_SECRET_ENCRYPTION", "off") or "off"
+if TRUNK_ENC not in trunksecrets.MODES:
+    raise SystemExit("TRUNK_SECRET_ENCRYPTION must be off, on or decrypt")
 # IVR flows (ivr-studio owns ZC_IVR): published flows, shared schedules, recordings, dialable IVR numbers (044)
 IVR_STREAM = "ZC_IVR"
 IVR_DURABLE = "pbx-provisioner-ivr"
@@ -132,8 +138,7 @@ def read_db():
                     "outbound_prefix, max_channels, enabled, failover_order, caller_id_name, "
                     + ", ".join(TRUNK_V2) + ", " + TRUNK_CARRIER_SQL + " FROM sip_trunks ORDER BY name, id")
         trunks = [dict(zip(cols, row)) for row in cur if row[1] in tenants]
-        cur.execute("SELECT trunk_id::text, password FROM sip_trunk_secrets")
-        secrets_ = dict(cur.fetchall())
+        secrets_, locked, reseal = trunksecrets.read(cur, TRUNK_KEYS, TRUNK_ENC, log)
         cur.execute("SELECT id::text, tenant_id::text, e164, trunk_id::text, target_type, target_value, enabled, "
                     "description, use_as_caller_id FROM did_numbers ORDER BY e164")
         dcols = ("id", "tenant_id", "e164", "trunk_id", "target_type", "target_value", "enabled", "description",
@@ -153,7 +158,14 @@ def read_db():
         read_feature_codes(cur, tenants)
         read_vm_policy(cur, tenants)
         read_csat_surveys(cur, tenants)
+    if reseal:
+        try:
+            with psycopg.connect(db_conninfo()) as conn:
+                trunksecrets.store(conn, reseal, log)
+        except psycopg.Error as e:  # calls keep working on the form that is stored; tried again on the next resync
+            log.error("stored trunk passwords could not be changed: %s", type(e).__name__)
     for tr in trunks:
+        tr["secret_locked"] = tr["id"] in locked
         tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
     for d in dids:
         tenants[d["tenant_id"]].setdefault("dids", []).append(d)
@@ -686,7 +698,12 @@ def render_all():
         # a trunk bound to an address that is not a carrier interface here gets no gateway: nothing is sent
         if tr["enabled"] and render.carrier_state(tr, CARRIER_IPS) != "missing":
             path = OUT / "gateways" / f"{render.gateway_name(tr)}.xml"
-            wanted[path] = render.gateway_xml(tr, trunk_secrets.get(tr["id"]), EDGE)
+            if tr["secret_locked"]:  # never replace a working gateway by one that cannot sign in
+                if not path.is_file():
+                    continue
+                wanted[path] = path.read_text()
+            else:
+                wanted[path] = render.gateway_xml(tr, trunk_secrets.get(tr["id"]), EDGE)
             gateways[path] = render.gateway_name(tr)
     # for pbx-control (no secrets): trunk choice for call.cmd.dial, tenant of a gateway for status events
     warn_unsupported(trunks)

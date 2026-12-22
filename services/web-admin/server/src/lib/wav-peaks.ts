@@ -1,4 +1,4 @@
-import { open, stat } from "node:fs/promises";
+import type { RecordingFile } from "./at-rest.js";
 
 /**
  * Loudness of a WAV recording in `n` slices of time, per channel, 0..100 (peak of each slice, relative to
@@ -11,9 +11,8 @@ export interface Peaks { channels: number; sample_rate: number; duration_sec: nu
 const cache = new Map<string, Peaks>();
 const CACHE_MAX = 300;
 
-export async function wavPeaks(file: string, size: number, n: number): Promise<Peaks> {
-  const st = await stat(file);
-  const key = `${file}:${st.mtimeMs}:${size}:${n}`;
+export async function wavPeaks(path: string, file: RecordingFile, n: number): Promise<Peaks> {
+  const key = `${path}:${file.mtimeMs}:${file.size}:${n}`;
   const hit = cache.get(key);
   if (hit) return hit;
   const out = await compute(file, n);
@@ -67,49 +66,43 @@ function alaw(a: number): number {
   return (a & 0x80 ? t : -t) / 32768;
 }
 
-async function compute(file: string, n: number): Promise<Peaks> {
-  const fh = await open(file, "r");
-  try {
-    const st = await fh.stat();
-    const f = await readFormat(fh, st.size);
-    const bytes = f.bits / 8;
-    if (![1, 3, 6, 7].includes(f.format) || !Number.isInteger(bytes) || bytes < 1 || f.channels < 1 || f.channels > 8) {
-      throw new Error(`unsupported WAV format ${f.format}/${f.bits}`);
-    }
-    const frame = bytes * f.channels;
-    const frames = Math.floor(f.dataLen / frame);
-    const buckets = Math.max(1, Math.min(n, frames));
-    const peaks = Array.from({ length: f.channels }, () => new Array<number>(buckets).fill(0));
-    const sample = (b: Buffer, o: number): number => {
-      if (f.format === 7) return ulaw(b[o]!);
-      if (f.format === 6) return alaw(b[o]!);
-      if (f.format === 3) return bytes === 4 ? b.readFloatLE(o) : b.readDoubleLE(o);
-      if (bytes === 1) return (b[o]! - 128) / 128;
-      if (bytes === 2) return b.readInt16LE(o) / 32768;
-      if (bytes === 3) return b.readIntLE(o, 3) / 8388608;
-      return b.readInt32LE(o) / 2147483648;
-    };
-    const chunkFrames = Math.max(1, Math.floor((256 * 1024) / frame));
-    const buf = Buffer.alloc(chunkFrames * frame);
-    for (let done = 0; done < frames; ) {
-      const want = Math.min(chunkFrames, frames - done);
-      const { bytesRead } = await fh.read(buf, 0, want * frame, f.dataStart + done * frame);
-      const got = Math.floor(bytesRead / frame);
-      if (got === 0) break;
-      for (let i = 0; i < got; i++) {
-        const k = Math.min(buckets - 1, Math.floor(((done + i) * buckets) / frames));
-        for (let c = 0; c < f.channels; c++) {
-          const v = Math.abs(sample(buf, i * frame + c * bytes));
-          if (v > peaks[c]![k]!) peaks[c]![k] = v;
-        }
-      }
-      done += got;
-    }
-    return {
-      channels: f.channels, sample_rate: f.rate, duration_sec: Math.round((frames / f.rate) * 100) / 100, buckets,
-      peaks: peaks.map((p) => p.map((v) => Math.min(100, Math.round(v * 100)))),
-    };
-  } finally {
-    await fh.close();
+async function compute(fh: RecordingFile, n: number): Promise<Peaks> {
+  const f = await readFormat(fh, fh.size);
+  const bytes = f.bits / 8;
+  if (![1, 3, 6, 7].includes(f.format) || !Number.isInteger(bytes) || bytes < 1 || f.channels < 1 || f.channels > 8) {
+    throw new Error(`unsupported WAV format ${f.format}/${f.bits}`);
   }
+  const frame = bytes * f.channels;
+  const frames = Math.floor(f.dataLen / frame);
+  const buckets = Math.max(1, Math.min(n, frames));
+  const peaks = Array.from({ length: f.channels }, () => new Array<number>(buckets).fill(0));
+  const sample = (b: Buffer, o: number): number => {
+    if (f.format === 7) return ulaw(b[o]!);
+    if (f.format === 6) return alaw(b[o]!);
+    if (f.format === 3) return bytes === 4 ? b.readFloatLE(o) : b.readDoubleLE(o);
+    if (bytes === 1) return (b[o]! - 128) / 128;
+    if (bytes === 2) return b.readInt16LE(o) / 32768;
+    if (bytes === 3) return b.readIntLE(o, 3) / 8388608;
+    return b.readInt32LE(o) / 2147483648;
+  };
+  const chunkFrames = Math.max(1, Math.floor((256 * 1024) / frame));
+  const buf = Buffer.alloc(chunkFrames * frame);
+  for (let done = 0; done < frames; ) {
+    const want = Math.min(chunkFrames, frames - done);
+    const { bytesRead } = await fh.read(buf, 0, want * frame, f.dataStart + done * frame);
+    const got = Math.floor(bytesRead / frame);
+    if (got === 0) break;
+    for (let i = 0; i < got; i++) {
+      const k = Math.min(buckets - 1, Math.floor(((done + i) * buckets) / frames));
+      for (let c = 0; c < f.channels; c++) {
+        const v = Math.abs(sample(buf, i * frame + c * bytes));
+        if (v > peaks[c]![k]!) peaks[c]![k] = v;
+      }
+    }
+    done += got;
+  }
+  return {
+    channels: f.channels, sample_rate: f.rate, duration_sec: Math.round((frames / f.rate) * 100) / 100, buckets,
+    peaks: peaks.map((p) => p.map((v) => Math.min(100, Math.round(v * 100)))),
+  };
 }

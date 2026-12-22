@@ -105,7 +105,8 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 1. Open Services > Recording and AI.
 2. Under "Call recording" choose what to "Record" (all calls, queues only, or by extension) and "Keep recordings for (days)".
 3. Press "Save recording policy".
-4. Under "Transcripts, summaries and scoring" choose whether to "Analyse calls" and when the "Transcript after the call" is made, then "Save".
+4. To record agents' screens as well, check the law and your agreements with staff first. Then under "Screen recording" choose whose screens and for how many days, read the "Notice" your agents must agree to, and press "Save". It needs "Encrypted storage" to be on for recordings.
+5. Under "Transcripts, summaries and scoring" choose whether to "Analyse calls" and when the "Transcript after the call" is made, then "Save".
 
 **Done when:** New calls show a recording (and, when analysed, a transcript) in Team call history.
 
@@ -210,7 +211,7 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 - **AI models and keys** (Services > AI models and keys): The AI providers' keys and which model each AI task uses. Company admins only.
 - **Desk phones** (Administration > Desk phones): Desk phones that set themselves up from the system: add a phone by its MAC address and assign it to an extension.
 - **Team call history** (Contact center > Team call history): Every call with its path, outcome and recording; open a call to hear it and read its transcript and summary.
-- **Recording and AI** (Services > Recording and AI): Which calls are recorded and for how long, and whether calls get transcripts, summaries, scores and trackers.
+- **Recording and AI** (Services > Recording and AI): Which calls and screens are recorded and for how long, whether they are stored encrypted, and whether calls get transcripts, summaries, scores and trackers.
 - **Audit log** (Services > Audit log): Who changed what and when, including every AI action. The log is chained, so a removed or edited row shows up.
 - **System** (Audit log > System): The health of the services, backups, the licence and the history of settings changes.
 - **Customer data** (Audit log > Customer data): Erase one customer's data on request, and set how long each kind of customer data is kept. Previews show what would go; only a salted fingerprint of an erasure request is kept.

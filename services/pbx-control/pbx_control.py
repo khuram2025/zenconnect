@@ -43,6 +43,8 @@ the call/extension (else tenant_mismatch):
                                     already, channel_roles}. pause/resume = uuid_record mask/unmask; resume is refused
                                     while a PCI pause holds the call; a start then records masked (state paused, pci).
                                     stop on a call not recording -> not_recording.
+  zc.<tid>.call.cmd.parties        {call_id} -> {ok, extensions, pci}: the extensions on the call now (not the ones it was
+                                    transferred away from) and whether a payment pause holds it (ADR 0169)
   zc.<tid>.pbx.cmd.device_check_sync {extension, sip_domain, event}
   zc.<tid>.pbx.cmd.vm_list         {extension} -> {ok, extension, new, total, messages:[{id, folder, created_at, read_at,
                                     caller_name, caller_number, duration_seconds, path}]}, newest first; path is relative
@@ -2553,6 +2555,31 @@ class Control:
             await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused false")
         return {"ok": True, "recording_masked": masked, "streams": n}
 
+    async def payment_step(self, tid, req, pause):
+        """pci_pause and pci_resume, then call.payment_pause for the screen recorder. The event waits for NATS, so it
+        goes out only after everything that hides the payment. A pause is announced with the time it was asked for,
+        and also when pci() failed on the way: the payment may go on all the same."""
+        at, out = now_iso(), None
+        try:
+            out = await self.pci(tid, req, pause)
+            return out
+        finally:
+            call_id = req.get("call_id")
+            known = isinstance(call_id, str) and UUID_RE.match(call_id)
+            refused = out is not None and out.get("code") in ("invalid", "call_gone", "tenant_mismatch")
+            if known and not refused and (pause or out is not None):
+                await self.publish(tid, "payment_pause", {"call_id": call_id, "paused": pause,
+                                                          "at": at if pause else now_iso()}, call_id)
+
+    async def parties(self, tid, req):
+        """Who is on a call now, for the screen recorder: an agent who passed the call on is no longer recorded."""
+        call_id = req.get("call_id")
+        err = await self.check_call(tid, call_id)
+        if err:
+            return err
+        return {"ok": True, "extensions": sorted(await self.call_parties(tid, call_id)),
+                "pci": await self.getvar(call_id, "zc_pci_paused") == "true"}
+
     async def mask_if_paused(self, call_id, path):
         """A recording started while a payment pause holds the call: mask it, or stop it when it cannot be
         masked, so card details are never recorded. pci_resume unmasks it. True when a pause holds the call."""
@@ -3017,7 +3044,10 @@ class Control:
         roles = e.get("variable_zc_rec_roles")
         roles = roles.split(",") if roles else self.rec_roles(call)
         direction = e.get("variable_zc_rec_direction") or (call.direction if call else None)
-        await self.publish(tid, "recording_ready", {"call_id": u, "path": rel, "duration_sec": dur, "channels": ch,
+        # When the audio began, so a screen recording can be lined up with it (the file plays from there).
+        stopped = as_int(e.get("Event-Date-Timestamp"))
+        started = ts(stopped - round(dur * 1e6)) if stopped and dur else None
+        await self.publish(tid, "recording_ready", {"call_id": u, "path": rel, "duration_sec": dur, "channels": ch, "started_at": started,
                                                     "direction": direction, "channel_roles": roles,
                                                     "reason": e.get("variable_zc_rec_reason") or "extension_setting"}, u)
 
@@ -3177,6 +3207,8 @@ class Control:
                 reply = await self.cancel_bridge(tid, req)
             elif (area, action) == ("call", "queue_media"):
                 reply = await self.cmd_queue_media(tid, req)
+            elif (area, action) == ("call", "parties"):
+                reply = await self.parties(tid, req)
             elif (area, action) == ("call", "callback"):
                 reply = await self.callback(tid, req)
             elif (area, action) == ("call", "queue_notify"):
@@ -3190,9 +3222,9 @@ class Control:
             elif (area, action) == ("call", "media_stream_stop"):
                 reply = await self.media_stream_stop(tid, req)
             elif (area, action) == ("call", "pci_pause"):
-                reply = await self.pci(tid, req, True)
+                reply = await self.payment_step(tid, req, True)
             elif (area, action) == ("call", "pci_resume"):
-                reply = await self.pci(tid, req, False)
+                reply = await self.payment_step(tid, req, False)
             elif (area, action) == ("call", "recording"):
                 reply = await self.recording(tid, req)
             elif (area, action) == ("call", "dial"):

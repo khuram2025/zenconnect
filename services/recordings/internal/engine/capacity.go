@@ -78,6 +78,10 @@ func (c *Capacity) usage(ctx context.Context, dir string) (int64, error) {
 	}
 	var total int64
 	err = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		// Files come and go while this runs (deletion, encryption): one that is gone takes no space.
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -88,6 +92,9 @@ func (c *Capacity) usage(ctx context.Context, dir string) (int64, error) {
 			return nil
 		}
 		f, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
