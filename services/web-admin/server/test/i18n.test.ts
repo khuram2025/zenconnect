@@ -122,6 +122,15 @@ describe("what the server says", () => {
     setTexts("en", server, Object.keys(server));
     expect(fromServer("Room 7002 already exists")).toBe("Room 7002 already exists");
   });
+  it("translates the server's own phrases inside a sentence, but never a name", () => {
+    const server = { "{0} is already {1} here{2}": "الرقم {0} مستخدم هنا بالفعل: {1}{2}", "a queue": "قائمة انتظار", "Menu {0} is not in the files": "القائمة {0} غير موجودة في الملفات",
+      "{0}key {1} is left out: {2}": "{0}تُرك المفتاح {1}: {2}", "It is empty": "الملف فارغ", "{0} is left out": "{0} متروك" };
+    setTexts("ar", { ...server, Support: "الدعم" }, Object.keys(server));
+    expect(fromServer("8001 is already a queue here (Support)")).toBe("الرقم 8001 مستخدم هنا بالفعل: قائمة انتظار\u2068 (Support)\u2069");
+    expect(fromServer("key 3 is left out: Menu 2 is not in the files")).toBe("تُرك المفتاح 3: القائمة 2 غير موجودة في الملفات");
+    expect(fromServer("Support is left out")).toContain("Support");
+    expect(fromServer("users.csv: It is empty")).toContain("الملف فارغ");
+  });
   it("has the web-admin server's texts in the list to translate", () => {
     expect(screenTexts().get("You cannot delete your own account")?.files).toContain("server/routes/users.ts");
   });

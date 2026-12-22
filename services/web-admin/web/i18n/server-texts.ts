@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { calleeName, children, isStr, parse, type Node } from "./messages.ts";
 
 /** Calls whose text arguments are shown to the reader, by position. */
-const CALLS = new Map<string, number[]>(Object.entries({ badRequest: [0], forbidden: [0], conflict: [1], fail: [0, 1, 2], Problem: [2, 3], min: [1], max: [1], length: [1], regex: [1], refine: [1], gt: [1], gte: [1], lt: [1], lte: [1], int: [0], item: [1, 3], push: [0, 1], verdict: [1], email: [0], uuid: [0], nonempty: [0] }));
+const CALLS = new Map<string, number[]>(Object.entries({ badRequest: [0], forbidden: [0], conflict: [1], fail: [0, 1, 2], Problem: [2, 3], FileError: [0], min: [1], max: [1], length: [1], regex: [1], refine: [1], gt: [1], gte: [1], lt: [1], lte: [1], int: [0], item: [1, 3], push: [0, 1], verdict: [1], email: [0], uuid: [0], nonempty: [0] }));
 const PROPS = new Set(["message", "detail", "title", "hint", "label", "description", "reason", "note", "error", "summary", "warning", "text", "name"]);
 
 /** Texts and templates in an expression: `a ? "x" : \`y ${z}\`` holds two. */
@@ -63,6 +63,13 @@ const EXTRA = [
   ...["administrator", "line", "number", "queue", "schedule", "published menu", "connection", "channel", "provider key", "published document", "published AI agent", "call", "agent", "alert channel"].flatMap((w) => [`{0} ${w}`, `{0} ${w}s`]),
   "{0} people",
   "At least {0} characters",
+  // Ends of sentences that take a phrase of the server's own (fromServer translates those inside the sentence).
+  ...["listen", "whisper", "join calls", "has another shift at that time", "has time off at that time", "an extension", "a queue",
+    "a ring group", "a phone menu", "a paging group", "a dial code", "a menu that is not in the file", "a task that is not in the file",
+    "a queue chosen while the call runs", "a person chosen while the call runs", "a number worked out while the call runs",
+    "another call flow", "ends the call", "plays the menu again", "it points at itself", "that kind of destination isn't available here",
+    "the outside number {0} needs a country code", "voicemail of {0} ({1})"],
+  "There is no extension and no e-mail address: type an extension",
   // deploy/compose/migrations/048_feature_codes.sql and 056_conference_access.sql
   "Listen to your own voicemail",
   "Leave a voicemail for an extension: code + extension",

@@ -114,6 +114,14 @@ export const td = _d;
 let patterns: { key: string; re: RegExp }[] | null = null;
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/** What stands in a sentence's gap: "3 lines" and the server's own phrases ("a queue", "Menu 2 is not in the files")
+ *  are translated too; a name stays as it is, so only whole phrases in small letters or with enough words of their own count. */
+function part(x: string): string {
+  if (/^\d+ [a-z]/.test(x) || (/^[a-z]/.test(x) && serverKeys.includes(x))) return fromServer(x);
+  const phrase = patterns!.some(({ key, re }) => key.replace(/\{\d+\}/g, "").trim().length >= 12 && re.test(x));
+  return phrase ? fromServer(x) : isolate(x);
+}
+
 /**
  * A sentence the server wrote (it always writes English): an error, a hint, a set-up step. Translated when the
  * catalogue knows it, also with names and numbers in it: "Room 7002 already exists" is "Room {0} already exists".
@@ -133,10 +141,13 @@ export function fromServer<T>(v: T): T {
     const m = re.exec(v);
     if (!m) continue;
     const values: string[] = [];
-    // "3 lines" inside a sentence is a phrase of its own; a name stays as it is.
-    [...key.matchAll(/\{(\d+)\}/g)].forEach((h, i) => { const x = m[i + 1]!; values[Number(h[1])] = /^\d+ [a-z]/.test(x) ? fromServer(x) : isolate(x); });
+    [...key.matchAll(/\{(\d+)\}/g)].forEach((h, i) => { values[Number(h[1])] = part(m[i + 1]!); });
     return fill(parseMessage(texts[key]!), values).map(show).join("") as T;
   }
+  // "users.csv: It is empty": what it is about, then a sentence of its own.
+  const [, about, rest] = /^([^:]+): (.+)$/s.exec(v) ?? [];
+  const said = rest && fromServer(rest);
+  if (said && said !== rest) return `${isolate(about!)}: ${said}` as T;
   return v;
 }
 
