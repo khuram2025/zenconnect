@@ -596,7 +596,12 @@ func (e *Engine) OnCall(ctx context.Context, ev CallEvent) {
 	defer e.unlock(ctx)
 	a := e.byCall[ev.CallID]
 	if a == nil && ev.AttemptID != "" {
-		if a = e.attempts[ev.AttemptID]; a != nil && a.CallID == "" && ev.CallID != "" {
+		// Preview: the agent may answer in the phone app, whose own leg then carries the call instead of the one
+		// the originate reply named (pbx-control alert_first). That first leg leaves no events.
+		a = e.attempts[ev.AttemptID]
+		moved := a != nil && ev.Kind == "answered" && a.Mode == compliance.ModePreview && a.AnsweredAt == nil
+		if a != nil && ev.CallID != "" && (a.CallID == "" || moved) {
+			delete(e.byCall, a.CallID)
 			a.CallID = ev.CallID
 			e.byCall[ev.CallID] = a
 		}

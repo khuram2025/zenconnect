@@ -119,7 +119,7 @@ export function client(app: App) {
     post: (u: string, b: unknown = {}, h?: Record<string, string>) => call("POST", u, b, h),
     patch: (u: string, b: unknown) => call("PATCH", u, b),
     put: (u: string, b: unknown) => call("PUT", u, b),
-    del: (u: string) => call("DELETE", u),
+    del: (u: string, h?: Record<string, string>) => call("DELETE", u, undefined, h),
     login: (email: string, password: string) => call("POST", "/auth/login", { email, password }),
     /** Headers a signed-in browser sends, for raw app.inject calls. */
     headers: (): Record<string, string> => ({ ...(cookie ? { cookie } : {}), "x-requested-with": "zenconnect" }),

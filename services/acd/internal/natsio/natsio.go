@@ -356,6 +356,14 @@ func HandleCommand(ctx context.Context, m Engines, subject string, body []byte) 
 			return CommandReply{Code: "invalid", Message: "call_id or contact_id is required"}
 		}
 		return e.RequestCallback(req.CallID, req.ContactID)
+	case "position":
+		var req struct {
+			CallID string `json:"call_id"`
+		}
+		if err := strictDecode(env.Data, &req); err != nil || req.CallID == "" {
+			return CommandReply{Code: "invalid", Message: "call_id is required"}
+		}
+		return e.CallerPosition(req.CallID)
 	case "stats":
 		var req struct {
 			QueueID string `json:"queue_id"`

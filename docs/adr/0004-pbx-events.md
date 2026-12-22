@@ -275,6 +275,15 @@ common at first; the dialer treats `unknown` as a live answer.
   bridged to. Anyone else gets `not_your_call`, also an agent who already transferred it away.
 - `answer` is refused (`unsupported`), because the phone answers.
 
+**`zc.<tid>.phone.offer`** (published by pbx-control for the phone app's call alerts; no reply)
+
+`{attempt, extension, ringing, seconds, source}`: a call is ringing (`ringing: true`) or has stopped
+ringing (`false`) for this extension. `source` is `direct`, `queue`, `group`, `campaign` or `callback`. There is
+no caller number in it. web-admin turns it into a push message to the paired web phones of that extension, whose
+app then registers and asks for the call by its `attempt`. pbx-control accepts one app per attempt, only for an
+extension the call was offered to and only while it rings; see `services/pbx-control/phonealerts.py` and
+`services/web-admin/docs/phone-web-app.md`.
+
 **`zc.<tid>.pbx.cmd.device_check_sync`** (desk-phone config push)
 
 Request fields: `extension`, `sip_domain`, `event`. `event` is one of

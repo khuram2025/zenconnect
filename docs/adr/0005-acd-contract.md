@@ -429,6 +429,23 @@ each round starting after the last member of the round before.
   Analytics and shows supervisors a banner. E-mail for these events is later work (pbx-control's
   `queue_notify` is per contact).
 
+### 15. What waiting callers are told (improvement plan phase 3, migration 155)
+
+- Queue fields: `announce_position`, `announce_wait`, `announce_hold_message` (all false by default),
+  `announce_interval_seconds` (0 = once, or 20-600, default 60; counted from the end of the last one),
+  `announce_languages` (`caller` = the caller's language, else `prompt_language`; `both` = that one, then the
+  other) and `comfort_prompts` (at most 14 recording names, played in turn after `comfort_prompt`).
+- The enqueue reply's `media` carries `comfort_prompts` and `announce {position, wait, hold_message,
+  interval_seconds, languages}`; `announce` is left out when all three are off.
+- Just before each announcement pbx-control asks `zc.<tid>.queue.cmd.position {call_id}`. Reply: `{ok, contact_id,
+  queue_id, status: waiting|offered, position, expected_wait_seconds}` or `{ok: false, code: "not_waiting"}`.
+  Nothing is said while an agent's phone rings (`offered`), and a caller is never told a worse place than before.
+- `expected_wait_seconds` = place in line x average handling time (last 50 calls, talk + wrap-up) / agents working
+  in the queue. An agent who also serves other queues with waiting callers counts for a part. It is `null`, and
+  not spoken, with fewer than three finished calls to go by or no working agent.
+- The spoken sentences ship with pbx-provisioner (`sounds/<lang>/queue/<name>.wav`, texts in `sounds/texts/`), one
+  whole sentence per number, English and Arabic. `services/pbx-control/queueannounce.py` lists the names.
+
 ## Consequences
 
 - Routing logic is plain Go code with a fake clock, so the plan's acceptance

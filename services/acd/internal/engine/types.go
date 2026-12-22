@@ -53,15 +53,28 @@ func ValidRecording(m string) bool {
 // QueueMedia tells pbx-control what a waiting caller hears and whether the
 // call may be recorded (enqueue reply and call.cmd.queue_media).
 type QueueMedia struct {
-	IntroPrompt            string   `json:"intro_prompt,omitempty"`
-	ComfortPrompt          string   `json:"comfort_prompt,omitempty"`
-	ComfortIntervalSeconds int      `json:"comfort_interval_seconds,omitempty"`
-	Languages              []string `json:"languages,omitempty"` // prompt languages to try, in order
-	Recording              string   `json:"recording"`
-	OptOutDigit            string   `json:"opt_out_digit,omitempty"`
+	IntroPrompt            string `json:"intro_prompt,omitempty"`
+	ComfortPrompt          string `json:"comfort_prompt,omitempty"`
+	ComfortIntervalSeconds int    `json:"comfort_interval_seconds,omitempty"`
+	// ComfortPrompts are further recordings, played in turn after ComfortPrompt.
+	ComfortPrompts []string  `json:"comfort_prompts,omitempty"`
+	Announce       *Announce `json:"announce,omitempty"`
+	Languages      []string  `json:"languages,omitempty"` // prompt languages to try, in order
+	Recording      string    `json:"recording"`
+	OptOutDigit    string    `json:"opt_out_digit,omitempty"`
 	// Callback key and confirmation prompt, set when the queue offers callbacks.
 	CallbackDigit  string `json:"callback_digit,omitempty"`
 	CallbackPrompt string `json:"callback_prompt,omitempty"`
+}
+
+// Announce is what pbx-control tells a waiting caller with the built-in
+// phrases. The numbers come from queue.cmd.position at the time it speaks.
+type Announce struct {
+	Position        bool   `json:"position"`
+	Wait            bool   `json:"wait"`
+	HoldMessage     bool   `json:"hold_message"`
+	IntervalSeconds int    `json:"interval_seconds"` // 0 = once, on entry
+	Languages       string `json:"languages"`        // caller or both
 }
 
 // AgentState is one of the ADR 0005 agent states.
@@ -159,9 +172,16 @@ type QueueConfig struct {
 	IntroPrompt            string // recording name, played once on entry
 	ComfortPrompt          string // recording name, played every ComfortIntervalSeconds
 	ComfortIntervalSeconds int
-	PromptLanguage         string // fallback prompt language (default en)
-	Recording              string // policy (default), off, opt_out
-	OptOutDigit            string // key for opt_out (default 3)
+	ComfortPrompts         []string // further comfort recordings, played in turn
+	// Announcements with the built-in phrases (ADR 0005 section 15).
+	AnnouncePosition        bool
+	AnnounceWait            bool
+	AnnounceHoldMessage     bool
+	AnnounceIntervalSeconds int
+	AnnounceLanguages       string // caller or both
+	PromptLanguage          string // fallback prompt language (default en)
+	Recording               string // policy (default), off, opt_out
+	OptOutDigit             string // key for opt_out (default 3)
 	// Supervisors and notifications (ADR 0005 section 13).
 	SupervisorExtensions []string
 	NotifyEmails         []string

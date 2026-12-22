@@ -327,6 +327,27 @@ func TestPreviewAutoDialOnce(t *testing.T) {
 	}
 }
 
+// The agent answers in the phone app: its own leg carries the call, under another call id than the reply named.
+func TestPreviewAnsweredInThePhoneApp(t *testing.T) {
+	h := newHarness(t, "preview", 3)
+	ctx := context.Background()
+	h.e.Tick(ctx)
+	a, _, err := h.e.PreviewNext(ctx, "c1", "1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.e.PreviewDial(ctx, a.ID, "1001"); err != nil {
+		t.Fatal(err)
+	}
+	h.e.OnCall(ctx, CallEvent{Kind: "answered", CallID: "app-leg", AttemptID: a.ID, At: h.now})
+	h.now = h.now.Add(time.Minute)
+	h.ev("ended", "app-leg", nil)
+	got, _ := h.st.GetAttempt(ctx, "t", a.ID)
+	if got.CallID != "app-leg" || got.AnsweredAt == nil || got.Outcome != OutPreviewEnded {
+		t.Fatalf("attempt %+v", got)
+	}
+}
+
 func TestPreviewFlow(t *testing.T) {
 	h := newHarness(t, "preview", 3)
 	ctx := context.Background()

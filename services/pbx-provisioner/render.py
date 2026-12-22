@@ -92,6 +92,7 @@ def phone_offer(enabled, ext, dom):
     return (f"""
         <action application="set" data="ignore_early_media=true"/>
         <action application="set" data="zc_phone_ext={ext}"/>
+        <action application="set" data="zc_phone_source=direct"/>
         <action application="set" data="zc_phone_attempt=${{create_uuid()}}"/>
         <action application="ring_ready"/>""",
             f",pickup/zcphone_{ext}_${{zc_phone_attempt}}@{dom},[process_cdr=false]loopback/app=park")
@@ -155,7 +156,9 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
     </extension>
 {caller_xml(t)}
     <!-- The pickup target belongs to this caller's own extension and a single
-         bridge attempt. An old alert can never pick up the next waiting call. -->
+         bridge attempt. An old alert can never pick up the next waiting call.
+         Without a pickup leg the alert may be for a call pbx-control placed itself (queue,
+         campaign, callback): it checks the attempt, then connects or refuses this parked leg. -->
     <extension name="phone_app_resume">
       <condition field="destination_number" expression="^[*]981[*]([0-9a-f-]{{36}})$">
         <action application="set" data="zc_resume_id=$1" inline="true"/>
@@ -163,6 +166,9 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
       <condition field="${{zc_dir}}:${{zc_caller_ext}}" expression="^internal:[0-9]{{3,6}}$" break="on-true">
         <action application="set" data="zen_route=phone_resume"/>
         <action application="pickup" data="zcphone_${{zc_caller_ext}}_${{zc_resume_id}}@{dom}"/>
+        <action application="set" data="park_timeout=6:CALL_REJECTED"/>
+        <action application="event" data="Event-Subclass=zc::phone,Event-Name=CUSTOM,zc_action=resume"/>
+        <action application="park"/>
       </condition>
       <condition>
         <action application="hangup" data="CALL_REJECTED"/>

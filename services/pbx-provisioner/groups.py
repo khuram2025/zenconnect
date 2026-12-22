@@ -281,9 +281,46 @@ def _leg(m, dom, secs):
     return f"[leg_timeout={secs}]loopback/{m['external']}/{dom}"
 
 
-def _bridge(g, members, dom):
+def _app_legs(members, dom, secs, push):
+    """Alert legs for the members whose web phone app takes alerts (render.phone_offer): pbx-control reads the
+    extensions from these pickup legs and pushes. The parked leg keeps the call ringing while an app starts; it is left
+    out when no such member takes ring-group calls now."""
+    apps = [m["ext"] for m in members if m.get("ext") in push]
+    if not apps:
+        return ""
+    legs = "".join(f",[leg_timeout={secs}]${{cond(${{hash(select/zc_rg/{e}@{dom})}}x == 0x ? error/USER_BUSY : "
+                   f"pickup/zcphone_{e}_${{zc_phone_attempt}}@{dom})}}" for e in apps)
+    states = "".join(f"${{hash(select/zc_rg/{e}@{dom})}}" for e in apps)
+    return legs + (f",[process_cdr=false,leg_timeout={secs}]${{cond({states}x == {'0' * len(apps)}x ? "
+                   "error/USER_BUSY : loopback/app=park)}")
+
+
+def _bridge(g, members, dom, push=frozenset()):
     secs = int(g["ring_seconds"])
     pk = f",pickup/{g['pickup_key']}" if g.get("pickup_key") else ""
+    apps = any(m.get("ext") in push for m in members)
+    if apps:
+        # a member who declines ends only their own turn (hunt, round robin); ring all goes on ringing the others
+        alert = """
+        <action application="set" data="ignore_early_media=true"/>
+        <action application="set" data="zc_phone_source=group"/>
+        <action application="set" data="zc_phone_attempt=${create_uuid()}"/>
+        <action application="ring_ready"/>"""
+        done = ""
+        if g["strategy"] == "ring_all":
+            turns = [(",".join(_leg(m, dom, secs) for m in members) + pk, members)]
+        else:  # one bridge per turn: the app is alerted when its own turn starts
+            turns = [(_leg(m, dom, secs) + pk, [m]) for m in members] * max(1, int(g.get("rounds") or 1))
+            alert += """
+        <action application="set" data="fail_on_single_reject=USER_BUSY,CALL_REJECTED"/>"""
+            done = """
+        <action application="unset" data="fail_on_single_reject"/>"""
+        out = alert + f"""
+        <action application="set" data="call_timeout={secs}"/>"""
+        for legs, who in turns:
+            out += f"""
+        <action application="bridge" data={a(legs + _app_legs(who, dom, secs, push))}/>"""
+        return out + done
     if g["strategy"] == "ring_all":
         legs = ",".join(_leg(m, dom, secs) for m in members) + pk
         timeout = secs
@@ -297,6 +334,7 @@ def _bridge(g, members, dom):
 
 
 def ring_group_xml(t, g):
+    push = frozenset(e["ext"] for e in t["extensions"] if e.get("phone_push"))
     dom, num = t["sip_domain"], g["number"]
     members = [m for m in g["members"] if ("ext" in m and NUM_RE.match(m["ext"])) or ("external" in m and EXT_NUM_RE.match(m["external"]))]
     parts = []
@@ -334,16 +372,16 @@ def ring_group_xml(t, g):
             rot = members[k:] + members[:k]
             body += f"""
       <condition field="${{hash(select/{dom}-zcrr/{num})}}" expression="^{k}$" break="on-true">
-        <action application="hash" data="insert/{dom}-zcrr/{num}/{(k + 1) % n}"/>{_bridge(g, rot, dom)}{noans}
+        <action application="hash" data="insert/{dom}-zcrr/{num}/{(k + 1) % n}"/>{_bridge(g, rot, dom, push)}{noans}
       </condition>"""
         body += f"""
       <condition>
-        <action application="hash" data="insert/{dom}-zcrr/{num}/1"/>{_bridge(g, members, dom)}{noans}
+        <action application="hash" data="insert/{dom}-zcrr/{num}/1"/>{_bridge(g, members, dom, push)}{noans}
       </condition>
     </extension>"""
     else:
         body += f"""
-      <condition>{_bridge(g, members, dom)}{noans}
+      <condition>{_bridge(g, members, dom, push)}{noans}
       </condition>
     </extension>"""
     return "".join(parts) + body

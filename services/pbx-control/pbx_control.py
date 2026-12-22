@@ -103,7 +103,10 @@ import extstatus
 import featurecodes
 import vmretention
 import ivr
+import phonealerts
+import queueannounce
 import queuenotify
+import voicemailtext
 
 log = logging.getLogger("pbx-control")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -125,15 +128,19 @@ QUEUE_PROMPT_DIRS = (  # (as pbx-control sees it, as FreeSWITCH sees it): queue 
     (Path(ENV("ZEN_DIR", "/zen")) / "queue" / "prompts", ENV("FS_QUEUE_DIR", "/etc/freeswitch/zen/queue") + "/prompts"),
     (Path(ENV("ZEN_DIR", "/zen")) / "ivr" / "prompts", ENV("FS_IVR_DIR", "/etc/freeswitch/zen/ivr") + "/prompts"),
 )
+SOUNDS_DIR = (Path(ENV("ZEN_DIR", "/zen")) / "sounds",  # built-in prompts, put there by pbx-provisioner
+              ENV("FS_SOUNDS_DIR", "/etc/freeswitch/zen/sounds"))
+ANNOUNCE_RETRY_S = 10.0  # an agent's phone is ringing for the caller: ask for the place in line again after this
 QUEUE_MEDIA_DELAY = float(ENV("QUEUE_MEDIA_DELAY_S", "0.5"))  # let the hold music start before the intro
 RING_ALL_MAX = 50
 ESL_EVENTS = ("DTMF RELOADXML CHANNEL_HOLD CHANNEL_UNHOLD RECORD_START RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
               "CHANNEL_HANGUP_COMPLETE CHANNEL_EXECUTE_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency zc::ivr vm::maintenance zc::trunk "
               "sofia::gateway_state "
-              "sofia::register sofia::unregister sofia::expire zc::feature")
+              "sofia::register sofia::unregister sofia::expire zc::feature zc::phone")
 REG_EVENTS = ("sofia::register", "sofia::unregister", "sofia::expire")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(r"^[0-9]{3,6}$")
+PICKUP_LEG_RE = re.compile(r"pickup/zcphone_([0-9]{3,6})_")  # app alert legs in a bridge (render.phone_offer, groups.py)
 QUEUE_RE = re.compile(r"^80[0-9]{2}$")
 QNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.-]{0,63}$")  # ACD queue name (handoff by name)
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,64}$")
@@ -393,6 +400,12 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def cmd_envelope(tid, typ, subject, data):
+    """A CloudEvents request to another service."""
+    return {"specversion": "1.0", "id": uuid7(), "type": typ, "source": SOURCE, "time": now_iso(), "tenantid": tid,
+            "subject": subject, "datacontenttype": "application/json", "dataschema": f"{typ}/v1", "data": data}
+
+
 def uuid7():
     ms = time.time_ns() // 1_000_000
     rnd = int.from_bytes(os.urandom(10), "big")
@@ -581,6 +594,7 @@ class Call:
         self.first_bridge = None
         self.peer_ext = None     # the extension this A-leg is bridged to now (see call_parties)
         self.pickup_extension = None
+        self.dialed = None       # agent-first call answered in the phone app: the number it is for
         self.dial = False        # placed by call.cmd.dial: the customer answers, not an extension
         self.app_answered = False  # answered by an application (queue, IVR, voicemail...), not by a bridge
         self.started = self.answered = False
@@ -620,6 +634,8 @@ class Control:
         self.xs = extstatus.ExtStatus(self)   # extension status globals for call handling (023-025, 036)
         self.fc = featurecodes.FeatureCodes(self, uuid7, now_iso)  # *3 status, *62/*63, hot desking (048/049)
         self.vmr = vmretention.Retention(self, vmretention.Db(self.fc.db))  # voicemail retention (057)
+        self.vmtext = voicemailtext.VoicemailText(  # voicemail to text (156)
+            self, voicemailtext.Db(self.fc.db), queuenotify.FS_VOICEMAIL_DIR, cmd_envelope)
         self.registered = {}     # (tid, ext) -> a phone is registered (last state published)
         self.trunk_events = TrunkEvents()
         self.trunk_quiet = {}    # (trunk_id, kind, direction) -> time of the last limit/cps/call_failed row
@@ -627,6 +643,9 @@ class Control:
         self.signal_queue = asyncio.Queue(maxsize=1024)
         self.signal_writer = None
         self.callbacks = {}      # callback agent leg uuid -> {tid, contact_id, queue_id, attempt, answered, bridged}
+        self.alerts = phonealerts.PhoneAlerts(self)  # push alerts for the calls placed from here
+        self.app_first = {}      # agent-first leg uuid -> alert attempt, until a phone answers
+        self.replaced = {}       # agent-first legs given up because the app answered instead (no events) -> its channel
         self.rings = {}          # agent-first call id -> several registered phones ringing at once (ring_phones)
         self.mailer = queuenotify.Mailer(self)   # queue notifications and voicemail e-mail (durable spool)
 
@@ -835,6 +854,8 @@ class Control:
             "destination_number": urllib.parse.unquote(e.get("Caller-Destination-Number") or "") or None,
             "extensions": list(call.extensions),
         }
+        if call.dialed and phonealerts.RESUME_RE.match(d["destination_number"] or ""):
+            d["destination_number"] = call.dialed  # answered in the phone app, whose own leg dialled *981*...
         if e.get("variable_zc_did"):
             d["did"] = e["variable_zc_did"]  # the number the caller dialled (carrier calls)
         if e.get("variable_zc_contact_id"):
@@ -851,6 +872,8 @@ class Control:
         u = e.get("Unique-ID")
         if u in self.calls:
             return self.calls[u]
+        if u in self.replaced or self.alerts.ours(e):
+            return None  # the phone app answering a call placed from here (phonealerts.py)
         tid = tenant_of(e)
         if not tid or not e.get("Channel-Name", "").startswith("sofia/internal/"):
             return None
@@ -894,25 +917,27 @@ class Control:
         active = self.__dict__.setdefault("_phone_alerts", {})
         if start:
             tid = e.get("variable_zc_tenant_id", "")
-            ext = e.get("variable_zc_phone_ext", "")
             attempt = e.get("variable_zc_phone_attempt", "")
-            if not (UUID_RE.fullmatch(tid) and UUID_RE.fullmatch(attempt) and EXT_RE.fullmatch(ext)
-                    and f"pickup/zcphone_{ext}_" in e.get("Application-Data", "")
+            # one extension, or the ring group members this bridge rings (groups.py)
+            exts = list(dict.fromkeys(PICKUP_LEG_RE.findall(e.get("Application-Data", ""))))
+            if not (UUID_RE.fullmatch(tid) and UUID_RE.fullmatch(attempt) and exts
                     and e.get("variable_domain_name") == self.domain(tid)):
                 return
-            if active.get(u) == (tid, ext, attempt):
+            source = "group" if e.get("variable_zc_phone_source") == "group" else "direct"
+            if active.get(u) == (tid, exts, attempt, source):
                 return
-            active[u] = (tid, ext, attempt)
+            active[u] = (tid, exts, attempt, source)
         elif u in active:
-            tid, ext, attempt = active.pop(u)
+            tid, exts, attempt, source = active.pop(u)
         else:
             return
-        data = {"extension": ext, "attempt": attempt, "ringing": start,
-                "seconds": min(120, as_int(e.get("variable_call_timeout")) or 30)}
-        try:
-            await self.publish_core(tid, "phone", "offer", data, "extension/" + ext)
-        except Exception:
-            log.warning("phone offer unavailable")
+        for ext in exts:
+            data = {"extension": ext, "attempt": attempt, "ringing": start,
+                    "seconds": min(120, as_int(e.get("variable_call_timeout")) or 30), "source": source}
+            try:
+                await self.publish_core(tid, "phone", "offer", data, "extension/" + ext)
+            except Exception:
+                log.warning("phone offer unavailable")
 
     async def on_event(self, e):
         name = e.get("Event-Name")
@@ -937,13 +962,20 @@ class Control:
         if name == "CUSTOM" and e.get("Event-Subclass") == "zc::feature":
             asyncio.create_task(self.fc.on_event(e))
             return
+        if name == "CUSTOM" and e.get("Event-Subclass") == "zc::phone":
+            asyncio.create_task(self.alerts.resume(e, tenant_of(e)))
+            return
         if name == "RELOADXML":
             self.xs.reset()  # the dial plan's X-PRE-PROCESS defaults overwrote the ring-group globals
             return
         if name == "CUSTOM" and e.get("Event-Subclass") == "vm::maintenance":
             asyncio.create_task(self.xs.on_voicemail(e))
             return
+        if name == "CHANNEL_CREATE" and u in self.replaced:  # the app answered before this phone had its channel
+            asyncio.create_task(self.esl.api(f"uuid_kill {u} LOSE_RACE"))
         if self.rings and self.ring_event(e, name, u):
+            return
+        if u in self.app_first and self.app_first_event(e, name, u):
             return
         if name == "CHANNEL_HANGUP_COMPLETE":
             # Never block the phone event loop on a diagnostic write.
@@ -981,7 +1013,7 @@ class Control:
             if (leg and e.get("variable_zc_tenant_id") == leg["tid"]
                     and name in ("CHANNEL_CREATE", "CHANNEL_PROGRESS", "CHANNEL_PROGRESS_MEDIA", "CHANNEL_ANSWER")):
                 self.agent_legs[u] = leg
-                if leg.get("cancelled") or leg.get("group", {}).get("won"):
+                if leg.get("cancelled") or leg.get("app") or leg.get("group", {}).get("won"):
                     asyncio.create_task(self.esl.api(f"uuid_kill {u} LOSE_RACE"))
                     return
         if u in self.agent_legs:
@@ -1503,44 +1535,7 @@ class Control:
                 if leg.get("cancelled"):
                     await self.esl.api(f"uuid_kill {e['Unique-ID']} LOSE_RACE")
                     return
-                group = leg.get("group")
-                if group is not None and group["won"]:
-                    # ring_all: another agent answered first; this leg lost the race
-                    leg["cancelled"] = True
-                    await self.esl.api(f"uuid_kill {e['Unique-ID']} LOSE_RACE")
-                    return
-                if group is not None:
-                    group["won"] = True  # set before any await: one winner per round
-                leg["answered"] = True
-                if not leg["ringing"].done():
-                    leg["ringing"].set_result(True)
-                if group is not None:
-                    for other_id, other in list(self.agent_legs.items()):
-                        if other is not leg and other.get("group") is group and not other.get("answered"):
-                            other["cancelled"] = True
-                            await self.esl.api(f"uuid_kill {other_id} LOSE_RACE")
-                await self.stop_queue_media(leg["call_id"])
-                # The caller goes first: uuid_bridge makes the first leg the originator, and mod_cdr_pg_csv
-                # (legs=a) skips legs that have one. With the agent leg first, the caller's A-leg lost its
-                # cdrs row and the agent leg was written instead (call_uuid != call_id).
-                out = await self.esl.api(f"uuid_bridge {leg['call_id']} {e['Unique-ID']}")
-                if out.startswith("+OK"):
-                    call = self.calls.get(leg["call_id"])
-                    if call:
-                        call.add_ext(leg["extension"])
-                        call.peer_ext = leg["extension"]
-                    # A fast queue pickup can precede the delayed answered event.
-                    # Give recording consumers the same policy inputs in either order.
-                    context = {"direction": call.direction, "extensions": list(call.extensions)} if call else {}
-                    leg["joined"] = True
-                    await self.publish(leg["tid"], "bridged", {
-                        **context,
-                        "call_id": leg["call_id"], "contact_id": leg["contact_id"], "queue_id": leg["queue_id"],
-                        "attempt": leg["attempt"], "extension": leg["extension"], "agent_leg_id": e["Unique-ID"],
-                        "ring_seconds": round(time.monotonic() - leg["t0"], 1)}, leg["call_id"])
-                else:
-                    await self.esl.api(f"uuid_kill {e['Unique-ID']}")
-                    await self.bridge_failed(leg, "call_gone")
+                await self.agent_answered(leg, e["Unique-ID"])
             elif name == "CHANNEL_HANGUP_COMPLETE":
                 self.agent_legs.pop(e["Unique-ID"], None)
                 if leg.get("offer") and leg.get("winner") != e["Unique-ID"]:
@@ -1560,14 +1555,114 @@ class Control:
                     if not leg["ringing"].done():
                         leg["ringing"].set_result(False)
                     if not leg.get("cancelled"):  # cancelled by the ACD (cancel_bridge / re-offer): not a failure
-                        await self.bridge_failed(leg, CAUSES.get(e.get("Hangup-Cause", ""), "rejected"))
+                        await self.bridge_failed(leg, "no_answer" if leg.get("app")  # the app left before it was connected
+                                                 else CAUSES.get(e.get("Hangup-Cause", ""), "rejected"))
         except Exception as ex:  # noqa: BLE001
             log.error("agent leg event failed: %s", ex)
+
+    async def agent_answered(self, leg, leg_id):
+        """An agent's phone answered an offer: the first of a round gets the caller."""
+        group = leg.get("group")
+        if group is not None and group["won"]:
+            # ring_all: another agent answered first; this leg lost the race
+            leg["cancelled"] = True
+            await self.esl.api(f"uuid_kill {leg_id} LOSE_RACE")
+            return
+        if group is not None:
+            group["won"] = True  # set before any await: one winner per round
+        leg["answered"] = True
+        await self.end_alert(leg)
+        if not leg["ringing"].done():
+            leg["ringing"].set_result(True)
+        if group is not None:
+            await self.drop_offers([x for x in self.open_offers() if x is not leg and x.get("group") is group], "LOSE_RACE")
+        await self.stop_queue_media(leg["call_id"])
+        # The caller goes first: uuid_bridge makes the first leg the originator, and mod_cdr_pg_csv
+        # (legs=a) skips legs that have one. With the agent leg first, the caller's A-leg lost its
+        # cdrs row and the agent leg was written instead (call_uuid != call_id).
+        out = await self.esl.api(f"uuid_bridge {leg['call_id']} {leg_id}")
+        if out.startswith("+OK"):
+            call = self.calls.get(leg["call_id"])
+            if call:
+                call.add_ext(leg["extension"])
+                call.peer_ext = leg["extension"]
+            # A fast queue pickup can precede the delayed answered event.
+            # Give recording consumers the same policy inputs in either order.
+            context = {"direction": call.direction, "extensions": list(call.extensions)} if call else {}
+            leg["joined"] = True
+            await self.publish(leg["tid"], "bridged", {
+                **context,
+                "call_id": leg["call_id"], "contact_id": leg["contact_id"], "queue_id": leg["queue_id"],
+                "attempt": leg["attempt"], "extension": leg["extension"], "agent_leg_id": leg_id,
+                "ring_seconds": round(time.monotonic() - leg["t0"], 1)}, leg["call_id"])
+        else:
+            await self.esl.api(f"uuid_kill {leg_id}")
+            await self.bridge_failed(leg, "call_gone")
+
+    def open_offers(self):
+        """Every offer to an agent that nobody has answered: ringing devices, not yet created ones, or only the app."""
+        legs = {id(leg): leg for leg in (*self.agent_offers.values(), *self.agent_legs.values())}
+        return [leg for leg in legs.values() if not leg.get("answered")]
+
+    async def drop_offers(self, legs, cause):
+        """End these offers on every device and in the app."""
+        for leg in legs:  # all of them before any await: none can be answered from here
+            leg["cancelled"] = True
+            if leg.pop("app_only", False):
+                self.agent_offers.pop(leg["offer"], None)  # its originate job is over already
+        for leg in legs:
+            await self.end_alert(leg)
+            for u in [u for u, x in self.agent_legs.items() if x is leg]:
+                await self.esl.api(f"uuid_kill {u} {cause}")
+
+    async def end_alert(self, leg):
+        if leg.get("alert"):
+            await self.alerts.stop(leg.pop("alert"))
+
+    async def alert_agent(self, offer, leg, ring):
+        """Alert the agent's phone app as well. Then phones that are off or asleep do not end the offer: the app may
+        still answer until the ring time is over (leg["app_only"], the offer stays in agent_offers)."""
+        call = self.calls.get(leg["call_id"])
+        campaign = call and (call.dial or (call.origin or {}).get("connector") == "dialer")
+
+        async def take(app):
+            if (self.agent_offers.get(offer) is not leg or leg.get("winner") or leg.get("cancelled") or leg.get("failed")
+                    or (leg.get("group") or {}).get("won")):
+                return False
+            # Before any await: the app is the one winner of this offer, whatever its devices do from here.
+            leg["winner"], leg["app"] = app, True
+            devices = [u for u, x in self.agent_legs.items() if x is leg]
+            self.agent_legs[app] = leg
+            if leg.pop("app_only", False):
+                self.agent_offers.pop(offer, None)  # else when the originate job ends
+            ids = "".join(f";{var}={leg[k]}" for k, var in (("contact_id", "zc_contact_id"), ("queue_id", "zc_queue_id"))
+                          if leg.get(k))
+            await self.esl.api(f"uuid_setvar_multi {app} dialed_user={leg['extension']};"
+                               f"dialed_domain={self.domain(leg['tid'])};hangup_after_bridge=true{ids}")
+            for u in devices:
+                await self.esl.api(f"uuid_kill {u} LOSE_RACE")
+            await self.esl.api(f"uuid_answer {app}")  # its CHANNEL_ANSWER connects the caller (agent_answered)
+            return True
+
+        async def expired():
+            if leg.pop("app_only", False):
+                self.agent_offers.pop(offer, None)
+                await self.bridge_failed(leg, "no_answer")
+        leg["alert"] = await self.alerts.start(leg["tid"], leg["extension"], "campaign" if campaign else "queue", ring,
+                                               take, expired)
+        if leg.get("cancelled"):  # while the alert was being sent
+            await self.end_alert(leg)
+
+    def app_may_answer(self, leg, fs_cause):
+        """No device of the agent answered, but nobody declined and the app is still being alerted."""
+        return bool(leg.get("alert") and not leg.get("app") and not leg.get("cancelled") and fs_cause not in phonealerts.DECLINED
+                    and self.alerts.live(leg["alert"]))
 
     async def bridge_failed(self, leg, cause):
         if leg.get("failed"):
             return
         leg["failed"], leg["cause"] = True, cause
+        await self.end_alert(leg)
         await self.publish(leg["tid"], "bridge_failed", {
             "call_id": leg["call_id"], "contact_id": leg["contact_id"], "queue_id": leg["queue_id"],
             "attempt": leg["attempt"], "extension": leg["extension"], "cause": cause}, leg["call_id"])
@@ -1786,25 +1881,13 @@ class Control:
         return {"ok": True}
 
     async def cancel_agent_legs(self, call_id, contact_id=None, attempt=None):
-        """Hang up agent legs still ringing for this call (optionally only one offer). Returns count."""
-        n = 0
-        # Cancel offers even if CHANNEL_CREATE has not arrived yet.
-        for leg in list(self.agent_offers.values()):
-            if (leg["call_id"] == call_id and not leg.get("answered")
-                    and (contact_id is None or leg["contact_id"] == contact_id)
-                    and (attempt is None or attempt in (leg["attempt"], leg.get("round")))):
-                leg["cancelled"] = True
-        for leg_id, leg in list(self.agent_legs.items()):
-            if leg["call_id"] != call_id or leg.get("answered"):
-                continue
-            if contact_id is not None and leg["contact_id"] != contact_id:
-                continue
-            if attempt is not None and leg["attempt"] != attempt and leg.get("round") != attempt:
-                continue
-            leg["cancelled"] = True
-            await self.esl.api(f"uuid_kill {leg_id} ORIGINATOR_CANCEL")
-            n += 1
-        return n
+        """End the offers still open for this call (optionally only one of them). Returns how many agents."""
+        # Also offers without a channel: CHANNEL_CREATE has not arrived yet, or only the app is alerted.
+        legs = [leg for leg in self.open_offers() if leg["call_id"] == call_id
+                and (contact_id is None or leg["contact_id"] == contact_id)
+                and (attempt is None or attempt in (leg["attempt"], leg.get("round")))]
+        await self.drop_offers(legs, "ORIGINATOR_CANCEL")
+        return len(legs)
 
     async def cancel_bridge(self, tid, req):
         call_id = req.get("call_id")
@@ -1870,12 +1953,15 @@ class Control:
                  # auto_answer: headers phones understand as "answer at once" (others just ring as usual)
                  + (f",sip_h_Call-Info=<sip:{SIP_IP}>;answer-after=0,sip_h_Alert-Info=<http://127.0.0.1>;info=alert-autoanswer"
                     if req.get("auto_answer") is True else ""))
-        job = await self.start_agent_offer(agent, leg, f"originate {{{vars_}}}user/{ext}@{dom} &park()")
+        job = await self.start_agent_offer(agent, leg, ring, f"originate {{{vars_}}}user/{ext}@{dom} &park()")
         done, _ = await asyncio.wait({leg["ringing"], job}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
         if leg["ringing"].done() and leg["ringing"].result():
             reply = {"ok": True}
         elif job in done and not job.result().startswith("+OK"):
-            code = CAUSES.get(job.result().replace("-ERR", "").strip(), "rejected")
+            fs = job.result().replace("-ERR", "").strip()
+            if leg.get("app") or leg.get("app_only") or self.app_may_answer(leg, fs):
+                return {"ok": True}
+            code = CAUSES.get(fs, "rejected")
             if not leg.get("cancelled"):
                 await self.bridge_failed(leg, code)
             reply = {"ok": False, "code": code, "message": "agent leg failed"}
@@ -1926,32 +2012,50 @@ class Control:
                      + (f",origination_caller_id_name='{cname}'" if cname else "")
                      + (f",sip_h_Call-Info=<sip:{SIP_IP}>;answer-after=0,sip_h_Alert-Info=<http://127.0.0.1>;info=alert-autoanswer"
                         if req.get("auto_answer") is True else ""))
-            job = await self.start_agent_offer(agent, leg, f"originate {{{vars_}}}user/{ext}@{dom} &park()")
+            job = await self.start_agent_offer(agent, leg, ring, f"originate {{{vars_}}}user/{ext}@{dom} &park()")
             started.append((agent, leg, job))
         return {"ok": True, "legs": len(started)}
 
-    async def start_agent_offer(self, offer, leg, command):
-        """One job for all contacts. Passing origination_uuid to user/ would reuse it on every device."""
+    async def start_agent_offer(self, offer, leg, ring, command):
+        """One job for all contacts, and an alert to the agent's phone app. Passing origination_uuid to user/ would
+        reuse it on every device."""
         leg["offer"] = offer
         self.agent_offers[offer] = leg
         try:
+            await self.alert_agent(offer, leg, ring)
+            if leg.get("cancelled") or leg.get("app"):  # over before the phones rang
+                self.agent_offers.pop(offer, None)
+                job = asyncio.get_running_loop().create_future()
+                job.set_result("-ERR ORIGINATOR_CANCEL")
+                return job
             job = await self.esl.bgapi(command)
         except BaseException:
             self.agent_offers.pop(offer, None)
+            await self.end_alert(leg)
             raise
         asyncio.create_task(self.finish_agent_offer(offer, leg, job))
         return job
 
     async def finish_agent_offer(self, offer, leg, job):
+        """The originate job is over: one device won, or none of them answered."""
         try:
             res = await asyncio.wait_for(asyncio.shield(job), timeout=130)
         except Exception:  # an event socket failure must not leave an offer reserved
             res = "-ERR NORMAL_TEMPORARY_FAILURE"
-        finally:
-            self.agent_offers.pop(offer, None)
         # The job completes after FreeSWITCH chooses the answering device. A stale
         # contact can hang up first, and several CHANNEL_ANSWER events may race.
         winner = res[4:].strip() if isinstance(res, str) and res.startswith("+OK ") else ""
+        cause = str(res).removeprefix("-ERR").strip()
+        if not winner and not (leg.get("group") or {}).get("won") and self.app_may_answer(leg, cause):
+            leg["app_only"] = True  # stays in agent_offers: take, expired and cancel find it there
+            if not leg["ringing"].done():
+                leg["ringing"].set_result(True)
+            return
+        self.agent_offers.pop(offer, None)
+        if leg.get("app"):  # the app answered first, which is what ended the job
+            if UUID_RE.fullmatch(winner):
+                await self.esl.api(f"uuid_kill {winner} LOSE_RACE")
+            return
         if UUID_RE.fullmatch(winner):
             leg["winner"] = winner
             self.agent_legs[winner] = leg
@@ -1959,8 +2063,7 @@ class Control:
             return
         if not leg["ringing"].done():
             leg["ringing"].set_result(False)
-        if not leg.get("cancelled") and not leg.get("group", {}).get("won"):
-            cause = str(res).removeprefix("-ERR").strip()
+        if not leg.get("cancelled") and not (leg.get("group") or {}).get("won"):
             await self.bridge_failed(leg, CAUSES.get(cause, "rejected"))
 
     # --- queue media (ADR 0005 section 12)
@@ -1993,30 +2096,77 @@ class Control:
             qm["cb_digit"] = cb
             qm["cb_prompt"] = m.get("callback_prompt") if PROMPT_RE.match(str(m.get("callback_prompt") or "")) else None
         self.qmedia[call_id] = qm
-        intro, comfort = m.get("intro_prompt"), m.get("comfort_prompt")
+        intro = m.get("intro_prompt")
+        more = m.get("comfort_prompts") if isinstance(m.get("comfort_prompts"), list) else []
+        comfort = [p for p in [m.get("comfort_prompt"), *more[:14]] if p]
         every = max(0, min(as_int(m.get("comfort_interval_seconds")), 3600))
-        if intro or comfort:
-            qm["task"] = asyncio.create_task(self._queue_prompts(call_id, qm, intro, comfort, every, langs))
+        ann = m.get("announce") if isinstance(m.get("announce"), dict) else None
+        if intro or comfort or ann:
+            qm["task"] = asyncio.create_task(self._queue_prompts(call_id, qm, intro, comfort, every, langs, ann))
         return {"ok": True}
 
-    async def _queue_prompts(self, call_id, qm, intro, comfort, every, langs):
+    async def _queue_prompts(self, call_id, qm, intro, comfort, every, langs, ann=None):
+        """Everything a waiting caller hears over the hold music, one thing at a time: the intro, then the place in
+        line and expected wait (ann), and the comfort recordings in turn. Intervals count from the end of the last."""
+        now = time.monotonic
         try:
             await asyncio.sleep(QUEUE_MEDIA_DELAY)
             if intro:
                 await self._play_queue_prompt(call_id, qm, self.queue_prompt(qm["tid"], intro, langs))
-            if not comfort:
-                return
-            while self.qmedia.get(call_id) is qm:
-                await asyncio.sleep(every or 0)
+            ann_every = max(0, min(as_int((ann or {}).get("interval_seconds")), 3600))
+            next_ann = now() if ann else None
+            next_comfort, played = now() + every if comfort else None, 0
+            while next_ann is not None or next_comfort is not None:
+                due = min(t for t in (next_ann, next_comfort) if t is not None)
+                await asyncio.sleep(max(0.0, due - now()))
                 if self.qmedia.get(call_id) is not qm:
                     return
-                await self._play_queue_prompt(call_id, qm, self.queue_prompt(qm["tid"], comfort, langs))
-                if not every:
-                    return  # interval 0: the comfort prompt plays once
+                if next_ann is not None and next_ann <= due:
+                    done = await self._announce(call_id, qm, ann, langs)
+                    if done == "later":
+                        next_ann = now() + (min(ann_every, ANNOUNCE_RETRY_S) if ann_every else ANNOUNCE_RETRY_S)
+                    else:
+                        next_ann = now() + ann_every if ann_every and done != "stop" else None
+                    continue
+                await self._play_queue_prompt(call_id, qm, self.queue_prompt(qm["tid"], comfort[played % len(comfort)], langs))
+                played += 1
+                if every:
+                    next_comfort = now() + every
+                else:  # interval 0: each recording plays once
+                    next_comfort = now() if played < len(comfort) else None
         except asyncio.CancelledError:
             pass
         except Exception as ex:  # noqa: BLE001
             log.error("queue prompts for %s failed: %s", call_id, ex)
+
+    async def _announce(self, call_id, qm, ann, langs):
+        """One announcement with the built-in phrases. "later" while an agent's phone rings for this caller or the ACD
+        does not answer, "stop" when the caller is no longer waiting."""
+        place = {}
+        if ann.get("position") is True or ann.get("wait") is True:
+            place = await self.queue_request(qm["tid"], "position", {"call_id": call_id}, call_id)
+            if place is None or place.get("status") == "offered":
+                return "later"
+            if not place.get("ok"):
+                return "stop"
+        if self.qmedia.get(call_id) is not qm:
+            return "stop"
+        said = queueannounce.phrases(ann, place, qm.get("said_position"))
+        if isinstance(place.get("position"), int) and place["position"] > 0:
+            qm["said_position"] = min(place["position"], qm.get("said_position") or place["position"])
+        paths, secs = [], 0.0
+        local, fs = SOUNDS_DIR
+        for lang in queueannounce.languages(langs, ann.get("languages") == "both"):
+            for name in said:
+                f = local / lang / "queue" / f"{name}.wav"
+                if f.exists():
+                    paths.append(f"{fs}/{lang}/queue/{name}.wav")
+                    secs += wav_seconds(f)
+                else:
+                    log.warning("queue phrase %s/%s is missing", lang, name)
+        if paths:
+            await self._play_queue_prompt(call_id, qm, (paths[0] if len(paths) == 1 else "file_string://" + "!".join(paths), secs))
+        return "done"
 
     async def _play_queue_prompt(self, call_id, qm, prompt):
         """Play one recording to the waiting caller in place of the hold music, and wait until it ends."""
@@ -2124,20 +2274,35 @@ class Control:
         name = caller_name(req.get("caller_id_name"), 60) or "Callback"
         queue_id = str(req.get("queue_id") or "")
         x = str(uuid.uuid4())
-        self.callbacks[x] = {"tid": tid, "contact_id": contact_id, "attempt": attempt,
-                             "queue_id": queue_id if UUID_RE.match(queue_id) else "", "answered": False,
-                             "bridged": False, "done": False}
+        cb = self.callbacks[x] = {"tid": tid, "contact_id": contact_id, "attempt": attempt,
+                                  "queue_id": queue_id if UUID_RE.match(queue_id) else "", "answered": False,
+                                  "bridged": False, "done": False}
         vars_ = (f"originate_timeout={ring},ignore_early_media=true,zc_tenant_id={tid},"
                  f"zen_tenant_id={tid},zc_originate=true,zc_from_extension={ext},zc_callback_contact={contact_id},"
                  f"zc_callback_attempt={attempt},origination_caller_id_number={number},"
                  f"origination_caller_id_name='{name}'")
+
+        def taken(app):
+            if self.callbacks.pop(x, None):
+                cb["answered"] = True
+                self.callbacks[app] = cb
+                asyncio.create_task(self.callback_result(app, "agent_answered"))
+
+        async def unanswered(_):
+            await self.callback_result(x, "agent_no_answer", "no_answer")
+            self.callbacks.pop(x, None)
+        await self.alert_first(x, tid, ext, "callback", ring, f"{number} XML {dom}",
+                               {"zc_originate": "true", "zc_from_extension": ext, "zc_callback_contact": contact_id,
+                                "zc_callback_attempt": attempt}, number, on_take=taken, on_expire=unanswered)
         try:
-            job = await self.ring_phones(x, tid, ext, dom, ring, vars_, f"{number} XML {dom}",
-                                         lambda: self.callbacks[x]["done"])
+            job = await self.ring_phones(x, tid, ext, dom, ring, vars_, f"{number} XML {dom}", lambda: cb["done"])
         except BaseException:
+            await self.drop_first(x)
             self.callbacks.pop(x, None)
             raise
         if job is None:  # withdrawn before a phone rang
+            if x in self.replaced:
+                return self.ring_reply(x)
             self.callbacks.pop(x, None)
             return {"ok": False, "code": "call_gone", "message": "the callback was withdrawn"}
         asyncio.create_task(self._callback_job(x, job))
@@ -2157,6 +2322,8 @@ class Control:
     async def _callback_job(self, x, job):
         """The originate job ends when the agent answers (+OK) or does not (-ERR <cause>)."""
         leg, res = await self.ring_result(x, job)
+        if not await self.first_over(x, leg, res):
+            return
         if leg and leg != x and x in self.callbacks:  # one of several phones answered: it is the call from here on
             self.callbacks[leg] = self.callbacks.pop(x)
         try:
@@ -2217,12 +2384,110 @@ class Control:
             if req.get("call_id") and req["call_id"] != leg:
                 continue
             cb["done"] = True  # withdrawn by the ACD: no result to report
-            if leg in self.rings:
+            first = await self.drop_first(leg)
+            if first and first["gone"]:  # only the app was still being alerted
+                self.callbacks.pop(leg, None)
+                await self.release_ring(leg, None, report=False)
+            elif leg in self.rings:
                 await self.stop_ring(leg)
             else:
                 await self.esl.api(f"uuid_kill {leg} ORIGINATOR_CANCEL")
             n += 1
         return {"ok": True, "cancelled": n}
+
+    # --- agent-first calls (callback, originate) and the agent's phone app
+    async def alert_first(self, x, tid, ext, source, ring, dest, vars_, dialed, origin=None, on_take=None, on_expire=None):
+        """Alert the app of the extension that agent-first leg x rings. When the app answers, its own leg takes over
+        from x and goes on to dest; x then leaves no events. on_take(app leg), on_expire(x already reported its end)."""
+        async def take(app):
+            first = self.app_first.pop(x, None)
+            if first is None:
+                return False  # another phone answered, or the call was withdrawn
+            self.replaced[x] = app
+            while len(self.replaced) > phonealerts.KEEP:
+                self.replaced.pop(next(iter(self.replaced)))
+            self.calls.pop(x, None)
+            call = Call(tid, "outbound", origin)
+            call.add_ext(ext)
+            call.dialed = dialed
+            self.calls[app] = call
+            if on_take:
+                on_take(app)
+            await self.esl.api(f"uuid_setvar_multi {app} " + ";".join(f"{k}={v}" for k, v in vars_.items() if v))
+            if first["gone"]:
+                await self.release_ring(x, None, report=False)
+            elif x in self.rings:
+                await self.stop_ring(x, taken=True)  # first_over releases it when the originate job ends
+            else:
+                await self.esl.api(f"uuid_setvar {x} process_cdr false")
+                await self.esl.api(f"uuid_kill {x} LOSE_RACE")
+            await self.esl.api(f"uuid_answer {app}")
+            await self.esl.api(f"uuid_transfer {app} {dest}")
+            return True
+
+        async def expired():
+            first = self.app_first.pop(x, None)
+            if first is None:
+                return
+            reported = bool(first["held"])
+            if reported:
+                await self.on_event(first["held"])
+            if first["gone"]:
+                if x in self.rings:  # several phones rang and all failed: one failed call
+                    reported = bool(self.rings[x]["legs"])
+                    await self.release_ring(x, None)
+                if on_expire:
+                    await on_expire(reported)
+        self.app_first[x] = first = {"attempt": None, "held": None, "gone": False}
+        first["attempt"] = await self.alerts.start(tid, ext, source, ring, take, expired)
+        if not first["attempt"]:
+            self.app_first.pop(x, None)
+        elif self.app_first.get(x) is not first:  # withdrawn while the alert was being sent
+            await self.alerts.stop(first["attempt"])
+
+    def app_first_event(self, e, name, u):
+        """Events of an agent-first leg while the app is alerted too. True = held back: the call is reported from the
+        moment a phone answers, and a phone that is off does not end it while the app may still answer."""
+        first = self.app_first[u]
+        if name in ("CHANNEL_CREATE", "CHANNEL_EXECUTE"):
+            return True
+        if name == "CHANNEL_HANGUP_COMPLETE" and self.first_may_wait(u, e.get("Hangup-Cause", "")):
+            first["held"] = e
+            fut = self.orig_wait.pop(u, None)
+            if fut and not fut.done():
+                fut.set_result(True)
+            return True
+        if name in ("CHANNEL_ANSWER", "CHANNEL_HANGUP_COMPLETE"):
+            self.app_first.pop(u, None)
+            asyncio.create_task(self.alerts.stop(first["attempt"]))
+        return False
+
+    async def drop_first(self, x):
+        first = self.app_first.pop(x, None)
+        if first:
+            await self.alerts.stop(first["attempt"])
+        return first
+
+    async def first_over(self, x, leg, res):
+        """The originate job of agent-first call x ended (ring_result). False: this does not end the call, because
+        the app has taken it or may still answer; release_ring then runs when that is decided."""
+        if x in self.replaced:
+            if leg:  # the only phone answered at the same moment
+                await self.esl.api(f"uuid_setvar {leg} process_cdr false")
+                await self.esl.api(f"uuid_kill {leg} LOSE_RACE")
+            await self.release_ring(x, None, report=False)
+            return False
+        if not leg and self.first_may_wait(x, res.replace("-ERR", "").strip().split(" ")[0]):
+            return False
+        await self.drop_first(x)
+        return True
+
+    def first_may_wait(self, x, fs_cause):
+        first = self.app_first.get(x)
+        if first and fs_cause not in phonealerts.DECLINED and self.alerts.live(first["attempt"]):
+            first["gone"] = True
+            return True
+        return False
 
     # --- agent-first calls (callback, originate): ring every registered phone of one extension
     async def ring_phones(self, x, tid, ext, dom, seconds, vars_, destination, withdrawn=lambda: False):
@@ -2233,17 +2498,22 @@ class Control:
         phones each channel gets its own uuid, and its events wait in self.rings until the job names the phone that
         answered. That channel is then the call: the only one that is reported and written to cdrs."""
         phones = (await self.esl.api(f"sofia_contact */{ext}@{dom}")).count("sofia/")
-        if withdrawn():
+        if withdrawn() or x in self.replaced:
             return None
-        if phones < 2:
+        several = phones > 1
+        if not several and x not in self.app_first:
             return await self.esl.bgapi(f"originate {{origination_uuid={x},{vars_}}}user/{ext}@{dom} {destination}")
-        self.rings[x] = {"tid": tid, "seconds": seconds, "legs": {}, "now": None, "cancelled": False, "over": False}
+        if several:
+            self.rings[x] = {"tid": tid, "seconds": seconds, "legs": {}, "now": None, "cancelled": False,
+                             "taken": False, "over": False}
         try:
             # Only the phone that wins runs the destination, so only its call record is switched on, also without us.
             # Not with execute_on_answer: phones that answer at the same moment all run it, and originate then sets
             # its variables on the winner again (process_cdr=false).
             app = destination[1:].replace("(", ":", 1).rstrip(")") if destination.startswith("&") else f"transfer:{destination}"
-            return await self.esl.bgapi(f"originate {{zc_ring={x},process_cdr=false,{vars_}}}user/{ext}@{dom} "
+            # The same for one phone while the app is alerted too: if the phone fails, the app may still take the call.
+            return await self.esl.bgapi(f"originate {{{'zc_ring' if several else 'origination_uuid'}={x},"
+                                        f"process_cdr=false,{vars_}}}user/{ext}@{dom} "
                                         f"'set:process_cdr=true,{app}' inline")
         except BaseException:
             self.rings.pop(x, None)
@@ -2251,7 +2521,7 @@ class Control:
 
     def ring_reply(self, x):
         """The call id is known at once only when one phone rings; otherwise the call's events carry it."""
-        return {"ok": True} if x in self.rings else {"ok": True, "call_id": x}
+        return {"ok": True} if x in self.rings else {"ok": True, "call_id": self.replaced.get(x, x)}
 
     def ring_event(self, e, name, u):
         """True: e belongs to one of several phones ringing for one call and is kept, or dropped if another answered."""
@@ -2266,7 +2536,7 @@ class Control:
                 return False
             ring["legs"][u] = []
             if ring["cancelled"]:
-                asyncio.create_task(self.esl.api(f"uuid_kill {u} ORIGINATOR_CANCEL"))
+                asyncio.create_task(self.stop_phone(ring, u))
         if ring["now"] is e:
             return False  # handed back by release_ring
         if ring["over"]:
@@ -2276,19 +2546,26 @@ class Control:
                     self.rings.pop(x, None)
             return True
         ring["legs"][u].append(e)
+        if name == "CHANNEL_ANSWER" and x in self.app_first:  # the app is too late
+            asyncio.create_task(self.alerts.stop(self.app_first.pop(x)["attempt"]))
         if name in ("CHANNEL_PROGRESS", "CHANNEL_PROGRESS_MEDIA", "CHANNEL_ANSWER"):
             fut = self.orig_wait.pop(x, None)
             if fut and not fut.done():
                 fut.set_result(True)
         return True
 
-    async def stop_ring(self, x):
-        """Stop all phones ringing for x, also one whose channel does not exist yet."""
+    async def stop_ring(self, x, taken=False):
+        """Stop all phones ringing for x, also one whose channel does not exist yet. taken: the app has the call."""
         ring = self.rings.get(x)
         if ring and not ring["over"]:
-            ring["cancelled"] = True
+            ring["cancelled"], ring["taken"] = True, taken
             for u in list(ring["legs"]):
-                await self.esl.api(f"uuid_kill {u} ORIGINATOR_CANCEL")
+                await self.stop_phone(ring, u)
+
+    async def stop_phone(self, ring, u):
+        if ring["taken"]:  # the call record is the app's
+            await self.esl.api(f"uuid_setvar {u} process_cdr false")
+        await self.esl.api(f"uuid_kill {u} {'LOSE_RACE' if ring['taken'] else 'ORIGINATOR_CANCEL'}")
 
     async def ring_result(self, x, job):
         """(channel that answered or None, result of the originate job). The caller must call release_ring after it."""
@@ -2311,12 +2588,13 @@ class Control:
         if not UUID_RE.fullmatch(leg):
             return None, "-ERR SYSTEM"
         if ring["cancelled"]:  # answered in the moment it was withdrawn
-            await self.esl.api(f"uuid_kill {leg} ORIGINATOR_CANCEL")
+            await self.stop_phone(ring, leg)
             return None, "-ERR ORIGINATOR_CANCEL"
         return leg, res
 
-    async def release_ring(self, x, leg):
-        """Several phones rang: report the call of the one that answered (leg), or one failed call if none did."""
+    async def release_ring(self, x, leg, report=True):
+        """Several phones rang: report the call of the one that answered (leg), or one failed call if none did.
+        report=False: nothing to report, the call went on in the app or was withdrawn."""
         self.orig_wait.pop(x, None)
         ring = self.rings.get(x)
         if ring is None or ring["over"]:
@@ -2331,22 +2609,23 @@ class Control:
             leg = next((u for u, held in legs.items() if any(
                 (h.get("Event-Name") or "").startswith("CHANNEL_PROGRESS") for h in held)), next(iter(legs), None))
         held = legs.get(leg, [])
-        while held:
+        while report and held:
             ring["now"] = held.pop(0)
             try:
                 await self.on_event(ring["now"])
             except Exception as ex:  # noqa: BLE001
                 log.error("call event of %s failed: %s", leg, ex)
         ring["now"], ring["over"] = None, True
-        for u in [u for u, h in legs.items() if u == leg or any(
+        for u in [u for u, h in legs.items() if (u == leg and report) or any(
                 k.get("Event-Name") == "CHANNEL_HANGUP_COMPLETE" for k in h)]:
             legs.pop(u)  # the reported call goes on by itself; the others that ended leave nothing to wait for
         if not legs:
             self.rings.pop(x, None)
 
     async def _originate_job(self, x, job):
-        leg, _ = await self.ring_result(x, job)
-        await self.release_ring(x, leg)
+        leg, res = await self.ring_result(x, job)
+        if await self.first_over(x, leg, res):
+            await self.release_ring(x, leg)
 
     async def originate(self, tid, req):
         fr, to = str(req.get("from_extension", "")), str(req.get("to_number", ""))
@@ -2380,20 +2659,43 @@ class Control:
                  f"zc_origin_connector={conn},zc_origin_record_id={rec},origination_caller_id_number={cid},"
                  f"origination_caller_id_name={cid}")
         destination = f"&bridge(sofia/internal/{to}@{LAB_TRUNK_TARGET})" if preview_lab else f"{to} XML {dom}"
+
+        async def unanswered(reported):
+            if not reported:  # the phone had no channel at all, so nothing else tells the caller of this command
+                at = now_iso()
+                d = {"call_id": x, "direction": "outbound", "caller_id_number": cid, "destination_number": to,
+                     "extensions": [fr], "started_at": at, **({"origin": {"connector": conn, "record_id": rec}} if conn else {})}
+                await self.publish(tid, "started", d, x)
+                await self.publish(tid, "ended", {**d, "ended_at": at, "duration_sec": 0, "billsec": 0,
+                                                  "hangup_cause": "NO_ANSWER", "recording": False}, x)
+        await self.alert_first(
+            x, tid, fr, "campaign" if conn == "dialer" else "direct", ring,
+            f"bridge:sofia/internal/{to}@{LAB_TRUNK_TARGET} inline" if preview_lab else destination,
+            {"zc_originate": "true", "zc_from_extension": fr, "zc_origin_connector": conn, "zc_origin_record_id": rec},
+            to, {"connector": conn, "record_id": rec} if conn else None, on_expire=unanswered)
         try:
             job = await self.ring_phones(x, tid, fr, dom, ring, vars_, destination)
         except BaseException:
             self.orig_wait.pop(x, None)
+            await self.drop_first(x)
             raise
         reply = self.ring_reply(x)
+        if job is None:  # the app answered before a phone rang
+            self.orig_wait.pop(x, None)
+            return reply
         if x in self.rings:
             asyncio.create_task(self._originate_job(x, job))
         # reply within 3 s even if the phone is slow to ring (the web console waits 4 s)
         done, _ = await asyncio.wait({fut, job}, timeout=3, return_when=asyncio.FIRST_COMPLETED)
+        if x in self.replaced:  # the app answered meanwhile
+            return {"ok": True, "call_id": self.replaced[x]}
         if fut.done() and fut.result():
             return reply
         if job in done and not job.result().startswith("+OK"):
             self.orig_wait.pop(x, None)
+            if self.first_may_wait(x, job.result().replace("-ERR", "").strip()):
+                return reply
+            await self.drop_first(x)
             return {"ok": False, "code": CAUSES.get(job.result().replace("-ERR", "").strip(), "rejected"),
                     "message": "could not ring from_extension"}
         return reply
@@ -3086,6 +3388,8 @@ class Control:
         out = await self.esl.api(cmd)
         if not out.startswith("+OK"):
             return {"ok": False, "code": "failed", "message": out.strip()[:120]}
+        if action == "delete":
+            await self.vmtext.forget(tid, msg_id)
         msgs = await self.vm_messages(ext, dom)
         log.info("voicemail %s@%s %s %s", ext, dom, action, msg_id)
         return {"ok": True, "extension": ext, "id": msg_id, "action": action,
@@ -3304,6 +3608,7 @@ async def main():
     asyncio.create_task(ctl.xs.run(STATE))
     asyncio.create_task(ctl.fc.run(STATE))
     asyncio.create_task(ctl.vmr.loop(STATE))
+    asyncio.create_task(ctl.vmtext.refresh())
     asyncio.create_task(ctl.mailer.refresh_policies())
     asyncio.create_task(ctl.mailer.run())
     log.info("serving call.cmd.*, pbx.cmd.device_check_sync, pbx.cmd.vm_list|vm_update and pbx.cmd.registrations; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")

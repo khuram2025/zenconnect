@@ -123,6 +123,7 @@ type queue struct {
 	removed   bool           // deleted from config; kept until its contacts are gone
 	pos       map[string]int // agent id -> member position (1 = first)
 	rrPos     int            // round_robin: position of the last member offered (0 = none yet)
+	handled   []float64      // talk seconds of the latest finished voice calls (announce.go)
 	below     string         // targets missed at the last stats ("service_level,abandon"), for below/on target events
 }
 
@@ -298,6 +299,12 @@ func normalizeQueue(q QueueConfig) QueueConfig {
 	if q.ComfortIntervalSeconds < 0 {
 		q.ComfortIntervalSeconds = 0
 	}
+	if q.AnnounceLanguages != AnnounceBoth {
+		q.AnnounceLanguages = AnnounceCaller
+	}
+	if q.AnnounceIntervalSeconds < 0 {
+		q.AnnounceIntervalSeconds = 0
+	}
 	if q.NotifyCallbacks != "failed" && q.NotifyCallbacks != "all" {
 		q.NotifyCallbacks = "off"
 	}
@@ -467,11 +474,17 @@ func (c *contact) media() *QueueMedia {
 		return nil
 	}
 	q := c.q.cfg
-	m := &QueueMedia{IntroPrompt: q.IntroPrompt, ComfortPrompt: q.ComfortPrompt, Recording: q.Recording}
-	if q.ComfortPrompt != "" {
+	m := &QueueMedia{IntroPrompt: q.IntroPrompt, ComfortPrompt: q.ComfortPrompt, ComfortPrompts: q.ComfortPrompts,
+		Recording: q.Recording}
+	comfort := q.ComfortPrompt != "" || len(q.ComfortPrompts) > 0
+	if comfort {
 		m.ComfortIntervalSeconds = q.ComfortIntervalSeconds
 	}
-	if q.IntroPrompt != "" || q.ComfortPrompt != "" {
+	if q.AnnouncePosition || q.AnnounceWait || q.AnnounceHoldMessage {
+		m.Announce = &Announce{Position: q.AnnouncePosition, Wait: q.AnnounceWait, HoldMessage: q.AnnounceHoldMessage,
+			IntervalSeconds: q.AnnounceIntervalSeconds, Languages: q.AnnounceLanguages}
+	}
+	if q.IntroPrompt != "" || comfort || m.Announce != nil {
 		if c.language != "" && c.language != q.PromptLanguage {
 			m.Languages = append(m.Languages, c.language)
 		}
@@ -1457,6 +1470,9 @@ func (e *Engine) endContactAt(c *contact, now, end time.Time, cause string) {
 			q.day.Completed++
 			q.day.TalkSeconds += d.Seconds()
 			talk = secs(d)
+			if !c.digital() {
+				q.addHandled(d)
+			}
 		}
 		c.status = StatusEnded
 		var agentID, ext any

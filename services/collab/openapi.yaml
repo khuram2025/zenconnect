@@ -207,7 +207,7 @@ paths:
   /api/v1/tenants/{tenant_id}/conversations/{id}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
     get: { summary: One conversation (members only; others get 404), responses: { "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } } } }
-    delete: { summary: "Delete a channel (team owners; not General). Chats are closed or left instead.", responses: { "204": { description: ok }, "403": { description: not an owner, General, or not a channel } } }
+    delete: { summary: "Delete a channel (team owners; not General). Chats are closed or left instead.", responses: { "204": { description: ok }, "403": { description: "not an owner, General, or not a channel" } } }
     patch:
       summary: Rename a group or set its topic ("" clears it)
       requestBody: { content: { application/json: { schema: { type: object, additionalProperties: false, properties: { title: { type: string }, topic: { type: string } } } } } }
@@ -345,7 +345,7 @@ paths:
     post: { summary: Add a channel (any member; every team member is in it), requestBody: { content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string, maxLength: 50 }, description: { type: string, maxLength: 250 } } } } } }, responses: { "201": { description: made, content: { application/json: { schema: { $ref: "#/components/schemas/Conversation" } } } } } }
   /api/v1/tenants/{tenant_id}/saved:
     parameters: [{ $ref: "#/components/parameters/tid" }]
-    get: { summary: My saved messages, newest first, responses: { "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Message" } } } } } } } } }
+    get: { summary: "My saved messages, newest first", responses: { "200": { description: ok, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Message" } } } } } } } } }
   /api/v1/tenants/{tenant_id}/activity:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:

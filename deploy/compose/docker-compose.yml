@@ -841,6 +841,8 @@ services:
       RECORDINGS_DIR: /recordings
       RECORDING_AI_TENANT: ${RECORDING_AI_TENANT:-}
       RECORDING_AI_FROM: ${RECORDING_AI_FROM:-}
+      # voicemail to text (migration 156): only for companies that switch it on, and never with the offline mock
+      VOICEMAIL_DIR: /voicemail
       ZC_INTERNAL_SCORECARD: ${ZC_INTERNAL_SCORECARD:-}
       ZC_SERVICE_SCORECARD: ${ZC_SERVICE_SCORECARD:-}
       SPEECH_PROVIDERS: ${SPEECH_PROVIDERS:-mock}
@@ -864,6 +866,7 @@ services:
       - ./secrets/speech-mock:/speech-mock:ro
       # recordings, read-only (FreeSWITCH writes them as gid 101, directories 750)
       - zc_recordings:/recordings:ro
+      - zc_voicemail:/voicemail:ro
     group_add: ["101"]
     ports:
       - "127.0.0.1:8102:8102"

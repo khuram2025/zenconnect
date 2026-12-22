@@ -6,6 +6,7 @@ import { Video,Voicemail,Headphones } from "lucide-react";
 import { post } from "@/lib/api";
 import { toast } from "sonner";
 import type { VoicemailMessage } from "./PhonePage";
+import { VoicemailText } from "@/components/phone/VoicemailText";
 import "./workspace.css";
 import { activity,localDays } from "@/lib/workspaceData";
 import { usePhone } from "@/lib/phone";
@@ -91,6 +92,7 @@ function MailPreview({tid}:{tid:string}){
               setPlaying(item.id);
               if (!item.read_at) void post("/tenants/"+tid+"/me/voicemail/"+item.id,{action:"read"}).then(()=>qc.invalidateQueries({queryKey:["voicemail",tid]})).catch(()=>toast.error("Unable to mark the message as read."));
             }}/> : <p className="text-muted-fg">Audio unavailable</p>}
+          <VoicemailText transcript={item.transcript} short/>
         </div>:<div className="studio-empty"><Voicemail size={20}/>No voicemail messages</div>}
     </CardBody>
   </Card>

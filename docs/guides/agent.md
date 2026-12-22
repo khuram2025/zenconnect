@@ -40,7 +40,7 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 ## Make calls, use voicemail and find colleagues
 
 1. Open Workspace > Phone & people to call a number or a colleague, see who is free, and start a video call.
-2. "My calls" lists your calls; "Voicemail" plays your messages.
+2. "My calls" lists your calls; "Voicemail" plays your messages and, when your company has switched it on, shows them as text.
 3. Team chat (Collaborate > Team chat) is for quick questions to colleagues during a call.
 
 <a id="team-chat"></a>

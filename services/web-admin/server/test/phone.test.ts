@@ -122,6 +122,11 @@ suite("phone features for native clients and the console", () => {
     expect((await phone.get(base+"/agent/sip",headers)).body.extension).toBe("1001");
     expect((await phone.get(base+"/me/calls",headers)).status).toBe(200);
     expect((await phone.get(base+"/directory",headers)).status).toBe(200);
+    // Its owner's voicemail (no phone system in this test, so "unavailable" rather than "not signed in").
+    const message=base+"/me/voicemail/0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0001";
+    for(const r of [await phone.get(base+"/me/voicemail",headers),await phone.get(message+"/audio",headers),
+      await phone.post(message,{action:"read"},headers),await phone.del(message,headers)]) expect(r.body.code).toBe("voicemail_unavailable");
+    expect((await phone.get(`/tenants/${globex}/me/voicemail`,headers)).status).toBe(401);
     expect((await phone.get(base+"/agent/sip")).status).toBe(401);
     expect((await phone.get("/auth/me",headers)).status).toBe(401);
     expect((await phone.get(`/tenants/${globex}/directory`,headers)).status).toBe(401);
@@ -140,9 +145,9 @@ suite("phone features for native clients and the console", () => {
     const send=vi.spyOn(push,"sendNotification").mockResolvedValue({statusCode:201,headers:{},body:""});
     try {
       const attempt=randomUUID();
-      const publish=(tenantId:string,extension:string,ringing:boolean,id=attempt)=>{
+      const publish=(tenantId:string,extension:string,ringing:boolean,id=attempt,source?:string)=>{
         const e=makeEvent({tenantId,domain:"phone",event:"offer",source:"service/pbx-control",
-          data:{attempt:id,extension,ringing,seconds:30}});
+          data:{attempt:id,extension,ringing,seconds:30,...(source?{source}:{})}});
         h.bus.publishLocal(e.subject,e.envelope);
       };
       publish(globex,"1001",true);
@@ -153,6 +158,16 @@ suite("phone features for native clients and the console", () => {
       await vi.waitFor(()=>expect(send).toHaveBeenCalledTimes(1));
       expect(send.mock.calls[0]![1]).not.toContain(attempt);
       publish(acme,"1001",false,randomUUID());
+      expect((await phone.get(path,headers)).body.offer.attempt).toBe(attempt);
+      expect(JSON.parse(String(send.mock.calls[0]![1]))).toMatchObject({kind:"call",source:"direct"});
+      // A queue call rings as well: the app shows the latest, and the first one again when that ends.
+      const queue=randomUUID();
+      publish(acme,"1001",true,queue,"queue");
+      await vi.waitFor(()=>expect(send).toHaveBeenCalledTimes(2));
+      expect(Object.keys(JSON.parse(String(send.mock.calls[1]![1]))).sort()).toEqual(["kind","source","until"]);
+      expect(JSON.parse(String(send.mock.calls[1]![1])).source).toBe("queue");
+      expect((await phone.get(path,headers)).body.offer).toMatchObject({attempt:queue,source:"queue"});
+      publish(acme,"1001",false,queue);
       expect((await phone.get(path,headers)).body.offer.attempt).toBe(attempt);
       publish(acme,"1001",false);
       expect((await phone.get(path,headers)).body.offer).toBeNull();
@@ -333,12 +348,17 @@ suite("phone features for native clients and the console", () => {
       return { ok: true, id: env.data.id, action: env.data.action, new: 0, total: 1 };
     };
     h.cfg.voicemailDir = dir;
+    await dbi.admin.query(`INSERT INTO voicemail_transcripts (tenant_id, message_id, extension, status, text, language) VALUES
+      ($1, $3, '1001', 'done', 'أرجو الاتصال بي', 'ar'), ($1, $4, '1002', 'done', 'other box', 'en'), ($2, $5, '1001', 'done', 'other company', 'en')`,
+      [acme, globex, m1, m2, m3]);
     try {
       const l = await alice.get(`/tenants/${acme}/me/voicemail`);
       expect(l.status).toBe(200);
       expect(l.headers["cache-control"]).toBe("no-store");
       expect(l.body).toMatchObject({ extension: "1001", new: 2, total: 3 });
-      expect(l.body.items[0]).toEqual({ id: m1, folder: "inbox", created_at: "2026-12-05T10:00:00Z", read_at: null, caller_name: "Bob", caller_number: "1002", duration_seconds: 7, audio: true });
+      expect(l.body.items[0]).toEqual({ id: m1, folder: "inbox", created_at: "2026-12-05T10:00:00Z", read_at: null, caller_name: "Bob", caller_number: "1002", duration_seconds: 7, audio: true,
+        transcript: { status: "done", text: "أرجو الاتصال بي", language: "ar" } });
+      expect(l.body.items.slice(1).map((m: any) => m.transcript)).toEqual([null, null]);  // another box or company: not shown
       expect(JSON.stringify(l.body)).not.toContain("default/");
       // The extension and tenant come from the session, never from the request.
       expect(asked[0]).toEqual({ subject: `zc.${acme}.pbx.cmd.vm_list`, data: { extension: "1001" } });

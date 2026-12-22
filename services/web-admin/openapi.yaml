@@ -584,7 +584,7 @@ paths:
   /tenants/{tid}/me/voicemail:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
-      summary: "The caller's OWN mailbox (their extension's): {extension, new, total, items:[{id, folder, created_at, read_at, caller_name, caller_number, duration_seconds, audio}]}. Cache-Control no-store. 409 no_extension, 503 voicemail_unavailable."
+      summary: "The caller's OWN mailbox (their extension's): {extension, new, total, items:[{id, folder, created_at, read_at, caller_name, caller_number, duration_seconds, audio, transcript}]}. transcript is {status: pending|done|no_speech|failed, text, language} when the company turned voicemail to text on (migration 156), else null. Cache-Control no-store. 409 no_extension, 503 voicemail_unavailable."
       responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/me/voicemail/{id}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
