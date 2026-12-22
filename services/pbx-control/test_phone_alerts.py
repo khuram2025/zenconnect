@@ -392,6 +392,206 @@ class AgentFirst(Base):
         self.assertIn(f"uuid_kill {APP} CALL_REJECTED", self.esl.cmds)
 
 
+class SeveralPhonesAndApp(AgentFirst):
+    """Agent-first calls to an extension with two registered phones (ring_phones) and the app."""
+    WEB = "88888888-2222-4333-8444-555555555555"
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        api = self.esl.api
+
+        async def two(cmd):
+            return "sofia/internal/sip:a@192.0.2.1,sofia/internal/sip:b@192.0.2.2" if cmd.startswith("sofia_contact") else await api(cmd)
+        self.esl.api = two
+
+    async def phone(self, name, u, cause=None):
+        x = self.esl.sent("bgapi originate")[-1].split("zc_ring=")[1].split(",")[0]
+        await self.ctl.on_event({
+            "Event-Name": name, "Unique-ID": u, "Channel-Name": "sofia/internal/1001", "Call-Direction": "outbound",
+            "variable_zc_ring": x, "variable_zc_tenant_id": TID, "variable_zc_originate": "true",
+            "variable_zc_from_extension": "1001", "variable_zc_origin_connector": "dialer",
+            "variable_zc_origin_record_id": "a1", **({"Hangup-Cause": cause} if cause else {})})
+        await asyncio.sleep(0.01)
+
+    async def ring(self, *phones):
+        for u in phones or (DESK, self.WEB):
+            await self.phone("CHANNEL_CREATE", u)
+            await self.phone("CHANNEL_PROGRESS", u)
+
+    async def job(self, result):
+        self.esl.jobs[""].set_result(result)
+        await asyncio.sleep(0.01)
+
+    async def all_fail(self, cause="NO_ANSWER"):
+        for u in (DESK, self.WEB):
+            await self.phone("CHANNEL_HANGUP_COMPLETE", u, cause)
+        await self.job("-ERR " + cause)
+
+    def calls(self):
+        return {k: [d["call_id"] for d in self.events(k)] for k in ("started", "answered", "ended")}
+
+    def nothing_left(self):
+        super().nothing_left()
+        self.assertEqual((self.ctl.rings, self.ctl.app_first, self.ctl.orig_wait), ({}, {}, {}))
+
+    async def callback(self):
+        rep = await self.ctl.callback(TID, {"contact_id": self.CONTACT, "attempt": 1, "number": "+15550100",
+                                            "target": {"type": "extension", "value": "1001"}})
+        self.assertEqual(rep, {"ok": True})
+
+    async def test_callback_answered_in_the_app(self):
+        await self.callback()
+        await self.ring()
+        await self.resume(self.offers()[0]["attempt"])
+        late = DESK.replace("7777", "9999")
+        await self.phone("CHANNEL_CREATE", late)  # its channel came after the app's answer
+        for u in (DESK, self.WEB, late):
+            self.assertIn(f"uuid_setvar {u} process_cdr false", self.esl.cmds)
+            self.assertIn(f"uuid_kill {u} LOSE_RACE", self.esl.cmds)
+        await self.phone("CHANNEL_HANGUP_COMPLETE", DESK, "LOSE_RACE")
+        await self.job("-ERR LOSE_RACE")
+        await self.phone("CHANNEL_HANGUP_COMPLETE", self.WEB, "LOSE_RACE")
+        await self.phone("CHANNEL_HANGUP_COMPLETE", late, "LOSE_RACE")
+        self.assertEqual(self.results(), [(APP, "agent_answered")])
+        self.assertEqual(self.calls(), {"started": [], "answered": [], "ended": []})  # nothing for the phones that rang
+        self.nothing_left()
+        self.assertEqual(list(self.ctl.callbacks), [APP])
+
+    async def test_app_and_phone_answer_at_the_same_moment(self):
+        await self.callback()
+        await self.ring()
+        await self.resume(self.offers()[0]["attempt"])
+        await self.phone("CHANNEL_ANSWER", DESK)
+        before = len(self.esl.sent("uuid_"))
+        await self.job("+OK " + DESK)  # FreeSWITCH had already chosen the phone
+        self.assertEqual(self.esl.sent("uuid_")[before:], [f"uuid_setvar {DESK} process_cdr false", f"uuid_kill {DESK} LOSE_RACE"])
+        for u in (DESK, self.WEB):
+            await self.phone("CHANNEL_HANGUP_COMPLETE", u, "LOSE_RACE")
+        self.assertEqual((self.results(), self.calls()["started"]), ([(APP, "agent_answered")], []))
+        self.nothing_left()
+
+    async def test_a_phone_answers_first(self):
+        await self.callback()
+        await self.ring()
+        await self.phone("CHANNEL_ANSWER", self.WEB)
+        self.assertEqual(len(self.offers(False)), 1)  # already before the originate job ends
+        await self.resume(self.offers()[0]["attempt"])
+        self.assertIn(f"uuid_kill {APP} CALL_REJECTED", self.esl.cmds)
+        await self.job("+OK " + self.WEB)
+        await self.phone("CHANNEL_HANGUP_COMPLETE", DESK, "LOSE_RACE")
+        await asyncio.sleep(0.45)
+        self.assertEqual((self.results(), self.calls()["answered"]), ([(self.WEB, "agent_answered")], [self.WEB]))
+        await self.phone("CHANNEL_HANGUP_COMPLETE", self.WEB, "NORMAL_CLEARING")
+        self.assertEqual(self.calls()["ended"], [self.WEB])
+        self.nothing_left()
+
+    async def test_all_phones_fail_and_the_app_answers(self):
+        await self.callback()
+        await self.ring()
+        await self.phone("CHANNEL_HANGUP_COMPLETE", DESK, "NO_ANSWER")
+        await self.job("-ERR NO_ANSWER")
+        self.assertEqual((self.results(), self.calls()["ended"]), ([], []))
+        await self.resume(self.offers()[0]["attempt"])
+        await self.phone("CHANNEL_HANGUP_COMPLETE", self.WEB, "NO_ANSWER")  # its last event comes late
+        self.assertEqual(self.results(), [(APP, "agent_answered")])
+        self.assertEqual(self.calls(), {"started": [], "answered": [], "ended": []})
+        self.nothing_left()
+
+    async def test_callback_nobody_answers_and_withdrawn(self):
+        await self.callback()
+        await self.ring()
+        await self.all_fail()
+        await self.ctl.alerts._expire(self.offers()[0]["attempt"], 0)
+        await asyncio.sleep(0.01)
+        self.assertEqual([o for _, o in self.results()], ["agent_no_answer"])
+        self.assertEqual((len(self.calls()["started"]), len(self.calls()["ended"])), (1, 1))  # one failed call
+        self.assertEqual(self.ctl.callbacks, {})
+        self.nothing_left()
+        self.js.events.clear()
+        for gone in (False, True):
+            await self.callback()
+            await self.ring()
+            if gone:
+                await self.all_fail()
+            rep = await self.ctl.cancel_callback(TID, {"contact_id": self.CONTACT, "attempt": 1})
+            self.assertEqual(rep["cancelled"], 1)
+            if not gone:
+                self.assertIn(f"uuid_kill {DESK} ORIGINATOR_CANCEL", self.esl.cmds)
+                await self.all_fail("ORIGINATOR_CANCEL")
+            self.assertEqual((self.results(), self.ctl.callbacks), ([], {}))
+            self.nothing_left()
+
+    async def test_app_answers_before_a_phone_rings(self):
+        api, app = self.esl.api, self.resume
+
+        async def early(cmd):
+            if cmd.startswith("sofia_contact"):
+                await app(self.offers()[0]["attempt"])
+            return await api(cmd)
+        self.esl.api = early
+        t, _ = await self.originate()
+        self.assertEqual(await t, {"ok": True, "call_id": APP})
+        self.assertEqual(self.esl.sent("bgapi"), [])
+        self.nothing_left()
+
+    async def originate(self):
+        t = asyncio.create_task(self.ctl.originate(TID, {
+            "from_extension": "1001", "to_number": "+15550100", "origin": {"connector": "dialer", "record_id": "a1"}}))
+        for _ in range(40):
+            await asyncio.sleep(0)
+        return t, None
+
+    async def test_preview_call_answered_in_the_app_is_one_call(self):
+        for before_reply in (False, True):
+            self.js.events.clear()
+            self.core.clear()
+            t, _ = await self.originate()
+            if before_reply:
+                await self.phone("CHANNEL_CREATE", DESK)
+            else:
+                await self.ring()
+                self.assertEqual(await t, {"ok": True})
+            leg = await self.resume(self.offers()[0]["attempt"])
+            await self.all_fail("LOSE_RACE")
+            if before_reply:
+                self.assertEqual(await t, {"ok": True, "call_id": APP})
+            self.assertEqual(self.calls(), {"started": [], "answered": [], "ended": []})
+            with mock.patch.object(pc.asyncio, "sleep", mock.AsyncMock()):
+                await self.ctl.on_a_leg({**leg, "Event-Name": "CHANNEL_ANSWER", "Unique-ID": APP}, "CHANNEL_ANSWER", APP,
+                                        self.ctl.calls[APP])
+            s, = self.events("started")
+            self.assertEqual((s["call_id"], s["origin"]["record_id"], s["destination_number"]), (APP, "a1", "+15550100"))
+            self.nothing_left()
+            await self.gone(APP, "NORMAL_CLEARING")
+
+    async def test_preview_call_nobody_answers(self):
+        for rang in (True, False):
+            self.js.events.clear()
+            self.core.clear()
+            t, _ = await self.originate()
+            if rang:
+                await self.ring()
+                await self.all_fail()
+            else:
+                await self.job("-ERR SUBSCRIBER_ABSENT")
+            self.assertEqual(await t, {"ok": True})
+            self.assertEqual(self.calls()["ended"], [])
+            await self.ctl.alerts._expire(self.offers()[0]["attempt"], 0)
+            await asyncio.sleep(0.01)
+            (s,), (e,) = self.events("started"), self.events("ended")
+            self.assertEqual((s["call_id"], e["origin"]["record_id"]), (e["call_id"], "a1"))
+            self.nothing_left()
+
+    async def test_desk_phone_answers_first(self):
+        t, _ = await self.originate()
+        await self.ring()
+        await self.phone("CHANNEL_ANSWER", DESK)
+        await self.job("+OK " + DESK)
+        self.assertEqual((await t, self.calls()["started"], len(self.offers(False))), ({"ok": True}, [DESK], 1))
+        await self.phone("CHANNEL_HANGUP_COMPLETE", self.WEB, "LOSE_RACE")
+        self.assertEqual(self.calls()["ended"], [])
+
+
 class DialPlanGroups(Base):
     async def test_every_member_rung_by_the_bridge_is_alerted(self):
         a = "3cede4fb-1345-4083-b596-f8f9ce8b3599"
