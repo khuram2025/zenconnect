@@ -174,10 +174,10 @@ async function main() {
     await bob.goto(`${ORIGIN}/acme/phone`);
     await bob.getByRole("link", {name:"People", exact:true}).first().waitFor();
 
-    // Alice: Open Meet from the workspace and start a video meeting from People.
+    // Alice: Open Meetings from the workspace and start a video meeting from People.
     const alice = await aCtx.newPage();
     await alice.goto(`${ORIGIN}/acme/phone`);
-    await alice.getByRole("link", {name:"Meet", exact:true}).first().click();
+    await alice.getByRole("link", {name:"Meetings", exact:true}).first().click();
     await alice.getByTestId("meet-view").waitFor();
     ok(await alice.getByTestId("meet-now").isVisible(), "The Meet page includes Meet now");
     await shot(alice, "1-phone-meet-tab");
