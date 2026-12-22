@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/recordings/internal/auth"
 	"github.com/khuram2025/zenconnect/services/recordings/internal/engine"
 	"github.com/khuram2025/zenconnect/services/recordings/internal/events"
+	"github.com/khuram2025/zenconnect/services/recordings/internal/recfile"
 	"github.com/khuram2025/zenconnect/services/recordings/internal/server"
 	"github.com/khuram2025/zenconnect/services/recordings/internal/store"
 )
@@ -35,6 +38,13 @@ func main() {
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level})).With("service", "recordings")
+	if len(os.Args) > 1 {
+		if err := export(os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, "recordings:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(log); err != nil {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
@@ -70,6 +80,19 @@ func run(log *slog.Logger) error {
 	}
 
 	eng := &engine.Engine{Store: st, Log: log, RecordingsDir: os.Getenv("RECORDINGS_DIR")}
+	if eng.Keys, err = recfile.ParseKeys(os.Getenv("RECORDING_KEYS")); err != nil {
+		return err
+	}
+	switch eng.EncryptMode = env("RECORDING_ENCRYPTION", engine.EncryptOff); eng.EncryptMode {
+	case engine.EncryptOff, engine.EncryptReverse:
+	case engine.EncryptOn:
+		if eng.Keys.Current() == "" {
+			// Calls are still recorded, as plain files; the console shows administrators that encryption is not running.
+			log.Error("RECORDING_ENCRYPTION=on needs RECORDING_KEYS: recordings are stored unencrypted")
+		}
+	default:
+		return errors.New("RECORDING_ENCRYPTION must be off, on or decrypt")
+	}
 	quota, qerr := strconv.ParseInt(env("RECORDING_QUOTA_BYTES", "0"), 10, 64)
 	reserve, rerr := strconv.ParseInt(env("RECORDING_RESERVE_BYTES", "0"), 10, 64)
 	if qerr != nil || rerr != nil || quota < 0 || reserve < 0 {
@@ -107,6 +130,7 @@ func run(log *slog.Logger) error {
 		return errors.New("RETENTION_INTERVAL must be a duration of at least 1m")
 	}
 	go eng.Run(ctx, every)
+	go eng.RunEncryption(ctx)
 
 	srv := &server.Server{Store: st, Engine: eng, Verifier: ver, Log: log, Ready: func(ctx context.Context) error {
 		if err := st.Ping(ctx); err != nil {
@@ -130,4 +154,23 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	return nil
+}
+
+// export writes one recording as plain audio to standard output, for a restore without the service or its database:
+// recordings-svc export <path on the recordings volume>.
+func export(args []string) error {
+	if len(args) != 2 || args[0] != "export" || !engine.SafeRel(args[1]) {
+		return errors.New("usage: recordings-svc export <company domain>/<day>/<file>  (needs RECORDINGS_DIR and RECORDING_KEYS)")
+	}
+	keys, err := recfile.ParseKeys(os.Getenv("RECORDING_KEYS"))
+	if err != nil {
+		return err
+	}
+	f, err := keys.Open(filepath.Join(os.Getenv("RECORDINGS_DIR"), args[1]), args[1])
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(os.Stdout, f)
+	return err
 }

@@ -5,11 +5,8 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -20,6 +17,7 @@ import (
 
 	"github.com/khuram2025/zenconnect/services/recordings/internal/events"
 	"github.com/khuram2025/zenconnect/services/recordings/internal/policy"
+	"github.com/khuram2025/zenconnect/services/recordings/internal/recfile"
 	"github.com/khuram2025/zenconnect/services/recordings/internal/store"
 )
 
@@ -47,11 +45,15 @@ type Engine struct {
 	Log           *slog.Logger
 	Capacity      *Capacity
 	RecordingsDir string // read-write mount of the recordings volume; empty = no file work
+	Keys          *recfile.Keys
+	EncryptMode   string // EncryptOff, EncryptOn or EncryptReverse
 	// Now is for tests.
 	Now func() time.Time
 
-	mu    sync.Mutex
-	calls map[string]*Call // tenant/call_id -> live call
+	mu      sync.Mutex
+	calls   map[string]*Call // tenant/call_id -> live call
+	encWake chan struct{}
+	files   sync.Mutex // held while a file is rewritten or deleted
 }
 
 // Call is what the engine knows about a live call.
@@ -63,6 +65,7 @@ type Call struct {
 	Agent      string   // the extension that answered (or the ACD agent)
 	Extensions []string // every extension seen on the call
 	Seen       time.Time
+	Ended      time.Time // zero while the call is live
 }
 
 func key(tid, callID string) string { return tid + "/" + callID }
@@ -79,7 +82,7 @@ func (e *Engine) LiveCall(tid, callID string) (Call, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	c, ok := e.calls[key(tid, callID)]
-	if !ok {
+	if !ok || !c.Ended.IsZero() {
 		return Call{}, false
 	}
 	cp := *c
@@ -127,10 +130,22 @@ func (e *Engine) track(ev events.CallEvent) *Call {
 	return &cp
 }
 
-func (e *Engine) forget(tid, callID string) {
+// ended keeps an ended call for the last parts of its screen recording, and drops calls that ended longer ago.
+func (e *Engine) ended(ev events.CallEvent) {
+	at, err := time.Parse(time.RFC3339, ev.Data.EndedAt)
+	if err != nil {
+		at = e.now()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	delete(e.calls, key(tid, callID))
+	if c, ok := e.calls[key(ev.TenantID, ev.Data.CallID)]; ok && c.Ended.IsZero() {
+		c.Ended = at
+	}
+	for k, c := range e.calls {
+		if !c.Ended.IsZero() && e.now().Sub(c.Ended) > uploadGrace {
+			delete(e.calls, k)
+		}
+	}
 }
 
 // HandleCall processes one call event. It returns false to have the event
@@ -149,8 +164,10 @@ func (e *Engine) HandleCall(ctx context.Context, ev events.CallEvent) bool {
 		}
 		return e.applyPolicy(ctx, *c)
 	case "ended":
-		e.forget(ev.TenantID, ev.Data.CallID)
+		e.ended(ev)
 		return true
+	case "payment_pause":
+		return e.onPaymentPause(ctx, ev)
 	case "recording_ready":
 		return e.onReady(ctx, ev)
 	}
@@ -236,6 +253,7 @@ func (e *Engine) start(ctx context.Context, c Call, reason, actor string) (store
 	rec, created, err := e.Store.Started(ctx, c.TenantID, store.NewRecording{
 		CallID: c.CallID, Path: r.Path, Reason: reason, Direction: c.Direction, ChannelRoles: r.ChannelRoles,
 		QueueID: c.QueueID, AgentExtension: c.Agent, Extensions: c.Extensions, StartedBy: actor,
+		Running: r.Already,
 	}, actor)
 	if err != nil {
 		return rec, err
@@ -299,8 +317,25 @@ func (e *Engine) Act(ctx context.Context, tid, callID string, a policy.Action, a
 	case a == policy.Pause && live.Status != "recording", a == policy.Resume && live.Status != "paused":
 		return *live, ErrState
 	}
+	// The screen stops first and starts last: what a person hides from the call recording must not be on it.
+	kind := map[policy.Action]string{policy.Pause: "agent", policy.Resume: "agent", policy.Stop: "stopped"}[a]
+	var holdErr error
+	if a != policy.Resume {
+		holdErr = e.hold(ctx, tid, callID, kind, e.now(), actor)
+	}
 	if _, err := e.command(ctx, tid, callID, a, "on_demand"); err != nil {
+		if a != policy.Resume {
+			_ = e.Store.ClosePause(ctx, tid, callID, kind, e.now(), actor) // still being recorded
+		}
 		return *live, err
+	}
+	if holdErr != nil { // the call recording is held all the same
+		return *live, holdErr
+	}
+	if a == policy.Resume {
+		if err := e.Store.ClosePause(ctx, tid, callID, kind, e.now(), actor); err != nil {
+			e.Log.Warn("pause not closed: the screen stays off for this call", "call_id", callID, "err", err)
+		}
 	}
 	action := map[policy.Action]string{policy.Pause: "paused", policy.Resume: "resumed", policy.Stop: "stopped"}[a]
 	rec, err := e.Store.SetLiveStatus(ctx, tid, live.ID, action, actor, nil)
@@ -327,8 +362,10 @@ func (e *Engine) liveRecording(ctx context.Context, tid, callID string) *store.R
 
 // LiveState is what the desktop shows for a call.
 type LiveState struct {
-	Live      bool             `json:"live"`
-	State     string           `json:"state"` // none, recording, paused, stopped
+	Live  bool   `json:"live"`
+	State string `json:"state"` // none, recording, paused, stopped
+	// Payment is true while a payment step holds the recording; it goes on by itself afterwards.
+	Payment   bool             `json:"payment"`
 	Recording *store.Recording `json:"recording"`
 }
 
@@ -348,6 +385,15 @@ func (e *Engine) State(ctx context.Context, tid, callID string) (LiveState, erro
 			st.State = r.Status
 		default:
 			st.State = "stopped"
+		}
+	}
+	if live && (st.State == "recording" || st.State == "paused") {
+		held, err := e.Store.Pauses(ctx, tid, callID)
+		if err != nil {
+			return LiveState{}, err
+		}
+		for _, h := range held {
+			st.Payment = st.Payment || h.Kind == "payment" && h.End == nil
 		}
 	}
 	return st, nil
@@ -371,12 +417,18 @@ func (e *Engine) onReady(ctx context.Context, ev events.CallEvent) bool {
 	}
 	rd := store.Ready{CallID: ev.Data.CallID, Path: rel, Direction: ev.Data.Direction, ChannelRoles: validRoles(ev.Data.ChannelRoles),
 		Channels: ev.Data.Channels}
+	if t, err := time.Parse(time.RFC3339, ev.Data.StartedAt); err == nil {
+		rd.StartedAt = &t
+	}
 	if ev.Data.DurationSec > 0 {
 		d := ev.Data.DurationSec
 		rd.DurationSec = &d
 	}
 	if e.RecordingsDir != "" {
-		size, sum, err := fileInfo(filepath.Join(e.RecordingsDir, rel))
+		size, sum, err := e.fileInfo(rel)
+		if errors.Is(err, recfile.ErrNoKey) {
+			return true // an event seen again after the file was encrypted: the row is complete already
+		}
 		if err != nil {
 			rd.Missing = true
 			e.Log.Warn("recording file not readable", "call_id", ev.Data.CallID, "err", err)
@@ -390,6 +442,7 @@ func (e *Engine) onReady(ctx context.Context, ev events.CallEvent) bool {
 		return false
 	}
 	e.Publish(ev.TenantID, "ready", rec, "pbx-control")
+	e.kick()
 	return true
 }
 
@@ -427,25 +480,14 @@ func SafeRel(rel string) bool {
 	return true
 }
 
-func fileInfo(path string) (int64, string, error) {
-	f, err := os.Open(path)
+// fileInfo is the size and checksum of the recorded audio, whether the file is encrypted or not.
+func (e *Engine) fileInfo(rel string) (int64, string, error) {
+	f, err := e.Keys.Open(filepath.Join(e.RecordingsDir, rel), rel)
 	if err != nil {
 		return 0, "", err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return 0, "", err
-	}
-	if !st.Mode().IsRegular() {
-		return 0, "", fmt.Errorf("not a regular file")
-	}
-	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return 0, "", err
-	}
-	return n, hex.EncodeToString(h.Sum(nil)), nil
+	return readSum(f)
 }
 
 // Verify recomputes a recording's checksum and compares it with the one
@@ -460,8 +502,12 @@ func (e *Engine) Verify(ctx context.Context, tid, id string) (map[string]any, er
 		out["result"] = "not_checked"
 		return out, nil
 	}
-	size, sum, err := fileInfo(filepath.Join(e.RecordingsDir, r.Path))
+	size, sum, err := e.fileInfo(r.Path)
 	switch {
+	case errors.Is(err, recfile.ErrDamaged):
+		out["result"] = "changed"
+	case errors.Is(err, recfile.ErrNoKey):
+		out["result"] = "locked"
 	case err != nil:
 		out["result"] = "missing"
 	case sum == *r.SHA256:
@@ -479,6 +525,8 @@ func (e *Engine) Verify(ctx context.Context, tid, id string) (map[string]any, er
 // Delete removes a recording's file and marks it deleted, unless it is on
 // legal hold. Only files this service has a row for are ever deleted.
 func (e *Engine) Delete(ctx context.Context, tid, id, reason, actor string) (store.Recording, error) {
+	e.files.Lock()
+	defer e.files.Unlock()
 	r, err := e.Store.Get(ctx, tid, id)
 	if err != nil {
 		return r, err
@@ -492,9 +540,21 @@ func (e *Engine) Delete(ctx context.Context, tid, id, reason, actor string) (sto
 	if r.Status == "recording" || r.Status == "paused" {
 		return r, ErrState
 	}
+	// The screen recording never outlives the call recording.
+	parts, err := e.Store.ScreenPartsOfRecording(ctx, tid, r.ID)
+	if err != nil {
+		return r, err
+	}
+	if err := e.deleteParts(ctx, tid, parts, reason, actor); err != nil {
+		return r, err
+	}
 	detail := map[string]any{"sha256": r.SHA256}
 	if e.RecordingsDir != "" && SafeRel(r.Path) {
-		err := os.Remove(filepath.Join(e.RecordingsDir, r.Path))
+		path := filepath.Join(e.RecordingsDir, r.Path)
+		if err := os.Remove(tempName(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return r, fmt.Errorf("remove file: %w", err)
+		}
+		err := os.Remove(path)
 		switch {
 		case err == nil:
 			detail["file"] = "removed"
@@ -522,6 +582,7 @@ func (e *Engine) RunRetention(ctx context.Context) int {
 	}
 	n := 0
 	for _, tid := range tids {
+		e.screenRetention(ctx, tid)
 		pr, err := e.Store.Policy(ctx, tid)
 		if err != nil || pr.Policy.RetentionDays <= 0 {
 			continue
@@ -564,7 +625,7 @@ func (e *Engine) sweepStale(ctx context.Context, tid string) {
 			rd.Channels = int(*r.Channels)
 		}
 		if e.RecordingsDir != "" {
-			if size, sum, err := fileInfo(filepath.Join(e.RecordingsDir, r.Path)); err == nil {
+			if size, sum, err := e.fileInfo(r.Path); err == nil {
 				rd.SizeBytes, rd.SHA256 = size, sum
 			} else {
 				rd.Missing = true
