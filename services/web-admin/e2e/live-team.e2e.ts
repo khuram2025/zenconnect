@@ -1,5 +1,5 @@
 /**
- * Live team, listen / whisper / barge and away reasons (ADR 0036). Serves dist/web with a stubbed session, live
+ * Live team, listen / whisper / barge and away reasons (ADR 0060). Serves dist/web with a stubbed session, live
  * stream and monitor API, and checks:
  *   - everyone signed in with state, reason and time; calls at risk first, with the reason in words; the filters;
  *   - switched off: said on the page, and a click explains instead of asking the server;

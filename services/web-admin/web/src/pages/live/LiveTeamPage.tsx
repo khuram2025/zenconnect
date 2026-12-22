@@ -23,7 +23,7 @@ import { displayQueue } from "@/lib/pilot";
 
 /**
  * The live team (Phase 4): everyone signed in, what they are doing and for how long, who may need help and why,
- * and one click to listen, whisper or barge in (ADR 0036). The model is lib/liveTeam.ts.
+ * and one click to listen, whisper or barge in (ADR 0060). The model is lib/liveTeam.ts.
  */
 export function LiveTeamPage() {
   const tid = useTenantId();

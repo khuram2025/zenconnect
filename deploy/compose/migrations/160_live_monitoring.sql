@@ -1,4 +1,4 @@
--- 160: supervisors listen to, whisper on and barge into live calls (ADR 0036). Owner: services/web-admin.
+-- 160: supervisors listen to, whisper on and barge into live calls (ADR 0060). Owner: services/web-admin.
 --
 --   * live_monitor_settings: the company's choice. No row = OFF. When a company turns it on without changing
 --     anything else: supervisors and administrators, calls that came through a queue only, and the agent is

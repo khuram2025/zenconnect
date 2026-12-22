@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/cn";
 
-/** Joining a live call as a supervisor (ADR 0036): listen, whisper to the agent, or barge in. */
+/** Joining a live call as a supervisor (ADR 0060): listen, whisper to the agent, or barge in. */
 
 export const MODES: Array<{ id: MonitorMode; label: string; hint: string; doing: string; icon: typeof Ear }> = [
   { id: "listen", label: "Listen", hint: "Hear the call. Nobody hears you.", doing: "Listening", icon: Ear },

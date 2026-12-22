@@ -201,7 +201,7 @@ export interface Alert { id: string; at: number; severity: "info" | "warning" | 
   kind?: "emergency" }
 
 export type MonitorMode = "listen" | "whisper" | "barge";
-/** A supervisor on a live call (ADR 0036). `since`: when they joined, or while their phone rings, when they asked. */
+/** A supervisor on a live call (ADR 0060). `since`: when they joined, or while their phone rings, when they asked. */
 export interface LiveMonitor {
   id: string;
   call_id: string;

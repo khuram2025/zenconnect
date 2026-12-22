@@ -5,7 +5,7 @@ import type { Envelope } from "../src/events/envelope.js";
 import { LiveMonitoring } from "../src/live/monitoring.js";
 
 /**
- * Supervisors on live calls (ADR 0036, migration 160) against real PostgreSQL, with a stand-in for the phone
+ * Supervisors on live calls (ADR 0060, migration 160) against real PostgreSQL, with a stand-in for the phone
  * system: who may join which call, the record written before anything happens, what each person sees, and what
  * happens when the phone system refuses, goes silent or restarts.
  */

@@ -1,4 +1,4 @@
-"""Supervisor listen, whisper and barge on a live call (ADR 0036).
+"""Supervisor listen, whisper and barge on a live call (ADR 0060).
 
 web-admin decides who may join which call, writes the audit record and then asks here. This module only carries it
 out: it rings the supervisor's own phone and, when they answer, attaches it to the AGENT's leg with FreeSWITCH's

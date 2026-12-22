@@ -8,7 +8,7 @@ import type { LiveHub } from "./hub.js";
 import type { LiveMonitor, MonitorMode } from "./projection.js";
 
 /**
- * Supervisors on live calls: listen, whisper, barge (ADR 0036, migration 160).
+ * Supervisors on live calls: listen, whisper, barge (ADR 0060, migration 160).
  *
  * The session's row and its audit entry are written first and only then is the phone system asked, so nobody can
  * be on a call without a record. pbx-control says what became of it (zc.<tid>.monitor.leg); what it says goes into

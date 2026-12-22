@@ -9,7 +9,7 @@ const DOING: Record<MonitorMode, Words> = {
 };
 const PAUSED: Words = { en: "is on this call but hears nothing while the payment is taken.", ar: "في هذه المكالمة لكنه لا يسمع شيئًا أثناء الدفع." };
 
-/** Tells the agent that a supervisor is on their call (ADR 0036), when the company tells its agents. */
+/** Tells the agent that a supervisor is on their call (ADR 0060), when the company tells its agents. */
 export function MonitorNotice({ monitors }: { monitors: LiveMonitor[] }) {
   return (
     <div role="status" aria-live="polite">

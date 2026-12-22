@@ -75,7 +75,7 @@ export class LiveHub {
       const slim = { ...env, data: { call_id: d.call_id ?? null, session_id: d.session_id ?? null, handed_over_at: d.handed_over_at ?? env.time } } as Envelope;
       this.listeners.get(tid)?.forEach((fn) => fn(slim));
     });
-    // Supervisors on calls (ADR 0036): only what live/monitoring.ts has recorded, never pbx-control's raw events.
+    // Supervisors on calls (ADR 0060): only what live/monitoring.ts has recorded, never pbx-control's raw events.
     bus.subscribe("zc.*.monitor.updated", (subject, env) => this.onEvent(subject.split(".")[1]!, env));
     this.pruneTimer = setInterval(() => this.tenants.forEach((t) => t.prune()), 10_000);
   }

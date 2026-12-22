@@ -628,7 +628,7 @@ class Control:
         self.signal_writer = None
         self.callbacks = {}      # callback agent leg uuid -> {tid, contact_id, queue_id, attempt, answered, bridged}
         self.sip_ip = SIP_IP
-        self.monitors = monitor.Monitors(self)   # supervisor listen / whisper / barge (ADR 0036)
+        self.monitors = monitor.Monitors(self)   # supervisor listen / whisper / barge (ADR 0060)
         self.mailer = queuenotify.Mailer(self)   # queue notifications and voicemail e-mail (durable spool)
 
     # --- tenant directory

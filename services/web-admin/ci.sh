@@ -59,7 +59,7 @@ npx tsx e2e/handover-brief.e2e.ts
 # target banner and flags with live clear, the page without its board, approvals, axe. Stubbed stream and board.
 npx tsx e2e/wallboard.e2e.ts
 
-# Live team, listen / whisper / barge, away reasons (ADR 0036): the company's rule, the settings, one-click coaching, who
+# Live team, listen / whisper / barge, away reasons (ADR 0060): the company's rule, the settings, one-click coaching, who
 # listened, the agent's notice and the reason menu, axe light and dark at three widths.
 npx tsx e2e/live-team.e2e.ts
 

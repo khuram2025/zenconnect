@@ -57,6 +57,8 @@ For supervisors running the floor: watching queues live, helping agents on calls
 2. Open a call to see the transcript, the score per question and the evidence; change an answer if the AI got it wrong.
 3. "Find calls by what was said" searches transcripts in Arabic and English.
 4. On the "Coaching" tab, turn flagged moments into clips and plans for the agent.
+5. "Write feedback" drafts a message from the moments you pick. Read it, change it and press "Send feedback": nothing is sent before that. The agent can answer.
+6. An administrator can switch on "Let the AI look for moments in finished calls". Each moment shows the exact words it is about. Check them yourself: the AI can be wrong, and it never judges feelings or voice.
 
 <a id="read-reports"></a>
 ## Read reports and ask questions

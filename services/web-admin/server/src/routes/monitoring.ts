@@ -9,7 +9,7 @@ import { LiveMonitoring, MONITOR_DEFAULTS, MONITOR_MODES, mayListen, readMonitor
 import { ownExtension } from "./live.js";
 
 /**
- * Listening to live calls (ADR 0036, migration 160; carried out by live/monitoring.ts):
+ * Listening to live calls (ADR 0060, migration 160; carried out by live/monitoring.ts):
  *
  *   GET  /tenants/:tid/live/monitor/settings   the company's rule, the team page's limits, and what the caller may do
  *   PUT  /tenants/:tid/live/monitor/settings   administrators; people who may no longer listen are taken off at once

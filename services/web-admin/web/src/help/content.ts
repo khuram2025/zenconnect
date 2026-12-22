@@ -288,6 +288,8 @@ export const TASKS: HelpTask[] = [
       "Open a call to see the transcript, the score per question and the evidence; change an answer if the AI got it wrong.",
       "\"Find calls by what was said\" searches transcripts in Arabic and English.",
       "On the \"Coaching\" tab, turn flagged moments into clips and plans for the agent.",
+      "\"Write feedback\" drafts a message from the moments you pick. Read it, change it and press \"Send feedback\": nothing is sent before that. The agent can answer.",
+      "An administrator can switch on \"Let the AI look for moments in finished calls\". Each moment shows the exact words it is about. Check them yourself: the AI can be wrong, and it never judges feelings or voice.",
     ],
   },
   {

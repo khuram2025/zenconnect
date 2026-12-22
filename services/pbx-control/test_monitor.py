@@ -1,4 +1,4 @@
-"""Supervisor listen, whisper and barge in pbx-control (ADR 0036): who may be joined to what, the flags of each mode,
+"""Supervisor listen, whisper and barge in pbx-control (ADR 0060): who may be joined to what, the flags of each mode,
 payments, ends and restarts. Fake event socket and fake NATS. tests/monitoring/lab.py proves the audio on a real
 FreeSWITCH.
 
