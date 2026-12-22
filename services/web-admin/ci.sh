@@ -132,6 +132,10 @@ npx tsx e2e/two-step.e2e.ts
 # light/dark at 320/768/1440. Stubbed API.
 npx tsx e2e/users-password.e2e.ts
 
+# Voicemail as text (migration 156): a line in the list and the whole text with the message, Arabic right to left,
+# the phone app's Voicemail tab with the recording fetched by the phone's own session, the company switch. Stubbed API.
+npx tsx e2e/voicemail-text.e2e.ts
+
 # Browser end-to-end tests (real app + Chromium with fake cameras); they need the database above.
 if [ -n "${TEST_PG_ADMIN_URL:-}" ]; then
   if [ "${CI:-}" = "true" ] && [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
