@@ -59,6 +59,11 @@ npx tsx e2e/handover-brief.e2e.ts
 # target banner and flags with live clear, the page without its board, approvals, axe. Stubbed stream and board.
 npx tsx e2e/wallboard.e2e.ts
 
+# Workforce management (ADR 0036): week schedule with templates, copy and publish, plan against need, forecast with a
+# changed day, adherence now and by week, requests, rules; the agent's own week, time off and trades; company time
+# zone, axe light/dark at 320/768/1440. In-memory schedule.
+npx tsx e2e/workforce.e2e.ts
+
 # Audit log (P3-05): chain card, Check now (pass and fail), AI action rows, search/category/date filters
 # and the export link, axe. Stubbed API.
 npx tsx e2e/audit.e2e.ts

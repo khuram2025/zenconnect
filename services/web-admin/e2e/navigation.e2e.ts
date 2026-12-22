@@ -29,8 +29,8 @@ const TYPES: Record<string, string> = { ".html": "text/html", ".js": "text/javas
 /** Workspace view of an administrator who is also an agent (AppShell.tsx sideNav, the console's own names and groups). */
 const WORKSPACE: Record<string, string[]> = {
   Workspace: ["Home", "Calls", "Chat", "Meetings", "People", "Voicemail"],
-  "Contact center": ["Agent workspace", "Inbox", "Quality", "Team call history", "Recordings", "Integrations"],
-  Supervise: ["Live floor", "Campaigns", "Analytics", "Call intelligence", "Reports"],
+  "Contact center": ["Agent workspace", "Inbox", "Quality", "My schedule", "Team call history", "Recordings", "Integrations"],
+  Supervise: ["Live floor", "Campaigns", "Analytics", "Call intelligence", "Reports", "Workforce"],
   Personal: ["Devices & QR", "Settings"],
 };
 /** Admin settings of the same person. AI agents is set up here; Integrations is not: it is in the workspace. */
@@ -41,7 +41,7 @@ const SETTINGS: Record<string, string[]> = {
 };
 const AGENT: Record<string, string[]> = {
   Workspace: ["Home", "Calls", "Chat", "Meetings", "People", "Voicemail"],
-  "Contact center": ["Agent workspace", "Inbox", "Quality"],
+  "Contact center": ["Agent workspace", "Inbox", "Quality", "My schedule"],
   Personal: ["Devices & QR", "Settings"],
 };
 

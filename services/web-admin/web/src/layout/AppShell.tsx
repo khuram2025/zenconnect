@@ -7,7 +7,7 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import { Link, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 import {
   House, History, Voicemail, ChevronRight, PanelLeftClose, PanelLeftOpen, Activity, ArrowLeft, Building2, Cable, ChevronsUpDown, Check, FileClock, Headset, LayoutDashboard, LogOut, Moon, Phone, PhoneCall,
-  Scale, Hash, Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings, Video, ClipboardCheck, Disc3,
+  Scale, Hash, Search, Shield, Sun, UserCog, Users, ListOrdered, Workflow, Plug, Smartphone, BarChart3, Inbox, MessagesSquare, Megaphone, Menu as MenuIcon, Sparkles, X, BookUser, MessageCircle, Bot, CalendarClock, Settings, Video, ClipboardCheck, Disc3, CalendarDays, CalendarRange,
   Network, ChartNoAxesCombined,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -58,6 +58,8 @@ export function navFor(me: Me, tid: string | undefined): NavItem[] {
       { to: tenantPath(tid, `analytics`), label: "Analytics", icon: ChartNoAxesCombined, roles: ["supervisor", "tenant_admin"], user: true, group: "Contact center", shortcut: "G Y" },
       { to: tenantPath(tid, `reports`), label: "Reports", icon: BarChart3, roles: ["supervisor", "tenant_admin"], user: true, group: "Contact center", shortcut: "G R" },
       { to: tenantPath(tid, `quality`), label: "Quality", icon: ClipboardCheck, roles: ["agent", "supervisor", "tenant_admin"], group: "Contact center", shortcut: "G S", user: true },
+      { to: tenantPath(tid, "schedule"), label: "My schedule", icon: CalendarDays, roles: ["agent"], user: true, group: "Contact center" },
+      { to: tenantPath(tid, "workforce"), label: "Workforce", icon: CalendarRange, roles: ["supervisor", "tenant_admin"], user: true, group: "Contact center" },
       { to: tenantPath(tid, `overview`), label: "Overview", icon: LayoutDashboard, roles: ["tenant_admin", "supervisor", "developer"], group: "Administration", shortcut: "G O" },
       { to: tenantPath(tid, "assistant"), label: "Admin assistant", icon: Sparkles, roles: ["tenant_admin"], group: "Administration" },
       { to: tenantPath(tid, `lines`), label: "Voice & chat", icon: Cable, roles: ["tenant_admin", "supervisor"], group: "Routing", shortcut: "G L" },
@@ -117,7 +119,7 @@ export function AppShell({ me }: { me: Me }) {
     const labels:Record<string,string>={"My calls":"Calls","Team chat":"Chat","Meet":"Meetings","Agent desktop":"Agent workspace","Live wallboard":"Live floor","Phone settings":"Settings","Phone details & QR":"Devices & QR"};
     const rank=(item:NavItem)=>order.includes(item.label)?order.indexOf(item.label):100;
     return nav.filter(n=>n.user && (!admin || n.label!=="AI agents")).sort((a,b)=>rank(a)-rank(b)).map(n=>{
-      const group=["Live wallboard","Campaigns","AI agents","Analytics","Reports","Call intelligence"].includes(n.label)?"Supervise":
+      const group=["Live wallboard","Campaigns","AI agents","Analytics","Reports","Call intelligence","Workforce"].includes(n.label)?"Supervise":
         n.label==="Inbox"?"Contact center":n.group==="Collaborate"?"Workspace":n.group;
       return {...n,group,label:labels[n.label]??n.label};
     });
@@ -135,7 +137,7 @@ export function AppShell({ me }: { me: Me }) {
   function oldPath(p:string){return p.startsWith("/t/")}
   const [visited,setVisited]=useState(false);
   useEffect(()=>{if(full||dock)setVisited(true);if(!canAsk){setDock(false);setVisited(false)}},[full,dock,canAsk]);
-  const restricted=["calls","reports","wallboard","campaigns","analytics","intelligence","ai-agents","integrations"].includes(section??"");
+  const restricted=["calls","reports","wallboard","campaigns","analytics","intelligence","ai-agents","integrations","workforce"].includes(section??"");
   const oldLink=loc.pathname.startsWith("/t/") || (isAppliance(me) && loc.pathname.startsWith("/"+tenant?.slug+"/"));
   const denied=!oldLink && !current && (restricted || isAdminPath(loc.pathname));
   const pilotDesk=publicPilot && tid && ["/phone","/agent"].includes(loc.pathname) && new URLSearchParams(loc.search).get("tab")==="practice";

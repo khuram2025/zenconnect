@@ -11,6 +11,7 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 3. [Answer chats, WhatsApp and e-mails](#answer-messages)
 4. [Make calls, use voicemail and find colleagues](#phone-and-voicemail)
 5. [Chat with colleagues, teams and channels](#team-chat)
+6. [See your shifts, ask for time off and trade a shift](#my-shifts)
 
 <a id="take-calls"></a>
 ## Take calls on the agent desktop
@@ -54,9 +55,18 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 
 **Done when:** Your post shows in the channel, and a colleague you mentioned sees it under Activity.
 
+<a id="my-shifts"></a>
+## See your shifts, ask for time off and trade a shift
+
+1. Open Contact center > My schedule for your week: shifts, breaks and approved time off.
+2. "Ask for time off" sends whole days or part of a day to your supervisor. You can withdraw it until it starts.
+3. "Offer" on a coming shift gives it to a colleague, or swaps it for one of theirs. It stays yours until they accept and, where your company wants it, your supervisor approves.
+4. Shifts colleagues offer you are at the top of the page: press "Accept" to take one.
+
 ## Pages
 
 - **Quality** (Contact center > Quality): Scores for every analysed call, topics and reasons for calling, transcript search and coaching. Agents see their own calls and coaching.
+- **My schedule** (Contact center > My schedule): Your published shifts and breaks, your time off, and trading shifts with colleagues.
 - **Inbox** (Collaborate > Inbox): Chats, WhatsApp, SMS and e-mails from your queues, with AI summaries and drafts.
 - **Agent desktop** (Workspace > Agent desktop): Where agents take queue calls: the caller, the live transcript, AI assist and the wrap-up.
 - **Team chat** (Collaborate > Team chat): Chats, teams and channels: posts with threads, mentions and Activity, and calls or meetings from any conversation.
