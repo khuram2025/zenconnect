@@ -50,6 +50,7 @@ import { callIntelligenceRoutes } from "./routes/call-intelligence.js";
 import { departmentRoutes } from "./routes/departments.js";
 import { featureCodeRoutes } from "./routes/feature-codes.js";
 import { conferenceRoomRoutes } from "./routes/conference-rooms.js";
+import { spokenLanguageRoutes } from "./routes/spoken-language.js";
 import { voicemailPolicyRoutes } from "./routes/voicemail-policy.js";
 import { meetingRoutes } from "./routes/meetings.js";
 import { callRuleRoutes } from "./routes/call-rules.js";
@@ -247,6 +248,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     await featureCodeRoutes(api, ctx);
     await conferenceRoomRoutes(api, ctx);
     await voicemailPolicyRoutes(api, ctx);
+    await spokenLanguageRoutes(api, ctx);
     await coachingRoutes(api, ctx);
     await privacyRoutes(api, ctx);
     await retentionRoutes(api, ctx);

@@ -454,7 +454,7 @@ def resolve(t, depts, dmembers, rgs, rg_members, pgs, pg_members, schedules, now
 
     t["departments"] = [{"id": d["id"], "name": d["name"], "pickup_enabled": d["pickup_enabled"],
                          "operator_extension": d["operator_extension"], "record_calls": d["record_calls"],
-                         "members": sorted(set(members.get(d["id"], [])))} for d in depts.values()]
+                         "language": d.get("language"), "members": sorted(set(members.get(d["id"], [])))} for d in depts.values()]
 
     def resolve_dest(d, dept):
         if not d:

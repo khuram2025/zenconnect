@@ -118,6 +118,7 @@ def read_db():
                 tenants[tid]["extensions"].append(e)
                 by_sid[sid] = e
         read_ext_settings(cur, by_sid)
+        read_spoken_language(cur, tenants, by_sid)
         cur.execute("SELECT subscriber FROM pbx_phone_lines()")
         for (sid,) in cur:
             e = by_sid.get(sid)
@@ -254,9 +255,9 @@ def read_groups(cur, tenants):
     cur.execute("SELECT id::text, tenant_id::text, timezone, weekly, holidays, override FROM ivr_schedules")
     schedules = {r[0]: {"tenant_id": r[1], "timezone": r[2], "weekly": r[3], "holidays": r[4], "override": r[5]} for r in cur}
     cur.execute("SELECT id::text, tenant_id::text, name, parent_id::text, hours_mode, schedule_id::text, operator_extension, "
-                "closed_dest, holiday_dest, pickup_enabled, record_calls FROM departments")
+                "closed_dest, holiday_dest, pickup_enabled, record_calls, language FROM departments")
     dcols = ("id", "tenant_id", "name", "parent_id", "hours_mode", "schedule_id", "operator_extension", "closed_dest",
-             "holiday_dest", "pickup_enabled", "record_calls")
+             "holiday_dest", "pickup_enabled", "record_calls", "language")
     depts = [dict(zip(dcols, r)) for r in cur]
     cur.execute("SELECT tenant_id::text, department_id::text, extension FROM department_extensions")
     dmembers = list(cur.fetchall())
@@ -333,6 +334,22 @@ def read_vm_policy(cur, tenants):
         t = tenants.get(tid)
         if t is not None:
             t["vm_policy"] = {"operator_transfer": bool(op), "mailbox_limit_mb": mb, "retention_days": days, "version": version}
+
+
+def read_spoken_language(cur, tenants, by_sid):
+    """Language of the system's own voice (158): the company's -> t["language"], a person's own language and time zone
+    (web_users, 023) -> e["language"], e["time_zone"] (features.spoken_language)."""
+    cur.execute("SELECT to_regclass('public.pbx_spoken_language') IS NOT NULL")
+    if not cur.fetchone()[0]:  # 158 not applied yet: English, as before
+        return
+    cur.execute("SELECT tenant_id::text, language FROM pbx_spoken_language")
+    for tid, lang in cur:
+        if tid in tenants:
+            tenants[tid]["language"] = lang
+    cur.execute("SELECT sip_subscriber_id, language, time_zone FROM web_users WHERE sip_subscriber_id IS NOT NULL")
+    for sid, lang, zone in cur:
+        if sid in by_sid:
+            by_sid[sid].update(language=lang, time_zone=zone)
 
 
 def read_csat_surveys(cur, tenants):
@@ -690,7 +707,8 @@ def render_all():
         sync_greetings(tenants)
     except Exception as e:  # noqa: BLE001  (greetings are optional: the default prompt plays)
         log.error("voicemail greeting sync failed: %s", e)
-    wanted = {}
+    # FreeSWITCH's phrases in Arabic (lang/); its image includes zen/lang/*.xml
+    wanted = {OUT / "lang" / f.name: f.read_text(encoding="utf-8") for f in sorted(Path(__file__).with_name("lang").iterdir())}
     if any(f.get("shared_voicemail_bytes") is not None for f in features.values()):
         wanted[OUT / "vm_deposit.lua"] = Path(__file__).with_name("vm_deposit.lua").read_text()
     for t in tenants.values():

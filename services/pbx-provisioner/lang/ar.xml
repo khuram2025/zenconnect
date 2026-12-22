@@ -1,0 +1,255 @@
+<!-- Arabic for FreeSWITCH's own phrases (voicemail). Included from freeswitch.xml's "languages" section; a call uses it
+     when its variable default_language is "ar". The words are recordings (sounds/ar), put together by zc_say.lua.
+     The patterns let through only what a phrase can hold: a value ends up inside an API call. -->
+<include>
+  <language name="ar" say-module="en" sound-prefix="$${sounds_dir}/en/us/callie">
+    <phrases>
+      <macros>
+        <macro name="voicemail_enter_id">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_enter_id $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_enter_id -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_enter_pass">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_enter_pass $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_enter_pass -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_fail_auth">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_fail_auth $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_fail_auth -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_change_pass_success">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_change_pass_success $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_change_pass_success -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_change_pass_fail">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_change_pass_fail $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_change_pass_fail -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_goodbye">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_goodbye $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_goodbye -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_abort">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_abort $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_abort -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_message_count">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_message_count $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_message_count -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_menu">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_menu $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_menu -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_config_menu">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_config_menu $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_config_menu -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_record_name">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_record_name $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_record_name -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_record_file_check">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_record_file_check $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_record_file_check -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_record_urgent_check">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_record_urgent_check $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_record_urgent_check -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_forward_prepend">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_forward_prepend $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_forward_prepend -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_forward_message_enter_extension">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_forward_message_enter_extension $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_forward_message_enter_extension -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_invalid_extension">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_invalid_extension $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_invalid_extension -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_choose_greeting">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_choose_greeting $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_choose_greeting -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_choose_greeting_fail">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_choose_greeting_fail $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_choose_greeting_fail -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_record_greeting">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_record_greeting $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_record_greeting -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_record_message">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_record_message $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_record_message -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_greeting_selected">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_greeting_selected $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_greeting_selected -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_play_greeting">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_play_greeting $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_play_greeting -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_say_number">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_say_number $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_say_number -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_say_message_number">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_say_message_number $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_say_message_number -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_say_name">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_say_name $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_say_name -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_ack">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_ack $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_ack -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_say_date">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_say_date $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_say_date -)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_disk_quota_exceeded">
+          <input pattern="^([0-9A-Za-z:#*+._-]{1,64})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_disk_quota_exceeded $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_disk_quota_exceeded -)}"/></match>
+          </input>
+        </macro>
+        <!-- the last field is the mailbox's e-mail address: only whether there is one is passed on -->
+        <macro name="voicemail_listen_file_check">
+          <input pattern="^([0-9#*]:[0-9#*]:[0-9#*]:[0-9#*]:[0-9#*]:[0-9#*]):.+$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_listen_file_check $1:mail)}"/></match>
+          </input>
+          <input pattern="^([0-9#*]:[0-9#*]:[0-9#*]:[0-9#*]:[0-9#*]:[0-9#*]):?$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_listen_file_check $1)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_say_phone_number">
+          <input pattern="^(\+?[0-9]{1,20})$" break_on_match="true">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_say_phone_number $1)}"/></match>
+          </input>
+          <input pattern="^.*$">
+            <match><action function="play-file" data="${lua(/etc/freeswitch/zen/lang/zc_say.lua tz=${timezone} voicemail_say_phone_number hidden)}"/></match>
+          </input>
+        </macro>
+        <macro name="voicemail_hello">
+          <input pattern="^.*$"><match/></input>
+        </macro>
+      </macros>
+    </phrases>
+  </language>
+</include>

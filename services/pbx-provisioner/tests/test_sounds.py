@@ -20,6 +20,8 @@ class Sounds(unittest.TestCase):
     def test_both_languages_have_the_same_prompts(self):
         names = {}
         for lang, group, name, _ in build.wanted():
+            if group == "voicemail":
+                continue  # English voicemail is FreeSWITCH's own
             names.setdefault(lang, set()).add((group, name))
         self.assertEqual(names["ar"], names["en"])
 

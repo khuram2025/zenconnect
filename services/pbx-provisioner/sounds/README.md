@@ -9,7 +9,9 @@ appliance needs no speech engine and no internet to play them.
 | `<lang>/<group>/<name>.wav` | the audio, 16 kHz mono 16-bit; `made-from.json` beside it says what it was made from |
 | `build.py` | makes the audio from the words; how to run it is at the top of the file |
 
-Groups: `num` holds 0 to 100 as whole recordings, because Arabic says the units before the tens ("three and twenty").
+Groups: `voicemail` holds the parts of FreeSWITCH's voicemail phrases, in Arabic only (English is FreeSWITCH's own);
+`../lang/ar.xml` and `../lang/zc_say.lua` put them together. `system` holds what a caller hears before a call ends.
+`num` holds 0 to 100 as whole recordings, because Arabic says the units before the tens ("three and twenty").
 
 The service copies the audio to its output folder when it starts, so FreeSWITCH and pbx-control find it under
 `/etc/freeswitch/zen/sounds/<lang>/<group>/<name>.wav`.
