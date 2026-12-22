@@ -46,20 +46,26 @@ const (
 var phones = []string{"rtpengine", "freeswitch", "kamailio", "media-gateway", "pbx-provisioner", "pbx-control", "acd"}
 
 // NewPair works on the installed appliance (stack = "") or on another compose project.
-func NewPair(root string, cfg *ha.Config, log io.Writer) (*Pair, error) {
+func NewPair(root string, cfg *ha.Config) (*Pair, error) {
 	ac := &appliance.Config{Project: cfg.Project, ComposeFiles: cfg.Files,
 		Database: appliance.Database{Service: "postgres", UserEnv: "POSTGRES_USER", DBEnv: "POSTGRES_DB", Volume: "pgdata"}, ToolService: "postgres"}
 	dir := cfg.Stack
 	if dir == "" {
 		dir = filepath.Join(root, "stack")
-		var err error
-		if ac, err = appliance.LoadConfig(dir); err != nil {
+		c, err := appliance.LoadConfig(dir)
+		switch {
+		case err == nil:
+			ac = c
+		case errors.Is(err, os.ErrNotExist):
+			// A new standby: the stack comes from the other server.
+			ac.Project, ac.ComposeFiles = appliance.Product, []string{"docker-compose.yml", "docker-compose.appliance.yml"}
+		default:
 			return nil, err
 		}
 	}
 	with := *ac
 	with.ComposeFiles = append(append([]string{}, ac.ComposeFiles...), ha.ComposeFile(root))
-	return &Pair{Compose: &Compose{Dir: dir, Cfg: &with, Log: log}, base: &Compose{Dir: dir, Cfg: ac, Log: log},
+	return &Pair{Compose: &Compose{Dir: dir, Cfg: &with}, base: &Compose{Dir: dir, Cfg: ac},
 		root: root, addr: ha.NewAddress(cfg), slot: "zc_" + strings.ReplaceAll(cfg.Name, "-", "_"), stackOwn: cfg.Stack != "", mounts: map[string]string{}}, nil
 }
 
@@ -78,7 +84,7 @@ SRC, OUT = "/fs/db", "/out"
 seen = {}
 while True:
     for name in sorted(os.listdir(SRC)) if os.path.isdir(SRC) else []:
-        if not (name.startswith("sofia_reg_") or name.startswith("voicemail_")) or not name.endswith(".db"):
+        if not name.startswith(("core.db", "sofia_reg_", "voicemail_")) or not name.endswith(".db"):
             continue
         path = os.path.join(SRC, name)
         try:
@@ -111,7 +117,16 @@ func (p *Pair) Init(ctx context.Context) error {
 	if err := os.MkdirAll(p.runDir("state"), 0o700); err != nil {
 		return err
 	}
+	if !p.here() {
+		return nil
+	}
 	return p.writeCompose(ctx)
+}
+
+// here tells whether the stack's files are on this server. A new standby gets them first.
+func (p *Pair) here() bool {
+	_, err := os.Stat(filepath.Join(p.Dir, p.base.Cfg.ComposeFiles[0]))
+	return err == nil
 }
 
 // writeCompose makes the compose file with the pair's settings from the stack's own files.
@@ -551,6 +566,14 @@ func (p *Pair) Trees(ctx context.Context) ([]ha.Tree, error) {
 	} else {
 		// The whole appliance directory: stack, releases, zenctl's state and policy.
 		out = append(out, ha.Tree{Name: "appliance", Path: p.root, Skip: []string{"ha", "backups", "tmp", ".lock"}})
+	}
+	if !p.here() {
+		return out, nil
+	}
+	if _, err := os.Stat(ha.ComposeFile(p.root)); err != nil {
+		if err := p.writeCompose(ctx); err != nil {
+			return nil, err
+		}
 	}
 	for _, t := range []ha.Tree{{Name: "zc_recordings", Rescue: true}, {Name: "zc_voicemail", Rescue: true}, {Name: "fsdata", Skip: []string{"db"}}} {
 		m, err := p.mount(ctx, t.Name)

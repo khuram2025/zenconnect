@@ -55,18 +55,33 @@ func (c *Compose) containers(ctx context.Context) (map[string]container, error) 
 	if len(list) == 0 {
 		return out, nil
 	}
-	const format = `{{.Id}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.Image}}|{{.Config.Image}}|{{index .Config.Labels "com.docker.compose.config-hash"}}|{{.State.Status}}|{{with .State.Health}}{{.Status}}{{end}}|{{.RestartCount}}`
 	var b bytes.Buffer
-	if err := c.docker(ctx, ioSpec{stdout: &b}, append([]string{"inspect", "--format", format}, list...)...); err != nil {
+	if err := c.docker(ctx, ioSpec{stdout: &b}, append([]string{"inspect"}, list...)...); err != nil {
 		return nil, err
 	}
-	for _, line := range strings.Split(strings.TrimSpace(b.String()), "\n") {
-		f := strings.Split(line, "|")
-		if len(f) != 8 {
-			return nil, fmt.Errorf("unexpected container description %q", line)
+	var all []struct {
+		ID           string `json:"Id"`
+		Image        string
+		RestartCount int
+		State        struct {
+			Status string
+			Health *struct{ Status string }
 		}
-		n, _ := strconv.Atoi(f[7])
-		out[f[1]] = container{ID: f[0], Service: f[1], Image: f[2], Ref: f[3], Hash: f[4], State: f[5], Health: f[6], Restart: n}
+		Config struct {
+			Image  string
+			Labels map[string]string
+		}
+	}
+	if err := json.Unmarshal(b.Bytes(), &all); err != nil {
+		return nil, err
+	}
+	for _, x := range all {
+		h := container{ID: x.ID, Service: x.Config.Labels["com.docker.compose.service"], Image: x.Image, Ref: x.Config.Image,
+			Hash: x.Config.Labels["com.docker.compose.config-hash"], State: x.State.Status, Restart: x.RestartCount}
+		if x.State.Health != nil {
+			h.Health = x.State.Health.Status
+		}
+		out[h.Service] = h
 	}
 	return out, nil
 }

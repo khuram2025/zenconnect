@@ -71,6 +71,7 @@ type System interface {
 	// DBPosition is the position in the log: written (at work) or received (following).
 	DBPosition(ctx context.Context) (pos uint64, following bool, err error)
 
+	// Trees are the directories to copy: on a new standby at first only the stack's files.
 	Trees(ctx context.Context) ([]Tree, error)
 	// RestoreState puts the phone registrations and voicemail lists copied from the other
 	// server in place, before the stack starts.
@@ -371,7 +372,7 @@ func (n *Node) Run(ctx context.Context) error {
 	}
 	failed := make(chan error, 1)
 	go func() { failed <- serve(ctx, n.root, n.cfg, &handler{n: n, voter: n.voter, config: n.cfg}) }()
-	if err := n.peer.serveDatabase(ctx, n.sys.PeerSocket(), pgUID, n.logf); err != nil {
+	if err := n.peer.serveDatabase(ctx, n.sys.PeerSocket(), pgUID); err != nil {
 		return err
 	}
 	go n.watch(ctx)
@@ -496,9 +497,20 @@ func (n *Node) campaign(ctx context.Context) {
 	c, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	views := []Vote{n.voter.View()}
+	// At the same time: the one that is gone must not use up the other one's time.
+	got := make(chan *Vote, 2)
 	for _, p := range []*Peer{n.peer, n.wit} {
-		if v, err := p.Votes(c); err == nil {
-			views = append(views, v)
+		go func() {
+			if v, err := p.Votes(c); err == nil {
+				got <- &v
+			} else {
+				got <- nil
+			}
+		}()
+	}
+	for range 2 {
+		if v := <-got; v != nil {
+			views = append(views, *v)
 		}
 	}
 	var top, active uint64
@@ -948,10 +960,6 @@ func (n *Node) join(ctx context.Context, peer Status, st state) {
 }
 
 func (n *Node) pullFiles(ctx context.Context, full bool) error {
-	trees, err := n.sys.Trees(ctx)
-	if err != nil {
-		return err
-	}
 	began := time.Now().UTC()
 	n.mu.Lock()
 	since := n.st.FilesAt
@@ -959,10 +967,22 @@ func (n *Node) pullFiles(ctx context.Context, full bool) error {
 	if since.IsZero() {
 		full = true
 	}
-	for _, t := range trees {
-		// Clocks differ a little, and a file may have been in writing: look back a minute.
-		if _, err := t.pull(ctx, n.peer, since.Add(-time.Minute), full); err != nil {
+	done := map[string]bool{}
+	for again := true; again; {
+		again = false
+		trees, err := n.sys.Trees(ctx)
+		if err != nil {
 			return err
+		}
+		for _, t := range trees {
+			if done[t.Name] {
+				continue
+			}
+			// Clocks differ a little, and a file may have been in writing: look back a minute.
+			if _, err := t.pull(ctx, n.peer, since.Add(-time.Minute), full); err != nil {
+				return err
+			}
+			done[t.Name], again = true, true // a new standby knows the other trees once it has the stack
 		}
 	}
 	n.mu.Lock()

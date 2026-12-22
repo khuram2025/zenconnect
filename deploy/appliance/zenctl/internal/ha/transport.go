@@ -395,7 +395,7 @@ func (p *Peer) dialDatabase(ctx context.Context) (net.Conn, *bufio.Reader, error
 
 // serveDatabase listens on a Unix socket that only the standby's PostgreSQL can reach and joins
 // each connection to the other server's PostgreSQL. No database port is open on the network.
-func (p *Peer) serveDatabase(ctx context.Context, socket string, uid int, logf func(string, ...any)) error {
+func (p *Peer) serveDatabase(ctx context.Context, socket string, uid int) error {
 	os.Remove(socket)
 	l, err := net.Listen("unix", socket)
 	if err != nil {
@@ -416,8 +416,7 @@ func (p *Peer) serveDatabase(ctx context.Context, socket string, uid int, logf f
 				defer c.Close()
 				far, r, err := p.dialDatabase(ctx)
 				if err != nil {
-					logf("connecting the database to %s: %v", p.member.Name, err)
-					return
+					return // PostgreSQL logs that it cannot connect and tries again
 				}
 				defer far.Close()
 				stop := context.AfterFunc(ctx, func() { far.Close(); c.Close() })

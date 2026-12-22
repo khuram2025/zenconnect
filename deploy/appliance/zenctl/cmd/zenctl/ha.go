@@ -60,7 +60,7 @@ func cmdHA(ctx context.Context, root string, args []string) error {
 	case "witness":
 		return ha.RunWitness(ctx, root, cfg)
 	case "agent":
-		sys, err := docker.NewPair(root, cfg, os.Stderr)
+		sys, err := docker.NewPair(root, cfg)
 		if err != nil {
 			return err
 		}
@@ -70,7 +70,7 @@ func cmdHA(ctx context.Context, root string, args []string) error {
 		}
 		return n.Run(ctx)
 	case "guard":
-		sys, err := docker.NewPair(root, cfg, os.Stderr)
+		sys, err := docker.NewPair(root, cfg)
 		if err != nil {
 			return err
 		}
