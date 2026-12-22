@@ -615,7 +615,8 @@ class Control:
         self.bridges = {}        # (tid, call_id, contact_id, attempt) -> reply (idempotency), until the call ends
         self.outbox = collections.deque()  # call events NATS has not taken yet, oldest first
         self.outbox_task = None
-        self.agent_legs = {}     # agent leg uuid -> dict
+        self.agent_legs = {}     # actual FreeSWITCH channel UUID -> agent offer
+        self.agent_offers = {}   # one pending originate per agent, possibly several registered devices
         self.orig_wait = {}      # originated leg uuid -> Future(ringing bool)
         self.tenants = {}        # tenant id -> sip domain (from the generated FreeSWITCH directory)
         self.pending_sync = {}   # (ext, domain) -> event string (deferred check-sync)
@@ -989,7 +990,8 @@ class Control:
             self.forget_bridges(u)  # a repeated bridge command now gets call_gone
             if u in self.callbacks:
                 asyncio.create_task(self.on_callback_hangup(e))
-            if any(lg["call_id"] == u and not lg.get("answered") for lg in self.agent_legs.values()):
+            if any(lg["call_id"] == u and not lg.get("answered")
+                   for lg in (*self.agent_legs.values(), *self.agent_offers.values())):
                 asyncio.create_task(self.cancel_agent_legs(u))  # the caller hung up: stop ringing the agents
         if name == "DTMF":
             if u in self.qmedia:
@@ -998,6 +1000,17 @@ class Control:
         if name in ("CHANNEL_HOLD", "CHANNEL_UNHOLD"):
             asyncio.create_task(self.on_hold(e, name == "CHANNEL_HOLD"))
             return
+        # user/ can fork to a desk phone, multiple browser tabs and a mobile client.
+        # FreeSWITCH assigns their UUIDs. Only accept our own outstanding, tenant-bound offer.
+        offer = e.get("variable_zc_agent_offer")
+        if offer and u and UUID_RE.fullmatch(u) and u not in self.agent_legs:
+            leg = self.agent_offers.get(offer)
+            if (leg and e.get("variable_zc_tenant_id") == leg["tid"]
+                    and name in ("CHANNEL_CREATE", "CHANNEL_PROGRESS", "CHANNEL_PROGRESS_MEDIA", "CHANNEL_ANSWER")):
+                self.agent_legs[u] = leg
+                if leg.get("cancelled") or leg.get("app") or leg.get("group", {}).get("won"):
+                    asyncio.create_task(self.esl.api(f"uuid_kill {u} LOSE_RACE"))
+                    return
         if u in self.agent_legs:
             asyncio.create_task(self.on_agent_leg(e, name))
             return
@@ -1509,14 +1522,20 @@ class Control:
                 if not leg["ringing"].done():
                     leg["ringing"].set_result(True)
             elif name == "CHANNEL_ANSWER":
+                # Only the endpoint selected by the originate job can win a fork.
+                if leg.get("offer") and not leg.get("winner"):
+                    return
+                if leg.get("winner", e["Unique-ID"]) != e["Unique-ID"] or leg.get("answered"):
+                    return
+                if leg.get("cancelled"):
+                    await self.esl.api(f"uuid_kill {e['Unique-ID']} LOSE_RACE")
+                    return
                 await self.agent_answered(leg, e["Unique-ID"])
             elif name == "CHANNEL_HANGUP_COMPLETE":
-                if not leg.get("answered") and self.app_may_answer(leg, e.get("Hangup-Cause", "")):
-                    leg["app_only"] = True
-                    if not leg["ringing"].done():
-                        leg["ringing"].set_result(True)
-                    return
                 self.agent_legs.pop(e["Unique-ID"], None)
+                if leg.get("offer") and leg.get("winner") != e["Unique-ID"]:
+                    # Another device can still answer. The job reports aggregate failure.
+                    return
                 left = self.calls.get(leg["call_id"])
                 if leg.get("joined") and left and left.peer_ext == leg["extension"]:
                     left.peer_ext = None  # the agent is off the call, which may go on elsewhere
@@ -1551,14 +1570,7 @@ class Control:
         if not leg["ringing"].done():
             leg["ringing"].set_result(True)
         if group is not None:
-            for other_id, other in list(self.agent_legs.items()):
-                if other is not leg and other.get("group") is group and not other.get("answered"):
-                    other["cancelled"] = True
-                    await self.end_alert(other)
-                    if other.get("app_only"):
-                        self.agent_legs.pop(other_id, None)  # no channel: only the app was alerted
-                    else:
-                        await self.esl.api(f"uuid_kill {other_id} LOSE_RACE")
+            await self.drop_offers([x for x in self.open_offers() if x is not leg and x.get("group") is group], "LOSE_RACE")
         await self.stop_queue_media(leg["call_id"])
         # The caller goes first: uuid_bridge makes the first leg the originator, and mod_cdr_pg_csv
         # (legs=a) skips legs that have one. With the agent leg first, the caller's A-leg lost its
@@ -1582,43 +1594,62 @@ class Control:
             await self.esl.api(f"uuid_kill {leg_id}")
             await self.bridge_failed(leg, "call_gone")
 
+    def open_offers(self):
+        """Every offer to an agent that nobody has answered: ringing devices, not yet created ones, or only the app."""
+        legs = {id(leg): leg for leg in (*self.agent_offers.values(), *self.agent_legs.values())}
+        return [leg for leg in legs.values() if not leg.get("answered")]
+
+    async def drop_offers(self, legs, cause):
+        """End these offers on every device and in the app."""
+        for leg in legs:  # all of them before any await: none can be answered from here
+            leg["cancelled"] = True
+            if leg.pop("app_only", False):
+                self.agent_offers.pop(leg["offer"], None)  # its originate job is over already
+        for leg in legs:
+            await self.end_alert(leg)
+            for u in [u for u, x in self.agent_legs.items() if x is leg]:
+                await self.esl.api(f"uuid_kill {u} {cause}")
+
     async def end_alert(self, leg):
         if leg.get("alert"):
             await self.alerts.stop(leg.pop("alert"))
 
-    async def alert_agent(self, agent, leg, ring):
-        """Alert the agent's phone app as well. Then a phone that is off or asleep does not end the offer: the app may
-        still answer until the ring time is over."""
+    async def alert_agent(self, offer, leg, ring):
+        """Alert the agent's phone app as well. Then phones that are off or asleep do not end the offer: the app may
+        still answer until the ring time is over (leg["app_only"], the offer stays in agent_offers)."""
         call = self.calls.get(leg["call_id"])
         campaign = call and (call.dial or (call.origin or {}).get("connector") == "dialer")
 
         async def take(app):
-            if self.agent_legs.get(agent) is not leg or leg.get("answered") or leg.get("cancelled") or leg.get("failed"):
+            if (self.agent_offers.get(offer) is not leg or leg.get("winner") or leg.get("cancelled") or leg.get("failed")
+                    or (leg.get("group") or {}).get("won")):
                 return False
-            if (leg.get("group") or {}).get("won"):
-                return False
-            self.agent_legs.pop(agent, None)
+            # Before any await: the app is the one winner of this offer, whatever its devices do from here.
+            leg["winner"], leg["app"] = app, True
+            devices = [u for u, x in self.agent_legs.items() if x is leg]
             self.agent_legs[app] = leg
-            leg["app"] = True
-            had_phone = not leg.pop("app_only", False)  # before any await: from here the leg has a channel to hang up
+            if leg.pop("app_only", False):
+                self.agent_offers.pop(offer, None)  # else when the originate job ends
             ids = "".join(f";{var}={leg[k]}" for k, var in (("contact_id", "zc_contact_id"), ("queue_id", "zc_queue_id"))
                           if leg.get(k))
             await self.esl.api(f"uuid_setvar_multi {app} dialed_user={leg['extension']};"
                                f"dialed_domain={self.domain(leg['tid'])};hangup_after_bridge=true{ids}")
-            if had_phone:
-                await self.esl.api(f"uuid_kill {agent} LOSE_RACE")
+            for u in devices:
+                await self.esl.api(f"uuid_kill {u} LOSE_RACE")
             await self.esl.api(f"uuid_answer {app}")  # its CHANNEL_ANSWER connects the caller (agent_answered)
             return True
 
         async def expired():
-            if leg.get("app_only") and self.agent_legs.get(agent) is leg:
-                self.agent_legs.pop(agent, None)
+            if leg.pop("app_only", False):
+                self.agent_offers.pop(offer, None)
                 await self.bridge_failed(leg, "no_answer")
         leg["alert"] = await self.alerts.start(leg["tid"], leg["extension"], "campaign" if campaign else "queue", ring,
                                                take, expired)
+        if leg.get("cancelled"):  # while the alert was being sent
+            await self.end_alert(leg)
 
     def app_may_answer(self, leg, fs_cause):
-        """The agent's phone leg failed, but nobody declined it and the app is still being alerted."""
+        """No device of the agent answered, but nobody declined and the app is still being alerted."""
         return bool(leg.get("alert") and not leg.get("app") and not leg.get("cancelled") and fs_cause not in phonealerts.DECLINED
                     and self.alerts.live(leg["alert"]))
 
@@ -1845,23 +1876,13 @@ class Control:
         return {"ok": True}
 
     async def cancel_agent_legs(self, call_id, contact_id=None, attempt=None):
-        """Hang up agent legs still ringing for this call (optionally only one offer). Returns count."""
-        n = 0
-        for leg_id, leg in list(self.agent_legs.items()):
-            if leg["call_id"] != call_id or leg.get("answered"):
-                continue
-            if contact_id is not None and leg["contact_id"] != contact_id:
-                continue
-            if attempt is not None and leg["attempt"] != attempt and leg.get("round") != attempt:
-                continue
-            leg["cancelled"] = True
-            await self.end_alert(leg)
-            if leg.get("app_only"):
-                self.agent_legs.pop(leg_id, None)
-            else:
-                await self.esl.api(f"uuid_kill {leg_id} ORIGINATOR_CANCEL")
-            n += 1
-        return n
+        """End the offers still open for this call (optionally only one of them). Returns how many agents."""
+        # Also offers without a channel: CHANNEL_CREATE has not arrived yet, or only the app is alerted.
+        legs = [leg for leg in self.open_offers() if leg["call_id"] == call_id
+                and (contact_id is None or leg["contact_id"] == contact_id)
+                and (attempt is None or attempt in (leg["attempt"], leg.get("round")))]
+        await self.drop_offers(legs, "ORIGINATOR_CANCEL")
+        return len(legs)
 
     async def cancel_bridge(self, tid, req):
         call_id = req.get("call_id")
@@ -1914,14 +1935,12 @@ class Control:
         if await self.busy(ext, dom):  # on a direct or outgoing call: do not ring a second one at the agent
             await self.bridge_failed(leg, "busy")
             return {"ok": False, "code": "busy", "message": "the agent is on another call"}
-        self.agent_legs[agent] = leg
-        await self.alert_agent(agent, leg, ring)
         for k, var in (("contact_id", "zc_contact_id"), ("queue_id", "zc_queue_id")):
             if req.get(k):
                 await self.esl.api(f"uuid_setvar {call_id} {var} {req[k]}")
         cid = await self.esl.api(f"uuid_getvar {call_id} caller_id_number")
         cname = caller_name(req.get("caller_id_name"), 48)
-        vars_ = (f"origination_uuid={agent},originate_timeout={ring},ignore_early_media=true,hangup_after_bridge=true,"
+        vars_ = (f"zc_agent_offer={agent},originate_timeout={ring},ignore_early_media=true,hangup_after_bridge=true,"
                  f"zc_tenant_id={tid},"
                  f"zc_contact_id={contact_id or ''},zc_queue_id={req.get('queue_id') or ''},"
                  f"origination_caller_id_number={cid if NUMBER_RE.match(cid or '') else 'queue'}"
@@ -1929,18 +1948,17 @@ class Control:
                  # auto_answer: headers phones understand as "answer at once" (others just ring as usual)
                  + (f",sip_h_Call-Info=<sip:{SIP_IP}>;answer-after=0,sip_h_Alert-Info=<http://127.0.0.1>;info=alert-autoanswer"
                     if req.get("auto_answer") is True else ""))
-        job = await self.esl.bgapi(f"originate {{{vars_}}}user/{ext}@{dom} &park()")
+        job = await self.start_agent_offer(agent, leg, ring, f"originate {{{vars_}}}user/{ext}@{dom} &park()")
         done, _ = await asyncio.wait({leg["ringing"], job}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
         if leg["ringing"].done() and leg["ringing"].result():
             reply = {"ok": True}
         elif job in done and not job.result().startswith("+OK"):
             fs = job.result().replace("-ERR", "").strip()
-            if leg.get("app_only") or self.app_may_answer(leg, fs):
-                leg["app_only"] = True
+            if leg.get("app") or leg.get("app_only") or self.app_may_answer(leg, fs):
                 return {"ok": True}
-            self.agent_legs.pop(agent, None)
             code = CAUSES.get(fs, "rejected")
-            await self.bridge_failed(leg, code)
+            if not leg.get("cancelled"):
+                await self.bridge_failed(leg, code)
             reply = {"ok": False, "code": code, "message": "agent leg failed"}
         elif leg.get("failed"):
             reply = {"ok": False, "code": leg.get("cause", "rejected"), "message": "agent leg failed"}
@@ -1982,35 +2000,66 @@ class Control:
             if ext in on_call:
                 await self.bridge_failed(leg, "busy")
                 continue
-            self.agent_legs[agent] = leg
-            await self.alert_agent(agent, leg, ring)
-            vars_ = (f"origination_uuid={agent},originate_timeout={ring},ignore_early_media=true,hangup_after_bridge=true,"
+            vars_ = (f"zc_agent_offer={agent},originate_timeout={ring},ignore_early_media=true,hangup_after_bridge=true,"
                      f"zc_tenant_id={tid},"
                      f"zc_contact_id={contact_id or ''},zc_queue_id={req.get('queue_id') or ''},"
                      f"origination_caller_id_number={cid if NUMBER_RE.match(cid or '') else 'queue'}"
                      + (f",origination_caller_id_name='{cname}'" if cname else "")
                      + (f",sip_h_Call-Info=<sip:{SIP_IP}>;answer-after=0,sip_h_Alert-Info=<http://127.0.0.1>;info=alert-autoanswer"
                         if req.get("auto_answer") is True else ""))
-            job = await self.esl.bgapi(f"originate {{{vars_}}}user/{ext}@{dom} &park()")
+            job = await self.start_agent_offer(agent, leg, ring, f"originate {{{vars_}}}user/{ext}@{dom} &park()")
             started.append((agent, leg, job))
-        # A leg whose originate failed at once (not registered, busy) reports bridge_failed for that agent only.
-        for agent, leg, job in started:
-            asyncio.create_task(self._group_leg_job(agent, leg, job))
         return {"ok": True, "legs": len(started)}
 
-    async def _group_leg_job(self, agent, leg, job):
+    async def start_agent_offer(self, offer, leg, ring, command):
+        """One job for all contacts, and an alert to the agent's phone app. Passing origination_uuid to user/ would
+        reuse it on every device."""
+        leg["offer"] = offer
+        self.agent_offers[offer] = leg
+        try:
+            await self.alert_agent(offer, leg, ring)
+            if leg.get("cancelled") or leg.get("app"):  # over before the phones rang
+                self.agent_offers.pop(offer, None)
+                job = asyncio.get_running_loop().create_future()
+                job.set_result("-ERR ORIGINATOR_CANCEL")
+                return job
+            job = await self.esl.bgapi(command)
+        except BaseException:
+            self.agent_offers.pop(offer, None)
+            await self.end_alert(leg)
+            raise
+        asyncio.create_task(self.finish_agent_offer(offer, leg, job))
+        return job
+
+    async def finish_agent_offer(self, offer, leg, job):
+        """The originate job is over: one device won, or none of them answered."""
         try:
             res = await asyncio.wait_for(asyncio.shield(job), timeout=130)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except Exception:  # an event socket failure must not leave an offer reserved
+            res = "-ERR NORMAL_TEMPORARY_FAILURE"
+        # The job completes after FreeSWITCH chooses the answering device. A stale
+        # contact can hang up first, and several CHANNEL_ANSWER events may race.
+        winner = res[4:].strip() if isinstance(res, str) and res.startswith("+OK ") else ""
+        cause = str(res).removeprefix("-ERR").strip()
+        if not winner and not (leg.get("group") or {}).get("won") and self.app_may_answer(leg, cause):
+            leg["app_only"] = True  # stays in agent_offers: take, expired and cancel find it there
+            if not leg["ringing"].done():
+                leg["ringing"].set_result(True)
             return
-        except Exception:  # noqa: BLE001
+        self.agent_offers.pop(offer, None)
+        if leg.get("app"):  # the app answered first, which is what ended the job
+            if UUID_RE.fullmatch(winner):
+                await self.esl.api(f"uuid_kill {winner} LOSE_RACE")
             return
-        if isinstance(res, str) and not res.startswith("+OK") and agent in self.agent_legs and not leg.get("cancelled"):
-            if leg.get("app_only") or self.app_may_answer(leg, res.replace("-ERR", "").strip()):
-                leg["app_only"] = True
-                return
-            self.agent_legs.pop(agent, None)
-            await self.bridge_failed(leg, CAUSES.get(res.replace("-ERR", "").strip(), "rejected"))
+        if UUID_RE.fullmatch(winner):
+            leg["winner"] = winner
+            self.agent_legs[winner] = leg
+            await self.on_agent_leg({"Unique-ID": winner}, "CHANNEL_ANSWER")
+            return
+        if not leg["ringing"].done():
+            leg["ringing"].set_result(False)
+        if not leg.get("cancelled") and not (leg.get("group") or {}).get("won"):
+            await self.bridge_failed(leg, CAUSES.get(cause, "rejected"))
 
     # --- queue media (ADR 0005 section 12)
     def queue_prompt(self, tid, name, languages):

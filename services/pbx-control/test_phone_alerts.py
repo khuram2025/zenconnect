@@ -15,6 +15,7 @@ import pbx_control as pc
 from test_queue_parity import CALL, TID, Base as QueueBase
 
 APP = "11111111-2222-4333-8444-555555555555"
+DESK = "77777777-2222-4333-8444-555555555555"  # a second phone registered on the extension
 
 
 class Base(QueueBase):
@@ -52,8 +53,23 @@ class Base(QueueBase):
             await asyncio.sleep(0)
         return base
 
+    async def gone(self, leg, cause="SUBSCRIBER_ABSENT"):
+        """The agent's only device failed, and with it the originate job (FakeEsl, Base.ev)."""
+        await self.ev("CHANNEL_HANGUP_COMPLETE", leg, **{"Hangup-Cause": cause})
+
+    def nothing_left(self):
+        self.assertEqual((self.ctl.agent_legs, self.ctl.agent_offers, self.ctl.alerts.offers), ({}, {}, {}))
+        self.assertEqual(len(self.offers(True)), len(self.offers(False)))
+
+    async def second_device(self, leg, uid):
+        """Another phone registered on the same extension starts to ring."""
+        await self.ev("CHANNEL_CREATE", uid, variable_zc_agent_offer=self.ctl.agent_legs[leg]["offer"],
+                      variable_zc_tenant_id=TID)
+        await self.ev("CHANNEL_PROGRESS", uid)
+        return uid
+
     async def offer(self, ext="1001", **extra):
-        """A queue offer to one agent; returns (reply, leg uuid)."""
+        """A queue offer to one agent; returns (reply, uuid of its first device's channel)."""
         t = asyncio.create_task(self.ctl.bridge(TID, {
             "call_id": CALL, "contact_id": "k1", "queue_id": "q1", "attempt": 1, "ring_timeout_seconds": 30,
             "target": {"type": "extension", "value": ext}, **extra}))
@@ -80,7 +96,7 @@ class QueueOffer(Base):
 
     async def test_locked_phone_answers_after_the_registered_leg_failed(self):
         t, leg = await self.offer()
-        self.esl.jobs[leg].set_result("-ERR SUBSCRIBER_ABSENT")
+        await self.gone(leg)
         self.assertEqual(await t, {"ok": True})  # nobody registered, but the app is being alerted
         self.assertEqual(self.events("bridge_failed"), [])
         await self.resume(self.offers()[0]["attempt"])
@@ -93,7 +109,7 @@ class QueueOffer(Base):
         self.assertEqual(len(self.offers(False)), 1)
         self.assertEqual(self.events("started"), [])  # the app's own leg is not a call of its own
         await self.ev("CHANNEL_HANGUP_COMPLETE", APP, **{"Hangup-Cause": "NORMAL_CLEARING"})
-        self.assertEqual(self.ctl.agent_legs, {})
+        self.nothing_left()
         self.assertEqual(self.events("bridge_failed"), [])
 
     async def test_app_answers_while_another_phone_rings(self):
@@ -110,14 +126,14 @@ class QueueOffer(Base):
     async def test_nobody_answers(self):
         with mock.patch.object(self.ctl.alerts, "live", return_value=30):
             t, leg = await self.offer()
-            self.esl.jobs[leg].set_result("-ERR USER_NOT_REGISTERED")
+            await self.gone(leg, "USER_NOT_REGISTERED")
             await t
         attempt = self.offers()[0]["attempt"]
         self.ctl.alerts.offers[attempt]["task"].cancel()
         await self.ctl.alerts._expire(attempt, 0)
         f, = self.events("bridge_failed")
         self.assertEqual(f["cause"], "no_answer")
-        self.assertEqual((self.ctl.agent_legs, len(self.offers(False))), ({}, 1))
+        self.nothing_left()
 
     async def test_declined_on_the_phone_ends_the_offer(self):
         t, leg = await self.offer()
@@ -129,16 +145,16 @@ class QueueOffer(Base):
 
     async def test_caller_gives_up_while_only_the_app_is_alerted(self):
         t, leg = await self.offer()
-        self.esl.jobs[leg].set_result("-ERR SUBSCRIBER_ABSENT")
+        await self.gone(leg)
         await t
         self.assertEqual(await self.ctl.cancel_agent_legs(CALL), 1)
-        self.assertEqual((self.ctl.agent_legs, len(self.offers(False))), ({}, 1))
+        self.nothing_left()
         await self.resume(self.offers()[0]["attempt"])
         self.assertIn(f"uuid_kill {APP} CALL_REJECTED", self.esl.cmds)
 
     async def test_app_hangs_up_before_it_is_connected(self):
         t, leg = await self.offer()
-        self.esl.jobs[leg].set_result("-ERR SUBSCRIBER_ABSENT")
+        await self.gone(leg)
         await t
         await self.resume(self.offers()[0]["attempt"])
         await self.ev("CHANNEL_HANGUP_COMPLETE", APP, **{"Hangup-Cause": "ORIGINATOR_CANCEL"})
@@ -158,7 +174,7 @@ class QueueOffer(Base):
     async def test_without_an_app_nothing_changes(self):
         t, leg = await self.offer("1003")
         self.assertEqual(self.core, [])
-        self.esl.jobs[leg].set_result("-ERR SUBSCRIBER_ABSENT")
+        await self.gone(leg)
         self.assertEqual((await t)["code"], "unregistered")
 
     async def test_campaign_call(self):
@@ -169,6 +185,80 @@ class QueueOffer(Base):
         await self.ev("CHANNEL_PROGRESS", leg)
         await t
 
+    async def test_dead_device_then_a_live_one_answers(self):
+        t, dead = await self.offer()
+        live = await self.second_device(dead, DESK)
+        await self.ctl.on_event({"Event-Name": "CHANNEL_HANGUP_COMPLETE", "Unique-ID": dead, "Hangup-Cause": "NO_ROUTE_DESTINATION"})
+        await asyncio.sleep(0.01)
+        self.assertEqual((await t, self.events("bridge_failed"), len(self.offers(False))), ({"ok": True}, [], 0))
+        self.esl.jobs[dead].set_result("+OK " + live)
+        await asyncio.sleep(0.01)
+        self.assertEqual(self.esl.sent("uuid_bridge"), [f"uuid_bridge {CALL} {live}"])
+        await self.resume(self.offers()[0]["attempt"])  # the app is too late
+        self.assertIn(f"uuid_kill {APP} CALL_REJECTED", self.esl.cmds)
+        await self.ev("CHANNEL_HANGUP_COMPLETE", live, **{"Hangup-Cause": "NORMAL_CLEARING"})
+        self.nothing_left()
+
+    async def test_app_answers_while_two_devices_ring(self):
+        t, one = await self.offer()
+        two = await self.second_device(one, DESK)
+        await t
+        await self.resume(self.offers()[0]["attempt"])
+        self.assertEqual(self.esl.sent("uuid_kill"), [f"uuid_kill {one} LOSE_RACE", f"uuid_kill {two} LOSE_RACE"])
+        late = await self.late_device(one)  # its channel was still being created
+        self.assertIn(f"uuid_kill {late} LOSE_RACE", self.esl.cmds)
+        for u in (two, late, one):  # the last one ends the job with an error
+            await self.gone(u, "LOSE_RACE")
+        self.assertEqual(self.events("bridge_failed"), [])
+        await self.ev("CHANNEL_ANSWER", APP)
+        self.assertEqual(self.esl.sent("uuid_bridge"), [f"uuid_bridge {CALL} {APP}"])
+        self.assertEqual(len(self.events("bridged")), 1)
+        await self.gone(APP, "NORMAL_CLEARING")
+        self.nothing_left()
+
+    async def late_device(self, leg):
+        late = DESK.replace("7777", "8888")
+        await self.ev("CHANNEL_CREATE", late, variable_zc_agent_offer=self.ctl.agent_legs[leg]["offer"], variable_zc_tenant_id=TID)
+        return late
+
+    async def test_device_and_app_answer_together(self):
+        t, leg = await self.offer()
+        await self.ev("CHANNEL_PROGRESS", leg)
+        await t
+        await self.resume(self.offers()[0]["attempt"])
+        self.esl.jobs[leg].set_result("+OK " + leg)  # FreeSWITCH had already chosen the device
+        await asyncio.sleep(0.01)
+        await self.ev("CHANNEL_ANSWER", APP)
+        self.assertEqual(self.esl.sent("uuid_bridge"), [f"uuid_bridge {CALL} {APP}"])
+        self.assertEqual(self.esl.sent(f"uuid_kill {leg}")[-1], f"uuid_kill {leg} LOSE_RACE")
+        self.assertEqual(self.events("bridge_failed"), [])
+
+    async def test_all_devices_fail_while_the_app_rings_and_the_caller_leaves(self):
+        t, one = await self.offer()
+        two = await self.second_device(one, DESK)
+        await t
+        for u in (two, one):
+            await self.gone(u, "NO_ANSWER")
+        leg, = self.ctl.agent_offers.values()
+        self.assertEqual((leg["app_only"], self.ctl.agent_legs, self.events("bridge_failed")), (True, {}, []))
+        await self.ev("CHANNEL_HANGUP_COMPLETE", CALL, **{"Hangup-Cause": "ORIGINATOR_CANCEL"})
+        self.nothing_left()
+        await self.resume(self.offers()[0]["attempt"])
+        self.assertIn(f"uuid_kill {APP} CALL_REJECTED", self.esl.cmds)
+        self.assertEqual((self.esl.sent("uuid_bridge"), self.events("bridge_failed")), ([], []))
+
+    async def test_caller_leaves_before_the_phones_ring(self):
+        async def publish_core(tid, domain, kind, data, subject):
+            self.core.append(data)
+            if data["ringing"]:
+                await self.ctl.cancel_agent_legs(CALL)
+        self.ctl.publish_core = publish_core
+        rep = await self.ctl.bridge(TID, {"call_id": CALL, "contact_id": "k1", "queue_id": "q1", "attempt": 1,
+                                          "target": {"type": "extension", "value": "1001"}})
+        self.assertFalse(rep["ok"])
+        self.assertEqual((self.esl.sent("bgapi"), self.events("bridge_failed")), ([], []))
+        self.nothing_left()
+
 
 class RingAll(Base):
     async def test_the_app_wins_the_round(self):
@@ -178,8 +268,8 @@ class RingAll(Base):
         self.assertEqual(rep["legs"], 3)
         self.assertEqual([o["extension"] for o in self.offers()], ["1001", "1002"])
         legs = {leg["extension"]: x for x, leg in self.ctl.agent_legs.items()}
-        self.esl.jobs[legs["1001"]].set_result("-ERR SUBSCRIBER_ABSENT")
-        self.esl.jobs[legs["1002"]].set_result("-ERR SUBSCRIBER_ABSENT")
+        await self.gone(legs["1001"])
+        await self.gone(legs["1002"])
         for _ in range(10):
             await asyncio.sleep(0)
         self.assertEqual(self.events("bridge_failed"), [])
@@ -188,8 +278,10 @@ class RingAll(Base):
         self.assertEqual(self.events("bridged")[0]["extension"], "1002")
         self.assertIn(f"uuid_kill {legs['1003']} LOSE_RACE", self.esl.cmds)
         self.assertEqual(len(self.offers(False)), 2)
-        self.assertNotIn(legs["1001"], self.ctl.agent_legs)
-
+        await self.gone(legs["1003"], "LOSE_RACE")
+        await self.gone(APP, "NORMAL_CLEARING")
+        self.assertEqual(self.events("bridge_failed"), [])
+        self.nothing_left()
 
     async def test_two_apps_answer_at_the_same_moment(self):
         await self.ctl.bridge(TID, {
@@ -197,7 +289,7 @@ class RingAll(Base):
             "targets": [{"type": "extension", "value": v, "attempt": i} for i, v in enumerate(("1001", "1002"), 4)]})
         first, second = list(self.ctl.agent_legs)
         for x in (first, second):
-            self.esl.jobs[x].set_result("-ERR SUBSCRIBER_ABSENT")
+            await self.gone(x)
         await asyncio.sleep(0.01)
         api, other = self.esl.api, APP.replace("1111", "9999")
 
