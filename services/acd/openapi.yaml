@@ -254,7 +254,7 @@ components:
         comfort_prompt: {type: [string, "null"], pattern: "^[a-z0-9][a-z0-9_-]{0,63}$", description: "recording name played every comfort_interval_seconds while the caller waits; \"\" clears it"}
         comfort_interval_seconds: {type: integer, minimum: 0, maximum: 3600, default: 30, description: "0 = play the comfort prompt once"}
         comfort_prompts: {type: array, maxItems: 14, items: {type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"}, description: "more recordings, played in turn after comfort_prompt"}
-        # Migration 155, ADR 0005 section 14: built-in phrases in Arabic and English
+        # Migration 155, ADR 0005 section 15: built-in phrases in Arabic and English
         announce_position: {type: boolean, default: false, description: "say the caller's place in line"}
         announce_wait: {type: boolean, default: false, description: "say the expected wait, when there is enough to base it on"}
         announce_hold_message: {type: boolean, default: false, description: "say the built-in thank-you message"}
@@ -447,7 +447,7 @@ components:
             comfort_prompt: {type: string}
             comfort_interval_seconds: {type: integer}
             comfort_prompts: {type: array, items: {type: string}}
-            announce: {type: object, description: "ADR 0005 section 14; absent when nothing is announced", properties: {position: {type: boolean}, wait: {type: boolean}, hold_message: {type: boolean}, interval_seconds: {type: integer}, languages: {type: string, enum: [caller, both]}}}
+            announce: {type: object, description: "ADR 0005 section 15; absent when nothing is announced", properties: {position: {type: boolean}, wait: {type: boolean}, hold_message: {type: boolean}, interval_seconds: {type: integer}, languages: {type: string, enum: [caller, both]}}}
             languages: {type: array, items: {type: string}, description: "recording languages to try, in order"}
             recording: {type: string, enum: [policy, "off", opt_out]}
             opt_out_digit: {type: string, description: "set when recording is opt_out"}

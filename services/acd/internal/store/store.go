@@ -119,7 +119,7 @@ type Queue struct {
 	ComfortPrompt          *string  `json:"comfort_prompt"`
 	ComfortIntervalSeconds int      `json:"comfort_interval_seconds"`
 	ComfortPrompts         []string `json:"comfort_prompts"`
-	// Announcements with the built-in phrases (ADR 0005 section 14).
+	// Announcements with the built-in phrases (ADR 0005 section 15).
 	AnnouncePosition        bool   `json:"announce_position"`
 	AnnounceWait            bool   `json:"announce_wait"`
 	AnnounceHoldMessage     bool   `json:"announce_hold_message"`

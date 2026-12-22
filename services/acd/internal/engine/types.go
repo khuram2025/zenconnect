@@ -173,7 +173,7 @@ type QueueConfig struct {
 	ComfortPrompt          string // recording name, played every ComfortIntervalSeconds
 	ComfortIntervalSeconds int
 	ComfortPrompts         []string // further comfort recordings, played in turn
-	// Announcements with the built-in phrases (ADR 0005 section 14).
+	// Announcements with the built-in phrases (ADR 0005 section 15).
 	AnnouncePosition        bool
 	AnnounceWait            bool
 	AnnounceHoldMessage     bool

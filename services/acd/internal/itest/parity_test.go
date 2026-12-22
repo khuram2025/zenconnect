@@ -82,7 +82,7 @@ func TestQueueParity(t *testing.T) {
 		t.Fatalf("patched = %v", p)
 	}
 	e.call("PATCH", A+"/queues/"+qid, tok, map[string]any{"comfort_prompt": "support-comfort"}, 200)
-	// Announcements and further comfort recordings (section 14).
+	// Announcements and further comfort recordings (section 15).
 	p = e.call("PATCH", A+"/queues/"+qid, tok, map[string]any{"announce_position": true, "announce_wait": true,
 		"announce_hold_message": true, "announce_interval_seconds": 90, "announce_languages": "both",
 		"comfort_prompts": []string{"support-offers"}, "callback_prompt": "support-callback"}, 200)

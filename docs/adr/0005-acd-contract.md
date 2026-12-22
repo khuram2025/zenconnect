@@ -429,7 +429,7 @@ each round starting after the last member of the round before.
   Analytics and shows supervisors a banner. E-mail for these events is later work (pbx-control's
   `queue_notify` is per contact).
 
-### 14. What waiting callers are told (improvement plan phase 3, migration 155)
+### 15. What waiting callers are told (improvement plan phase 3, migration 155)
 
 - Queue fields: `announce_position`, `announce_wait`, `announce_hold_message` (all false by default),
   `announce_interval_seconds` (0 = once, or 20-600, default 60; counted from the end of the last one),

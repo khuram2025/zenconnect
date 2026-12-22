@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// Queue announcements (ADR 0005 section 14). Synthetic data only.
+// Queue announcements (ADR 0005 section 15). Synthetic data only.
 
 // serve runs one call of the given length through agent ext and lets the wrap-up end.
 func serve(t *testing.T, e *Engine, clk *fakeClock, s *recSink, call, ext string, talk time.Duration) {

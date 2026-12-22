@@ -4,7 +4,7 @@ import { Field } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 
-/** What a queue tells waiting callers with the built-in phrases (migration 155, ADR 0005 section 14). */
+/** What a queue tells waiting callers with the built-in phrases (migration 155, ADR 0005 section 15). */
 export interface QueueAnnounce {
   announce_position: boolean;
   announce_wait: boolean;

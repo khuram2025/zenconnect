@@ -1,4 +1,4 @@
--- 155: what callers hear while they wait (ADR 0005 section 14): place in line, expected wait, a built-in
+-- 155: what callers hear while they wait (ADR 0005 section 15): place in line, expected wait, a built-in
 -- "please stay on the line" message and more than one comfort recording, in Arabic and English.
 -- Owner: services/acd. Depends on 046 (queue prompts). Everything is off by default: queues sound as before.
 ALTER TABLE acd_queues

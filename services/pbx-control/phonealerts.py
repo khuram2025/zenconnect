@@ -118,5 +118,6 @@ class PhoneAlerts:
                 return
         except Exception as ex:  # noqa: BLE001
             log.error("phone answer failed: %s", ex)
-        if leg:
+        if leg:  # too late, or not this phone's: it was never a call, so it gets no call record either
+            await self.ctl.esl.api(f"uuid_setvar {leg} process_cdr false")
             await self.ctl.esl.api(f"uuid_kill {leg} CALL_REJECTED")

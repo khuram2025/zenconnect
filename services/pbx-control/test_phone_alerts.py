@@ -168,7 +168,7 @@ class QueueOffer(Base):
         for ext, tid in (("1002", TID), ("1001", "9f1c0b8e-2d3a-4b5c-8d9e-0a1b2c3d4e5f")):
             self.esl.cmds.clear()
             await self.resume(attempt, ext=ext, tid=tid)
-            self.assertEqual(self.esl.sent("uuid_"), [f"uuid_kill {APP} CALL_REJECTED"])
+            self.assertEqual(self.esl.sent("uuid_"), [f"uuid_setvar {APP} process_cdr false", f"uuid_kill {APP} CALL_REJECTED"])
         self.assertIn(attempt, self.ctl.alerts.offers)
 
     async def test_without_an_app_nothing_changes(self):

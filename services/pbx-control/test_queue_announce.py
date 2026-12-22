@@ -1,4 +1,4 @@
-"""Unit tests for queue announcements (ADR 0005 section 14): place in line, expected wait, the built-in message and
+"""Unit tests for queue announcements (ADR 0005 section 15): place in line, expected wait, the built-in message and
 several comfort recordings, in Arabic and English. Fake event socket and fake ACD; synthetic calls only.
 """
 import asyncio

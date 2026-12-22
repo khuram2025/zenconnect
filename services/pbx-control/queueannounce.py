@@ -1,4 +1,4 @@
-"""What a waiting caller is told by the built-in phrases (ADR 0005 section 14, migration 155): place in line,
+"""What a waiting caller is told by the built-in phrases (ADR 0005 section 15, migration 155): place in line,
 expected wait and a "please stay on the line" message, in Arabic and English.
 
 Each phrase is one whole recorded sentence, so numbers sound natural and Arabic keeps its grammar. The recordings
