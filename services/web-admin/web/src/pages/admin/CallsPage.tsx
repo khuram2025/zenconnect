@@ -21,6 +21,8 @@ import { CallDetail } from "@/components/CallDetail";
 import { useServiceAvailable } from "@/lib/svc";
 import { EmptyState, PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 import { dateTime, duration } from "@/lib/format";
+import { answerRate } from "@server/lib/call-outcome";
+import { parseYmd, zoneName } from "@/lib/zone";
 
 const CAUSE: Record<string, string> = {
   NORMAL_CLEARING: "Completed",
@@ -65,13 +67,8 @@ function CallList({number}:{number:string}) {
   const trunks=useQuery({queryKey:["trunks",tid],queryFn:()=>api<Page<Trunk>>("/tenants/"+tid+"/trunks")});
   const params=new URLSearchParams({q:search,limit:"50",outcome:filter,metrics:"1"});
   for(const [key,value] of Object.entries({direction,route,trunk,code,cause,signal}))if(value)params.set(key,value);
-  function boundary(day:string,offset:number) {
-    const date=new Date(day+"T00:00:00");
-    date.setDate(date.getDate()+offset);
-    return date.toISOString();
-  }
-  if(from)params.set("from",boundary(from,0));
-  if(to)params.set("until",boundary(to,1));
+  if(from)params.set("from",parseYmd(from).toISOString());
+  if(to)params.set("until",parseYmd(to,1).toISOString());
   const query = useInfiniteQuery({
     queryKey: ["cdrs",tid,admin,params.toString()],
     initialPageParam: "",
@@ -80,7 +77,7 @@ function CallList({number}:{number:string}) {
   });
   const rows=query.data?.pages.flatMap(p=>p.items)??[];
   const summary=query.data?.pages[0]?.metrics;
-  const stats={...summary,rate:summary?.total?Math.round(100*summary.answered/summary.total):null};
+  const stats={...summary,rate:summary?answerRate(summary.total,summary.answered,summary.menu_only):null};
   const routes=Array.from(new Set([...(summary?.routes??[]),route].filter(Boolean))).sort();
   const unavailable=!summary||query.isError;
   const canPlay=me?.user.recording_playback_allowed===true;
@@ -91,7 +88,7 @@ function CallList({number}:{number:string}) {
         actions={<Button variant="secondary" onClick={()=>void query.refetch()} loading={query.isFetching&&!query.isFetchingNextPage}><RefreshCw size={15}/>Refresh</Button>}/>
       <div className="zc-metrics">
         <Metric label="Matching calls" icon={PhoneCall} value={unavailable?"—":stats.total??0}/>
-        <Metric label="Answer rate" icon={PhoneIncoming} tone="teal" value={unavailable||stats.rate==null?"—":stats.rate+"%"} note={unavailable?undefined:stats.answered+" answered"}/>
+        <Metric label="Answer rate" icon={PhoneIncoming} tone="teal" value={unavailable||stats.rate==null?"—":stats.rate+"%"} note={unavailable?undefined:stats.answered+" answered"+(stats.menu_only?" · "+stats.menu_only+" menu only, not counted":"")}/>
         <Metric label="Average talk" icon={Clock3} tone="amber" value={unavailable||stats.average==null?"—":duration(stats.average)}/>
         <Metric label="Recorded" icon={Disc3} tone="violet" value={unavailable?"—":stats.recorded??0}/>
       </div>
@@ -118,7 +115,7 @@ function CallList({number}:{number:string}) {
           </div>
           <Button type="submit" variant="secondary">Search</Button>
           {<select className="zc-select" aria-label="Call outcome" value={filter} onChange={e=>{setFilter(e.target.value as Outcome);setPlaying(null)}}>
-            <option value="all">All outcomes</option><option value="answered">Answered</option><option value="unanswered">Unanswered</option><option value="recordings">Recorded only</option>
+            <option value="all">All outcomes</option><option value="answered">Answered</option><option value="unanswered">Unanswered</option><option value="menu_only">Reached the menu only</option><option value="recordings">Recorded only</option>
           </select>}
           <select className="zc-select" aria-label="Call route" value={route} onChange={e=>{setRoute(e.target.value);setPlaying(null)}}><option value="">All routes</option>{routes.map(r=><option key={r}>{r}</option>)}</select>
           <label className="text-xs text-muted-fg">From <input className="zc-select" type="date" max={to||undefined} value={from} onChange={e=>{setFrom(e.target.value);setPlaying(null)}}/></label>
@@ -143,7 +140,7 @@ function CallList({number}:{number:string}) {
           <div className="flex flex-wrap items-center gap-2"><b>CDR SIP codes</b>{summary.codes?.map(x=><button key={x.code??"none"} className="rounded-md border border-border bg-card px-2 py-1 hover:text-primary" onClick={()=>setCode(String(x.code??"none"))}>{x.code??"Not reported"} · {x.n}</button>)}</div>
           {admin&&!!summary.observed?.length&&<div className="flex flex-wrap items-center gap-2"><b>PBX leg statuses · 7 days</b>{summary.observed.map(x=><button key={x.code} className="rounded-md border border-border bg-card px-2 py-1 hover:text-primary" onClick={()=>setSignal(String(x.code))}>SIP {x.code} · {x.n}</button>)}</div>}
           {!!summary.causes?.length&&<div className="flex flex-wrap items-center gap-2"><b>Unanswered calls</b>{summary.causes.map(x=><button className="rounded-md border border-border bg-card px-2 py-1 hover:text-primary" key={x.cause} onClick={()=>setCause(x.cause)}>{x.cause.replace(/_/g," ")} · {x.n}</button>)}</div>}
-          <p className="text-muted-fg" aria-live="polite">Showing {rows.length} of {summary.total} matching calls · {duration(summary.seconds)} total talk time · Local dates</p>
+          <p className="text-muted-fg" aria-live="polite">Showing {rows.length} of {summary.total} matching calls · {duration(summary.seconds)} total talk time · {zoneName()}</p>
         </div>}
         {query.isError && <div role="alert" className="p-5 text-danger">Call history unavailable. <button onClick={()=>void query.refetch()} className="underline">Retry</button></div>}
         {query.isLoading ? (
@@ -155,7 +152,7 @@ function CallList({number}:{number:string}) {
             <thead><tr><Th>Started</Th>{admin&&<Th>Call log</Th>}<Th>From</Th><Th>To</Th><Th>Result</Th><Th className="text-right">Talk time</Th><Th className="text-right">Total</Th><Th>Route / trunk</Th><Th className="w-px text-right">Recording</Th></tr></thead>
             <tbody>
               {rows.map((c) => {
-                const answered = !!c.answer_stamp;
+                const answered = c.answered;
                 return (
                   <Fragment key={c.id}>
                   <tr className={playing === c.id ? "bg-subtle/60" : "hover:bg-subtle/60"}>
@@ -165,11 +162,11 @@ function CallList({number}:{number:string}) {
                     <Td className="font-mono">{c.destination_number}</Td>
                     <Td>
                       <span className="inline-flex items-center gap-2">
-                        {answered ? <PhoneIncoming className="h-4 w-4 text-success" /> : <PhoneMissed className="h-4 w-4 text-danger" />}
-                        <span>{answered ? "Answered" : CAUSE[c.hangup_cause ?? ""] ?? c.hangup_cause ?? "Not answered"}</span>
+                        {answered ? <PhoneIncoming className="h-4 w-4 text-success" /> : c.menu_only ? <PhoneIncoming className="h-4 w-4 text-muted-fg" /> : <PhoneMissed className="h-4 w-4 text-danger" />}
+                        <span>{answered ? "Answered" : c.menu_only ? "Menu only" : CAUSE[c.hangup_cause ?? ""] ?? c.hangup_cause ?? "Not answered"}</span>
                       </span>
                     </Td>
-                    <Td className="text-right tabular">{answered ? duration(c.billsec) : "–"}</Td>
+                    <Td className="text-right tabular">{answered ? duration(c.talk_seconds) : "–"}</Td>
                     <Td className="text-right tabular text-muted-fg">{duration(c.duration)}</Td>
                     <Td>{c.trunk_name&&<div>{c.trunk_name}</div>}{c.direction&&<div className="text-xs text-muted-fg">{c.direction}</div>}{c.route_tag ? <Badge>{c.route_tag}</Badge> : <span className="text-muted-fg">Direct</span>}</Td>
                     <Td className="text-right">

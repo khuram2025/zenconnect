@@ -17,7 +17,7 @@ For supervisors running the floor: watching queues live, helping agents on calls
 ## Watch queues and agents live
 
 1. Open Contact center > Live wallboard.
-2. The top row shows "Waiting now", "Service level", "Answered today", "Resolved by AI agents", "Abandoned" and "Agents available"; red means a goal is missed.
+2. The top row shows "Waiting now", "Service level", "Answered today", "Resolved by AI agents", "Abandoned" and "Agents available"; red means a goal is missed. Callers who only reached the phone menu are shown apart as "menu only".
 3. "All queues", "Voice", "Messaging" and "AI agents" choose what the page counts.
 4. "Queues" shows who is waiting, each queue's service level against its goal, and its "AI share". "Customer sentiment · live conversations" lists every conversation in progress, those at risk first.
 5. The chart shows today by the hour; the grey columns are the forecast for the hours to come.
@@ -51,8 +51,10 @@ For supervisors running the floor: watching queues live, helping agents on calls
 ## Read reports and ask questions
 
 1. Open Contact center > Analytics for the overview, queues, agents and all calls; pick the period at the top.
-2. Use "Ask AI" (or Call intelligence) to ask a question in plain words, such as "why did abandoned calls go up yesterday?".
-3. Open Contact center > Reports for scheduled and exportable reports.
+2. Answered means a person or an AI agent took the call. A caller who only reached the phone menu or the closed message is counted apart as "menu only", and answer rates leave those calls out.
+3. Days and hours are in the company's time zone: the one set for reports, else the one of its business hours. Without either, the pages use your computer's.
+4. Use "Ask AI" (or Call intelligence) to ask a question in plain words, such as "why did abandoned calls go up yesterday?".
+5. Open Contact center > Reports for scheduled and exportable reports.
 
 <a id="run-campaign"></a>
 ## Run an outbound campaign

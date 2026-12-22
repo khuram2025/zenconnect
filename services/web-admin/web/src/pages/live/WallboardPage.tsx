@@ -16,6 +16,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { SentimentBar } from "@/components/live";
 import { cn } from "@/lib/cn";
 import { duration, phone, time } from "@/lib/format";
+import { zoneName } from "@/lib/zone";
 import { ApprovalsPanel } from "@/components/ApprovalsPanel";
 import {
   axisFor, CHANNEL_LABEL, hourColumn, initialsOf, MOOD_LABEL, SHIFT_LABEL, useBoard, VIEW_LABEL, wallModel,
@@ -252,7 +253,7 @@ function Tiles({ m, board, now, loading, cols }: { m: WallModel; board: Board | 
   const overLimit = m.queuesOverLimit > 0;
   const abandonedTile = (
     <Tile label="Abandoned" tone={overLimit ? "red" : "blue"} icon={<PhoneMissed />} loading={loading} value={t ? fmt(t.abandoned) : "–"}
-      sub={t ? `${t.abandon_pct === null ? "–" : `${t.abandon_pct.toFixed(1)}%`} of offered${m.abandonLimit !== null && m.view !== "messaging" ? ` · limit ${m.abandonLimit}%` : ""}` : "–"} />
+      sub={t ? `${t.abandon_pct === null ? "–" : `${t.abandon_pct.toFixed(1)}%`} of offered${m.abandonLimit !== null && m.view !== "messaging" ? ` · limit ${m.abandonLimit}%` : ""}${t.menu ? ` · ${fmt(t.menu)} menu only` : ""}` : "–"} />
   );
 
   if (m.view === "ai") {
@@ -646,11 +647,11 @@ function ShiftCard({ m, now, onOpen }: { m: WallModel; now: number; onOpen: (uui
 function definitions(view: BoardView, noun: string, board: Board | undefined): Array<[string, string]> {
   const what = view === "voice" ? "calls" : view === "messaging" ? "messaging conversations (chat, WhatsApp, e-mail)" : view === "ai" ? "calls and messages an AI agent answered" : "calls and messaging conversations";
   const d: Array<[string, string]> = [
-    ["What this view counts", `${VIEW_LABEL[view]}: ${what} that came in since midnight${board ? ` (${board.time_zone} time)` : ""}. Calls your people place are not counted.`],
+    ["What this view counts", `${VIEW_LABEL[view]}: ${what} that came in since midnight${board ? ` (${zoneName(board.time_zone)})` : ""}. Calls your people place are not counted.`],
     ["Waiting now", "Callers in a queue who have not reached a person yet, with messaging customers waiting for one (chat and WhatsApp; e-mail is not a live channel), and the longest current wait."],
     ["Service level", "Share of today's queue calls a person answered within the queue's answer time (short abandons left out). Each queue's own goal marks its bar; the figure for the company is shown against the queues' goals weighted by their calls, or against 80% as a reference when no queue has a goal."],
     ["First reply", "Messaging view: the average time from a customer's first message to a person's first answer today (e-mail left out)."],
-    ["Answered today", `${noun === "calls" ? "Calls" : "Conversations"} that an AI agent finished or a person answered, of everything offered. Offered also counts those still in progress.`],
+    ["Answered today", `${noun === "calls" ? "Calls" : "Conversations"} that an AI agent finished or a person answered, of everything offered. Offered also counts those still in progress. A caller who only reached the phone menu counts as neither: "menu only" on the Abandoned tile.`],
     ["Resolved by AI agents", `${noun === "calls" ? "Calls" : "Conversations"} an AI agent finished without a person, and their share of everything answered.`],
     ["Abandoned", "Customers who gave up: hung up in a queue or with an AI agent before anything was resolved, or a message nobody answered before it closed. The limit is the queues' own abandon limits weighted by their calls; the tile turns red when a queue is over its own limit."],
     ["AI share", `Per queue: of the ${noun} answered for it, the part an AI agent finished without a person. A conversation an AI agent finished counts for the queue that AI agent hands over to (for callers of that language, from the last 30 days).`],

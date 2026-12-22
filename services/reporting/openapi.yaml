@@ -575,7 +575,7 @@ components:
     Preset: { name: preset, in: query, schema: { type: string, enum: [today, yesterday, this_week, last_week, this_month, last_month, last_7_days, last_30_days, last_90_days, last_6_months, last_12_months, this_year, last_year] } }
     From: { name: from, in: query, schema: { type: string }, description: "YYYY-MM-DD (inclusive, tenant time zone) or RFC 3339" }
     To: { name: to, in: query, schema: { type: string }, description: "YYYY-MM-DD (inclusive) or RFC 3339 (exclusive)" }
-    TimeZone: { name: time_zone, in: query, schema: { type: string }, description: IANA zone; default the tenant's }
+    TimeZone: { name: time_zone, in: query, schema: { type: string }, description: "IANA zone; default the company's: the reports setting when one was chosen, else the zone of its business hours, else UTC" }
     Format: { name: format, in: query, schema: { type: string, enum: [json, csv, xlsx], default: json } }
     Filter:
       name: filter.<dimension>

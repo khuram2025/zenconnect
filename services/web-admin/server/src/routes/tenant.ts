@@ -1,6 +1,8 @@
 import {parse,z} from "../lib/validate.js";
 import {badRequest,notFound} from "../lib/problem.js";
 import { recordedSql } from "../lib/recording-status.js";
+import { MENU_ONLY, OUTCOME_JOIN } from "../lib/call-outcome.js";
+import { companyZone, validZone } from "../lib/company-zone.js";
 import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
@@ -17,7 +19,8 @@ const callsWithReport = `FROM cdrs c LEFT JOIN rpt_calls r ON r.tenant_id=c.tena
 
 export async function tenantRoutes(api: FastifyInstance, ctx: Ctx) {
   // Overview: tenant, counts, and today's call stats from CDRs.
-  api.get<P>("/tenants/:tid/overview", async (req) => {
+  // The day and its hours are the company's (lib/company-zone.ts); ?time_zone= is the viewer's, for a company without one.
+  api.get<P & { Querystring: { time_zone?: string } }>("/tenants/:tid/overview", async (req) => {
     const { tid } = req.params;
     await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor", "developer"]);
     return ctx.db.tenant(tid, async (c) => {
@@ -27,25 +30,31 @@ export async function tenantRoutes(api: FastifyInstance, ctx: Ctx) {
                 (SELECT count(*) FROM web_users)::int AS users,
                 (SELECT count(*) FROM web_users WHERE 'agent' = ANY(roles))::int AS agents`,
       );
+      const zone = (await companyZone(c, tid)) ?? validZone(req.query.time_zone) ?? "UTC";
       const today = await c.query(
         `SELECT count(*)::int AS calls,
-                count(answer_stamp)::int AS answered,
-                coalesce(round(avg(billsec) FILTER (WHERE answer_stamp IS NOT NULL)), 0)::int AS avg_talk_seconds,
-                coalesce(sum(billsec), 0)::int AS talk_seconds
-           FROM cdrs WHERE start_stamp >= date_trunc('day', now())`,
+                count(*) FILTER (WHERE outcome.answered)::int AS answered,
+                count(*) FILTER (WHERE ${MENU_ONLY})::int AS menu_only,
+                coalesce(round(avg(outcome.talk_seconds) FILTER (WHERE outcome.answered)), 0)::int AS avg_talk_seconds,
+                coalesce(sum(outcome.talk_seconds), 0)::int AS talk_seconds
+           FROM cdrs c ${OUTCOME_JOIN}
+          WHERE c.tenant_id = $1 AND c.start_stamp >= date_trunc('day', now() AT TIME ZONE $2) AT TIME ZONE $2`,
+        [tid, zone],
       );
       const hourly = await c.query(
-        `SELECT extract(hour FROM h)::int AS hour, count(c.id)::int AS calls
-           FROM generate_series(date_trunc('hour', now()) - interval '23 hours', date_trunc('hour', now()), interval '1 hour') h
+        `WITH now_hour AS (SELECT date_trunc('hour', now() AT TIME ZONE $1) AT TIME ZONE $1 AS at)
+         SELECT extract(hour FROM h AT TIME ZONE $1)::int AS hour, count(c.id)::int AS calls
+           FROM now_hour, generate_series(at - interval '23 hours', at, interval '1 hour') h
            LEFT JOIN cdrs c ON c.start_stamp >= h AND c.start_stamp < h + interval '1 hour'
           GROUP BY h ORDER BY h`,
+        [zone],
       );
       const recent = await c.query(
         `SELECT c.id::text, c.caller_id_number, ${displayDestination} AS destination_number, c.start_stamp,
-                c.billsec, c.hangup_cause, c.answer_stamp IS NOT NULL AS answered
-           ${callsWithReport} ORDER BY c.start_stamp DESC LIMIT 6`,
+                outcome.talk_seconds AS billsec, c.hangup_cause, outcome.answered, ${MENU_ONLY} AS menu_only
+           ${callsWithReport} ${OUTCOME_JOIN} ORDER BY c.start_stamp DESC LIMIT 6`,
       );
-      return { tenant: t.rows[0], counts: counts.rows[0], today: today.rows[0], hourly: hourly.rows, recent_calls: recent.rows };
+      return { time_zone: zone, tenant: t.rows[0], counts: counts.rows[0], today: today.rows[0], hourly: hourly.rows, recent_calls: recent.rows };
     });
   });
 
@@ -57,7 +66,7 @@ export async function tenantRoutes(api: FastifyInstance, ctx: Ctx) {
     const query=parse(z.object({
       limit:z.string().optional(),cursor:z.string().optional(),q:z.string().trim().max(150).default(""),
       from:z.string().datetime().optional(),until:z.string().datetime().optional(),
-      outcome:z.enum(["answered","unanswered","all","recordings"]).default("all"),
+      outcome:z.enum(["answered","unanswered","menu_only","all","recordings"]).default("all"),
       direction:z.enum(["inbound","outbound","internal"]).optional(),
       route:z.string().max(150).optional(),trunk:z.string().uuid().optional(),
       code:z.string().regex(/^(?:[1-6][0-9]{2}|[1-6]xx|none)$/).optional(),
@@ -88,27 +97,29 @@ export async function tenantRoutes(api: FastifyInstance, ctx: Ctx) {
     if(query.cause)predicates.push("c.hangup_cause="+bind(query.cause));
     if(query.code==="none")predicates.push("c.sip_code IS NULL");
     else if(query.code)predicates.push(query.code.endsWith("xx")?"c.sip_code/100="+bind(Number(query.code[0])):"c.sip_code="+bind(Number(query.code)));
-    if(query.outcome==="answered")predicates.push("c.answer_stamp IS NOT NULL");
-    if(query.outcome==="unanswered")predicates.push("c.answer_stamp IS NULL");
+    if(query.outcome==="answered")predicates.push("outcome.answered");
+    if(query.outcome==="unanswered")predicates.push("NOT outcome.answered AND NOT "+MENU_ONLY);
+    if(query.outcome==="menu_only")predicates.push(MENU_ONLY);
     if(query.outcome==="recordings")predicates.push(recordedSql);
     const where=" WHERE "+predicates.join(" AND ");
     return ctx.db.tenant(tid, async db=>{
       let metrics;
       if(query.metrics && !cursor){
-        const source=query.q?callsWithReport:"FROM cdrs c";
+        const source=(query.q?callsWithReport:"FROM cdrs c")+OUTCOME_JOIN;
         const totals=await db.query(`
           WITH matched AS MATERIALIZED (
-            SELECT c.call_uuid,c.sip_code, c.hangup_cause, c.billsec,c.answer_stamp IS NOT NULL AS answered,
+            SELECT c.call_uuid,c.sip_code, c.hangup_cause, outcome.talk_seconds AS billsec,outcome.answered,${MENU_ONLY} AS menu_only,
                    coalesce(nullif(c.route_tag,''),'Direct') AS route, ${recordedSql} AS recorded
             ${source} ${where}
           )
           SELECT count(*)::int AS total,count(*) FILTER(WHERE answered)::int AS answered,
+                 count(*) FILTER(WHERE menu_only)::int AS menu_only,
                  count(*) FILTER(WHERE recorded)::int AS recorded,
                  round(avg(billsec) FILTER(WHERE answered))::int AS average,
                  coalesce(sum(billsec),0)::float8 AS seconds,
                  ${admin?"(SELECT json_agg(x) FROM (SELECT s.sip_status AS code,count(DISTINCT s.call_uuid)::int AS n FROM zc_call_signals s JOIN matched m ON m.call_uuid=s.call_uuid WHERE s.tenant_id=$1 AND s.at>now()-interval '7 days' AND s.sip_status IS NOT NULL GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 12) x) AS observed,":""}
                  (SELECT json_agg(x) FROM (SELECT sip_code AS code,count(*)::int AS n FROM matched GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 12) x) AS codes,
-                 (SELECT json_agg(x) FROM (SELECT hangup_cause AS cause,count(*)::int AS n FROM matched WHERE NOT answered AND hangup_cause IS NOT NULL GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6) x) AS causes,
+                 (SELECT json_agg(x) FROM (SELECT hangup_cause AS cause,count(*)::int AS n FROM matched WHERE NOT answered AND NOT menu_only AND hangup_cause IS NOT NULL GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6) x) AS causes,
                  (SELECT array_agg(DISTINCT route ORDER BY route) FROM matched) AS routes
           FROM matched`,args);
         metrics=totals.rows[0];
@@ -116,11 +127,12 @@ export async function tenantRoutes(api: FastifyInstance, ctx: Ctx) {
       const seek=cursor?" AND c.id < "+bind(cursor)+"::bigint":"";
       const result=await db.query(`SELECT c.id::text,c.call_uuid,c.caller_id_number,${displayDestination} AS destination_number,
           c.destination_number AS raw_destination,c.context,c.start_stamp,c.answer_stamp,c.end_stamp,
+          outcome.answered,${MENU_ONLY} AS menu_only,outcome.talk_seconds,
           c.duration,c.billsec,c.hangup_cause,c.route_tag,${recordedSql} AS recorded,c.direction,
           ${admin?"ARRAY(SELECT DISTINCT s.sip_status FROM zc_call_signals s WHERE "+signalMatch+" AND s.sip_status IS NOT NULL ORDER BY 1) AS leg_codes,":""}
           c.trunk_id,t.name AS trunk_name,c.sip_code,c.read_codec,c.write_codec,c.pdd_ms,
           c.mos::float8 AS mos,c.jitter_ms::float8 AS jitter_ms,c.loss_pct::float8 AS loss_pct
-          ${callsWithReport} LEFT JOIN sip_trunks t ON t.id=c.trunk_id AND t.tenant_id=c.tenant_id
+          ${callsWithReport} ${OUTCOME_JOIN} LEFT JOIN sip_trunks t ON t.id=c.trunk_id AND t.tenant_id=c.tenant_id
           ${where}${seek} ORDER BY c.id DESC LIMIT ${bind(limit+1)}`,args);
       const items=result.rows.slice(0,limit);
       return {items,next_cursor:result.rows.length>limit?encodeCursor(items[items.length-1].id):null,metrics};

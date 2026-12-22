@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import { Headset, Plus, Save, X } from "lucide-react";
+import { agentStatus } from "@/lib/presence-status";
 import { errorText } from "@/lib/api";
 import { svc, useServiceAvailable } from "@/lib/svc";
 import { tenantPath } from "@/lib/session";
@@ -119,7 +120,7 @@ export function CallCenterTab({ tid, extension, displayName, canEdit }: { tid: s
     <>
       <Card>
         <CardHeader title="Agent" description="Takes calls and chats from the queues below."
-          action={<div className="flex items-center gap-2"><Badge tone={live.tone}>{live.label}{agent.live?.reason ? ` · ${agent.live.reason}` : ""}</Badge>{agent.live?.answered_today !== undefined && <span className="text-[12.5px] text-muted-fg">{agent.live.answered_today} answered today</span>}</div>} />
+          action={<div className="flex items-center gap-2"><Badge tone={live.tone}>{agent.live?.state === "away" ? agentStatus("away", agent.live.reason).en : live.label}</Badge>{agent.live?.answered_today !== undefined && <span className="text-[12.5px] text-muted-fg">{agent.live.answered_today} answered today</span>}</div>} />
         <CardBody className="space-y-4">
           <label className="flex items-start justify-between gap-4">
             <span><span className="block text-[13.5px] font-medium">Takes queue contacts</span><span className="block text-[12.5px] text-muted-fg">Off keeps the settings but offers them nothing.</span></span>

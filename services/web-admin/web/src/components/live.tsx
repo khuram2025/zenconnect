@@ -1,5 +1,6 @@
 import { cn } from "@/lib/cn";
 import type { AgentState } from "@/lib/live";
+import { agentStatus } from "@/lib/presence-status";
 
 export const STATE_META: Record<AgentState, { label: string; dot: string; chip: string }> = {
   available: { label: "Available", dot: "bg-st-available", chip: "bg-st-available/10 text-st-available ring-st-available/25" },
@@ -10,12 +11,14 @@ export const STATE_META: Record<AgentState, { label: string; dot: string; chip: 
   offline: { label: "Offline", dot: "bg-st-offline", chip: "bg-st-offline/10 text-muted-fg ring-st-offline/25" },
 };
 
-export function StateChip({ state, className, children }: { state: AgentState; className?: string; children?: React.ReactNode }) {
+/** An agent's state; with `reason`, why they are away, in words ("Away: missed a queue call"). */
+export function StateChip({ state, reason, className, children }: { state: AgentState; reason?: string | null; className?: string; children?: React.ReactNode }) {
   const m = STATE_META[state] ?? STATE_META.offline;
+  const words = state === "away" && reason ? agentStatus(state, reason) : null;
   return (
-    <span className={cn("inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11.5px] font-medium ring-1 ring-inset", m.chip, className)}>
+    <span className={cn("inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11.5px] font-medium ring-1 ring-inset", m.chip, className)} title={words ? `${words.en} · ${words.ar}` : undefined}>
       <span className={cn("h-1.5 w-1.5 rounded-full", m.dot, state === "ringing" && "animate-pulse")} />
-      {m.label}
+      {words?.en ?? m.label}
       {children}
     </span>
   );

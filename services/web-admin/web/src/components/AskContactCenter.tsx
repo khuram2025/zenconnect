@@ -5,7 +5,7 @@ import { ChevronDown, ChevronRight, Database, FileText, Megaphone, MessagesSquar
 import { api, errorText } from "@/lib/api";
 import { svc } from "@/lib/svc";
 import { tenantPath, useTenantId } from "@/lib/session";
-import { viewerZone } from "@/lib/analytics";
+import { displayZone } from "@/lib/zone";
 import { formatValue } from "@/components/charts/SeriesChart";
 import { StatusPill } from "@/components/ds";
 import { Button } from "@/components/ui/button";
@@ -54,7 +54,7 @@ export function AskContactCenter({ className, autoFocus, compact }: { className?
   const tid = useTenantId();
   const [q, setQ] = useState("");
   const ask = useMutation({
-    mutationFn: (question: string) => api<AskAnswer>(`/tenants/${tid}/ask`, { method: "POST", body: { question, time_zone: viewerZone() } }),
+    mutationFn: (question: string) => api<AskAnswer>(`/tenants/${tid}/ask`, { method: "POST", body: { question, time_zone: displayZone() } }),
   });
   const submit = (e?: FormEvent, text?: string) => {
     e?.preventDefault();
@@ -267,7 +267,7 @@ function Conversations({ tid, q }: { tid: string; q: Record<string, unknown> }) 
       {ex.map((c) => (
         <li key={c.call_id} className="rounded border border-border px-2 py-1.5">
           <div className="flex flex-wrap gap-x-2 text-[11.5px] text-muted-fg">
-            <span>{new Date(c.started_at).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</span>
+            <span>{new Date(c.started_at).toLocaleString([], { timeZone: displayZone(), day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</span>
             <span>{c.channel}</span>{c.language && <span>{c.language.toUpperCase()}</span>}
             {c.sentiment != null && <span>{c.sentiment <= -0.25 ? "unhappy" : c.sentiment >= 0.25 ? "happy" : "neutral"}</span>}
             <span className="font-mono">{c.call_id.slice(0, 8)}</span>

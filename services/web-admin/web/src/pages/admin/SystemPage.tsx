@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
@@ -50,8 +51,8 @@ interface Status {
   collect_errors?: string[];
 }
 interface Rule { id: string; severity: string; area: string; title: string; when: string; for: string; action: string }
-interface Channel { id: string; tenant_id?: string; kind: "email" | "teams" | "snmp" | "syslog"; name: string; target?: string; target_hint?: string; min_severity: string; enabled: boolean; configured: boolean }
-interface Notification { id: number; alert_id: number; kind: string; transition: string; status: string; rendered: string; created_at: string; channel: string }
+interface Channel { id: string; tenant_id?: string; kind: "email" | "teams" | "snmp" | "syslog"; name: string; target?: string; target_hint?: string; min_severity: string; enabled: boolean; configured: boolean; delivery?: "sent" | "mocked" }
+interface Notification { id: number; alert_id: number; kind: string; transition: string; status: "queued" | "sent" | "failed" | "mocked"; error?: string; rendered: string; created_at: string; channel: string }
 interface LogLine { at: string; service: string; level: "error" | "warn" | "info" | "debug"; message: string }
 interface LicenceStatus {
   state: "unlicensed" | "valid" | "warning" | "grace" | "restricted"; days_left?: number;
@@ -293,6 +294,11 @@ const KINDS = [
   { value: "email", label: "E-mail" }, { value: "teams", label: "Microsoft Teams" }, { value: "snmp", label: "SNMP trap" }, { value: "syslog", label: "Syslog" },
 ];
 const SEVS = [{ value: "info", label: "Info and up" }, { value: "warning", label: "Warning and up" }, { value: "critical", label: "Critical only" }];
+/** What became of a message. Teams, SNMP and syslog messages are only written down. */
+const SENT: Record<Notification["status"], { label: string; tone: "success" | "info" | "danger" | "neutral" }> = {
+  queued: { label: "Waiting to be sent", tone: "info" }, sent: { label: "Sent", tone: "success" },
+  failed: { label: "Not sent", tone: "danger" }, mocked: { label: "Recorded only", tone: "neutral" },
+};
 const TARGET_HINT: Record<string, string> = { email: "noc@example.com", teams: "https://… (workflow or incoming webhook)", snmp: "snmp-manager.example.com:162", syslog: "siem.example.com:514" };
 
 function ChannelDialog({ tid, open, onClose, site }: { tid: string; open: boolean; onClose: () => void; site: boolean }) {
@@ -314,7 +320,7 @@ function ChannelDialog({ tid, open, onClose, site }: { tid: string; open: boolea
   const err = (f: string) => (save.error instanceof ApiError ? save.error.fieldError(f) : undefined);
   return (
     <Dialog open={open} onOpenChange={(v) => !v && onClose()} title="Add an alert channel"
-      description="Alerts are written as they would be sent and kept on the appliance. Sending is turned off in this release."
+      description="E-mail alerts are sent through the company's mail account (SMTP & email). Microsoft Teams, SNMP and syslog alerts are recorded only."
       footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button loading={save.isPending} onClick={() => save.mutate()}>Add channel</Button></>}>
       <div className="space-y-3">
         <div>
@@ -330,6 +336,7 @@ function ChannelDialog({ tid, open, onClose, site }: { tid: string; open: boolea
           <label htmlFor="ch-target" className="mb-1 block text-[13px] font-medium">{kind === "email" ? "E-mail address" : kind === "teams" ? "Webhook address" : "Host and port"}</label>
           <Input id="ch-target" value={target} onChange={(e) => setTarget(e.target.value)} placeholder={TARGET_HINT[kind]} aria-invalid={!!err("target")} aria-describedby={err("target") ? "ch-target-err" : undefined} />
           {err("target") && <p id="ch-target-err" className="mt-1 text-[12px] text-danger">{err("target")}</p>}
+          {kind !== "email" && <p className="mt-1 text-[12px] text-muted-fg">Recorded only: each alert is written as it would be sent and kept here, but nothing is sent.</p>}
           {kind === "teams" && <p className="mt-1 text-[12px] text-muted-fg">The address is a secret: it is stored and never shown again.</p>}
         </div>
         <div>
@@ -408,7 +415,7 @@ function AlertsTab({ tid, admin, site }: { tid: string; admin: boolean; site: bo
 
       {admin && (
         <Card>
-          <CardHeader title="Where alerts go" description="Sending is turned off in this release: each alert is written exactly as it would be sent and kept below, and nothing leaves the appliance."
+          <CardHeader title="Where alerts go" description="E-mail alerts are sent through the company's mail account (SMTP & email). Microsoft Teams, SNMP and syslog alerts are recorded only: written as they would be sent and kept below."
             action={<Button size="sm" onClick={() => setAdding(true)}>Add channel</Button>} />
           {(chans.data?.items ?? []).length === 0 ? <p className="px-5 pb-5 text-[13px] text-muted-fg">No channels yet. Alerts still show here and on System status.</p> : (
             <ul className="divide-y divide-border border-t border-border" aria-label="Alert channels">
@@ -416,6 +423,7 @@ function AlertsTab({ tid, admin, site }: { tid: string; admin: boolean; site: bo
                 <li key={c.id} className="flex flex-wrap items-center gap-3 px-5 py-2.5 text-[13px]">
                   <Badge>{KINDS.find((k) => k.value === c.kind)?.label ?? c.kind}</Badge>
                   <span className="min-w-0 flex-1"><span className="font-medium">{c.name}</span> <span className="text-muted-fg">{c.target || c.target_hint}{!c.tenant_id ? " · appliance alerts" : ""}{!c.configured ? " · webhook not entered" : ""}</span></span>
+                  {c.delivery === "mocked" && <span className="text-muted-fg">recorded only</span>}
                   <span className="text-muted-fg">{SEVS.find((s) => s.value === c.min_severity)?.label}</span>
                   <Switch checked={c.enabled} onCheckedChange={() => toggle.mutate(c)} id={`ch-${c.id}`} />
                   <label htmlFor={`ch-${c.id}`} className="sr-only">{c.enabled ? `Pause ${c.name}` : `Turn on ${c.name}`}</label>
@@ -430,7 +438,8 @@ function AlertsTab({ tid, admin, site }: { tid: string; admin: boolean; site: bo
               <ul className="mt-2 space-y-2" aria-label="Messages written">
                 {notes.data!.items.slice(0, 20).map((n) => (
                   <li key={n.id} className="rounded-lg border border-border p-2.5">
-                    <div className="mb-1 text-[12px] text-muted-fg">{dateTime(n.created_at)} · {n.channel || n.kind} · {n.transition} · <Badge>{n.status === "mocked" ? "not sent" : n.status}</Badge></div>
+                    <div className="mb-1 text-[12px] text-muted-fg">{dateTime(n.created_at)} · {n.channel || n.kind} · {n.transition} · <Badge tone={SENT[n.status]?.tone}>{SENT[n.status]?.label ?? n.status}</Badge></div>
+                    {n.error && <p className="mb-1 text-[12px]">{n.error}</p>}
                     <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11.5px]" tabIndex={0}>{n.rendered}</pre>
                   </li>
                 ))}
@@ -593,7 +602,7 @@ function LicenceTab({ tid, admin }: { tid: string; admin: boolean }) {
           <div className="min-w-0 flex-1">
             <h2 className="text-[15px] font-semibold">{s.label}</h2>
             <p className="text-[13px] text-muted-fg">
-              {st.licence ? `${st.licence.customer} · licence ${st.licence.id} · valid until ${new Date(st.licence.expires_at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}` : "ZenConnect runs as an evaluation until the licence file from your supplier is installed."}
+              {st.licence ? `${st.licence.customer} · licence ${st.licence.id} · valid until ${new Date(st.licence.expires_at).toLocaleDateString("en-GB", { timeZone: displayZone(), day: "numeric", month: "long", year: "numeric" })}` : "ZenConnect runs as an evaluation until the licence file from your supplier is installed."}
             </p>
             <p className="mt-1 text-[12.5px] font-medium">Calls, chats and AI conversations are never stopped by the licence.</p>
           </div>

@@ -3,6 +3,7 @@ import { useParams } from "react-router-dom";
 import { api, ApiError } from "./api";
 import type { Me, Role } from "./types";
 import { getViewMode, userHome } from "./view";
+import { setCompanyZone } from "./zone";
 
 export function useMe() {
   return useQuery({
@@ -72,6 +73,9 @@ export function rememberTenants(me: Me | null | undefined) {
   byId.clear();
   for (const t of me?.tenants ?? []) byId.set(t.id, t);
   siteCompany = isAppliance(me) ? me!.site!.company_id : null;
+  // One company: its time zone counts everywhere. With several, each company's pages set it (App.tsx CompanyGate).
+  const only = siteCompany ? byId.get(siteCompany) : me?.tenants.length === 1 ? me.tenants[0] : undefined;
+  if (only || !me || !me.tenants.length) setCompanyZone(only?.time_zone);
 }
 
 // Unknown ids keep the old /t/<id>/ form, which redirects once the company is known.

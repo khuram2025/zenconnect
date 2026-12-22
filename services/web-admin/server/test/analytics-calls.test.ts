@@ -216,6 +216,70 @@ suite("analytics: all calls", () => {
       .toMatchObject({ total: 2, answered: 1, missed: 1, talk_seconds: 40 });
   });
 
+  it("counts a caller who only reached the menu apart, with the same totals on every screen", async () => {
+    // Bugs 19 and 20: the menu "answers" the line, so these used to count as answered on the dashboard and in Team
+    // call history, and differently on Analytics.
+    const at = 5000; // minutes ago: before every other call in this file
+    await call("menuOnly", acme, { from: "+971501111111", to: "zc_ivr", ago: at, talk: 40, rpt: { direction: "inbound", dialled: "+97145550001" } });
+    await call("closed", acme, { from: "+971501111112", to: "zc_play", ago: at - 1, talk: 9, rpt: { direction: "inbound", dialled: "+97145550001" } });
+    await call("aiInMenu", acme, { from: "+971501111113", to: "zc_ivr", ago: at - 2, talk: 50, rpt: { direction: "inbound", dialled: "+97145550001" } });
+    await call("mailbox", acme, { from: "+971501111114", to: "*991002", ago: at - 3, talk: 12, rpt: { direction: "inbound", dialled: "+97145550001" } });
+    await call("person", acme, { from: "+971501111115", to: "zc_ivr", ago: at - 4, talk: 30, rpt: { direction: "inbound", dialled: "+97145550001", answered_by: "1002" } });
+    await dbi.admin.query(
+      `INSERT INTO rpt_ai_sessions (tenant_id, session_id, call_id, outcome, started_at, ended_at)
+       SELECT tenant_id, 'menu-ai', call_uuid::text, 'contained', answer_stamp, end_stamp FROM cdrs WHERE id = $1`, [cdr.aiInMenu]);
+    const from = new Date(Date.now() - (at + 5) * 60_000).toISOString(), to = new Date(Date.now() - (at - 6) * 60_000).toISOString();
+    const range = `from=${encodeURIComponent(from)}`;
+    try {
+      const list = await sup.get(`/tenants/${acme}/analytics/calls?${range}&to=${encodeURIComponent(to)}`);
+      const status = Object.fromEntries(list.body.items.map((i: any) => [i.id, i.status]));
+      expect(status).toEqual({ [cdr.menuOnly!]: "menu_only", [cdr.closed!]: "menu_only", [cdr.aiInMenu!]: "answered", [cdr.mailbox!]: "missed", [cdr.person!]: "answered" });
+      const analytics = (await sup.get(`/tenants/${acme}/analytics/calls/summary?${range}&to=${encodeURIComponent(to)}`)).body;
+      expect(analytics).toMatchObject({ total: 5, answered: 2, menu_only: 2, missed: 1 });
+      expect((await sup.get(`/tenants/${acme}/analytics/calls?${range}&to=${encodeURIComponent(to)}&status=menu_only`)).body.items).toHaveLength(2);
+
+      const history = `/tenants/${acme}/cdrs?${range}&until=${encodeURIComponent(to)}`;
+      expect((await sup.get(history + "&metrics=1")).body.metrics).toMatchObject({ total: 5, answered: 2, menu_only: 2, seconds: analytics.talk_seconds });
+      const outcomes = async (o: string) => (await sup.get(`${history}&outcome=${o}`)).body.items.map((i: any) => i.id);
+      expect(await outcomes("answered")).toEqual([cdr.person, cdr.aiInMenu]);
+      expect(await outcomes("menu_only")).toEqual([cdr.closed, cdr.menuOnly]);
+      expect(await outcomes("unanswered")).toEqual([cdr.mailbox]);
+
+      // The same calls today, on the company dashboard.
+      const before = (await sup.get(`/tenants/${acme}/overview?time_zone=UTC`)).body;
+      expect(before.time_zone).toBe("UTC");
+      await dbi.admin.query("UPDATE cdrs SET start_stamp = now(), answer_stamp = now(), end_stamp = now() + interval '1 minute' WHERE id = ANY ($1::bigint[])",
+        [[cdr.menuOnly, cdr.person]]);
+      const after = (await sup.get(`/tenants/${acme}/overview?time_zone=UTC`)).body;
+      expect(after.today.calls - before.today.calls).toBe(2);
+      expect(after.today.answered - before.today.answered).toBe(1);
+      expect(after.today.menu_only - before.today.menu_only).toBe(1);
+      expect(after.recent_calls.find((c: any) => c.id === cdr.menuOnly)).toMatchObject({ answered: false, menu_only: true });
+    } finally {
+      await dbi.admin.query("DELETE FROM cdrs WHERE id = ANY ($1::bigint[])", [[cdr.menuOnly, cdr.closed, cdr.aiInMenu, cdr.mailbox, cdr.person]]);
+    }
+  });
+
+  it("uses the company's time zone: the reports setting, else business hours, else the viewer's", async () => {
+    const zone = async () => (await sup.get(`/tenants/${acme}/overview?time_zone=Asia/Karachi`)).body.time_zone;
+    const mine = async () => (await sup.get("/auth/me")).body.tenants.find((t: any) => t.id === acme).time_zone;
+    try {
+      expect(await zone()).toBe("Asia/Karachi");
+      expect(await mine()).toBeNull();
+      await dbi.admin.query("INSERT INTO ivr_schedules (tenant_id, name, timezone, created_by, updated_by) VALUES ($1, 'Business hours', 'Asia/Riyadh', 't', 't')", [acme]);
+      expect(await zone()).toBe("Asia/Riyadh");
+      expect(await mine()).toBe("Asia/Riyadh");
+      await dbi.admin.query("INSERT INTO rpt_settings (tenant_id, time_zone) VALUES ($1, 'UTC')", [acme]); // saved without choosing a zone
+      expect(await zone()).toBe("Asia/Riyadh");
+      await dbi.admin.query("UPDATE rpt_settings SET time_zone = 'Asia/Dubai' WHERE tenant_id = $1", [acme]);
+      expect(await zone()).toBe("Asia/Dubai");
+      expect((await sup.get(`/tenants/${acme}/overview?time_zone=nonsense`)).status).toBe(200);
+    } finally {
+      await dbi.admin.query("DELETE FROM rpt_settings WHERE tenant_id = $1", [acme]);
+      await dbi.admin.query("DELETE FROM ivr_schedules WHERE tenant_id = $1", [acme]);
+    }
+  });
+
   it("hides missing or deleted audio and keeps unindexed legacy audio", async () => {
     const path = `/tenants/${acme}/analytics/calls`;
     const id = cdr.internal;

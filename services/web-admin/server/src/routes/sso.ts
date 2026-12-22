@@ -8,7 +8,8 @@ import { authorizeUrl, discover, emailOf, finish, forgetProvider, groupsOf, rand
 import { certificateInfo, samlFinish, samlMetadata, samlStart, type SamlPerson } from "../auth/saml.js";
 import { audit } from "../lib/audit.js";
 import { isUuid } from "../lib/db.js";
-import { badRequest, notFound } from "../lib/problem.js";
+import { Problem, badRequest, notFound } from "../lib/problem.js";
+import { SESSIONS_FULL } from "../auth/sessions.js";
 import { parse, z } from "../lib/validate.js";
 import { publicOrigin } from "./meetings.js";
 import { SESSION_COOKIE } from "./auth.js";
@@ -66,7 +67,7 @@ const Provider = z.object({
 const COLS = `id, name, protocol, issuer, client_id, saml_sso_url, saml_certificate, scopes, groups_claim, role_map, default_roles, create_users, email_domains, enabled, created_at, updated_at`;
 
 /** Messages the sign-in page shows for ?sso_error=<code>. */
-export const SSO_ERRORS = ["refused_no_role", "refused_disabled", "refused_no_account", "refused_domain", "refused_other_company", "denied", "expired", "failed"] as const;
+export const SSO_ERRORS = ["refused_no_role", "refused_disabled", "refused_no_account", "refused_domain", "refused_other_company", "denied", "expired", "busy", "failed"] as const;
 
 export async function ssoRoutes(api: FastifyInstance, ctx: Ctx) {
   const origin = (req: FastifyRequest) => ctx.cfg.publicUrl ?? publicOrigin(req);
@@ -96,7 +97,14 @@ export async function ssoRoutes(api: FastifyInstance, ctx: Ctx) {
     return moveOn(reply, next, "Signing in");
   }
   const back = (reply: FastifyReply, err: (typeof SSO_ERRORS)[number]) => reply.redirect(`/login?sso_error=${err}`, 302);
-  const limit = { config: { rateLimit: { max: 30, timeWindow: "1 minute", keyGenerator: (r: FastifyRequest) => r.ip } } };
+  const limit = {
+    config: { rateLimit: { max: 30, timeWindow: "1 minute", keyGenerator: (r: FastifyRequest) => r.ip } },
+    // These pages are opened by the browser itself: a full session store is explained on the sign-in page.
+    errorHandler: (err: unknown, _req: FastifyRequest, reply: FastifyReply) => {
+      if (err instanceof Problem && err.code === SESSIONS_FULL) void back(reply, "busy");
+      else void reply.send(err);
+    },
+  };
 
   // Providers for the sign-in page (name only). On an appliance, the one company's; else by ?company=.
   api.get<{ Querystring: { company?: string } }>("/auth/sso/providers", async (req) => {

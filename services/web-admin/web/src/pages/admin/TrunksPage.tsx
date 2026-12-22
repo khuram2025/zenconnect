@@ -125,7 +125,7 @@ export function TrunksPage() {
   const list = trunks.data?.items ?? [];
   const healthOf = healthId ? list.find((t) => t.id === healthId) : undefined;
   const feed=useTrunkMonitor(tid);
-  const up = list.filter(t => feed.read(t).state==="up").length;
+  const up = list.filter(t => feed.read(t).working).length;
   const def = list.find((t) => t.is_default_outbound && t.enabled);
 
   return (
@@ -255,6 +255,8 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd, onHealth }: {
       <MonitorBar feed={feed} items={items}/>
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         {items.map((t) => {
+          // The registration's last error is a fault only on a trunk that does not work.
+          const fault = feed.read(t).fault && t.status?.state !== "registering";
           return (
             <Card key={t.id} className={cn("flex min-w-0 flex-col p-3 sm:p-5", !t.enabled && "opacity-70")} data-testid={`trunk-${t.name}`}>
               <div className="flex items-start gap-3">
@@ -273,8 +275,8 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd, onHealth }: {
 
               <ConnectionCard trunk={t} feed={feed}/>
               {t.enabled && t.register && t.status?.last_error && t.status.state !== "up" && (
-                <p className={cn("mt-1.5 break-words rounded-lg px-2.5 py-1.5 text-[12px]", t.status.state === "registering" ? "bg-warning/10 text-warning" : "bg-danger/5 text-danger")} title={t.status.last_error}>
-                  {t.status.state === "registering" ? "Last try: " : ""}{t.status.last_error}
+                <p className={cn("mt-1.5 break-words rounded-lg px-2.5 py-1.5 text-[12px]", t.status.state === "registering" ? "bg-warning/10 text-warning" : fault ? "bg-danger/5 text-danger" : "bg-subtle text-muted-fg")} title={t.status.last_error}>
+                  {t.status.state === "registering" ? "Last try: " : fault ? "" : "Registration: "}{t.status.last_error}
                 </p>
               )}
 
@@ -444,6 +446,8 @@ export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { 
     max_channels: trunk?.max_channels ? String(trunk.max_channels) : "",
     enabled: trunk?.enabled ?? false,
   }));
+  const feed = useTrunkMonitor(tid);
+  const verdict = trunk && feed.read(trunk);
   const [password, setPassword] = useState("");
   const [clearPassword, setClearPassword] = useState(false);
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }));
@@ -535,9 +539,9 @@ export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { 
       <form id="trunk-form" onSubmit={submit} className="space-y-6">
         {generic && <p className="rounded-lg bg-danger/5 px-3 py-2 text-[13px] text-danger">{generic}</p>}
         {trunk?.enabled && trunk.status && trunk.status.state !== "up" && trunk.status.last_error && (
-          <p className="flex items-start gap-2 rounded-lg bg-danger/5 px-3 py-2 text-[13px] text-danger">
+          <p className={cn("flex items-start gap-2 rounded-lg px-3 py-2 text-[13px]", verdict?.fault ? "bg-danger/5 text-danger" : "bg-subtle text-muted-fg")}>
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-            <span><span className="font-medium">{STATE[trunk.status.state].label}:</span> {trunk.status.last_error}</span>
+            <span><span className="font-medium">{verdict?.working ? "Working, but registration" : "Registration"} {STATE[trunk.status.state].label.toLowerCase()}:</span> {trunk.status.last_error}</span>
           </p>
         )}
 
@@ -1012,6 +1016,7 @@ function DidDialog({ tid, did, trunks, dialing, onClose }: { tid: string; did?: 
 /** Which trunks outgoing calls fall back to, in order, when the default one can't place the call. */
 function FailoverCard({ tid, isAdmin, trunks }: { tid: string; isAdmin: boolean; trunks: Trunk[] }) {
   const qc = useQueryClient();
+  const feed = useTrunkMonitor(tid);
   const primary = trunks.find((t) => t.is_default_outbound);
   const saved = useMemo(
     () => trunks.filter((t) => !t.is_default_outbound && t.failover_order != null).sort((a, b) => a.failover_order! - b.failover_order!).map((t) => t.id),
@@ -1030,7 +1035,7 @@ function FailoverCard({ tid, isAdmin, trunks }: { tid: string; isAdmin: boolean;
   const move = (i: number, d: -1 | 1) => setOrder((o) => { const n = [...o]; [n[i], n[i + d]] = [n[i + d]!, n[i]!]; return n; });
 
   const Row = ({ n, t, children }: { n: ReactNode; t: Trunk; children?: ReactNode }) => {
-    const s = STATE[stateOf(t)];
+    const s = feed.read(t);
     return (
       <li className="flex items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5">
         <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-muted text-[12px] font-semibold">{n}</span>

@@ -1,13 +1,15 @@
+import { displayZone } from "@/lib/zone";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Activity, AlertTriangle, Network, RefreshCw } from "lucide-react";
 import { api } from "@/lib/api";
 import type { Trunk } from "@/lib/lines";
+import { judgeTrunk } from "@server/lib/trunk-status";
 import { Button } from "@/components/ui/button";
 
 type State = "up" | "down" | "degraded" | "unknown" | "off";
 type Sample = { at:string; state:State; detail:string; interface:string|null; link:boolean|null; code:number|null; rtt_ms:number|null; registration:string|null };
-type MonitorRow = { trunk_id:string; server_time:string; history:Sample[]|null; reply_at:string|null; code:number|null; rtt_ms:number|null; inbound_at:string|null; outbound_at:string|null; live:{in:number;out:number;total:number;at:string}|null };
+type MonitorRow = { trunk_id:string; server_time:string; history:Sample[]|null; reply_at:string|null; code:number|null; rtt_ms:number|null; inbound_at:string|null; outbound_at:string|null; last_call_at:string|null; last_up_at:string|null; live:{in:number;out:number;total:number;at:string}|null };
 const styles = {
   up: {label:"Operational", dot:"bg-success", text:"text-success", bg:"bg-success/5 border-success/25"},
   down: {label:"Disconnected",dot:"bg-danger", text:"text-danger", bg:"bg-danger/5 border-danger/25"},
@@ -15,8 +17,8 @@ const styles = {
   unknown: {label:"Unknown",dot:"bg-muted-fg",text:"text-muted-fg",bg:"bg-subtle border-border"},
   off: {label:"Disabled",dot:"bg-muted-fg",text:"text-muted-fg",bg:"bg-subtle border-border"}
 };
-const clock = (s:string) => new Date(s).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"});
-const stamp = (s?:string|null) => s ? new Date(s).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "No record";
+const clock = (s:string) => new Date(s).toLocaleTimeString([], { timeZone: displayZone(), hour:"2-digit",minute:"2-digit",second:"2-digit"});
+const stamp = (s?:string|null) => s ? new Date(s).toLocaleString([], { timeZone: displayZone(), month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "No record";
 
 export function useTrunkMonitor(tid:string) {
   const q=useQuery({queryKey:["trunk-monitor",tid],queryFn:()=>api<{items:MonitorRow[]}>("/tenants/"+tid+"/trunk-monitor"),refetchInterval:10000,retry:1,staleTime:4000});
@@ -27,16 +29,18 @@ export function useTrunkMonitor(tid:string) {
     const sample=row?.history?.[0];
     const now=row?Date.parse(row.server_time)+Math.max(0,Date.now()-q.dataUpdatedAt):0;
     const fresh=!!sample && !q.isError && now-Date.parse(sample.at)<75000 && Date.parse(sample.at)>=Date.parse(t.updated_at);
-    const state:State=!t.enabled?"off":fresh?sample.state:"unknown";
     const live=row?.live&&!q.isError&&now-Date.parse(row.live.at)<30000?row.live:null;
-    const detail=!t.enabled?"Automatic checks are paused.":q.isError?"Monitoring feed unavailable.":fresh?sample.detail:sample?"Waiting for a fresh check.":"Awaiting the first check.";
-    return {state,...styles[state],detail,row,sample,fresh,live};
+    const checked=!t.enabled?"Automatic checks are paused.":q.isError?"Monitoring feed unavailable.":fresh?sample.detail:sample?"Waiting for a fresh check.":"Awaiting the first check.";
+    // The checks are only a sign: a trunk that carries calls works, and not knowing is not a fault.
+    const verdict=judgeTrunk({enabled:t.enabled,state:fresh&&sample.state!=="off"?sample.state:"unknown",detail:checked,link:fresh?sample.link:null,code:fresh?sample.code:null,
+      registration:fresh?sample.registration:null,last_call_at:q.isError?null:row?.last_call_at??null,last_up_at:row?.last_up_at??null},now);
+    return {...styles[verdict.state],...verdict,label:verdict.by_calls?"Working":styles[verdict.state].label,row,sample,fresh,live};
   }
   return {read,refresh:()=>void q.refetch(),loading:q.isFetching,error:q.isError};
 }
 type Feed=ReturnType<typeof useTrunkMonitor>;
 export function MonitorBar({feed,items}:{feed:Feed;items:Trunk[]}) {
-  const alerts=items.filter(t=>["down","degraded","unknown"].includes(feed.read(t).state));
+  const alerts=items.filter(t=>["down","degraded"].includes(feed.read(t).state));
   return <div className="mb-4 space-y-3">
     <div className="flex flex-wrap items-center gap-3 text-[13px]">
       <span className="flex items-center gap-2 font-semibold"><Activity size={16} className="text-primary"/>Live SIP monitoring</span>

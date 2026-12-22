@@ -51,9 +51,11 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
   from the ACD (ADR 0005) and `insight.*` from conv-intel (ADR 0010). When a live screen first
   opens, the queues, agents and waiting callers are loaded from the ACD's `GET /wallboard`
   (`ACD_URL`, `http://acd:8093` in compose).
+- With `TURN_URLS` (comma separated) and `TURN_SECRET` set, `GET /tenants/{tid}/agent/sip` also gives the
+  browser phone `ice_servers`: a media relay login of its own, valid for one hour (`server/src/lib/turn.ts`).
 - The wallboard's counts for today come from `GET /tenants/{tid}/wallboard/board?view=all|voice|messaging|ai`
   (`server/src/live/board.ts`): reporting's conversation facts and the channels tables read in the
-  company's reporting time zone, the hourly forecast (same weekday, last 8 weeks), and the AI and
+  company's time zone (reports setting, else business hours, else the viewer's), the hourly forecast (same weekday, last 8 weeks), and the AI and
   messaging conversations in progress. A demo company whose sample history has ended replays the
   same weekday of that history and says so on the page.
 - **Softphone:** the agent desktop has a WebRTC phone (JsSIP) and dial pad. It registers the

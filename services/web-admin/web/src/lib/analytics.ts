@@ -1,10 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
 import { svc } from "@/lib/svc";
+import { dayStart, displayZone, parseYmd, partsOf, startOfDay, ymd } from "@/lib/zone";
+
+export { parseYmd };
 
 /**
  * Analytics page plumbing: the time-period picker's values, how they map onto the reporting service's
  * presets (services/reporting, semantic.Presets), and one batched request per screen
- * (POST .../reporting/query/batch). Everything is resolved in the viewer's own time zone, so the charts
+ * (POST .../reporting/query/batch). Everything is resolved in the console's time zone (lib/zone.ts: the company's, else the viewer's), so the charts
  * (reporting) and the call list (web-admin, /analytics/calls) cover exactly the same hours.
  */
 
@@ -29,39 +32,37 @@ export const QUICK: TimePeriod[] = ["today", "7d", "30d", "90d", "6m", "12m"];
 
 export interface PeriodSel { tp: TimePeriod; from?: string; to?: string }
 
-export const viewerZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+const addDays = (d: Date, n: number) => startOfDay(d, n);
+/** Midnight on the first of the month `n` months from the month of `d`. */
+const monthStart = (d: Date, n = 0) => { const p = partsOf(d); return dayStart(p.year, p.month + n, 1); };
 
-const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
-const addDays = (d: Date, n: number) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
-const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-export const parseYmd = (s: string) => { const [y, m, d] = s.split("-").map(Number); return new Date(y!, m! - 1, d!); };
-
-/** [from, to) in the viewer's zone, the same as the reporting service resolves the preset (week starts Monday). */
+/** [from, to) in the console's zone, the same as the reporting service resolves the preset (week starts Monday). */
 export function periodRange(p: PeriodSel, now = new Date()): { from: Date; to: Date } {
   const day = startOfDay(now);
-  const month = new Date(now.getFullYear(), now.getMonth(), 1);
-  const back = (day.getDay() + 6) % 7;
+  const month = monthStart(now);
+  const today = partsOf(now);
+  const back = (new Date(Date.UTC(today.year, today.month, today.day)).getUTCDay() + 6) % 7;
   switch (p.tp) {
     case "today": return { from: day, to: now };
     case "yesterday": return { from: addDays(day, -1), to: day };
     case "7d": return { from: addDays(day, -7), to: day };
     case "30d": return { from: addDays(day, -30), to: day };
     case "90d": return { from: addDays(day, -90), to: day };
-    case "6m": return { from: new Date(now.getFullYear(), now.getMonth() - 5, 1), to: now };
-    case "12m": return { from: new Date(now.getFullYear(), now.getMonth() - 11, 1), to: now };
+    case "6m": return { from: monthStart(now, -5), to: now };
+    case "12m": return { from: monthStart(now, -11), to: now };
     case "wtd": return { from: addDays(day, -back), to: now };
     case "mtd": return { from: month, to: now };
-    case "lm": return { from: new Date(now.getFullYear(), now.getMonth() - 1, 1), to: month };
-    case "ytd": return { from: new Date(now.getFullYear(), 0, 1), to: now };
+    case "lm": return { from: monthStart(now, -1), to: month };
+    case "ytd": return { from: dayStart(today.year, 0, 1), to: now };
     case "custom": {
       const f = p.from ? parseYmd(p.from) : addDays(day, -7);
-      const t = p.to ? addDays(parseYmd(p.to), 1) : now;
+      const t = p.to ? parseYmd(p.to, 1) : now;
       return { from: f, to: t };
     }
   }
 }
 
-/** The reporting period for a selection: a preset, or inclusive local dates. */
+/** The reporting period for a selection: a preset, or inclusive dates. */
 export function reportPeriod(p: PeriodSel): { preset?: string; from?: string; to?: string } {
   if (p.tp === "custom") {
     const { from, to } = periodRange(p);
@@ -98,7 +99,7 @@ const fmtDay = (v: string) => { const [, m, d] = v.split("-"); return `${Number(
 
 export function rangeText(p: PeriodSel): string {
   const { from, to } = periodRange(p);
-  const o: Intl.DateTimeFormatOptions = { day: "numeric", month: "short", year: from.getFullYear() !== to.getFullYear() ? "numeric" : undefined };
+  const o: Intl.DateTimeFormatOptions = { day: "numeric", month: "short", year: partsOf(from).year !== partsOf(to).year ? "numeric" : undefined, timeZone: displayZone() };
   const last = p.tp === "today" || p.tp === "wtd" || p.tp === "mtd" || p.tp === "ytd" || p.tp === "6m" || p.tp === "12m" ? to : addDays(to, -1);
   const a = from.toLocaleDateString("en-GB", o);
   const b = last.toLocaleDateString("en-GB", { ...o, year: "numeric" });
@@ -143,7 +144,7 @@ export function useBatch(tid: string, name: string, sel: PeriodSel, queries: Rec
     placeholderData: (prev) => prev,
     refetchInterval: live ? 60_000 : false,
     queryFn: async (): Promise<Batch> => {
-      const body = { period, time_zone: viewerZone(), queries: Object.entries(queries).map(([key, query]) => ({ key, query })) };
+      const body = { period, time_zone: displayZone(), queries: Object.entries(queries).map(([key, query]) => ({ key, query })) };
       const out = await svc<BatchOut>("reporting", `tenants/${tid}/reporting/query/batch`, { method: "POST", body });
       const b: Batch = {};
       for (const r of out.results ?? []) b[r.key] = { result: r.result ? clean(r.result) : undefined, error: r.error?.detail };

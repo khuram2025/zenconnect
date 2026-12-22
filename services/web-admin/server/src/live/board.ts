@@ -1,4 +1,6 @@
 import type { Db, Tx } from "../lib/db.js";
+import { MENU_ONLY, OUTCOME_JOIN } from "../lib/call-outcome.js";
+import { companyZone, validZone } from "../lib/company-zone.js";
 
 /**
  * The live wallboard's "board": what today looks like so far, and who is talking to customers right now
@@ -20,7 +22,8 @@ import type { Db, Tx } from "../lib/db.js";
 export type BoardView = "all" | "voice" | "messaging" | "ai";
 export const BOARD_VIEWS: readonly BoardView[] = ["all", "voice", "messaging", "ai"];
 
-export type Category = "ai" | "people" | "abandoned" | "open";
+/** menu: the caller reached the phone menu only (lib/call-outcome.ts); counted apart, neither offered nor abandoned. */
+export type Category = "ai" | "people" | "abandoned" | "open" | "menu";
 export type Mood = "positive" | "neutral" | "at_risk";
 
 /** One group of today's conversations, as the day queries return them. */
@@ -46,7 +49,7 @@ export interface QueueInfo {
   sla_seconds: number; goal_pct: number | null; limit_pct: number | null;
 }
 
-export interface Counts { offered: number; answered: number; ai: number; people: number; abandoned: number; open: number }
+export interface Counts { offered: number; answered: number; ai: number; people: number; abandoned: number; open: number; menu: number }
 /** Messaging only: how long customers waited for a person's first answer today (null: nobody answered yet). */
 export interface Reply { first_reply_seconds: number | null }
 
@@ -71,7 +74,7 @@ export interface BoardQueue extends QueueInfo, Counts, Reply {
 
 export interface QueueSl { queue_id: string; answered: number; within: number; abandoned: number }
 
-export interface BoardHour { hour: number; ai: number; people: number; abandoned: number; open: number; forecast: number | null }
+export interface BoardHour { hour: number; ai: number; people: number; abandoned: number; open: number; menu: number; forecast: number | null }
 
 export interface BoardConversation {
   id: string;
@@ -226,10 +229,11 @@ const inView = (view: BoardView, r: { source: "voice" | "messaging"; ai_involved
 const convInView = (view: BoardView, c: BoardConversation) =>
   view === "all" || (view === "voice" && c.channel === "voice") || (view === "messaging" && c.channel !== "voice") || (view === "ai" && c.kind === "ai");
 
-const zero = (): Counts => ({ offered: 0, answered: 0, ai: 0, people: 0, abandoned: 0, open: 0 });
+const zero = (): Counts => ({ offered: 0, answered: 0, ai: 0, people: 0, abandoned: 0, open: 0, menu: 0 });
 const add = (c: Counts, cat: Category, n: number) => {
-  c.offered += n;
   c[cat] += n;
+  if (cat === "menu") return;
+  c.offered += n;
   if (cat === "ai" || cat === "people") c.answered += n;
 };
 const pct = (a: number, b: number): number | null => (b > 0 ? Math.round((1000 * a) / b) / 10 : null);
@@ -297,7 +301,7 @@ export function buildBoard(i: BoardInput): Board {
   }
 
   const totals = { ...zero(), ai_involved: 0, handed_over: 0 };
-  const hours: BoardHour[] = Array.from({ length: 24 }, (_, hour) => ({ hour, ai: 0, people: 0, abandoned: 0, open: 0, forecast: null }));
+  const hours: BoardHour[] = Array.from({ length: 24 }, (_, hour) => ({ hour, ai: 0, people: 0, abandoned: 0, open: 0, menu: 0, forecast: null }));
   const agents = new Map<string, { name: string; live: number; today: number; resolved: number }>();
   const agent = (name: string) => {
     let a = agents.get(name);
@@ -400,21 +404,15 @@ export function buildBoard(i: BoardInput): Board {
 
 const iso = (v: unknown): string | null => (v instanceof Date ? v.toISOString() : typeof v === "string" && v ? new Date(v).toISOString() : null);
 
-/** The company's reporting time zone, when its history ends, and whether it is a demo company. */
-export async function boardContext(c: Tx, tid: string, now: Date): Promise<{ tz: string; last: number | null; demo: boolean }> {
-  const r = await c.query<{ tz: string; last: Date | null; demo: boolean | null }>(
-    `SELECT coalesce((SELECT s.time_zone FROM rpt_settings s WHERE s.tenant_id = $1), 'UTC') AS tz,
-            (SELECT max(v.started_at) FROM rpt_conversations v WHERE v.tenant_id = $1 AND v.started_at <= $2) AS last,
+/** The company's time zone (else the viewer's, else UTC), when its history ends, and whether it is a demo company. */
+export async function boardContext(c: Tx, tid: string, now: Date, viewer?: unknown): Promise<{ tz: string; last: number | null; demo: boolean }> {
+  const r = await c.query<{ last: Date | null; demo: boolean | null }>(
+    `SELECT (SELECT max(v.started_at) FROM rpt_conversations v WHERE v.tenant_id = $1 AND v.started_at <= $2) AS last,
             (SELECT t.demo FROM tenants t WHERE t.id = $1) AS demo`,
     [tid, now],
   );
   const x = r.rows[0];
-  let tz = x?.tz ?? "UTC";
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
-  } catch {
-    tz = "UTC";
-  }
+  const tz = (await companyZone(c, tid)) ?? validZone(viewer) ?? "UTC";
   return { tz, last: x?.last ? x.last.getTime() : null, demo: !!x?.demo };
 }
 
@@ -446,7 +444,7 @@ export async function loadQueues(c: Tx): Promise<QueueInfo[]> {
 export async function voiceDay(c: Tx, tid: string, from: Date, to: Date, tz: string): Promise<DayRow[]> {
   const r = await c.query(
     `WITH v AS (
-       SELECT v.conversation_id, v.started_at, v.ended_at, v.resolved_by, v.language
+       SELECT v.conversation_id, v.call_id, v.started_at, v.ended_at, v.resolved_by, v.language
          FROM rpt_conversations v
         WHERE v.tenant_id = $1 AND v.started_at >= $2 AND v.started_at < $3 AND v.channel = 'voice' AND v.direction = 'inbound'
      ), seg AS (
@@ -463,6 +461,10 @@ export async function voiceDay(c: Tx, tid: string, from: Date, to: Date, tz: str
                  WHEN v.ended_at IS NULL OR v.ended_at > $3 THEN 'open'
                  WHEN v.resolved_by = 'ai' THEN 'ai'
                  WHEN v.resolved_by = 'agent' THEN 'people'
+                 WHEN seg.queue_id IS NULL AND seg.ai_agent IS NULL AND EXISTS (
+                   SELECT 1 FROM cdrs c ${OUTCOME_JOIN}
+                    WHERE c.tenant_id = $1 AND c.call_uuid = CASE WHEN v.call_id ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN v.call_id::uuid END
+                      AND ${MENU_ONLY}) THEN 'menu'
                  ELSE 'abandoned' END AS cat,
             (seg.ai_agent IS NOT NULL) AS ai_involved, count(*)::int AS n
        FROM v LEFT JOIN seg USING (conversation_id)

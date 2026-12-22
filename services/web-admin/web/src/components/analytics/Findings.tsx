@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { AlertTriangle, ArrowRight, CheckCircle2, Info } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { num, parseYmd, type RResult, type Row } from "@/lib/analytics";
@@ -51,7 +52,7 @@ const CHECKS: Check[] = [
 ];
 
 const dayMs = 86_400_000;
-const nice = (d: string) => parseYmd(d).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+const nice = (d: string) => parseYmd(d).toLocaleDateString("en-GB", { timeZone: displayZone(), day: "numeric", month: "short" });
 
 export function computeFindings(r: RResult | undefined, targets?: QueueTargetMap): Finding[] {
   const byQueue = new Map<string, { name: string; rows: Array<Row> }>();

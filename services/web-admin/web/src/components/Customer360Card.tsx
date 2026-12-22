@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -49,7 +50,7 @@ function ProfileFacts({ p, system }: { p: Profile; system: string }) {
     <li key={i.id} className="flex items-center gap-2 text-[12px]">
       <span className="shrink-0 font-mono text-[11.5px]">{i.id}</span>
       <span className="min-w-0 flex-1 truncate text-muted-fg">{[i.title, i.status, i.amount ? money(i.amount) : ""].filter(Boolean).join(" · ")}</span>
-      {i.at && <span className="shrink-0 text-[11px] text-muted-fg" title={dateTime(i.at)}>{new Date(i.at).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}</span>}
+      {i.at && <span className="shrink-0 text-[11px] text-muted-fg" title={dateTime(i.at)}>{new Date(i.at).toLocaleDateString("en-GB", { timeZone: displayZone(), day: "numeric", month: "short" })}</span>}
       {i.url && <a href={i.url} target="_blank" rel="noreferrer noopener" className="text-primary" aria-label={`Open ${label} ${i.id} in ${system}`}><ExternalLink className="h-3 w-3" /></a>}
     </li>
   );
@@ -193,7 +194,7 @@ export function Customer360Card({ tid, number, compact = false }: { tid: string;
         <div className="min-w-0 flex-1">
           <div className="truncate text-[14px] font-semibold" data-testid="c360-name">{c.customer.display_name || fmtPhone(p)}</div>
           <div className="text-[12px] text-muted-fg">
-            {c.customer.language ? `Speaks ${LANG[c.customer.language] ?? c.customer.language} · ` : ""}customer since {new Date(c.customer.created_at).toLocaleDateString("en-GB", { month: "short", year: "numeric" })}
+            {c.customer.language ? `Speaks ${LANG[c.customer.language] ?? c.customer.language} · ` : ""}customer since {new Date(c.customer.created_at).toLocaleDateString("en-GB", { timeZone: displayZone(), month: "short", year: "numeric" })}
           </div>
         </div>
         <Source>ZenConnect</Source>

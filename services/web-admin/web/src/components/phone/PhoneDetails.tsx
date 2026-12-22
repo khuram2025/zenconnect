@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
@@ -80,7 +81,7 @@ export function PhoneDetails({tid,uid,extension,name,sp}:{tid:string;uid:string;
       <h2 className="border-t border-border pt-5 font-semibold">Connected web phones</h2>
       {phones.isError?<Button variant="secondary" onClick={()=>void phones.refetch()}>Retry devices</Button>:!devices?.length?<p className="text-sm text-muted-fg">{phones.isLoading?"Checking devices…":"No web phones connected yet."}</p>:devices.map(d=>
         <div key={d.id} className="flex items-center gap-3 text-sm"><Smartphone size={19}/><div className="min-w-0 flex-1"><strong>{d.name}</strong>
-          <p className="text-xs text-muted-fg">Last active {new Date(d.last_seen_at).toLocaleString()}</p></div>
+          <p className="text-xs text-muted-fg">Last active {new Date(d.last_seen_at).toLocaleString(undefined, { timeZone: displayZone() })}</p></div>
           <Button variant="secondary" size="sm" onClick={()=>void remove(d)}>Sign out</Button></div>)}
     </div>
     <section className="rounded-2xl border border-border bg-muted/40 p-4 sm:p-6" data-testid="phone-qr">

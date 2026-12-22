@@ -566,7 +566,7 @@ function AgentsTab({ tid, canEdit }: { tid: string; canEdit: boolean }) {
                 <Td className="font-mono">{a.extension ?? <span className="font-sans text-muted-fg">No phone</span>}</Td>
                 <Td className="text-[12.5px]">{a.skills.length ? a.skills.map((s) => `${s.name} ${s.level}`).join(", ") : <span className="text-muted-fg">None</span>}</Td>
                 <Td className="text-[12.5px] text-muted-fg">{capacityText(a.capacity)}</Td>
-                <Td>{a.live ? <StateChip state={agentState(a.live.state)} /> : <span className="text-muted-fg">–</span>}</Td>
+                <Td>{a.live ? <StateChip state={agentState(a.live.state)} reason={a.live.reason} /> : <span className="text-muted-fg">–</span>}</Td>
                 {canEdit && <Td><RowMenu label={a.display_name} onEdit={() => setEditing(a)} onDelete={() => setDeleting(a)} /></Td>}
               </tr>
             ))}

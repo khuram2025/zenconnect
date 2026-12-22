@@ -7,6 +7,7 @@ import { callIdOf } from "../live/projection.js";
 import { CONTROL_ACTIONS } from "../live/hub.js";
 import { Problem, badRequest, forbidden, notFound } from "../lib/problem.js";
 import { isUuid } from "../lib/db.js";
+import { iceServers } from "../lib/turn.js";
 import { parse, z } from "../lib/validate.js";
 import { makeEvent } from "../events/envelope.js";
 
@@ -148,6 +149,7 @@ export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
       ha1: String(row.ha1).trim(),
       display_name: row.display_name ?? principal.display_name,
       wss_url: ctx.cfg.sipWssUrl,
+      ...(ctx.cfg.turn ? { ice_servers: iceServers(ctx.cfg.turn, principal.id) } : {}),
     };
   });
 

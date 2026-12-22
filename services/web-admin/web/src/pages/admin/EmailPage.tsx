@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import {useState} from "react";
 import {useQuery,useQueryClient} from "@tanstack/react-query";
 import {Mail,Send,ShieldCheck,Eye,Save,Settings2,ArrowLeft} from "lucide-react";
@@ -25,7 +26,7 @@ const topics = {
 type Topic=keyof typeof topics;
 const manual=["welcome","reset","mobile","pwa"] as const;
 const tabs=["SMTP server","Provisioning","Notifications","Templates","Delivery history"] as const;
-const eventNames:Record<string,string>={...labels,verify:"Connection check",test:"Test message",lost_call:"Lost queue call",sla_breach:"Queue wait exceeded",callback_completed:"Callback completed",callback_failed:"Callback failed"};
+const eventNames:Record<string,string>={...labels,verify:"Connection check",test:"Test message",lost_call:"Lost queue call",sla_breach:"Queue wait exceeded",callback_completed:"Callback completed",callback_failed:"Callback failed",ops_alert:"System alerts"};
 
 function DeliveryLog({path}:{path:string}){
  const q=useQuery({queryKey:["mail-history",path],queryFn:()=>api<{items:{at:string;kind:string;status:string;reason:string|null;attempts:number}[]}>(path+"/activity"),refetchInterval:15000});
@@ -33,7 +34,7 @@ function DeliveryLog({path}:{path:string}){
  <p className="mb-4 mt-1 text-xs text-muted-fg">Latest 50 events within 30 days. Accepted means the outgoing server accepted the message. Inbox delivery is not confirmed.</p>
  {q.isError?<div role="alert">{errorText(q.error)}</div>:q.isLoading?"Loading…":!q.data?.items.length?<div className="rounded-xl bg-subtle p-8 text-center text-sm text-muted-fg">No delivery attempts yet. Start with a connection check.</div>:
  q.data.items.map((m,i)=><div className="flex flex-wrap items-center gap-3 border-t border-border py-3 text-sm" key={i}>
-   <span className="min-w-40 flex-1"><b>{eventNames[m.kind]??m.kind}</b><small className="block text-muted-fg">{new Date(m.at).toLocaleString()}</small></span>
+   <span className="min-w-40 flex-1"><b>{eventNames[m.kind]??m.kind}</b><small className="block text-muted-fg">{new Date(m.at).toLocaleString(undefined, { timeZone: displayZone() })}</small></span>
    {m.reason&&<span className="max-w-sm text-xs">{m.reason}</span>}<span className="text-xs text-muted-fg">{m.attempts>1?m.attempts+" attempts":""}</span>
    <strong className={"capitalize "+(m.status==="failed"?"text-danger":m.status==="accepted"||m.status==="verified"?"text-success":"text-muted-fg")}>{m.status}</strong>
  </div>)}</Card>

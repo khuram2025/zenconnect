@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
@@ -296,7 +297,7 @@ export function CustomerPanel({ d, tid, embedded }: { d: CallRecordData; tid: st
           <div className="truncate text-[14px] font-semibold" data-testid="ci-customer-name">{name}</div>
           <div className="truncate text-[12px] text-muted-fg">
             {[languageName(c.language) ? `Speaks ${languageName(c.language)}` : null,
-              c.since ? `customer since ${new Date(c.since).toLocaleDateString("en-GB", { month: "short", year: "numeric" })}` : null].filter(Boolean).join(" · ") || "Not in the customer list yet"}
+              c.since ? `customer since ${new Date(c.since).toLocaleDateString("en-GB", { timeZone: displayZone(), month: "short", year: "numeric" })}` : null].filter(Boolean).join(" · ") || "Not in the customer list yet"}
           </div>
         </div>
       </div>
@@ -384,7 +385,7 @@ export function JourneyPanel({ d, onSeek }: { d: CallRecordData; onSeek: (ms: nu
                 <span className="flex items-baseline gap-2">
                   <span className="min-w-0 flex-1 font-medium leading-snug">{s.title}</span>
                   <button type="button" onClick={() => onSeek(off)} className="shrink-0 tabular text-[11px] text-muted-fg underline-offset-2 hover:text-primary hover:underline"
-                    aria-label={`Go to ${clock(off)} in the call`} title={new Date(s.at).toLocaleTimeString("en-GB")}>{clock(off)}</button>
+                    aria-label={`Go to ${clock(off)} in the call`} title={new Date(s.at).toLocaleTimeString("en-GB", { timeZone: displayZone() })}>{clock(off)}</button>
                 </span>
                 {(s.detail || s.seconds !== null) && (
                   <span className="block leading-snug text-muted-fg">{[s.detail, s.seconds !== null && s.kind !== "start" && s.kind !== "end" ? shortDuration(s.seconds) : null].filter(Boolean).join(" · ")}</span>

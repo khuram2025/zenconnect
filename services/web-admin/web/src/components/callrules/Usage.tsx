@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Ban, BellRing, Check, Unlock } from "lucide-react";
 import { api, post } from "@/lib/api";
 import { relative } from "@/lib/format";
+import { displayZone, dayStart, partsOf, startOfDay } from "@/lib/zone";
 import { fe } from "@/components/admin";
 import { Card, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -43,15 +44,12 @@ const GROUPS = [
 
 function range(preset: string): { from: string; to: string } {
   const now = new Date();
-  const start = new Date(now);
-  start.setHours(0, 0, 0, 0);
-  if (preset === "today") return { from: start.toISOString(), to: new Date(start.getTime() + 86_400_000).toISOString() };
-  if (preset === "7d") return { from: new Date(start.getTime() - 6 * 86_400_000).toISOString(), to: new Date(start.getTime() + 86_400_000).toISOString() };
-  if (preset === "last_month") {
-    const a = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    return { from: a.toISOString(), to: new Date(now.getFullYear(), now.getMonth(), 1).toISOString() };
-  }
-  return { from: new Date(now.getFullYear(), now.getMonth(), 1).toISOString(), to: new Date(now.getFullYear(), now.getMonth() + 1, 1).toISOString() };
+  const { year, month } = partsOf(now);
+  const iso = (from: Date, to: Date) => ({ from: from.toISOString(), to: to.toISOString() });
+  if (preset === "today") return iso(startOfDay(now), startOfDay(now, 1));
+  if (preset === "7d") return iso(startOfDay(now, -6), startOfDay(now, 1));
+  if (preset === "last_month") return iso(dayStart(year, month - 1, 1), dayStart(year, month, 1));
+  return iso(dayStart(year, month, 1), dayStart(year, month + 1, 1));
 }
 
 export function UsageTab({ tid, opts, isAdmin }: { tid: string; opts: Options | undefined; isAdmin: boolean }) {
@@ -119,7 +117,7 @@ function BlocksCard({ tid, opts, isAdmin }: { tid: string; opts: Options | undef
                   <Td className="text-[13px]">{subjectText(b.subject_type, b.subject_id, opts)}</Td>
                   <Td><div className="flex flex-wrap gap-1">{b.classes.length ? b.classes.map((c) => <ClassBadge key={c} c={c} />) : <span className="text-[12.5px]">All outside numbers</span>}</div></Td>
                   <Td className="text-[12.5px]"><Badge tone={b.reason === "manual" ? "neutral" : "danger"}>{b.reason === "quota" ? "Quota" : b.reason === "fraud" ? "Fraud guard" : "Admin"}</Badge> {b.message}</Td>
-                  <Td className="text-[12.5px] text-muted-fg">{b.lifted_at ? `Lifted ${relative(b.lifted_at)}` : b.until ? new Date(b.until).toLocaleString() : "Until lifted"}</Td>
+                  <Td className="text-[12.5px] text-muted-fg">{b.lifted_at ? `Lifted ${relative(b.lifted_at)}` : b.until ? new Date(b.until).toLocaleString(undefined, { timeZone: displayZone() }) : "Until lifted"}</Td>
                   <Td>{isAdmin && b.active && <Button size="sm" variant="secondary" onClick={() => lift.mutate(b.id)}><Unlock className="h-4 w-4" />Lift</Button>}</Td>
                 </tr>
               ))}
@@ -248,7 +246,7 @@ function ChargesCard({ tid, opts }: { tid: string; opts: Options | undefined }) 
               <tbody>
                 {items.map((c) => (
                   <tr key={c.cdr_id}>
-                    <Td className="text-[12.5px] text-muted-fg">{new Date(c.start_stamp).toLocaleString()}</Td>
+                    <Td className="text-[12.5px] text-muted-fg">{new Date(c.start_stamp).toLocaleString(undefined, { timeZone: displayZone() })}</Td>
                     <Td className="font-mono text-[12.5px]">{c.extension ?? "–"}</Td>
                     <Td className="font-mono text-[12.5px]">{c.dialed_e164}</Td>
                     <Td><ClassBadge c={c.call_class} /></Td>

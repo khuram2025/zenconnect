@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { useMe, useTenantId, tenantPath } from "@/lib/session";
 import { post, ApiError, errorText } from "@/lib/api";
+import { displayZone } from "@/lib/zone";
 import { Button } from "@/components/ui/button";
 import "./assistant.css";
 
@@ -308,7 +309,7 @@ export function Workspace({
     }
     setLog((l) => [...l, { kind: "you", title: m }]);
     try {
-      const r = await post<Reply>(base + "message", { message: m, thread, page });
+      const r = await post<Reply>(base + "message", { message: m, thread, page, time_zone: displayZone() });
       if (r.thread) setThread(r.thread);
       setLog((l) => [...l, r]);
     } catch (e) {

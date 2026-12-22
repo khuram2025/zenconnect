@@ -4,7 +4,7 @@
  *   - Status: tiles (alerts firing, services up, free disk, last good backup), a down service named, the
  *     firing alert listed, services grouped, data stores, certificates, the support bundle downloads;
  *   - Alerts: firing list, Acknowledge reaches the API, rules table, channels with a field error from the
- *     server, a Teams channel without its webhook marked, messages written shown as "not sent";
+ *     server, a Teams channel without its webhook marked, what became of each message;
  *   - Logs: search and level reach the API, lines show;
  *   - Backups: failed backup and passed restore drill;
  *   - Licence: grace state with its warning, calls never stopped, usage bars, install sends the file;
@@ -70,10 +70,15 @@ const rules = { items: [
   { id: "backup_failed", severity: "critical", area: "Backups", title: "Backup failed", when: "The last scheduled backup failed", for: "0 seconds", action: "See the runbook." },
 ] };
 let channels: Array<Record<string, unknown>> = [
-  { id: "ch1", tenant_id: TID, kind: "email", name: "Network operations", target: "noc@example.com", min_severity: "warning", enabled: true, configured: true },
-  { id: "ch2", tenant_id: TID, kind: "teams", name: "Ops channel", target_hint: "https://…", min_severity: "critical", enabled: true, configured: false },
+  { id: "ch1", tenant_id: TID, kind: "email", name: "Network operations", target: "noc@example.com", min_severity: "warning", enabled: true, configured: true, delivery: "sent" },
+  { id: "ch2", tenant_id: TID, kind: "teams", name: "Ops channel", target_hint: "https://…", min_severity: "critical", enabled: true, configured: false, delivery: "mocked" },
 ];
-const notifications = { items: [{ id: 7, alert_id: 41, kind: "email", transition: "firing", status: "mocked", rendered: "Subject: [critical] Callers wait with no agent\n\nQueue Support has 3 callers waiting", created_at: ago(590), channel: "Network operations" }], delivery: "mocked" };
+const notifications = { items: [
+  { id: 10, alert_id: 41, kind: "email", transition: "fired", status: "queued", rendered: "Subject: queued one", created_at: ago(500), channel: "Network operations" },
+  { id: 9, alert_id: 40, kind: "email", transition: "fired", status: "sent", rendered: "Subject: sent one", created_at: ago(520), channel: "Network operations" },
+  { id: 8, alert_id: 39, kind: "email", transition: "fired", status: "failed", error: "The company's e-mail delivery is off or not set up (SMTP & email)", rendered: "Subject: failed one", created_at: ago(540), channel: "Network operations" },
+  { id: 7, alert_id: 41, kind: "teams", transition: "fired", status: "mocked", rendered: "Subject: [critical] Callers wait with no agent\n\nQueue Support has 3 callers waiting", created_at: ago(590), channel: "Ops channel" },
+] };
 const logLines = [
   { at: ago(30), service: "channels", level: "error", message: "dial tcp 10.0.0.5:5432: connection refused" },
   { at: ago(60), service: "acd", level: "warn", message: "queue support below target" },
@@ -119,11 +124,11 @@ function serve(session: () => unknown): Promise<{ url: string; close: () => void
         if (p === "system/alerts") return json(200, { items: full.includes("state=resolved") ? [] : status().alerts_firing, next_before: null });
         if (p === "system/alerts/41/ack" && method === "POST") { acked = true; return json(200, { id: 41, acked_at: ago(0) }); }
         if (p === "system/alert-rules") return json(200, rules);
-        if (p === "system/channels" && method === "GET") return json(200, { items: channels, delivery: "mocked" });
+        if (p === "system/channels" && method === "GET") return json(200, { items: channels });
         if (p === "system/channels" && method === "POST") {
           const b = JSON.parse(bodies[`${method} ${p}`] || "{}");
           if (!String(b.target).includes("@")) return json(422, { status: 422, code: "validation", title: "Check the highlighted fields", errors: [{ field: "target", message: "Enter an e-mail address" }] });
-          channels = [...channels, { id: "ch3", tenant_id: TID, kind: b.kind, name: b.name, target: b.target, min_severity: b.min_severity, enabled: true, configured: true }];
+          channels = [...channels, { id: "ch3", tenant_id: TID, kind: b.kind, name: b.name, target: b.target, min_severity: b.min_severity, enabled: true, configured: true, delivery: "sent" }];
           return json(201, { id: "ch3" });
         }
         if (p === "system/notifications") return json(200, notifications);
@@ -231,8 +236,10 @@ try {
     check(al.includes("Alert rules (3)") && al.includes("service_down") && al.includes("Open System status and restart the service."), "rules table with what to do");
     const ch = await flat(page, "ul[aria-label='Alert channels']");
     check(ch.includes("Network operations") && ch.includes("noc@example.com") && ch.includes("Ops channel") && ch.includes("webhook not entered"), "channels listed, Teams without webhook marked", ch);
-    await page.getByText("Messages written (1)").click();
-    check((await flat(page, "ul[aria-label='Messages written']")).includes("not sent"), "messages written show as not sent");
+    check(ch.split("recorded only").length === 2 && (await flat(page)).includes("E-mail alerts are sent through the company's mail account") && !(await flat(page)).includes("Sending is turned off"), "e-mail is sent, only Teams is marked recorded only", ch);
+    await page.getByText("Messages written (4)").click();
+    const mw = await flat(page, "ul[aria-label='Messages written']");
+    check(["Waiting to be sent", "Sent", "Not sent", "Recorded only", "e-mail delivery is off or not set up"].every((x) => mw.includes(x)), "messages show waiting, sent, not sent with the reason, or recorded only", mw);
     await page.getByRole("button", { name: "Add channel" }).click();
     const dlg = page.getByRole("dialog");
     await dlg.getByLabel("Name").fill("Night shift");

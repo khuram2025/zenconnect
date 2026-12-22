@@ -14,6 +14,7 @@ import { cn } from "@/lib/cn";
 import { ApiError, api, del, errorText, post } from "@/lib/api";
 import { duration, phone as fmtPhone, relative } from "@/lib/format";
 import { usePhone } from "@/lib/phone";
+import { agentStatus } from "@/lib/presence-status";
 import { LinkExtension } from "@/components/phone/LinkExtension";
 import { PeopleView, SpeedDialDialog } from "@/components/phone/PeopleView";
 import { CallHistoryView } from "@/components/phone/CallHistoryView";
@@ -527,7 +528,8 @@ function CallCenterCard({ tid }: { tid: string }) {
       <CardHeader title={<span className="inline-flex items-center gap-2"><Headset className="h-4 w-4" />Call center</span>} description={`${a.answered_today} answered today`} />
       <CardBody className="space-y-4">
         <div className="flex flex-wrap items-center gap-2" aria-live="polite">
-          <Badge tone={st.tone} data-testid="agent-state">{st.label}{a.state === "away" && a.reason ? ` (${a.reason})` : ""}</Badge>
+          <Badge tone={st.tone} data-testid="agent-state">{a.state === "away" ? agentStatus("away", a.reason).en : st.label}</Badge>
+          {a.state === "away" && <span lang="ar" dir="rtl" className="text-[12px] text-muted-fg">{agentStatus("away", a.reason).ar}</span>}
           {since && <span className="text-[12px] text-muted-fg">since {since}</span>}
           {a.pending_state && <Badge tone="info">Next: {STATE_LABEL[a.pending_state]?.label ?? a.pending_state}</Badge>}
           {!a.enabled && <Badge tone="danger">Disabled by your supervisor</Badge>}
@@ -538,7 +540,7 @@ function CallCenterCard({ tid }: { tid: string }) {
           </Button>
         )}
         <div className="grid grid-cols-2 gap-2">
-          <Button variant={a.state === "available" ? "success" : "secondary"} aria-pressed={a.state === "available"} disabled={!a.enabled || set.isPending} onClick={() => set.mutate({ state: "available" })} data-testid="agent-available">Available</Button>
+          <Button variant={a.state === "available" || a.state === "away" ? "success" : "secondary"} aria-pressed={a.state === "available"} disabled={!a.enabled || set.isPending} onClick={() => set.mutate({ state: "available" })} data-testid="agent-available">{a.state === "away" ? "Go available" : "Available"}</Button>
           <Button variant="secondary" aria-pressed={a.state === "logged_out"} disabled={set.isPending} onClick={() => set.mutate({ state: "logged_out" })}>Log out</Button>
         </div>
         <div className="flex gap-2">

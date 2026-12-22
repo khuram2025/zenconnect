@@ -4,6 +4,7 @@ import type { Ctx } from "../app.js";
 import { REVIEWERS, requireTenant } from "../auth/principal.js";
 import { supervisorScope, type SupervisorScope } from "../auth/scope.js";
 import { audit, limitOf } from "../lib/audit.js";
+import { MENU_ONLY, OUTCOME_JOIN } from "../lib/call-outcome.js";
 import { Problem } from "../lib/problem.js";
 
 /**
@@ -26,11 +27,14 @@ type Q = {
 };
 
 export type CallDirection = "inbound" | "outbound" | "internal";
-/** missed = inbound nobody answered; no_answer = an outbound or internal call the other side didn't pick up. */
-export type CallStatus = "answered" | "missed" | "no_answer" | "busy" | "failed";
+/**
+ * missed = inbound nobody answered; no_answer = an outbound or internal call the other side didn't pick up;
+ * menu_only = the caller reached the phone menu or a recorded message and nobody else (lib/call-outcome.ts).
+ */
+export type CallStatus = "answered" | "menu_only" | "missed" | "no_answer" | "busy" | "failed";
 
 const DIRECTIONS = ["inbound", "outbound", "internal"] as const;
-const STATUSES = ["answered", "missed", "no_answer", "busy", "failed"] as const;
+const STATUSES = ["answered", "menu_only", "missed", "no_answer", "busy", "failed"] as const;
 /** Number types the dial plan writes (032), plus "none" for calls without one (inbound, older calls). */
 const CLASSES = ["internal", "local", "national", "mobile", "tollfree", "international", "premium", "emergency", "high_risk", "none"] as const;
 const ISO = /^\d{4}-\d{2}-\d{2}(T[\d:.]+(Z|[+-]\d{2}:?\d{2})?)?$/;
@@ -45,13 +49,13 @@ const NOT_PICKED_UP = ["NO_ANSWER", "ORIGINATOR_CANCEL", "NO_USER_RESPONSE", "AL
  * Every call with its direction, status and parties worked out. Filters refer to the columns of `y`.
  * The phone system answers calls for queues and IVRs itself (to play prompts and hold music), so for
  * a call that went through a queue, answer_stamp and billsec here are the agent's answer and talk
- * time, and a caller who hung up in the queue counts as missed.
+ * time, and a caller who hung up in the queue counts as missed. A caller who only heard the menu is neither.
  */
 export function allCallsSql(where: string[], tail: string): string {
   return `
     WITH base AS (
       SELECT c.id, c.call_uuid, c.caller_id_number, outcome.destination AS destination_number, c.start_stamp,
-             outcome.answered, outcome.answered_at AS answer_stamp, c.end_stamp, c.duration,
+             outcome.answered, ${MENU_ONLY} AS menu_only, outcome.answered_at AS answer_stamp, c.end_stamp, c.duration,
              outcome.talk_seconds AS billsec,
              c.hangup_cause, c.call_class, ${recordedSql} AS recorded,
              r.direction AS rdir, r.caller_id_name, outcome.extension AS answered_by_extension,
@@ -63,8 +67,7 @@ export function allCallsSql(where: string[], tail: string): string {
              q.display_name AS queue_name, t.name AS trunk_name, ch.cost::float8 AS cost, ch.currency
         FROM cdrs c
         LEFT JOIN rpt_calls r ON r.tenant_id = c.tenant_id AND r.call_id = c.call_uuid::text
-        LEFT JOIN LATERAL rpt_call_outcome(c.tenant_id, c.call_uuid::text, c.destination_number,
-          coalesce(c.caller_extension, c.caller_id_number), c.answer_stamp, c.end_stamp, c.billsec) outcome ON true
+        ${OUTCOME_JOIN}
         LEFT JOIN LATERAL (SELECT id, username, display_name FROM sip_subscribers WHERE username = coalesce(c.caller_extension, c.caller_id_number) LIMIT 1) cs ON true
         LEFT JOIN web_users cu ON cu.sip_subscriber_id = cs.id AND NOT cu.disabled
         LEFT JOIN LATERAL (SELECT id, username, display_name FROM sip_subscribers WHERE username = outcome.destination LIMIT 1) ds ON true
@@ -84,6 +87,7 @@ export function allCallsSql(where: string[], tail: string): string {
     ), y AS (
       SELECT x.*,
              CASE WHEN x.answered THEN 'answered'
+                  WHEN x.menu_only THEN 'menu_only'
                   WHEN x.answer_stamp IS NULL AND x.direction = 'inbound' AND x.queue_id IS NOT NULL THEN 'missed'
                   WHEN x.hangup_cause = 'USER_BUSY' THEN 'busy'
                   WHEN x.hangup_cause IS NULL OR x.hangup_cause = ANY ('{${NOT_PICKED_UP.join(",")}}'::text[]) THEN
@@ -298,6 +302,7 @@ export async function analyticsCallRoutes(api: FastifyInstance, ctx: Ctx) {
       const t = await c.query<Record<string, unknown>>(
         `SELECT count(*)::int AS total,
                 count(*) FILTER (WHERE status = 'answered')::int AS answered,
+                count(*) FILTER (WHERE status = 'menu_only')::int AS menu_only,
                 count(*) FILTER (WHERE status = 'missed')::int AS missed,
                 count(*) FILTER (WHERE status = 'no_answer')::int AS no_answer,
                 count(*) FILTER (WHERE status = 'busy')::int AS busy,

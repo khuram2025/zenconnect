@@ -1,3 +1,4 @@
+import { displayZone, zoneName } from "@/lib/zone";
 import { Operations } from "@/components/Operations";
 import {publicPilot} from "@/lib/pilot";
 import { Link,useSearchParams } from "react-router-dom";
@@ -58,7 +59,7 @@ function delta(v: number, unit?: string) {
 function cell(v: unknown, unit?: string) {
   if (typeof v === "number") return formatValue(v, unit);
   if (v === null || v === undefined || v === "") return "–";
-  if (typeof v === "string" && /^\d{4}-\d{2}-\d{2}T/.test(v)) return new Date(v).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+  if (typeof v === "string" && /^\d{4}-\d{2}-\d{2}T/.test(v)) return new Date(v).toLocaleString("en-GB", { timeZone: displayZone(), day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
   return String(v);
 }
 
@@ -113,7 +114,7 @@ function DashboardsTab({ tid, preset }: { tid: string; preset: string }) {
   const setKey=(dashboard:string)=>update({...Object.fromEntries(params),dashboard});
   const data = useQuery({
     queryKey: ["rpt", tid, "dashboard", key, preset],
-    queryFn: () => svc<{ dashboard: Dashboard; widgets: Widget[] | null }>("reporting", `${rp(tid)}/dashboards/${encodeURIComponent(key)}?preset=${preset}`)
+    queryFn: () => svc<{ dashboard: Dashboard; widgets: Widget[] | null }>("reporting", `${rp(tid)}/dashboards/${encodeURIComponent(key)}?preset=${preset}&time_zone=${encodeURIComponent(displayZone())}`)
       .then((d) => ({ ...d, widgets: (d.widgets ?? []).map((w) => ({ ...w, result: fixResult(w.result) })) })),
     refetchInterval: preset === "today" ? 60_000 : false,
   });
@@ -132,8 +133,8 @@ function DashboardsTab({ tid, preset }: { tid: string; preset: string }) {
         ))}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-fg">
-        <span>{data.data?.dashboard?.description} {data.data?.widgets.find(w=>w.viz==="kpi")?.result?.period?.time_zone}</span>
-        <Button size="sm" variant="ghost" disabled={data.isFetching} onClick={()=>void data.refetch()}>{data.isFetching?"Refreshing…":"Refresh"}{data.dataUpdatedAt>0?" · "+new Date(data.dataUpdatedAt).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}):""}</Button>
+        <span>{data.data?.dashboard?.description} {zoneName(data.data?.widgets.find(w=>w.result?.period)?.result?.period?.time_zone)}</span>
+        <Button size="sm" variant="ghost" disabled={data.isFetching} onClick={()=>void data.refetch()}>{data.isFetching?"Refreshing…":"Refresh"}{data.dataUpdatedAt>0?" · "+new Date(data.dataUpdatedAt).toLocaleTimeString([], { timeZone: displayZone(), hour:"2-digit",minute:"2-digit"}):""}</Button>
       </div>
       {data.isLoading ? (
         <div className="grid gap-4 md:grid-cols-12">{[12, 8, 4].map((w, i) => <Skeleton key={i} className={cn("col-span-12", i === 0 ? "h-28" : "h-72", w === 8 ? "md:col-span-8" : w === 4 ? "md:col-span-4" : "")} />)}</div>
@@ -213,7 +214,7 @@ function QueueBreakdown({widgets,preset}:{widgets:Widget[];preset:string}){
     </div>
     <div className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3 text-[13px]">
       {worst.abandoned>0?<button className="text-left font-medium text-primary hover:underline" onClick={()=>{search("");choose(worst.id);rank("abandoned")}}>Most abandoned · {worst.name} ({worst.abandoned}) ↗</button>:<span>No abandoned contacts in these queues</span>}
-      {peakLabel&&!!peak.offered&&<span>Busiest hour · <b>{/^\d{1,2}$/.test(peakLabel)?peakLabel.padStart(2,"0")+":00":peakLabel}</b> {get("by_hour")?.period?.time_zone}{get("by_hour")?.period?.time_zone==="UTC"&&/^([01]?\d|2[0-3])(:00)?$/.test(peakLabel)&&" ("+String((parseInt(peakLabel,10)+3)%24).padStart(2,"0")+":00 Riyadh)"} · {String(peak.offered)} offered</span>}
+      {peakLabel&&!!peak.offered&&<span>Busiest hour · <b>{/^\d{1,2}$/.test(peakLabel)?peakLabel.padStart(2,"0")+":00":peakLabel}</b> {zoneName(get("by_hour")?.period?.time_zone)} · {String(peak.offered)} offered</span>}
     </div>
   </Card>
 }
@@ -335,7 +336,7 @@ function ReportView({ tid, report, preset }: { tid: string; report: StandardRepo
   const [params,update]=useSearchParams();
   const focus=report.key==="queue_performance"?params.get("focus"):null;
   const [grain, setGrain] = useState(report.grains?.[0] ?? "");
-  const qs = `preset=${preset}${grain ? `&grain=${grain}` : ""}`;
+  const qs = `preset=${preset}&time_zone=${encodeURIComponent(displayZone())}${grain ? `&grain=${grain}` : ""}`;
   const url = `${rp(tid)}/standard/${report.key}?${qs}`;
   const agg = useQuery({
     queryKey: ["rpt", tid, "run", report.key, preset, grain],
@@ -421,7 +422,7 @@ const EXAMPLES = [
 function AskTab({ tid, enabled }: { tid: string; enabled: boolean }) {
   const [q, setQ] = useState("");
   const ask = useMutation({
-    mutationFn: (question: string) => svc<Answer>("reporting", `${rp(tid)}/analytics/ask`, { method: "POST", body: { question, time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone } })
+    mutationFn: (question: string) => svc<Answer>("reporting", `${rp(tid)}/analytics/ask`, { method: "POST", body: { question, time_zone: displayZone() } })
       .then((a) => ({ ...a, result: fixResult(a.result) })),
   });
   const a = ask.data;

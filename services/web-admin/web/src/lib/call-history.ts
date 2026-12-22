@@ -3,6 +3,7 @@ import { useCollab } from "@/lib/collab";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { api, del, errorText, post } from "@/lib/api";
+import { displayZone, startOfDay } from "@/lib/zone";
 
 const put = <T,>(path: string, body: unknown) => api<T>(path, { method: "PUT", body });
 import type { Softphone } from "@/lib/softphone";
@@ -128,12 +129,8 @@ export function useCallsWith(tid: string, number: string | null | undefined, lim
   });
 }
 
-/** The start of today in this browser's time zone, so "today" matches the person's day. */
-export const localMidnight = () => {
-  const d = new Date();
-  d.setHours(0, 0, 0, 0);
-  return d.toISOString();
-};
+/** The start of today in the console's time zone (lib/zone.ts). */
+export const localMidnight = () => startOfDay().toISOString();
 
 export function useCallSummary(tid: string, enabled = true) {
   return useQuery({
@@ -277,7 +274,7 @@ export function historyCsv(items: HistoryItem[]): string {
   };
   const head = ["Started", "Direction", "Type", "Status", "Name", "Number", "Via", "Answered by", "Ring seconds", "Talk seconds", "Recorded"];
   const rows = items.map((i) => [
-    new Date(i.started_at).toLocaleString(), i.direction, i.scope, STATUS_LABEL[i.status], i.party.name ?? "", i.party.number ?? "", i.via ?? "",
+    new Date(i.started_at).toLocaleString(undefined, { timeZone: displayZone() }), i.direction, i.scope, STATUS_LABEL[i.status], i.party.name ?? "", i.party.number ?? "", i.via ?? "",
     i.answered_by ?? "", Math.max(0, i.duration_seconds - i.talk_seconds), i.talk_seconds, i.recorded ? "yes" : "no",
   ]);
   return [head, ...rows].map((r) => r.map(esc).join(",")).join("\r\n");

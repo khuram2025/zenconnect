@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDownLeft, ArrowUpRight, ChevronLeft, ContactRound, Delete, Download, Grid3x3, History, Phone, QrCode, Settings, Video, Volume2 } from "lucide-react";
@@ -179,7 +180,7 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
       {view==="calls" && (record?<section className="space-y-4">
         <Button variant="ghost" onClick={()=>inspect(null)}><ChevronLeft size={17}/>Recents</Button>
         <h2>{record.party.name||selected||"Unknown caller"}</h2>
-        <p>{selected} · {new Date(record.started_at).toLocaleString()}</p>
+        <p>{selected} · {new Date(record.started_at).toLocaleString(undefined, { timeZone: displayZone() })}</p>
         <p className="capitalize">{record.direction} · {record.status} · {record.talk_seconds}s talking</p>
         <Button size="lg" disabled={!ready||!selected} onClick={()=>selected&&dial(selected,record.party.name??undefined)}><Phone size={18}/>Call back</Button>
       </section>:<><h2>Recent calls</h2>
@@ -187,7 +188,7 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
           const Arrow=c.direction==="incoming"?ArrowDownLeft:ArrowUpRight;
           const number=c.party.number||c.party.extension;
           return <div className="zp-row" key={c.id}><Arrow size={21} className={c.status==="missed"?"text-danger":"text-primary"}/>
-            <button className="min-w-0 flex-1 text-left" onClick={()=>inspect(c)}><b>{c.party.name||number||"Unknown"}</b><small>{c.status} · {new Date(c.started_at).toLocaleString(undefined,{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}</small></button>
+            <button className="min-w-0 flex-1 text-left" onClick={()=>inspect(c)}><b>{c.party.name||number||"Unknown"}</b><small>{c.status} · {new Date(c.started_at).toLocaleString(undefined, { timeZone: displayZone(), month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}</small></button>
             <button className="zp-icon" disabled={!number||!ready} aria-label={"Call back "+number} onClick={()=>number&&dial(number,c.party.name??undefined)}><Phone size={18}/></button></div>;
         })}</>)}
       {view==="people" && <><h2>People</h2><input type="search" aria-label="Search people" placeholder="Name or extension" className="mb-3 w-full rounded-xl border border-border bg-card p-3" value={search} onChange={e=>find(e.target.value)}/>

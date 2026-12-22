@@ -106,6 +106,7 @@ export function AgentDesktopPage() {
         ext={ext}
         practice={!me?.user.extension}
         state={state}
+        reason={agent?.reason ?? null}
         since={agent?.since ?? now}
         now={now}
         handled={agent?.handled ?? 0}
@@ -136,7 +137,7 @@ export function AgentDesktopPage() {
 }
 
 function StatusBar(p: {
-  name: string; ext: string; practice: boolean; state: keyof typeof STATE_META; since: number; now: number; handled: number; talk: number;
+  name: string; ext: string; practice: boolean; state: keyof typeof STATE_META; reason: string | null; since: number; now: number; handled: number; talk: number;
   status: string; lag: number | null; simulated: boolean; onState: (s: string) => void; helpCall: HelpCall | null;
 }) {
   const canChange = p.state !== "busy" && p.state !== "ringing";
@@ -167,12 +168,12 @@ function StatusBar(p: {
             )}
           >
             {s === "available" ? <Check className="h-4 w-4 text-st-available" /> : <Coffee className="h-4 w-4 text-st-away" />}
-            {STATE_META[s].label}
+            {s === "available" && p.state === "away" ? "Go available" : STATE_META[s].label}
           </button>
         ))}
       </div>
       <div className="flex items-center gap-2 text-[13px]">
-        <span className="text-xs text-muted-fg">Queue</span><StateChip state={p.state} />
+        <span className="text-xs text-muted-fg">Queue</span><StateChip state={p.state} reason={p.reason ?? (p.state === "away" ? "other" : null)} />
         <span className="font-mono tabular text-muted-fg">{duration((p.now - p.since) / 1000)}</span>
       </div>
       <div className="hidden items-center gap-5 text-[12.5px] text-muted-fg md:flex">

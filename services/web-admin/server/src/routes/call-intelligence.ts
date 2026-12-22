@@ -35,13 +35,16 @@ type Q = {
 };
 
 export type Direction = "inbound" | "outbound" | "internal";
-/** resolved_by_ai: an AI agent finished the call alone; abandoned: the caller left an AI agent or a queue. */
-export type Outcome = "answered" | "resolved_by_ai" | "abandoned" | "missed" | "no_answer" | "busy" | "failed";
+/**
+ * resolved_by_ai: an AI agent finished the call alone; abandoned: the caller left an AI agent or a queue;
+ * menu_only: the caller reached the phone menu or a recorded message and nobody else (lib/call-outcome.ts).
+ */
+export type Outcome = "answered" | "menu_only" | "resolved_by_ai" | "abandoned" | "missed" | "no_answer" | "busy" | "failed";
 export type HandledBy = "person" | "ai" | "ai_then_person" | "none";
 export type Mood = "positive" | "neutral" | "negative";
 
 const DIRECTIONS = ["inbound", "outbound", "internal"] as const;
-const OUTCOMES = ["answered", "resolved_by_ai", "abandoned", "missed", "no_answer", "busy", "failed"] as const;
+const OUTCOMES = ["answered", "menu_only", "resolved_by_ai", "abandoned", "missed", "no_answer", "busy", "failed"] as const;
 const HANDLED = ["person", "ai", "ai_then_person", "none"] as const;
 const MOODS = ["positive", "neutral", "negative", "unrated"] as const;
 const QUALITY = ["passed", "below", "review", "auto_fail", "unscored"] as const;
@@ -150,6 +153,7 @@ export const callsSql = (inner: string[], tail = "") => `
               WHEN k.ai_outcome = 'contained' THEN 'resolved_by_ai'
               WHEN k.ai_session IS NOT NULL THEN 'abandoned'
               WHEN k.answered THEN 'answered'
+              WHEN rpt_call_menu_only(k.raw_destination, k.answer_stamp, k.answered, k.queue_id) THEN 'menu_only'
               WHEN k.direction = 'inbound' AND k.queue_id IS NOT NULL THEN 'abandoned'
               WHEN k.hangup_cause = 'USER_BUSY' THEN 'busy'
               WHEN k.hangup_cause IS NULL OR k.hangup_cause = ANY ('{${NOT_PICKED_UP.join(",")}}'::text[]) THEN
@@ -574,7 +578,8 @@ export async function callIntelligenceRoutes(api: FastifyInstance, ctx: Ctx) {
          SELECT count(*)::int AS total,
                 count(*) FILTER (WHERE outcome = 'answered')::int AS answered,
                 count(*) FILTER (WHERE outcome = 'resolved_by_ai')::int AS resolved_by_ai,
-                count(*) FILTER (WHERE outcome NOT IN ('answered','resolved_by_ai'))::int AS not_answered,
+                count(*) FILTER (WHERE outcome NOT IN ('answered','resolved_by_ai','menu_only'))::int AS not_answered,
+                count(*) FILTER (WHERE outcome = 'menu_only')::int AS menu_only,
                 count(*) FILTER (WHERE handled_by <> 'none')::int AS conversations,
                 count(*) FILTER (WHERE has_transcript AND NOT placeholder)::int AS with_transcript,
                 count(*) FILTER (WHERE summary IS NOT NULL AND (local_draft IS NOT TRUE OR (has_transcript AND NOT placeholder)))::int AS with_summary,
@@ -765,7 +770,7 @@ export async function callIntelligenceRoutes(api: FastifyInstance, ctx: Ctx) {
       }
       if (call.ended_at) {
         push({ kind: "end", at: call.ended_at, seconds: null, tone: call.outcome === "abandoned" || call.outcome === "missed" || call.outcome === "failed" ? "danger" : "neutral",
-          title: "Call ended", detail: { answered: null, resolved_by_ai: null, abandoned: "The caller hung up while waiting", missed: "Nobody answered",
+          title: "Call ended", detail: { answered: null, resolved_by_ai: null, menu_only: "The caller reached the phone menu only", abandoned: "The caller hung up while waiting", missed: "Nobody answered",
             no_answer: "The other side did not pick up", busy: "The line was busy", failed: "The call could not be connected" }[call.outcome] });
       }
       steps.sort((a, b) => a.at.localeCompare(b.at) || (a.kind === "end" ? 1 : b.kind === "end" ? -1 : 0));

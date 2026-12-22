@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { ArrowDown, ArrowRight, ArrowUp, ListOrdered, X } from "lucide-react";
 import { cn } from "@/lib/cn";
+import { zoneName } from "@/lib/zone";
 import { grainFor, labelsOf, num, seriesOf, useBatch, type PeriodSel, type Row, type Spec } from "@/lib/analytics";
 import { formatValue } from "@/components/charts/SeriesChart";
 import { BarList, Columns, Heatmap, Lines, Meter, SegmentedBar, Sparkline, color } from "@/components/charts/analytics";
@@ -148,7 +149,7 @@ export function QueuesSection({ tid, sel, queue, setQueue, go }: { tid: string; 
             })()}
           </Guard>
         </Panel>
-        <Panel className="lg:col-span-7" title="When callers arrive" description="Contacts offered by day and hour (your local time)">
+        <Panel className="lg:col-span-7" title="When callers arrive" description={`Contacts offered by day and hour (${zoneName()})`}>
           <Guard loading={loading} error={err("heat")} height={220}>
             <Heatmap rows={WEEKDAYS} cols={HOURS} value={heatLookup(r("heat"), "offered")} rowLabel={(d) => d.slice(0, 3)} colLabel={(h) => h.slice(0, 2)} />
           </Guard>

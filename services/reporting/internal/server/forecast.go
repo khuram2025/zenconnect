@@ -46,7 +46,7 @@ func (s *Server) intradayForecast(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return err
 			}
-			tz = st.TimeZone
+			tz = st.Zone
 		}
 		loc, err := time.LoadLocation(tz)
 		if err != nil {

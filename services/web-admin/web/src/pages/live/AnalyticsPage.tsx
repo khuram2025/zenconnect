@@ -4,6 +4,7 @@ import { CalendarRange, Headset, Sparkles, LayoutDashboard, ListOrdered, Message
 import { cn } from "@/lib/cn";
 import { rolesIn, useMe, useTenantId } from "@/lib/session";
 import { ServiceGate } from "@/lib/svc";
+import { startOfDay, ymd, zoneName } from "@/lib/zone";
 import { PERIODS, QUICK, rangeText, type PeriodSel, type TimePeriod } from "@/lib/analytics";
 import { Select } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
@@ -100,7 +101,7 @@ export function AnalyticsPage() {
 
 function PeriodPicker({ sel, onChange }: { sel: PeriodSel; onChange: (tp: TimePeriod, from?: string, to?: string) => void }) {
   const today = new Date();
-  const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const iso = ymd;
   const more = PERIODS.filter((p) => !QUICK.includes(p.id));
   return (
     <div className="flex flex-col items-end gap-1.5">
@@ -124,7 +125,7 @@ function PeriodPicker({ sel, onChange }: { sel: PeriodSel; onChange: (tp: TimePe
             placeholder="More periods"
             onValueChange={(v) => {
               if (v === "custom") {
-                const f = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 13);
+                const f = startOfDay(today, -13);
                 onChange("custom", sel.from ?? iso(f), sel.to ?? iso(today));
               } else onChange(v as TimePeriod);
             }}
@@ -142,7 +143,7 @@ function PeriodPicker({ sel, onChange }: { sel: PeriodSel; onChange: (tp: TimePe
             onChange={(e) => e.target.value && onChange("custom", sel.from, e.target.value)} />
         </div>
       ) : (
-        <span className="text-[12px] text-muted-fg">{PERIODS.find((p) => p.id === sel.tp)?.label} · {rangeText(sel)}</span>
+        <span className="text-[12px] text-muted-fg">{PERIODS.find((p) => p.id === sel.tp)?.label} · {rangeText(sel)} · {zoneName()}</span>
       )}
     </div>
   );

@@ -68,7 +68,7 @@ func (e *Engine) Plan(ctx context.Context, tenantID string, spec semantic.Spec, 
 	if err != nil {
 		return nil, err
 	}
-	return e.Catalog.Validate(spec, semantic.Options{TimeZone: st.TimeZone, WeekStart: st.WeekStart, Now: e.Now(), Export: export, Scope: ScopeFrom(ctx)})
+	return e.Catalog.Validate(spec, semantic.Options{TimeZone: st.Zone, WeekStart: st.WeekStart, Now: e.Now(), Export: export, Scope: ScopeFrom(ctx)})
 }
 
 // Run validates, compiles and executes spec for one tenant.

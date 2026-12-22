@@ -5,6 +5,8 @@ import { z } from "zod";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
 import { audit } from "../lib/audit.js";
+import { MENU_ONLY, OUTCOME_JOIN } from "../lib/call-outcome.js";
+import { companyZone, validZone } from "../lib/company-zone.js";
 import { forbidden, Problem } from "../lib/problem.js";
 import { serviceUrl } from "./services.js";
 import {
@@ -57,7 +59,7 @@ const Schema = z
 const hash = (x: unknown) => createHash("sha256").update(JSON.stringify(x)).digest("hex");
 const safeText = z.string().trim().min(1).max(1200);
 const messageSchema = z
-  .object({ message: safeText, thread: z.uuid().optional(), page: z.string().max(50).optional() })
+  .object({ message: safeText, thread: z.uuid().optional(), page: z.string().max(50).optional(), time_zone: z.string().max(64).optional() })
   .strict();
 const reviewSchema = z
   .object({
@@ -355,24 +357,34 @@ export async function adminAssistant(api: FastifyInstance, ctx: Ctx) {
     const event = (action: string, detail: Row) =>
       ctx.db.tenant(tid, (c) => audit(c, tid, p.id, "assistant." + action, "admin-assistant", detail));
     const stats = async (type: string, period: string) => {
-      const day = "(date_trunc('day',now() AT TIME ZONE 'Asia/Riyadh') AT TIME ZONE 'Asia/Riyadh')";
+      const day = "(date_trunc('day',now() AT TIME ZONE $2) AT TIME ZONE $2)";
+      // Without the zone in the text its type is unknown, so the longer periods name it too.
+      const zoned = "$2::text IS NOT NULL AND ";
       const span =
-        period === "Today (Riyadh)"
+        period === "Today"
           ? "start_stamp >= " + day
-          : period === "Yesterday (Riyadh)"
+          : period === "Yesterday"
             ? "start_stamp >= " + day + " - interval '1 day' AND start_stamp < " + day
             : period === "Last 7 days"
               ? "start_stamp >= now()-interval '7 days'"
               : "start_stamp >= now()-interval '30 days'";
       const query =
         type === "calls"
-          ? "SELECT direction,count(*) AS calls,count(answer_stamp) AS answered,round(sum(billsec)/60.0,2) AS minutes FROM cdrs WHERE tenant_id=$1 AND " +
+          ? "SELECT c.direction,count(*) AS calls,count(*) FILTER (WHERE outcome.answered) AS answered,count(*) FILTER (WHERE " +
+            MENU_ONLY +
+            ") AS menu_only,round(sum(outcome.talk_seconds)/60.0,2) AS minutes FROM cdrs c " +
+            OUTCOME_JOIN +
+            " WHERE c.tenant_id=$1 AND " +
+            zoned +
             span +
-            " GROUP BY direction ORDER BY direction"
+            " GROUP BY c.direction ORDER BY c.direction"
           : "SELECT currency,count(cost) AS rated,count(*)-count(cost) AS unrated,sum(cost) AS total FROM call_charges WHERE tenant_id=$1 AND " +
+            zoned +
             span +
             " GROUP BY currency ORDER BY currency";
-      return (await ctx.db.tenant(tid, (c) => c.query(query, [tid]))).rows;
+      // The company's days, else the viewer's (the console sends its zone).
+      const viewer = validZone((req.body as { time_zone?: unknown } | undefined)?.time_zone);
+      return ctx.db.tenant(tid, async (c) => (await c.query(query, [tid, (await companyZone(c, tid)) ?? viewer ?? "UTC"])).rows);
     };
     return { tid, uid: p.id, owner, call, event, stats };
   }

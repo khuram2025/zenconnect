@@ -331,7 +331,7 @@ func TestTrunkLinesAndSessionStoreLimits(t *testing.T) {
 		"never reported":      {"trunk_lines_full", func(s *probe.Snapshot) { s.Trunks[0].In, s.Trunks[0].UsageAt = 10, nil }, false},
 		"sign-ins removed":    {"session_store_full", func(s *probe.Snapshot) { s.Valkey.Policy, s.Valkey.Evicted = "allkeys-lru", 4 }, true},
 		"store not read":      {"session_store_full", func(s *probe.Snapshot) { s.Valkey = probe.Valkey{} }, false},
-		"empty queue is calm": {"queue_updates_stopped", func(s *probe.Snapshot) { s.Queues[0].Waiting, s.Queues[0].At = 0, t0.Add(-5 * time.Minute) }, false},
+		"empty queue is calm": {"queue_updates_stopped", func(s *probe.Snapshot) { s.Queues[0].Waiting, s.Queues[0].At = 0, t0.Add(-5*time.Minute) }, false},
 	} {
 		if got := holds(c.id, c.change); got != c.want {
 			t.Errorf("%s: %s holds = %v, want %v", name, c.id, got, c.want)

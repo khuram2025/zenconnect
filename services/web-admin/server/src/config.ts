@@ -1,6 +1,7 @@
 // Configuration from environment variables only (ADR 0001 / 0003).
 import type { LiveKitConfig } from "./meetings/livekit.js";
 import { parseKey } from "./lib/totp.js";
+import { turnConfig, type TurnConfig } from "./lib/turn.js";
 
 export interface Config {
   port: number;
@@ -20,6 +21,8 @@ export interface Config {
   acdUrl: string | null;
   /** Browser softphone WebSocket URL; null = wss://<console host>/sip/ws (proxied to Kamailio). */
   sipWssUrl: string | null;
+  /** The media relay for browser phones on strict networks (TURN_URLS and TURN_SECRET); null = none. */
+  turn: TurnConfig | null;
   /** The console address people are sent (meeting invites, .ics); null = the address of the request. */
   publicUrl: string | null;
   /** Read-only mount of the zc_recordings volume; null = playback off (dev without the volume). */
@@ -101,6 +104,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     // In the compose stack the ACD is reachable by service name.
     acdUrl: env.ACD_URL ? env.ACD_URL : env.ACD_URL === "" ? null : production ? "http://acd:8093" : null,
     sipWssUrl: env.SIP_WSS_URL || null,
+    turn: turnConfig(env.TURN_URLS, env.TURN_SECRET),
     publicUrl: env.PUBLIC_URL ? env.PUBLIC_URL.replace(/\/+$/, "") : null,
     recordingsDir: env.RECORDINGS_DIR ? env.RECORDINGS_DIR.replace(/\/$/, "") : env.RECORDINGS_DIR === "" ? null : production ? "/recordings" : null,
     fsRecordingsDir: (env.FS_RECORDINGS_DIR ?? "/var/lib/freeswitch/recordings").replace(/\/$/, ""),

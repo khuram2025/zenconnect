@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { RecordingReview } from "./RecordingReview";
 import { publicPilot } from "@/lib/pilot";
 import { useMe } from "@/lib/session";
@@ -254,7 +255,7 @@ function RecordingPanel({ tid, r, admin }: { tid: string; r: RecordingRow; admin
   });
   const retention = useMemo(() => {
     if (r.legal_hold) return "Kept while on legal hold";
-    if (r.delete_after) return `Deleted automatically after ${new Date(r.delete_after).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}`;
+    if (r.delete_after) return `Deleted automatically after ${new Date(r.delete_after).toLocaleDateString("en-GB", { timeZone: displayZone(), day: "numeric", month: "short", year: "numeric" })}`;
     return "Kept until deleted";
   }, [r]);
   return (

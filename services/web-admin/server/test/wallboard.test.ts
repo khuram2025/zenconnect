@@ -135,6 +135,12 @@ describe("wallboard board: buildBoard", () => {
     expect(b.ai_agents).toEqual([{ name: "Noor", live: 0, today: 13, resolved: 9 }, { name: "Sami", live: 0, today: 1, resolved: 0 }]);
   });
 
+  it("counts callers who only reached the menu apart from the calls people could take", () => {
+    const b = buildBoard(input({ rows: [...rows, row({ hour: 9, cat: "menu", n: 7 })] }));
+    expect(b.totals).toMatchObject({ offered: 35, answered: 31, abandoned: 3, menu: 7, abandon_pct: 8.6 });
+    expect(b.hours[9]).toMatchObject({ abandoned: 2, menu: 7 });
+  });
+
   it("keeps each view to its own conversations and wording", () => {
     const voice = buildBoard(input({ rows, view: "voice" }));
     expect(voice.noun).toBe("calls");

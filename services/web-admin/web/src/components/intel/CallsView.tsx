@@ -158,7 +158,7 @@ export function CallsView({ viewSwitch }: { viewSwitch?: ReactNode }) {
       <div className="mb-2 flex items-center justify-between gap-3 text-xs text-muted-fg"><span>{narrowed?"Filtered results":"All calls"} · {periodLabel}</span><Button variant="secondary" size="sm" disabled={exporting||!total} onClick={()=>void download()}>{exporting?"Exporting…":"Export filtered CSV"}</Button></div>
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <StatTile testId="tile-calls" label="Calls" icon={<PhoneCall />} loading={period.isLoading} value={num(P?.total)}
-          hint={P ? `${num(P.answered)} answered by people · ${num(P.not_answered)} not answered` : undefined} />
+          hint={P ? `${num(P.answered)} answered by people · ${num(P.not_answered)} not answered${P.menu_only ? ` · ${num(P.menu_only)} menu only` : ""}` : undefined} />
         <StatTile testId="tile-ai" label="Resolved by AI" icon={<Bot />} tone="ai" loading={period.isLoading} value={num(P?.resolved_by_ai)}
           hint={P ? `${pct(P.resolved_by_ai, P.total) ?? 0}% of calls, without a person` : undefined}
           onClick={() => toggle("handled", "ai")} active={f.handled === "ai"} />

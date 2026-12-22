@@ -326,6 +326,17 @@ suite("live wallboard and agent desktop (simulated)", () => {
     const db = (await dbi.admin.query("SELECT ha1 FROM sip_subscribers WHERE username = '1001' AND domain = 'acme.test'")).rows[0];
     expect(r.body).toMatchObject({ extension: "1001", sip_domain: "acme.test", ha1: String(db.ha1).trim() });
     expect(r.body.password).toBeUndefined();
+    // The media relay is offered only when one is set up, with a login of its own for each person.
+    expect(r.body).not.toHaveProperty("ice_servers");
+    h.cfg.turn = { urls: ["turn:relay.test:3478"], secret: "test-relay-secret" };
+    try {
+      const [ice] = (await c.get(`/tenants/${tid}/agent/sip`)).body.ice_servers;
+      expect(ice.urls).toEqual(["turn:relay.test:3478"]);
+      expect(ice.username).toMatch(/^\d{10}:[0-9a-f-]{36}$/);
+      expect(JSON.stringify(ice)).not.toContain("test-relay-secret");
+    } finally {
+      h.cfg.turn = null;
+    }
     // A platform admin with no extension of their own gets nothing, even in this tenant.
     const root = rootC;
     expect((await root.get(`/tenants/${tid}/agent/sip`)).status).toBe(422);

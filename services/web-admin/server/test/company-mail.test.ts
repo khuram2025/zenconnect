@@ -15,6 +15,33 @@ it("escapes notification content and keeps private SMTP destinations blocked",()
  expect(render({subject:"{{event}}",body:"{{details}}"},{event:"one\ntwo",details:"<b>"}).html).toContain("&lt;b&gt;");
 });
 
+it("delivers alerts from ops as plain text while delivery is on, with no notification switch (149)",async()=>{
+ const sent:any[]=[];
+ const spy=vi.spyOn(nodemailer,"createTransport").mockImplementation((()=>({close:()=>{},sendMail:async(m:any)=>{sent.push(m);return {accepted:["noc@example.org"]};}})) as any);
+ const run=async(settings:object,payload:object,created=new Date())=>{
+  let result:unknown[]=[];
+  const query=async(sql:string,args:unknown[])=>{
+   if(sql.includes("RETURNING id,kind"))return {rows:[{id:"1",kind:"ops_alert",attempts:1,created_at:created,payload}]};
+   if(sql.includes("FROM zc_company_mail"))return {rows:[{settings:{host:"smtp.example.org",port:465,from:"pbx@example.org",sender:"PBX",username:"",notifications:{},...settings},company:"Company"}]};
+   result=args.slice(2,4);return {rows:[]};
+  };
+  const ctx={db:{tenant:async(_t:string,f:(c:unknown)=>unknown)=>f({query})}} as unknown as Ctx;
+  await deliverNext(ctx,"t",async()=>{},()=>"https://company.example.org");
+  return result;
+ };
+ try{
+  const mail={to:"noc@example.org",subject:"[ZenConnect CRITICAL]\nFIRING Disk full",body:"Disk <90%> full\n\nRule: disk_full"};
+  expect(await run({enabled:true},mail)).toEqual(["accepted",null]);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({subject:"[ZenConnect CRITICAL] FIRING Disk full",text:mail.body,to:[{address:"noc@example.org"}]});
+  expect(sent[0].html).toBeUndefined();
+  expect((await run({enabled:false},mail))[0]).toBe("cancelled");
+  expect((await run({enabled:true},mail,new Date(Date.now()-2*86400000)))[0]).toBe("cancelled");
+  expect((await run({enabled:true},{...mail,to:"noc@pbx.local"}))[0]).toBe("failed");
+  expect(sent).toHaveLength(1);
+ }finally{spy.mockRestore();}
+});
+
 const suite=ADMIN_URL?describe:describe.skip;
 suite("company delivery",()=>{
  let db:Awaited<ReturnType<typeof freshDatabase>>, h:Awaited<ReturnType<typeof makeApp>>, admin:ReturnType<typeof client>;
@@ -127,8 +154,10 @@ suite("company delivery",()=>{
   expect((await admin.post(path,{...on,notifications:{...on.notifications,emergency:true}})).status).toBe(200);
   await db.admin.query("INSERT INTO zc_mail_outbox(tenant_id,kind,payload) VALUES($1,'emergency',$2)",[tid,{ext:"1034",number:"997"}]);
   await next();expect(inbox.length).toBe(8);expect(inbox.at(-1)).toContain("Extension 1034 dialled 997");
+  await db.admin.query("INSERT INTO zc_mail_outbox(tenant_id,kind,payload) VALUES($1,'ops_alert',$2)",[tid,{to,subject:"Disk full",body:"Rule: disk_full"}]);
+  await next();expect(inbox.length).toBe(9);expect(inbox.at(-1)).toContain("Rule: disk_full");
   await db.admin.query("INSERT INTO zc_mail_outbox(tenant_id,kind,payload) VALUES($1,'voicemail',$2)",[tid,{to,path:"profile/other.test/1034/msg_1.wav",ext:"1034"}]);
-  await next();expect(inbox.length).toBe(8);
+  await next();expect(inbox.length).toBe(9);
   const history=await admin.get(path+"/activity");
   expect(history.status).toBe(200);expect(history.body.items.some((x:any)=>x.kind==="trunk"&&x.status==="accepted")).toBe(true);
   expect(JSON.stringify(history.body).includes(to)).toBe(false);

@@ -14,6 +14,7 @@ import { cn } from "@/lib/cn";
 import { ApiError, errorText } from "@/lib/api";
 import { duration, phone as fmtPhone, shortDuration } from "@/lib/format";
 import { useCollab } from "@/lib/collab";
+import { displayZone, daysBetween, parseYmd, partsOf, startOfDay } from "@/lib/zone";
 import { PresenceDot, presenceText } from "@/components/collab/presence";
 import { useOpenChat } from "@/components/collab/actions";
 import {
@@ -33,16 +34,15 @@ type DatePreset = "any" | "today" | "yesterday" | "7d" | "30d" | "custom";
 const DATE_LABEL: Record<DatePreset, string> = { any: "Any time", today: "Today", yesterday: "Yesterday", "7d": "Last 7 days", "30d": "Last 30 days", custom: "Custom range" };
 
 function range(p: DatePreset, from: string, to: string): { from: string | null; to: string | null } {
-  const day = (offset: number) => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + offset); return d; };
+  const day = (offset: number) => startOfDay(new Date(), offset);
   switch (p) {
     case "today": return { from: day(0).toISOString(), to: null };
     case "yesterday": return { from: day(-1).toISOString(), to: day(0).toISOString() };
     case "7d": return { from: day(-6).toISOString(), to: null };
     case "30d": return { from: day(-29).toISOString(), to: null };
     case "custom": {
-      const f = from ? new Date(`${from}T00:00:00`) : null;
-      const t = to ? new Date(`${to}T00:00:00`) : null;
-      if (t) t.setDate(t.getDate() + 1);
+      const f = from ? parseYmd(from) : null;
+      const t = to ? parseYmd(to, 1) : null;
       return { from: f?.toISOString() ?? null, to: t?.toISOString() ?? null };
     }
     default: return { from: null, to: null };
@@ -51,14 +51,13 @@ function range(p: DatePreset, from: string, to: string): { from: string | null; 
 
 function dayHeading(iso: string) {
   const d = new Date(iso);
-  const today = new Date(); today.setHours(0, 0, 0, 0);
-  const diff = Math.round((today.getTime() - new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()) / 86400000);
+  const diff = daysBetween(d, new Date());
   if (diff === 0) return "Today";
   if (diff === 1) return "Yesterday";
-  if (diff < 7) return d.toLocaleDateString(undefined, { weekday: "long" });
-  return d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: d.getFullYear() === today.getFullYear() ? undefined : "numeric" });
+  if (diff < 7) return d.toLocaleDateString(undefined, { timeZone: displayZone(), weekday: "long" });
+  return d.toLocaleDateString(undefined, { timeZone: displayZone(), weekday: "short", day: "numeric", month: "short", year: partsOf(d).year === partsOf(new Date()).year ? undefined : "numeric" });
 }
-const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { timeZone: displayZone(), hour: "2-digit", minute: "2-digit" });
 
 /** Direction / result icon: green in, blue out, red missed, grey not reached. */
 export function CallIcon({ item, size = "md" }: { item: Pick<HistoryItem, "direction" | "status">; size?: "sm" | "md" | "lg" }) {
@@ -379,7 +378,7 @@ function CallDetail({ tid, i, ready, onCall, onClose, onSelect }: { tid: string;
           <CallIcon item={i} />
           <div>
             <div className={cn("text-[13.5px] font-medium", i.status === "missed" && "text-danger")}>{i.direction === "incoming" ? "Incoming" : "Outgoing"} call · {STATUS_LABEL[i.status]}</div>
-            <div className="text-[12px] text-muted-fg">{new Date(i.started_at).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</div>
+            <div className="text-[12px] text-muted-fg">{new Date(i.started_at).toLocaleString(undefined, { timeZone: displayZone(), weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</div>
           </div>
         </div>
         <dl className="grid grid-cols-[90px_minmax(0,1fr)] break-words gap-y-1.5 text-[12.5px]">
@@ -406,7 +405,7 @@ function CallDetail({ tid, i, ready, onCall, onClose, onSelect }: { tid: string;
                     <CallIcon item={o} size="sm" />
                     <span className={cn("flex-1", o.status === "missed" && "text-danger")}>{o.direction === "incoming" ? "Incoming" : "Outgoing"}{o.status !== "answered" ? ` · ${STATUS_LABEL[o.status]}` : ""}</span>
                     {o.talk_seconds > 0 && <span className="tabular text-muted-fg">{duration(o.talk_seconds)}</span>}
-                    <span className="text-muted-fg">{new Date(o.started_at).toLocaleDateString(undefined, { day: "numeric", month: "short" })} {clock(o.started_at)}</span>
+                    <span className="text-muted-fg">{new Date(o.started_at).toLocaleDateString(undefined, { timeZone: displayZone(), day: "numeric", month: "short" })} {clock(o.started_at)}</span>
                   </button>
                 </li>
               ))}

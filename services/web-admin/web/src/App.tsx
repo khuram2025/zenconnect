@@ -5,6 +5,7 @@ import { Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-r
 import { Loader2 } from "lucide-react";
 import { useMe, homePath, tenantHome, useTenantId, findTenant, rememberTenants, tenantPath, isAppliance, isPlatform } from "@/lib/session";
 import type { Me } from "@/lib/types";
+import { setCompanyZone } from "@/lib/zone";
 import { LoginPage } from "@/pages/LoginPage";
 import { NotFoundPage } from "@/pages/NotFoundPage";
 import { SetupPage } from "@/pages/SetupPage";
@@ -206,6 +207,7 @@ function CompanyGate({ me }: { me: Me }) {
   const loc = useLocation();
   const t = findTenant(me, company);
   if (!t) return <NotFoundPage />;
+  setCompanyZone(t.time_zone); // before the company's pages render
   // Typed with capitals, or an id pasted in place of the short name: show the canonical URL.
   if (company !== t.slug) {
     const rest = loc.pathname.split("/").slice(2).join("/");

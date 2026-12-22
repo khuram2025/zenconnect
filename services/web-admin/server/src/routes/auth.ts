@@ -7,6 +7,8 @@ import { Mfa } from "../auth/mfa.js";
 import type { SessionData } from "../auth/sessions.js";
 import { Problem, badRequest } from "../lib/problem.js";
 import { parse, z } from "../lib/validate.js";
+import { companyZone } from "../lib/company-zone.js";
+import { Timed } from "../live/board.js";
 import { addPasswordDevice, bindDeviceSession, deviceSignedOut, DeviceInfo, normaliseSetupCode, PLATFORMS, setupCodeHash } from "./mobile.js";
 
 export const SESSION_COOKIE = "zc_session";
@@ -163,9 +165,13 @@ export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
   const isDemo = async (tid: string) =>
     !!(await ctx.db.tenant(tid, (c) => c.query("SELECT demo FROM tenants WHERE id = $1", [tid]))).rows[0]?.demo;
 
+  /** Each company's own time zone (lib/company-zone.ts). A system admin of many companies reads them from a short cache. */
+  const zones = new Timed<string | null>(60_000);
+  const zoneOf = (tid: string) => ctx.db.tenant(tid, (c) => companyZone(c, tid));
+
   /** The signed-in user (with their own extension number) and the tenants they can open. */
   const whoAmI = async (p: Principal) => {
-    let tenants: Array<{ id: string; slug: string; name: string; sip_domain: string | null; demo?: boolean }>;
+    let tenants: Array<{ id: string; slug: string; name: string; sip_domain: string | null; demo?: boolean; time_zone?: string | null }>;
     const site = await ctx.site.company();
     if (isPlatformAdmin(p)) {
       if (ctx.site.appliance) {
@@ -181,6 +187,7 @@ export async function authRoutes(api: FastifyInstance, ctx: Ctx) {
       const r = await ctx.db.tenant(p.tenant_id!, (c) => c.query("SELECT id, slug, name, sip_domain, demo FROM tenants"));
       tenants = r.rows;
     }
+    for (const t of tenants) t.time_zone = tenants.length > 1 ? await zones.get(t.id, () => zoneOf(t.id)) : await zoneOf(t.id);
     let recordingPlayback = isPlatformAdmin(p);
     let recordingDelete = false;
     if (p.tenant_id) {

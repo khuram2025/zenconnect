@@ -83,7 +83,7 @@ describe("company administration chat", () => {
   it("supports calendar reports without passing date expressions to SQL", async () => {
     const c = config("Show call costs today");
     const r = await prepare(draft("cost", {}, "list"), c);
-    expect(r.summary).toContain("Today (Riyadh)");
+    expect(r.summary).toContain("Today ·");
   });
   it("protects against unrequested settings and deletes", () => {
     expect(() =>

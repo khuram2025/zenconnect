@@ -25,9 +25,9 @@ describe("workspace links",()=>{
 });
 describe("call insights",()=>{
  const calls=[
-   {start_stamp:"2026-12-01T00:00:00",answer_stamp:"2026-12-01T00:00:04",billsec:10,recorded:true,route_tag:"DS"},
-   {start_stamp:"2026-12-01T23:59:59.999",answer_stamp:null,billsec:0,recorded:false,route_tag:null},
-   {start_stamp:"2026-12-02T00:00:00",answer_stamp:"2026-12-02T00:00:04",billsec:20,recorded:false,route_tag:"DS"}
+   {start_stamp:"2026-12-01T00:00:00",answer_stamp:"2026-12-01T00:00:04",billsec:10,recorded:true,route_tag:"DS",answered:true,menu_only:false,talk_seconds:10},
+   {start_stamp:"2026-12-01T23:59:59.999",answer_stamp:null,billsec:0,recorded:false,route_tag:null,answered:false,menu_only:false,talk_seconds:0},
+   {start_stamp:"2026-12-02T00:00:00",answer_stamp:"2026-12-02T00:00:04",billsec:20,recorded:false,route_tag:"DS",answered:true,menu_only:false,talk_seconds:20}
  ] as Cdr[];
  it("limits calls to both inclusive local date boundaries",()=>{
    expect(selectRecords(calls,"all","2026-12-01","2026-12-01","")).toEqual(calls.slice(0,2));
@@ -39,7 +39,7 @@ describe("call insights",()=>{
    expect(selectRecords(calls,"answered","2026-12-02","","DS")).toEqual([calls[2]]);
  });
  it("averages only answered calls and leaves missing rates blank",()=>{
-   expect(summarizeRecords(calls)).toEqual({total:3,answered:2,rate:67,seconds:30,average:15,recorded:1});
+   expect(summarizeRecords(calls)).toEqual({total:3,answered:2,menu_only:0,rate:67,seconds:30,average:15,recorded:1});
    expect(summarizeRecords([])).toMatchObject({rate:null,average:null});
  });
  it("weights queue metrics by completed calls and excludes waiting calls",()=>{

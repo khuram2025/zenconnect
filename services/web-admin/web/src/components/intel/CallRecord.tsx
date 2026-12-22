@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, Clock, Hourglass, Languages, Link2, ListTree, MessagesSquare, PhoneOff, Star, Tag, Timer } from "lucide-react";
 import { toast } from "sonner";
 import { api, ApiError, errorText } from "@/lib/api";
+import { displayZone } from "@/lib/zone";
 import { useMe } from "@/lib/session";
 import { phone, shortDuration } from "@/lib/format";
 import { cn } from "@/lib/cn";
@@ -112,7 +113,7 @@ function Loaded({ d, tid, embedded, previous, next, onOpen }: { d: CallRecordDat
             </div>
             <p className="mt-1 text-[12.5px] text-muted-fg">
               {[call.direction!=="internal" && call.customer.name && call.customer.number ? phone(call.customer.number) : null, `${DIRECTION[call.direction]} call`,
-                started.toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })].filter(Boolean).join(" · ")}
+                started.toLocaleString("en-GB", { timeZone: displayZone(), weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })].filter(Boolean).join(" · ")}
             </p>
           </div>
           <div className="flex items-center gap-1.5">

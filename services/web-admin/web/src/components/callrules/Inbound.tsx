@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Pencil, Plus, ShieldBan, ShieldCheck, Trash2 } from "lucide-react";
@@ -236,7 +237,7 @@ function NumberListCard({ tid, isAdmin }: { tid: string; isAdmin: boolean }) {
                   <Td>{x.kind === "block"
                     ? <Badge tone="danger"><ShieldBan className="h-3 w-3" />Blocked {x.direction === "in" ? "caller" : "destination"}</Badge>
                     : <Badge tone="success"><ShieldCheck className="h-3 w-3" />Allowed {x.direction === "in" ? "caller" : "destination"}</Badge>}</Td>
-                  <Td className="text-[12.5px] text-muted-fg">{x.note}{x.expires_at ? ` (until ${new Date(x.expires_at).toLocaleDateString()})` : ""}</Td>
+                  <Td className="text-[12.5px] text-muted-fg">{x.note}{x.expires_at ? ` (until ${new Date(x.expires_at).toLocaleDateString(undefined, { timeZone: displayZone() })})` : ""}</Td>
                   <Td className="text-[12.5px] text-muted-fg">{relative(x.created_at)}</Td>
                   <Td>{isAdmin && <Button size="iconSm" variant="ghost" aria-label="Remove" onClick={() => remove.mutate(x.id)}><Trash2 className="h-4 w-4" /></Button>}</Td>
                 </tr>

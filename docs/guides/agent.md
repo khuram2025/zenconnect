@@ -15,7 +15,7 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 <a id="take-calls"></a>
 ## Take calls on the agent desktop
 
-1. Open Workspace > Agent desktop and press "Go available".
+1. Open Workspace > Agent desktop and press "Go available". After a missed queue call you are set to Away: press "Go available" there, or in your status menu at the top of any page, to get queue calls again.
 2. When a call rings press A (or the answer button). H holds and resumes, T transfers, E ends the call.
 3. The "Customer" card shows who is calling and their history; "AI assist" suggests what to say next.
 4. After the call, finish the "Wrap-up" (outcome and notes, already drafted for you) and press Ctrl+Enter (⌘+Enter on a Mac) to become available again.

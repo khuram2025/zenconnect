@@ -1,13 +1,14 @@
 import type { HistoryItem } from "./call-history";
+import { startOfDay } from "./zone";
 
+/** The last seven days (midnights) in the console's time zone, today last. */
 export function localDays(now:Date) {
-  return Array.from({length:7},(_,i)=>new Date(now.getFullYear(),now.getMonth(),now.getDate()-6+i));
+  return Array.from({length:7},(_,i)=>startOfDay(now,i-6));
 }
 
 export function activity(days:Date[], rows:HistoryItem[]) {
   return days.map(day=>{
-    const next=new Date(day);
-    next.setDate(next.getDate()+1);
+    const next=startOfDay(day,1);
     const calls=rows.filter(c=>Date.parse(c.started_at)>=+day && Date.parse(c.started_at)<+next);
     const incoming=calls.filter(c=>c.direction==="incoming").length;
     return {day,calls,incoming,outgoing:calls.length-incoming,missed:calls.filter(c=>c.status==="missed").length};

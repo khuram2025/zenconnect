@@ -5,7 +5,12 @@ package semantic
 // properties, required, additionalProperties, items, enum, min/max), so the
 // gateway checks the model's arguments before this service sees them.
 func (c *Catalog) ToolSchema() map[string]any {
-	var dims, filterDims []string
+	var metrics, dims, filterDims []string
+	for _, m := range c.MetricOrder {
+		if !c.Metrics[m].NotForAI {
+			metrics = append(metrics, m)
+		}
+	}
 	for _, d := range c.DimOrder {
 		dims = append(dims, d)
 		if c.Dimensions[d].Kind == DimAttribute {
@@ -18,7 +23,7 @@ func (c *Catalog) ToolSchema() map[string]any {
 		"required":             []any{"metrics", "period"},
 		"properties": map[string]any{
 			"metrics": map[string]any{"type": "array", "minItems": 1, "maxItems": MaxMetrics,
-				"items": map[string]any{"type": "string", "enum": toAny(c.MetricOrder)}},
+				"items": map[string]any{"type": "string", "enum": toAny(metrics)}},
 			"dimensions": map[string]any{"type": "array", "maxItems": MaxDimensions,
 				"items": map[string]any{"type": "string", "enum": toAny(dims)}},
 			"filters": map[string]any{"type": "array", "maxItems": MaxFilters,

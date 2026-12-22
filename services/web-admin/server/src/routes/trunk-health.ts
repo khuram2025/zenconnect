@@ -105,7 +105,13 @@ export async function trunkHealthRoutes(api: FastifyInstance, ctx: Ctx) {
         (SELECT answer_stamp FROM cdrs WHERE tenant_id=t.tenant_id AND trunk_id=t.id AND direction='inbound'
           AND answer_stamp IS NOT NULL ORDER BY start_stamp DESC LIMIT 1) AS inbound_at,
         (SELECT answer_stamp FROM cdrs WHERE tenant_id=t.tenant_id AND trunk_id=t.id AND direction='outbound'
-          AND answer_stamp IS NOT NULL ORDER BY start_stamp DESC LIMIT 1) AS outbound_at
+          AND answer_stamp IS NOT NULL ORDER BY start_stamp DESC LIMIT 1) AS outbound_at,
+        -- What tells a working trunk from a faulty one when the checks do not (lib/trunk-status.ts): a call it
+        -- carried (any that came in, or one we placed that was answered) and the last check that found it up.
+        (SELECT max(start_stamp) FROM cdrs WHERE tenant_id=t.tenant_id AND trunk_id=t.id
+          AND start_stamp > now()-interval '24 hours' AND (direction='inbound' OR answer_stamp IS NOT NULL)) AS last_call_at,
+        (SELECT max(at) FROM trunk_samples WHERE tenant_id=t.tenant_id AND trunk_id=t.id AND state='up'
+          AND at>=now()-interval '7 days') AS last_up_at
       FROM sip_trunks t
       LEFT JOIN LATERAL (
         SELECT json_agg(a ORDER BY a.at DESC) AS history FROM (

@@ -332,7 +332,7 @@ func (a *Asker) systemPrompt(ctx context.Context, tid, tz string) (string, error
 		return "", err
 	}
 	if tz == "" {
-		tz = st.TimeZone
+		tz = st.Zone
 	}
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
@@ -374,7 +374,7 @@ You never write SQL. Use only the metric, dimension and preset names listed belo
 		fmt.Fprintf(&b, "Source %s (%s): %s\n  dimensions: %s\n  metrics:\n", sn, s.Label, s.Description, strings.Join(c.SourceDims(sn), ", "))
 		for _, m := range c.MetricOrder {
 			md := c.Metrics[m]
-			if md.Source == sn {
+			if md.Source == sn && !md.NotForAI {
 				fmt.Fprintf(&b, "  - %s (%s): %s\n", m, md.Unit, md.Description)
 			}
 		}

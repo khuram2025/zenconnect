@@ -1,3 +1,5 @@
+import { displayZone } from "@/lib/zone";
+
 export function duration(totalSeconds: number) {
   const s = Math.max(0, Math.round(totalSeconds));
   const h = Math.floor(s / 3600);
@@ -14,6 +16,8 @@ export function shortDuration(totalSeconds: number) {
   return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
+const zoned = (o: Intl.DateTimeFormatOptions) => ({ ...o, timeZone: displayZone() });
+
 const rtf = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
 export function relative(iso: string | number | null) {
   if (!iso) return "Never";
@@ -27,9 +31,9 @@ export function relative(iso: string | number | null) {
 }
 
 export const dateTime = (iso: string) =>
-  new Date(iso).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+  new Date(iso).toLocaleString("en-GB", zoned({ day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }));
 
-export const time = (t: number | string) => new Date(t).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+export const time = (t: number | string) => new Date(t).toLocaleTimeString("en-GB", zoned({ hour: "2-digit", minute: "2-digit", second: "2-digit" }));
 
 export function phone(n: string | null | undefined) {
   if (!n) return "Unknown";

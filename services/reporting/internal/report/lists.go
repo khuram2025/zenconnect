@@ -127,7 +127,7 @@ func (e *Engine) List(ctx context.Context, tenantID string, r ListRequest) (*Lis
 	}
 	tz := r.TimeZone
 	if tz == "" {
-		tz = st.TimeZone
+		tz = st.Zone
 	}
 	loc, lerr := time.LoadLocation(tz)
 	if lerr != nil || tz == "Local" {

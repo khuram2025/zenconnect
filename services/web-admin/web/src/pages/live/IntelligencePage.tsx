@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import {Operations} from "@/components/Operations";
 import {CallIntelligence} from "./CallIntelligence";
 import {publicPilot} from "@/lib/pilot";
@@ -78,7 +79,7 @@ function SampleLab(){
     <p className="mt-2 text-muted-foreground">Only the five synthetic audio clips and their recognized text go to OpenRouter. No customer recordings are used.</p>
     <p className={muted+" mt-3 break-words"}>{d.speech} · {d.model}</p>
     {d.admin&&<button disabled={!d.configured||d.busy||waiting||d.attempts>=40} onClick={()=>submit()} className="mt-4 w-full rounded-lg bg-teal-700 p-3 font-semibold text-white hover:bg-teal-800 disabled:opacity-60">{d.busy?"Analysis in progress":!d.configured?"Awaiting test key":d.attempts>=40?"Test limit reached":run?"Run again and replace review":"Analyze sample"}</button>}
-    {run&&<div aria-live="polite" className="mt-3 text-xs">{run.message||run.turns.length+" of 5 lines transcribed"} · {new Date(run.started).toLocaleString()}{run.status==="review"&&!run.partialCost&&" · $"+run.cost.toFixed(5)}</div>}
+    {run&&<div aria-live="polite" className="mt-3 text-xs">{run.message||run.turns.length+" of 5 lines transcribed"} · {new Date(run.started).toLocaleString(undefined, { timeZone: displayZone() })}{run.status==="review"&&!run.partialCost&&" · $"+run.cost.toFixed(5)}</div>}
     </section>
     {a?<section className={panel+" space-y-4"}>
      <h2 className="text-lg font-semibold">Summary</h2><p>{a.summary}</p><p dir="rtl" lang="ar">{a.summary_ar}</p>

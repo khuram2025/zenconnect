@@ -5,7 +5,7 @@ import { AlertTriangle, Bot, ClipboardCheck, Download, Gauge, Languages, Message
 import { api, errorText } from "@/lib/api";
 import { useTenantId } from "@/lib/session";
 import { svc, ServiceGate } from "@/lib/svc";
-import { viewerZone } from "@/lib/analytics";
+import { displayZone } from "@/lib/zone";
 import { list, type AIAgentScore, type AgentScore } from "@/lib/quality";
 import { useRegistryAgents } from "@/lib/aiAgentRegistry";
 import {
@@ -66,7 +66,7 @@ function Trends({ viewSwitch }: { viewSwitch: ReactNode }) {
   const [days, setDays] = useState<Period>("30");
   const [lang, setLang] = useState("all");
   const p = useMemo(() => periods(Number(days)), [days]);
-  const zone = viewerZone();
+  const zone = displayZone();
   const lq = lang === "all" ? "" : `&language=${lang}`;
   const range = (from: string, to: string) => `from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}${lq}`;
 
@@ -138,7 +138,7 @@ function Trends({ viewSwitch }: { viewSwitch: ReactNode }) {
       return <span className="tabular">{c > 0 ? "+" : c < 0 ? "−" : ""}{Math.abs(c)}%</span>;
     } },
     { key: "signal", header: "Signal", sort: (r) => r.signal, cell: (r) => (
-      <StatusPill tone={SIGNAL[r.signal].tone} title={r.surge_at ? `Surge flagged ${new Date(r.surge_at).toLocaleString()}` : undefined}>{SIGNAL[r.signal].label}</StatusPill>) },
+      <StatusPill tone={SIGNAL[r.signal].tone} title={r.surge_at ? `Surge flagged ${new Date(r.surge_at).toLocaleString(undefined, { timeZone: displayZone() })}` : undefined}>{SIGNAL[r.signal].label}</StatusPill>) },
   ];
   const agentCols: Array<Column<AgentRow>> = [
     { key: "agent", header: "Agent", sort: (a) => a.name, cell: (a) => <span title={`Extension ${a.extension}`}><AvatarChip name={a.name} size={26} /></span> },

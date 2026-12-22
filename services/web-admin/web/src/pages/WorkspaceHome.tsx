@@ -1,3 +1,5 @@
+import { displayZone, partsOf, zoneName } from "@/lib/zone";
+import { answerRate } from "@server/lib/call-outcome";
 import { useQueryClient } from "@tanstack/react-query";
 import { useMeetings,useMeetingsInstalled,openMeeting } from "@/lib/meetings";
 import { Video,Voicemail,Headphones } from "lucide-react";
@@ -106,7 +108,7 @@ function Agenda({tid}:{tid:string}){
         !events.length?<Link className="studio-empty" to={tenantPath(tid,"meet")}><Video size={18}/>No meetings scheduled</Link>:
           events.slice(0,3).map(m=><div className="studio-event" key={m.id}>
             <span className="min-w-0 flex-1"><b className="block truncate" dir="auto">{m.title}</b>
-            <small>{m.status==="live"?"In progress":new Date(m.next_start||m.starts_at!).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})} · {m.duration_minutes} min</small></span>
+            <small>{m.status==="live"?"In progress":new Date(m.next_start||m.starts_at!).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})} · {m.duration_minutes} min</small></span>
             <Button size="sm" onClick={()=>openMeeting(m.code)}>Join</Button>
           </div>)}
     </CardBody></Card>
@@ -135,7 +137,7 @@ function Personal(props:Props) {
   const partial=!!recent.hasNextPage;
   const oldest=partial?Math.min(...calls.map(i=>Date.parse(i.started_at))):0;
   const pick=(v:number|null)=>{select(v)};
-  const fmt=(day:Date)=>day.toLocaleDateString("en-GB",{day:"numeric",month:"short"});
+  const fmt=(day:Date)=>day.toLocaleDateString("en-GB", { timeZone: displayZone(), day:"numeric",month:"short"});
   return <div className="studio-columns">
     <div className="studio-stack">
       {!ext?<Card><CardBody><Link className="zc-link" to={tenantPath(tid,"phone")}>Link an extension to make calls <ArrowRight size={14}/></Link></CardBody></Card>:
@@ -154,7 +156,7 @@ function Personal(props:Props) {
                 <button type="button" className="flex min-w-0 flex-1 items-center gap-3 text-left" disabled={!n} onClick={()=>n&&onHistory(n)}>
                   <Avatar name={name} size={36}/>
                   <span className="min-w-0 flex-1"><b className="block truncate">{name}{item.party.name&&n&&<span className="ml-2 font-normal text-muted-fg">· {n}</span>}</b><small className={item.status==="missed"?"text-danger":""}><Icon size={12} className="inline-block mr-1"/>{item.status==="answered"?(item.direction==="incoming"?"Incoming":"Outgoing"):STATUS_LABEL[item.status]}{item.recorded?" · Recorded":""}</small></span>
-                  <span className="text-right tabular"><b>{item.status==="answered"?shortDuration(item.talk_seconds):item.direction==="incoming"?"Incoming":"Outgoing"}</b><small title={new Date(item.started_at).toLocaleString()}>{relative(item.started_at)}</small></span>
+                  <span className="text-right tabular"><b>{item.status==="answered"?shortDuration(item.talk_seconds):item.direction==="incoming"?"Incoming":"Outgoing"}</b><small title={new Date(item.started_at).toLocaleString(undefined, { timeZone: displayZone() })}>{relative(item.started_at)}</small></span>
                 </button>
                 {allowed && <Button size="iconSm" variant="secondary" aria-label={"Call back "+name} title={ready?"Call "+n:"Phone is offline or busy"} disabled={!ready} onClick={()=>onCall(n!,name)}><Phone size={15}/></Button>}
               </div>
@@ -186,7 +188,7 @@ function Personal(props:Props) {
                 return <button key={+b.day} type="button" aria-pressed={b===picked} title={label} aria-label={label} onClick={()=>pick(b===picked?null:+b.day)}>
                   <strong>{incomplete&&!n?"—":n+(incomplete?"+":"")}</strong>
                   <span><i style={{height:(b.outgoing/max*100)+"%"}}/><i style={{height:(b.incoming/max*100)+"%"}}/></span>
-                  <small>{i===6?"Today":b.day.toLocaleDateString("en-GB",{weekday:"short"})}</small>
+                  <small>{i===6?"Today":b.day.toLocaleDateString("en-GB", { timeZone: displayZone(), weekday:"short"})}</small>
                 </button>
               })}
             </div>
@@ -239,34 +241,36 @@ function Supervision({tid}:{tid:string}){
           </div>)}
           {!queues.length && <p>No queue activity yet</p>}
         </CardBody></Card>
-      <Card><CardHeader title="Agent states" action={<select className="zc-select" aria-label="Filter by agent state" value={state} onChange={e=>showState(e.target.value)}><option value="all">All agents</option>{Array.from(new Set(agents.map(a=>a.state))).map(k=><option key={k} value={k}>{k.replaceAll("_"," ")} ({agents.filter(a=>a.state===k).length})</option>)}</select>}/><CardBody>{state!=="all"&&!agents.some(a=>a.state===state)&&<p>No agents in this state</p>}{agents.filter(a=>state==="all"||state===a.state).map(a=><div className="zc-contact" key={a.extension}><Avatar name={a.name||a.extension}/><span className="min-w-0 flex-1 truncate"><b>{a.name||a.extension}</b><small>{a.extension} · {a.handled} handled</small></span><StateChip state={a.state}/></div>)}{!agents.length&&"No agents connected"}</CardBody></Card>
+      <Card><CardHeader title="Agent states" action={<select className="zc-select" aria-label="Filter by agent state" value={state} onChange={e=>showState(e.target.value)}><option value="all">All agents</option>{Array.from(new Set(agents.map(a=>a.state))).map(k=><option key={k} value={k}>{k.replaceAll("_"," ")} ({agents.filter(a=>a.state===k).length})</option>)}</select>}/><CardBody>{state!=="all"&&!agents.some(a=>a.state===state)&&<p>No agents in this state</p>}{agents.filter(a=>state==="all"||state===a.state).map(a=><div className="zc-contact" key={a.extension}><Avatar name={a.name||a.extension}/><span className="min-w-0 flex-1 truncate"><b>{a.name||a.extension}</b><small>{a.extension} · {a.handled} handled</small></span><StateChip state={a.state} reason={a.reason}/></div>)}{!agents.length&&"No agents connected"}</CardBody></Card>
     </div>
   </>
 }
 
 function Management({tid}:{tid:string}) {
-  const overview=useQuery({queryKey:["overview",tid],queryFn:()=>api<Overview>("/tenants/"+tid+"/overview"),refetchInterval:30000});
+  const overview=useQuery({queryKey:["overview",tid],queryFn:()=>api<Overview>("/tenants/"+tid+"/overview?time_zone="+encodeURIComponent(displayZone())),refetchInterval:30000});
   if(overview.isError)return <Retry retry={overview.refetch}/>;
   const data=overview.data;
   if(!data)return <Skeleton className="h-64"/>;
   const {today:t,counts}=data;
-  const rate=t.calls ? Math.round(t.answered*100/t.calls):null;
+  const rate=answerRate(t.calls,t.answered,t.menu_only);
+  const unanswered=t.calls-t.answered-t.menu_only;
+  const menu=t.menu_only?t.menu_only+" reached the menu only":undefined;
   return <>
     <div className="zc-metrics">
       <Metric icon={Phone} label="Calls today" value={t.calls} note={counts.extensions+" extensions"}/>
       <Metric icon={PhoneIncoming} label="Answered" value={t.answered} tone="teal" note={counts.agents+" agents"}/>
-      <Metric icon={PhoneMissed} label="Unanswered" value={t.calls-t.answered} tone="rose"/>
+      <Metric icon={PhoneMissed} label="Unanswered" value={unanswered} tone="rose" note={menu}/>
       <Metric icon={Clock3} label="Average talk" value={t.answered?shortDuration(t.avg_talk_seconds):"—"} tone="violet" note={shortDuration(t.talk_seconds)+" total"}/>
     </div>
-    <div className="desk-strip"><div><b>{rate==null?"No calls today":rate+"% of calls answered today"}</b><p>{t.calls-t.answered} unanswered · {shortDuration(t.talk_seconds)} of talk time</p></div><div className="flex flex-wrap gap-4"><Link className="zc-link" to={tenantPath(tid,"analytics?section=calls&time_period=today")}>Today's calls <ArrowRight size={15}/></Link><Link className="zc-link" to={tenantPath(tid,"reports?dashboard=agents")}>Agent report <ArrowRight size={15}/></Link>{publicPilot&&<Link className="zc-link" to={tenantPath(tid,"reports?view=daily")}>Daily briefing <ArrowRight size={15}/></Link>}</div></div>
+    <div className="desk-strip"><div><b>{rate==null?"No calls today":rate+"% of calls answered today"}</b><p>{unanswered} unanswered{menu?" · "+menu+", not counted":""} · {shortDuration(t.talk_seconds)} of talk time</p></div><div className="flex flex-wrap gap-4"><Link className="zc-link" to={tenantPath(tid,"analytics?section=calls&time_period=today")}>Today's calls <ArrowRight size={15}/></Link><Link className="zc-link" to={tenantPath(tid,"reports?dashboard=agents")}>Agent report <ArrowRight size={15}/></Link>{publicPilot&&<Link className="zc-link" to={tenantPath(tid,"reports?view=daily")}>Daily briefing <ArrowRight size={15}/></Link>}</div></div>
     <div className="zc-twocol">
-      <Card><CardHeader title="Call volume" description="Last 24 hours · server time" action={<Link className="zc-link" to={tenantPath(tid,"analytics")}>Analytics <ArrowRight size={14}/></Link>}/><CardBody><CallVolume hours={data.hourly}/></CardBody></Card>
+      <Card><CardHeader title="Call volume" description={"Last 24 hours · "+zoneName(data.time_zone)} action={<Link className="zc-link" to={tenantPath(tid,"analytics")}>Analytics <ArrowRight size={14}/></Link>}/><CardBody><CallVolume hours={data.hourly}/></CardBody></Card>
       <Card><CardHeader title="Answer rate" description="All calls today"/><CardBody><RatioRing rate={rate} label="Answered"/><Link className="zc-link justify-center" to={tenantPath(tid,"reports")}>Open reports <ArrowRight size={14}/></Link></CardBody></Card>
     </div>
     <Card className="mt-5"><CardHeader title="Latest interactions" action={<Link className="zc-link" to={tenantPath(tid,"calls?view=recordings")}>Recordings <ArrowRight size={14}/></Link>}/>
     <CardBody>{data.recent_calls.slice(0,5).map(r=><Link key={r.id} to={tenantPath(tid,"calls")} state={{number:r.caller_id_number||r.destination_number||""}} className="zc-contact hover:bg-subtle">
-      <Phone size={16} className={r.answered?"text-success":"text-danger"}/><span className="min-w-0 flex-1 truncate">{r.caller_id_number||"Unknown"} → {r.destination_number}</span>
-      <span className="text-xs">{r.answered?shortDuration(r.billsec):"Unanswered"}</span><small>{relative(r.start_stamp)}</small>
+      <Phone size={16} className={r.answered?"text-success":r.menu_only?"text-muted-fg":"text-danger"}/><span className="min-w-0 flex-1 truncate">{r.caller_id_number||"Unknown"} → {r.destination_number}</span>
+      <span className="text-xs">{r.answered?shortDuration(r.billsec):r.menu_only?"Menu only":"Unanswered"}</span><small>{relative(r.start_stamp)}</small>
     </Link>)}{!data.recent_calls.length&&"No recent calls"}</CardBody></Card>
   </>
 }
@@ -280,12 +284,12 @@ export function WorkspaceHome(props:Props & {speedDial?:React.ReactNode}){
   const [choice,setChoice]=useState("My day");
   const summary=useCallSummary(tid,!!me.user.extension);
   const unread=useQuery({queryKey:["voicemail",tid],queryFn:()=>api<{new:number;total:number;items:VoicemailMessage[]}>("/tenants/"+tid+"/me/voicemail"),enabled:!!me.user.extension,retry:false,refetchInterval:60000});
-  const hour=new Date().getHours();
+  const hour=partsOf(new Date()).hour;
   const greeting=hour<12?"Good morning":hour<18?"Good afternoon":"Good evening";
   return <div className="zc-home mx-auto max-w-[1650px] px-3 py-5 sm:px-6 sm:py-6">
     <div className="studio-greeting">
       <div><h1>{greeting}, {me.user.display_name.trim().split(/\s+/)[0]}</h1>
-        <p>{[new Date().toLocaleDateString("en-GB",{weekday:"long",month:"long",day:"numeric"}),summary.data?.missed_new ? summary.data.missed_new+" missed":null,unread.data?.new?unread.data.new+" new voicemail":null].filter(Boolean).join(" · ")}</p>
+        <p>{[new Date().toLocaleDateString("en-GB", { timeZone: displayZone(), weekday:"long",month:"long",day:"numeric"}),summary.data?.missed_new ? summary.data.missed_new+" missed":null,unread.data?.new?unread.data.new+" new voicemail":null].filter(Boolean).join(" · ")}</p>
       </div>
       {phone&&me.user.extension&&<div className="studio-badges">
         <StatusDot status={phone.enabled?phone.status:"off"}/>

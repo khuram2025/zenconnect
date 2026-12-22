@@ -77,7 +77,7 @@ export function publicAddress(ip:string){
  return ipaddr.isValid(ip)&&ipaddr.parse(ip).kind()==="ipv4"&&ipaddr.parse(ip).range()==="unicast";
 }
 type Attachment={filename:string;content:Buffer};
-async function send(tid:string,row:any,to:string,mail:ReturnType<typeof render>|null,attachment?:Attachment){
+async function send(tid:string,row:any,to:string,mail:{subject:string;text:string;html?:string}|null,attachment?:Attachment){
  const s:Settings=row.settings;
  let client;
  try{
@@ -104,6 +104,8 @@ type Invite=(tid:string,uid:string,kind:Kind,actor:string|null,expected?:string)
 type Job={id:string;kind:string;attempts:number;created_at:Date;payload:Record<string,string>};
 const queueKinds=["lost_call","sla_breach","callback_completed","callback_failed"];
 const flags={welcome:false,missed_call:false,voicemail:false,queue:false,trunk:false,emergency:false};
+// An alert from services/ops (149): written there, and its alert channel is the opt-in, so no template or switch here.
+const OPS_ALERT="ops_alert";
 const category=(kind:string)=>queueKinds.includes(kind)?"queue":kind as keyof typeof flags;
 
 export async function deliverNext(ctx:Ctx,tid:string,make:Invite,site:()=>string){
@@ -120,10 +122,15 @@ export async function deliverNext(ctx:Ctx,tid:string,make:Invite,site:()=>string
  try{
   const row=await ctx.db.tenant(tid,async c=>(await c.query(`SELECT m.settings,m.protected_password,t.name AS company,t.sip_domain
     FROM zc_company_mail m JOIN tenants t ON m.tenant_id=t.id WHERE m.tenant_id=$1`,[tid])).rows[0]);
-  if(!row?.settings?.enabled||!row.settings.notifications?.[kind]||new Date(job.created_at).getTime()<Date.now()-86400000){
+  if(!row?.settings?.enabled||(job.kind!==OPS_ALERT&&!row.settings.notifications?.[kind])||new Date(job.created_at).getTime()<Date.now()-86400000){
    await done("cancelled","Delivery off or notification expired");return true;
   }
-  if(kind==="welcome"){
+  if(job.kind===OPS_ALERT){
+   if(!p.to||!address.safeParse(p.to).success||/\.(invalid|local|test)$/i.test(p.to)){
+    await done("failed","A deliverable work address is required.");return true;
+   }
+   await send(tid,row,p.to,{subject:(p.subject||"System alert").replace(/[\r\n]+/g," ").slice(0,250),text:p.body||p.subject||""});
+  }else if(kind==="welcome"){
    await make(tid,p.user_id!,"welcome",null,p.email);
   }else{
    let to=p.to,details=p.body||"",event=p.subject||"",dest="phone?tab=calls";

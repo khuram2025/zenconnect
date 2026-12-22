@@ -1,4 +1,5 @@
 // Password and session rules (build plan P6-05 third part, ADR 0035 s7). Server: routes/sign-in-policy.ts.
+import { displayZone } from "@/lib/zone";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -27,7 +28,7 @@ const toDraft = (p: SignInPolicy): Draft => ({
   max_session_hours: p.max_session_hours == null ? "" : String(p.max_session_hours), require_mix: p.require_mix, block_common: p.block_common,
 });
 const num = (s: string) => (s.trim() === "" ? null : Number(s));
-const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const time = (iso: string) => new Date(iso).toLocaleTimeString([], { timeZone: displayZone(), hour: "2-digit", minute: "2-digit" });
 const duration = (mins: number) => (mins % 1440 === 0 ? `${mins / 1440} day${mins === 1440 ? "" : "s"}` : mins % 60 === 0 ? `${mins / 60} hour${mins === 60 ? "" : "s"}` : `${mins} minutes`);
 
 /** readOnly: an auditor (migration 116) sees the rules; the server refuses changes anyway. */

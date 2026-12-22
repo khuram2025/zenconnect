@@ -265,5 +265,6 @@ export const SSO_ERROR_TEXT: Record<string, string> = {
   refused_other_company: "Your e-mail belongs to another company on this system.",
   denied: "The sign-in was cancelled at your company's sign-in page.",
   expired: "The sign-in took too long or was started in another browser. Try again.",
+  busy: "Sign-in is not possible right now because the server is out of session memory. Tell your administrator.",
   failed: "Single sign-on did not work. Try again, or use your password. Your administrator can check Sign-in and access.",
 };

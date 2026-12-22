@@ -166,7 +166,10 @@ func (s *Store) DueSchedules(ctx context.Context, max int) ([]DueSchedule, error
 
 // Settings are a tenant's report settings.
 type Settings struct {
-	TimeZone                string   `json:"time_zone"`
+	TimeZone string `json:"time_zone"`
+	// Zone is the zone reports use: TimeZone once the company chose one, else the zone of its business hours,
+	// else UTC (rpt_company_zone, migration 148). The console shows the same zone.
+	Zone                    string   `json:"-"`
 	WeekStart               int      `json:"week_start"`
 	RetentionDays           int      `json:"retention_days"`
 	AllowedRecipientDomains []string `json:"allowed_recipient_domains"`
@@ -179,18 +182,25 @@ type Settings struct {
 
 // DefaultSettings apply until a tenant saves its own.
 func DefaultSettings() Settings {
-	return Settings{TimeZone: "UTC", WeekStart: 1, RetentionDays: 400, AllowedRecipientDomains: []string{}}
+	return Settings{TimeZone: "UTC", Zone: "UTC", WeekStart: 1, RetentionDays: 400, AllowedRecipientDomains: []string{}}
 }
 
 // GetSettings returns the tenant's settings (defaults when none are saved).
 func GetSettings(ctx context.Context, tx pgx.Tx) (Settings, error) {
 	st := DefaultSettings()
+	var zone string
+	if err := tx.QueryRow(ctx, `SELECT coalesce(rpt_company_zone(app_current_tenant()), 'UTC')`).Scan(&zone); err != nil {
+		return st, err
+	}
+	if _, err := time.LoadLocation(zone); err == nil && zone != "Local" {
+		st.Zone = zone
+	}
 	err := tx.QueryRow(ctx, `SELECT time_zone, week_start, retention_days, allowed_recipient_domains,
 	      office_hours_schedule_id::text, updated_at
 	    FROM rpt_settings`).Scan(&st.TimeZone, &st.WeekStart, &st.RetentionDays, &st.AllowedRecipientDomains,
 		&st.OfficeHoursScheduleID, &st.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return DefaultSettings(), nil
+		return st, nil // the defaults, with the company's zone
 	}
 	return st, err
 }

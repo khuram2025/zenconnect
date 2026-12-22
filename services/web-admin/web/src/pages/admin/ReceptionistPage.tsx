@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -476,7 +477,7 @@ function ActionCard({ tid, action, onDone, onPublish, canPublish }: { tid: strin
   } else if (action.type === "set_override") {
     icon = <Clock className="h-4 w-4" />;
     title = `Switch to "${STATE_LOOK[action.mode].label}" now`;
-    body = `${action.until ? `Until ${new Date(action.until).toLocaleString()}` : "Until someone switches it back"}${action.reason ? `, reason: ${action.reason}` : ""}. This affects every flow that uses these hours.`;
+    body = `${action.until ? `Until ${new Date(action.until).toLocaleString(undefined, { timeZone: displayZone() })}` : "Until someone switches it back"}${action.reason ? `, reason: ${action.reason}` : ""}. This affects every flow that uses these hours.`;
     button = "Switch now";
   } else if (action.type === "clear_override") {
     icon = <Clock className="h-4 w-4" />;

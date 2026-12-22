@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { displayZone } from "@/lib/zone";
 import { moodOf, topicLabel, type Board, type BoardConversation, type BoardHour, type BoardView, type Mood } from "@server/live/board";
 import { queueTargets, SL_REFERENCE_PCT, TARGET_MIN_CONTACTS, type AgentState, type LiveAgent, type LiveCall, type QueueStat, type TenantLive } from "@server/live/projection";
 
@@ -9,7 +10,7 @@ export type { Board, BoardConversation, BoardHour, BoardView, Mood };
 export function useBoard(tid: string, view: BoardView) {
   return useQuery({
     queryKey: ["wallboard-board", tid, view],
-    queryFn: () => api<Board>(`/tenants/${tid}/wallboard/board?view=${view}`),
+    queryFn: () => api<Board>(`/tenants/${tid}/wallboard/board?view=${view}&time_zone=${encodeURIComponent(displayZone())}`),
     refetchInterval: 10_000,
     staleTime: 5_000,
     retry: 1,

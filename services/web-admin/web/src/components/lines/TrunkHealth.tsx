@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import {Link} from "react-router-dom";
 import {tenantPath} from "@/lib/session";
 import {sipHint} from "@/components/SignalDetails";
@@ -74,7 +75,7 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
   const t = h?.totals;
   const labels = (h?.series ?? []).map((p) => {
     const d = new Date(p.at);
-    return range === "24h" ? d.toLocaleTimeString([], { hour: "2-digit" }) : range === "7d" ? d.toLocaleString([], { weekday: "short", hour: "2-digit" }) : d.toLocaleDateString([], { month: "short", day: "numeric" });
+    return range === "24h" ? d.toLocaleTimeString([], { timeZone: displayZone(), hour: "2-digit" }) : range === "7d" ? d.toLocaleString([], { timeZone: displayZone(), weekday: "short", hour: "2-digit" }) : d.toLocaleDateString([], { timeZone: displayZone(), month: "short", day: "numeric" });
   });
   const hasQuality = (h?.series ?? []).some((p) => p.mos != null);
 
@@ -88,7 +89,7 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
             <strong className={s.text}>{s.label}</strong>
             <Badge>{KIND_LABEL[trunk.kind]}</Badge>
           </div>
-          <div className="font-mono text-[12.5px] text-muted-fg">{trunk.host}:{trunk.port} · {trunk.transport.toUpperCase()}{trunk.status?.last_error && trunk.status.state !== "up" ? ` · ${trunk.status.last_error}` : ""}</div>
+          <div className="font-mono text-[12.5px] text-muted-fg">{trunk.host}:{trunk.port} · {trunk.transport.toUpperCase()}{trunk.status?.last_error && trunk.status.state !== "up" && !s.working ? ` · ${trunk.status.last_error}` : ""}</div>
         </div>
         <div className="inline-flex rounded-lg bg-muted p-1" role="radiogroup" aria-label="Period">
           {(["24h", "7d", "30d"] as const).map((r) => (
@@ -117,7 +118,7 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
             ["Authentication",trunk.auth_mode==="ip"?"Trusted IP addresses":"Username and password"],
             ["REGISTER",!trunk.enabled?"Trunk disabled":trunk.auth_mode==="ip"?"Not required":!trunk.register?"Registration off":!s.fresh?"Unknown":s.sample?.registration==="up"?"Registered":s.sample?.registration??"Unknown"],
             ["Requested expiry",trunk.register&&trunk.auth_mode==="register"?trunk.register_expiry_s+" seconds":"Not applicable"],
-            ["Last state update",trunk.status?.updated_at?new Date(trunk.status.updated_at).toLocaleString():"Not reported"],
+            ["Last state update",trunk.status?.updated_at?new Date(trunk.status.updated_at).toLocaleString(undefined, { timeZone: displayZone() }):"Not reported"],
             ["Transport",trunk.transport.toUpperCase()+" · "+trunk.port],
             ["Outbound proxy",trunk.outbound_proxy?trunk.outbound_proxy+(trunk.outbound_proxy_port?":"+trunk.outbound_proxy_port:""):"Direct"],
             ["Calling", [trunk.allow_inbound&&"Inbound",trunk.allow_outbound&&"Outbound"].filter(Boolean).join(" / ")||"Off"],
@@ -211,7 +212,7 @@ export function TrunkHealthView({ tid, trunk, isAdmin, onBack, onEdit }: { tid: 
                 <span className={cn("absolute -left-[5px] mt-1.5 h-2.5 w-2.5 rounded-full", e.severity === "error" ? "bg-danger" : e.severity === "warning" ? "bg-warning" : e.kind === "up" ? "bg-success" : "bg-muted-fg/60")} aria-hidden />
                 <div className="flex flex-wrap items-baseline gap-x-2">
                   <span className="font-medium">{EVENT_TEXT[e.kind] ?? e.kind}</span>
-                  <span className="text-[12px] text-muted-fg" title={new Date(e.at).toLocaleString()}>{relative(e.at)}</span>
+                  <span className="text-[12px] text-muted-fg" title={new Date(e.at).toLocaleString(undefined, { timeZone: displayZone() })}>{relative(e.at)}</span>
                 </div>
                 {e.data&&<EventFacts data={e.data} at={e.at}/>}
                 {e.detail && <div className="text-muted-fg">{e.detail}</div>}

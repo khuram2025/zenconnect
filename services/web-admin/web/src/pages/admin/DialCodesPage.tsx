@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -29,7 +30,7 @@ interface VmPolicy {
 }
 
 const fieldErrors = (e: unknown): FieldError[] => (e instanceof ApiError ? e.errors : []);
-const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : "");
+const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString(undefined, { timeZone: displayZone() }) : "");
 
 /** Dial codes, conference rooms and voicemail rules for the company. */
 export function DialCodesPage() {

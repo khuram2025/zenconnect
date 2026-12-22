@@ -9,6 +9,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/reporting/internal/ingest"
 	"github.com/khuram2025/zenconnect/services/reporting/internal/report"
 	"github.com/khuram2025/zenconnect/services/reporting/internal/semantic"
+	"github.com/khuram2025/zenconnect/services/reporting/internal/store"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -179,4 +180,83 @@ func TestIvrBridgeReports(t *testing.T) {
 	if len(r.Rows) != 1 || r.Rows[0]["answered_extension"] != "1002" || val(t, r.Totals, "calls_answered") != 1 || val(t, r.Totals, "total_call_talk_seconds") != 9 {
 		t.Fatalf("wrong IVR totals: %v", r.Rows)
 	}
+}
+
+// A caller who only reached the phone menu (or the closed message) was not answered by anyone: those calls are
+// counted apart and answer rates leave them out. An AI agent in the menu did take the call; a mailbox did not.
+func TestMenuOnlyCalls(t *testing.T) {
+	f := fixture.SeedWith(t, 1, false)
+	start := fixture.Start.Add(9 * time.Hour)
+	calls := []struct{ dest, ext string }{
+		{"zc_ivr", ""},      // hung up in the menu
+		{"zc_ivr_main", ""}, // the same, in a named menu
+		{"zc_play", ""},     // heard the closed message
+		{"zc_ivr", ""},      // spoke to the AI agent (see below)
+		{"zc_ivr", "1001"},  // the menu connected extension 1001
+		{"*991002", ""},     // sent straight to a mailbox
+	}
+	for i, c := range calls {
+		at := start.Add(time.Duration(i) * time.Minute)
+		end := at.Add(40 * time.Second)
+		id := "c0000000-0000-4000-8000-00000000002" + string(rune('0'+i))
+		f.DB.Exec(t, `INSERT INTO cdrs (tenant_id, call_uuid, caller_id_number, destination_number, start_stamp, answer_stamp, end_stamp,
+		    duration, billsec, hangup_cause) VALUES ($1, $2, '+971500000000', $3, $4, $4, $5, 40, 40, 'NORMAL_CLEARING')`,
+			f.Tenant, id, c.dest, at, end)
+		f.DB.Exec(t, `INSERT INTO rpt_calls (tenant_id, call_id, direction, answered_by_extension, started_at, answered_at, ended_at)
+		  VALUES ($1, $2, 'inbound', nullif($3, ''), $4, $4, $5)`, f.Tenant, id, c.ext, at, end)
+	}
+	f.DB.Exec(t, `INSERT INTO rpt_ai_sessions (tenant_id, session_id, call_id, outcome, started_at, ended_at)
+	  VALUES ($1, gen_random_uuid(), 'c0000000-0000-4000-8000-000000000023', 'contained', $2, $3)`,
+		f.Tenant, start.Add(3*time.Minute), start.Add(3*time.Minute+40*time.Second))
+
+	per := semantic.Period{From: "2026-11-02", To: "2026-11-02"}
+	r := f.Run(t, f.Tenant, semantic.Spec{Period: per, Metrics: []string{"calls", "calls_answered", "calls_menu_only",
+		"calls_unanswered", "calls_missed", "call_answer_rate_pct", "inbound_answer_rate_pct"}})
+	for k, w := range map[string]float64{"calls": 6, "calls_answered": 2, "calls_menu_only": 3, "calls_unanswered": 1,
+		"calls_missed": 1, "call_answer_rate_pct": 66.7, "inbound_answer_rate_pct": 66.7} {
+		if v := val(t, r.Totals, k); !near(v, w, 0.05) {
+			t.Errorf("%s = %v, want %v", k, v, w)
+		}
+	}
+	got := map[string]float64{}
+	for _, row := range f.Run(t, f.Tenant, semantic.Spec{Period: per, Metrics: []string{"calls"}, Dimensions: []string{"call_status"}}).Rows {
+		got[row["call_status"].(string)] = val(t, row, "calls")
+	}
+	if len(got) != 3 || got["answered"] != 2 || got["menu_only"] != 3 || got["no_answer"] != 1 {
+		t.Errorf("by status %v, want 2 answered, 3 menu_only, 1 no_answer", got)
+	}
+}
+
+// Reports use the company's zone: the one chosen for reports, else the zone of its business hours, else UTC.
+func TestCompanyZone(t *testing.T) {
+	f := fixture.SeedWith(t, 1, false)
+	ctx := t.Context()
+	zone := func(want string) {
+		t.Helper()
+		st, err := f.St.Settings(ctx, f.Tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := f.Eng.Plan(ctx, f.Tenant, semantic.Spec{Metrics: []string{"calls"}, Period: semantic.Period{Preset: "today"}}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Zone != want || p.Range.TimeZone != want {
+			t.Fatalf("settings zone %q, report zone %q, want %q", st.Zone, p.Range.TimeZone, want)
+		}
+	}
+	zone("UTC")
+	f.DB.Exec(t, `INSERT INTO ivr_schedules (tenant_id, name, timezone, weekly, holidays, created_by, updated_by)
+	  VALUES ($1, 'Business hours', 'Asia/Riyadh', '[{"days": ["mon"], "open": "09:00", "close": "17:00"}]', '[]', 't', 't')`, f.Tenant)
+	zone("Asia/Riyadh")
+	st := store.DefaultSettings()
+	if _, err := f.St.PutSettings(ctx, f.Tenant, st); err != nil { // saved, but the zone never chosen
+		t.Fatal(err)
+	}
+	zone("Asia/Riyadh")
+	st.TimeZone = "Asia/Dubai"
+	if _, err := f.St.PutSettings(ctx, f.Tenant, st); err != nil {
+		t.Fatal(err)
+	}
+	zone("Asia/Dubai")
 }

@@ -50,7 +50,7 @@ function QueueDesk({feed,extension,profile}:{feed:Feed;extension:string|null;pro
     <div className="mb-4 flex flex-wrap items-center gap-3 text-[13px] text-muted-fg">
       <LiveIndicator status={status} simulated={simulated} lag={lag}/>
       <span>{status==="live"?"Queue feed connected":"Showing the last known queue state"}</span>
-      <div className="ml-auto flex items-center gap-2">Agent status {profile?.eligible===false?"No agent profile":profile?.agent?.enabled===false?"Disabled":agent?<StateChip state={agent.state}/>:<span className="rounded-full bg-muted px-3 py-1 font-medium text-fg">{agentLabel(profile?.agent?.state)}</span>}</div>
+      <div className="ml-auto flex items-center gap-2">Agent status {profile?.eligible===false?"No agent profile":profile?.agent?.enabled===false?"Disabled":agent?<StateChip state={agent.state} reason={agent.reason}/>:<span className="rounded-full bg-muted px-3 py-1 font-medium text-fg">{agentLabel(profile?.agent?.state)}</span>}</div>
     </div>
     <div className="zc-metrics">
       <Metric icon={Headphones} label="Waiting" value={totals.waiting} note={queueCount(shown.length)+" in view"} tone="amber"/>
