@@ -48,7 +48,7 @@ suite("AI agents live count (P0-03)", () => {
     expect((await root.login(creds.email, creds.password)).status).toBe(200);
     acme = (await root.post("/platform/tenants", { name: "Acme", slug: "acme", sip_domain: "acme.test" })).body.id;
     for (const [email, roles] of [["admin@acme.test", ["tenant_admin"]],["sup@acme.test", ["supervisor"]], ["agent@acme.test", ["agent"]]] as const) {
-      expect((await root.post(`/tenants/${acme}/users`, { email, display_name: email, roles, password: "Ai-Agents-Passw0rd!" })).status).toBe(201);
+      expect((await root.post(`/tenants/${acme}/users`, { email, display_name: email, roles, password: "Harbour-Passw0rd!" })).status).toBe(201);
     }
     // Seeded history: two AI sessions in progress at this moment a week ago (one known only by its
     // duration), one long finished.
@@ -70,7 +70,7 @@ suite("AI agents live count (P0-03)", () => {
 
   const as = async (h: typeof real, email: string) => {
     const c = client(h.app);
-    expect((await c.login(email, "Ai-Agents-Passw0rd!")).status).toBe(200);
+    expect((await c.login(email, "Harbour-Passw0rd!")).status).toBe(200);
     return c;
   };
 

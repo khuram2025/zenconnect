@@ -120,7 +120,7 @@ suite("user profile and extension call settings (migration 023)", () => {
   it("agents cannot change call settings", async () => {
     await root.post(`/tenants/${acme}/users/${user}/reset_password`, { password: "Red-Brick-17" });
     const agent = client(h.app);
-    expect((await agent.login("sara@acme.test", "Agent-1")).status).toBe(200);
+    expect((await agent.login("sara@acme.test", "Red-Brick-17")).status).toBe(200);
     expect((await agent.put(`/tenants/${acme}/extensions/${ext}/settings`, { ring_seconds: 10 })).status).toBe(403);
   });
 
