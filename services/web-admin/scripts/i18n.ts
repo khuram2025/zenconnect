@@ -54,7 +54,9 @@ export function problems(): string[] {
       try { parseMessage(ar); } catch (e) { out.push(`${at}: ${(e as Error).message}`); }
       const have = new Set(holes(ar).map((h) => h.n));
       const want = holes(key);
-      for (const h of want) if (!h.ending && !have.has(h.n)) out.push(`${at} lost {${h.n}}`);
+      // An English ending can also be a word of its own ("trunk is" / "trunks are"); an Arabic plural covers it.
+      const plural = ar.includes(", plural,");
+      for (const h of want) if (!h.ending && !plural && !have.has(h.n)) out.push(`${at} lost {${h.n}}`);
       for (const n of have) if (!want.some((h) => h.n === n)) out.push(`${at} has {${n}}, which the English does not`);
       if (want.length === 0 && /[?؟]$/.test(key) !== /[?؟]$/.test(ar) && /\?$/.test(key)) out.push(`${at} lost its question mark`);
     }
