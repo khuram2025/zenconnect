@@ -122,19 +122,23 @@ type Queue struct {
 	Recording              string  `json:"recording"`
 	OptOutDigit            string  `json:"opt_out_digit"`
 	// Supervisors, notifications, callbacks, chat assignment (ADR 0005 section 13).
-	SupervisorExtensions []string  `json:"supervisor_extensions"`
-	NotifyEmails         []string  `json:"notify_emails"`
-	NotifySupervisors    bool      `json:"notify_supervisors"`
-	NotifyLostCalls      bool      `json:"notify_lost_calls"`
-	NotifySLABreach      bool      `json:"notify_sla_breach"`
-	NotifyCallbacks      string    `json:"notify_callbacks"`
-	NotifyVoicemail      string    `json:"notify_voicemail"`
-	CallbackEnabled      bool      `json:"callback_enabled"`
-	CallbackDigit        string    `json:"callback_digit"`
-	CallbackPrompt       *string   `json:"callback_prompt"`
-	CallbackMaxAttempts  int       `json:"callback_max_attempts"`
-	CallbackRetrySeconds int       `json:"callback_retry_seconds"`
-	ChatAssignment       string    `json:"chat_assignment"`
+	SupervisorExtensions []string `json:"supervisor_extensions"`
+	NotifyEmails         []string `json:"notify_emails"`
+	NotifySupervisors    bool     `json:"notify_supervisors"`
+	NotifyLostCalls      bool     `json:"notify_lost_calls"`
+	NotifySLABreach      bool     `json:"notify_sla_breach"`
+	NotifyCallbacks      string   `json:"notify_callbacks"`
+	NotifyVoicemail      string   `json:"notify_voicemail"`
+	CallbackEnabled      bool     `json:"callback_enabled"`
+	CallbackDigit        string   `json:"callback_digit"`
+	CallbackPrompt       *string  `json:"callback_prompt"`
+	CallbackMaxAttempts  int      `json:"callback_max_attempts"`
+	CallbackRetrySeconds int      `json:"callback_retry_seconds"`
+	ChatAssignment       string   `json:"chat_assignment"`
+	// Predictive routing (ADR 0005 section 14).
+	PredictiveMode       string    `json:"predictive_mode"`
+	PredictiveGoal       string    `json:"predictive_goal"`
+	PredictiveControlPct int       `json:"predictive_control_pct"`
 	CreatedAt            time.Time `json:"created_at"`
 	UpdatedAt            time.Time `json:"updated_at"`
 }
@@ -256,6 +260,7 @@ func QueueToEngine(q Queue) engine.QueueConfig {
 		NotifyVoicemail: q.NotifyVoicemail, CallbackEnabled: q.CallbackEnabled, CallbackDigit: q.CallbackDigit,
 		CallbackPrompt: deref(q.CallbackPrompt), CallbackMaxAttempts: q.CallbackMaxAttempts,
 		CallbackRetrySeconds: q.CallbackRetrySeconds, ChatAssignment: q.ChatAssignment,
+		PredictiveMode: q.PredictiveMode, PredictiveGoal: q.PredictiveGoal, PredictiveControlPct: q.PredictiveControlPct,
 	}
 	for _, ch := range q.Channels {
 		ec.Channels[ch] = true

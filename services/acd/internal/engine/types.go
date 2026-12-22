@@ -179,6 +179,10 @@ type QueueConfig struct {
 	// ChatAssignment: acd (one agent at a time) or first_responder (every eligible agent at once,
 	// the first to accept gets it) for digital contacts.
 	ChatAssignment string
+	// Predictive routing (ADR 0005 section 14), off unless a company switches it on.
+	PredictiveMode       string // off, shadow, on
+	PredictiveGoal       string // resolution, satisfaction
+	PredictiveControlPct int    // mode on: share (%) of callers who still get normal routing, to compare
 }
 
 // Chat assignment modes.

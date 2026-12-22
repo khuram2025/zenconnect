@@ -200,6 +200,9 @@ type QueueInput struct {
 	CallbackMaxAttempts    *int      `json:"callback_max_attempts"`
 	CallbackRetrySeconds   *int      `json:"callback_retry_seconds"`
 	ChatAssignment         *string   `json:"chat_assignment"`
+	PredictiveMode         *string   `json:"predictive_mode"`
+	PredictiveGoal         *string   `json:"predictive_goal"`
+	PredictiveControlPct   *int      `json:"predictive_control_pct"`
 }
 
 const queueCols = `q.id::text, q.name, q.display_name, q.number, q.channels, q.auto_answer, q.strategy, q.default_priority, q.sla_seconds,
@@ -209,6 +212,7 @@ const queueCols = `q.id::text, q.name, q.display_name, q.number, q.channels, q.a
   q.prompt_language, q.recording, q.opt_out_digit, q.supervisor_extensions, q.notify_emails, q.notify_supervisors,
   q.notify_lost_calls, q.notify_sla_breach, q.notify_callbacks, q.notify_voicemail, q.callback_enabled,
   q.callback_digit, q.callback_prompt, q.callback_max_attempts, q.callback_retry_seconds, q.chat_assignment,
+  q.predictive_mode, q.predictive_goal, q.predictive_control_pct,
   q.service_level_goal_pct::float8, q.abandon_limit_pct::float8,
   coalesce((SELECT json_agg(json_build_object('skill_id', s.id, 'name', s.name, 'level', qs.min_level) ORDER BY s.name)
               FROM acd_queue_skills qs JOIN acd_skills s ON s.id = qs.skill_id WHERE qs.queue_id = q.id), '[]'),
@@ -236,6 +240,7 @@ func listQueues(ctx context.Context, tx pgx.Tx, id string) ([]Queue, error) {
 			&q.Recording, &q.OptOutDigit, &q.SupervisorExtensions, &q.NotifyEmails, &q.NotifySupervisors,
 			&q.NotifyLostCalls, &q.NotifySLABreach, &q.NotifyCallbacks, &q.NotifyVoicemail, &q.CallbackEnabled,
 			&q.CallbackDigit, &q.CallbackPrompt, &q.CallbackMaxAttempts, &q.CallbackRetrySeconds, &q.ChatAssignment,
+			&q.PredictiveMode, &q.PredictiveGoal, &q.PredictiveControlPct,
 			&q.ServiceLevelGoalPct, &q.AbandonLimitPct, &skills, &members)
 		if err != nil {
 			return q, err
@@ -286,6 +291,7 @@ func defaultQueue() Queue {
 		SupervisorExtensions: []string{}, NotifyEmails: []string{}, NotifySupervisors: true, NotifyCallbacks: "off",
 		NotifyVoicemail: "off", CallbackDigit: "2", CallbackMaxAttempts: 3, CallbackRetrySeconds: 120,
 		ChatAssignment: engine.ChatAssignACD,
+		PredictiveMode: engine.PredictiveOff, PredictiveGoal: engine.GoalResolution, PredictiveControlPct: 20,
 	}
 }
 
@@ -426,6 +432,13 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 	if in.ChatAssignment != nil {
 		q.ChatAssignment = *in.ChatAssignment
 	}
+	if in.PredictiveMode != nil {
+		q.PredictiveMode = *in.PredictiveMode
+	}
+	if in.PredictiveGoal != nil {
+		q.PredictiveGoal = *in.PredictiveGoal
+	}
+	set(&q.PredictiveControlPct, in.PredictiveControlPct)
 	if q.DisplayName == "" && q.Name != "" {
 		q.DisplayName = q.Name
 	}
@@ -472,6 +485,12 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 		return &FieldError{"callback_prompt", "a recording name: lower case letters, digits, - and _"}
 	case q.ChatAssignment != engine.ChatAssignACD && q.ChatAssignment != engine.ChatAssignFirstResponder:
 		return &FieldError{"chat_assignment", "one of acd, first_responder"}
+	case !engine.ValidPredictiveMode(q.PredictiveMode):
+		return &FieldError{"predictive_mode", "one of off, shadow, on"}
+	case !engine.ValidPredictiveGoal(q.PredictiveGoal):
+		return &FieldError{"predictive_goal", "one of resolution, satisfaction"}
+	case q.PredictiveMode != engine.PredictiveOff && q.Strategy == string(engine.RingAll):
+		return &FieldError{"predictive_mode", "must be off when every agent rings at once (ring_all)"}
 	}
 	for _, x := range q.SupervisorExtensions {
 		if !supExtRe.MatchString(x) {
@@ -490,6 +509,7 @@ func applyQueueInput(q *Queue, in QueueInput) error {
 		rng("max_waiting", q.MaxWaiting, 0, 10000), rng("bullseye_step_seconds", q.BullseyeStepSeconds, 0, 3600),
 		rng("comfort_interval_seconds", q.ComfortIntervalSeconds, 0, 3600),
 		rng("callback_max_attempts", q.CallbackMaxAttempts, 1, 10), rng("callback_retry_seconds", q.CallbackRetrySeconds, 30, 3600),
+		rng("predictive_control_pct", q.PredictiveControlPct, 5, 50),
 	} {
 		if c != nil {
 			return c
@@ -617,14 +637,16 @@ func writeQueue(ctx context.Context, tx pgx.Tx, q Queue, in QueueInput) error {
 	    supervisor_extensions = $27, notify_emails = $28, notify_supervisors = $29, notify_lost_calls = $30,
 	    notify_sla_breach = $31, notify_callbacks = $32, notify_voicemail = $33, callback_enabled = $34,
 	    callback_digit = $35, callback_prompt = $36, callback_max_attempts = $37, callback_retry_seconds = $38,
-	    chat_assignment = $39, service_level_goal_pct = $40, abandon_limit_pct = $41, updated_at = now()
+	    chat_assignment = $39, service_level_goal_pct = $40, abandon_limit_pct = $41, predictive_mode = $42,
+	    predictive_goal = $43, predictive_control_pct = $44, updated_at = now()
 	  WHERE id = $1`, q.ID, q.Name, q.DisplayName, q.Number, q.Strategy, q.DefaultPriority, q.SLASeconds,
 		q.ShortAbandonSeconds, q.RingTimeoutSeconds, q.WrapUpSeconds, q.MaxWaitSeconds, q.MaxWaiting,
 		q.BullseyeStepSeconds, q.NoAnswerAway, q.OverflowWhenNoAgents, ot, ov, q.Enabled, q.Channels, q.AutoAnswer,
 		q.IntroPrompt, q.ComfortPrompt, q.ComfortIntervalSeconds, q.PromptLanguage, q.Recording, q.OptOutDigit,
 		nonNilStrings(q.SupervisorExtensions), nonNilStrings(q.NotifyEmails), q.NotifySupervisors, q.NotifyLostCalls,
 		q.NotifySLABreach, q.NotifyCallbacks, q.NotifyVoicemail, q.CallbackEnabled, q.CallbackDigit, q.CallbackPrompt,
-		q.CallbackMaxAttempts, q.CallbackRetrySeconds, q.ChatAssignment, q.ServiceLevelGoalPct, q.AbandonLimitPct)
+		q.CallbackMaxAttempts, q.CallbackRetrySeconds, q.ChatAssignment, q.ServiceLevelGoalPct, q.AbandonLimitPct,
+		q.PredictiveMode, q.PredictiveGoal, q.PredictiveControlPct)
 	if err != nil {
 		return mapPgErr(err)
 	}

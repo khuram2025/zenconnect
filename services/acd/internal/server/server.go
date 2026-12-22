@@ -52,6 +52,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET "+t+"/queues", s.authed(read, s.listQueues))
 	mux.HandleFunc("POST "+t+"/queues", s.authed(write, s.createQueue))
 	mux.HandleFunc("GET "+t+"/queues/{id}", s.authed(read, s.getQueue))
+	mux.HandleFunc("GET "+t+"/queues/{id}/predictive", s.authed(read, s.getPredictive))
 	mux.HandleFunc("PATCH "+t+"/queues/{id}", s.authed(write, s.updateQueue))
 	mux.HandleFunc("DELETE "+t+"/queues/{id}", s.authed(write, s.deleteQueue))
 
@@ -178,6 +179,11 @@ func (s *Server) listQueues(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getQueue(w http.ResponseWriter, r *http.Request) {
 	out, err := s.Store.GetQueue(r.Context(), r.PathValue("tenant_id"), r.PathValue("id"))
+	s.respond(w, 200, out, err)
+}
+
+func (s *Server) getPredictive(w http.ResponseWriter, r *http.Request) {
+	out, err := s.Store.Predictive(r.Context(), r.PathValue("tenant_id"), r.PathValue("id"))
 	s.respond(w, 200, out, err)
 }
 
