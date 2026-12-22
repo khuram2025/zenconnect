@@ -266,7 +266,7 @@ paths:
       summary: One part as video (byte ranges work). The first one of a viewing is written to the audit log.
       responses:
         "200": { description: The picture, content: { video/webm: { schema: { type: string, format: binary } } } }
-        "503": { description: recording_locked, the key is missing }
+        "503": { description: "recording_locked: the key is missing" }
 
 components:
   securitySchemes:
