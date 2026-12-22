@@ -100,6 +100,10 @@ func Write(w io.Writer, s *probe.Snapshot, x Extra) {
 	m.g("zc_nats_jetstream_bytes", "JetStream storage in use.", float64(s.NATS.StorageUsed))
 	m.g("zc_nats_jetstream_limit_bytes", "JetStream storage limit.", float64(s.NATS.StorageReserved))
 
+	m.g("zc_valkey_used_bytes", "Memory the session store uses.", float64(s.Valkey.UsedBytes))
+	m.g("zc_valkey_max_bytes", "The session store's memory limit (0 = none, or not known).", float64(s.Valkey.MaxBytes))
+	m.g("zc_valkey_evicted_total", "Sign-ins the session store removed to make room since it started.", float64(s.Valkey.Evicted))
+
 	for _, d := range s.Disks {
 		m.g("zc_disk_total_bytes", "Disk size.", float64(d.TotalBytes), "disk", d.Name)
 		m.g("zc_disk_free_bytes", "Free space on the disk.", float64(d.FreeBytes), "disk", d.Name)
@@ -111,6 +115,13 @@ func Write(w io.Writer, s *probe.Snapshot, x Extra) {
 	}
 	for _, t := range s.Trunks {
 		m.g("zc_trunk_up", "1 when the SIP trunk is up.", b2f(t.State == "up"), "tenant", t.TenantID, "trunk", t.Name, "state", t.State)
+		if t.UsageAt != nil {
+			m.g("zc_trunk_calls", "Calls in progress on the trunk.", float64(t.In), "tenant", t.TenantID, "trunk", t.Name, "direction", "in")
+			m.g("zc_trunk_calls", "Calls in progress on the trunk.", float64(t.Out), "tenant", t.TenantID, "trunk", t.Name, "direction", "out")
+		}
+		if t.MaxChannels > 0 {
+			m.g("zc_trunk_max_calls", "Calls the carrier allows at once.", float64(t.MaxChannels), "tenant", t.TenantID, "trunk", t.Name)
+		}
 	}
 	qs := append([]probe.Queue(nil), s.Queues...)
 	sort.Slice(qs, func(i, j int) bool { return qs[i].TenantID+qs[i].ID < qs[j].TenantID+qs[j].ID })

@@ -229,6 +229,47 @@ func eventually(t *testing.T, what string, f func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
+// A limited trunk: nothing is dialled until the phone system reports the calls on it, then only what normal
+// calls and the reserve leave over (bug 11).
+func TestTrunkLimitOverTheBus(t *testing.T) {
+	e := setup(t)
+	admin := e.token("tenant_admin", "")
+	db, err := pgx.Connect(e.ctx, os.Getenv("DIALER_TEST_ADMIN_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close(e.ctx)
+	var trunk string
+	if err := db.QueryRow(e.ctx, `INSERT INTO sip_trunks (tenant_id, name, host, username, caller_id_mode, is_default_outbound, max_channels)
+	  VALUES ($1, 'main', 'sip.carrier.example', 'u', 'passthrough', true, 5) RETURNING id::text`, e.tid).Scan(&trunk); err != nil {
+		t.Fatal(err)
+	}
+	e.do("PUT", "/packs/GB", admin, "", allDay(), 200)
+	e.do("PUT", "/packs/default", admin, "", allDay(), 200)
+	c := e.do("POST", "/campaigns", admin, "", map[string]any{"name": "limited", "mode": "progressive", "queue_id": queueID,
+		"queue_number": "8050", "caller_id_number": "+441130000000", "default_country": "GB", "abandon_prompt": "abandon_gb"}, 201)
+	id := c["id"].(string)
+	e.do("POST", "/campaigns/"+id+"/lists?name=one", admin, "text/csv", "phone\n+447700900001\n+447700900002\n+447700900003\n", 201)
+	e.do("POST", "/campaigns/"+id+"/start", admin, "", map[string]any{"acknowledge_warnings": true}, 200)
+	note := func() string {
+		live, _ := e.do("GET", "/campaigns/"+id+"/stats", admin, "", nil, 200)["live"].(map[string]any)
+		s, _ := live["pacing_note"].(string)
+		return s
+	}
+	dials := func() int { e.mu.Lock(); defer e.mu.Unlock(); return len(e.dials) }
+	eventually(t, "the wait for a usage report", func() bool { return note() == campaign.NoteTrunkUnknown })
+	if n := dials(); n != 0 {
+		t.Fatalf("%d dials without a usage report", n)
+	}
+	// 5 lines, 3 in use, 1 kept free: one dial although 2 agents are free.
+	e.publish("pbx.trunk.usage", map[string]any{"trunks": []map[string]any{{"trunk_id": trunk, "in": 2, "out": 1}}})
+	eventually(t, "one dial", func() bool { return dials() == 1 && note() == campaign.NoteTrunkFull })
+	time.Sleep(300 * time.Millisecond)
+	if n := dials(); n != 1 {
+		t.Fatalf("%d dials, want 1", n)
+	}
+}
+
 // allDay is a reviewed tenant pack for GB that allows calls at any hour, so
 // the test does not depend on the time it runs.
 func allDay() map[string]any {

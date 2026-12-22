@@ -18,6 +18,7 @@ Go 1.26, one static binary. Dev port 8105 (ADR 0003).
 | Campaigns | Draft, running, paused, completed, archived. Mode, ACD queue, caller ID, default country, ring time, abandon prompt, AMD, pacing knobs, retry rules per outcome, dispositions, extra DNC lists, preview time. Starting runs hard checks (422) and warnings that need `acknowledge_warnings` (409). |
 | Lists | JSON or CSV import, up to 50,000 rows per request. Numbers normalised to E.164; duplicates in a campaign skipped; bad rows reported by row number. Extra CSV columns go to `fields` for the agent's screen. |
 | Modes | **Preview**: the agent gets a card, then dials (agent first, `call.cmd.originate`). **Progressive**: one dial per free agent. **Power**: a fixed number of lines per agent. **Predictive**: dials ahead from the measured answer rate and agent free times, steered to 75% of the abandon limit, with a hard guard that falls back to progressive when the window has no room left for an abandon. |
+| Lines for normal calls | On a trunk with a call limit (`max_channels`, `max_outbound`) campaigns use only what other calls leave over, minus a reserve of 20% of the lines, at least one (`DIALER_TRUNK_RESERVE_PCT`, 0 = none). Calls in use come from pbx-control's `pbx.trunk.usage` (every 10 s), corrected with the dialer's own calls in between. Without a report for 35 s nothing new is dialled; calls in progress stay. Running campaigns share the free lines in turn. A preview call that would use the reserve is refused with 409 `lines_busy` and the agent keeps the card. pbx-control's `capacity` answer means wait 10 s and try again: it does not count as an attempt. A trunk with one line is never used by campaigns unless the reserve is 0. |
 | Compliance | Checked before every dial: DNC lists, consent, calling hours in every zone the number may be in (or the record's own zone), holidays, daily and weekly caps, minimum gap, cool-down after an abandon or machine, mode allowed, caller ID, AMD allowed, abandon message present. Campaign `restrictions` can only tighten a pack. `GET .../check?phone=` explains a decision. |
 | Country packs | Built in: `*` (conservative default), `US` (TCPA and FCC), `GB` (Ofcom and PECR). All are **drafts** until a person who knows the law reviews them. Tenants can override a country with their own pack (`PUT /packs/{country}`). |
 | Abandon rule | A live answer that does not reach an agent within `abandon_connect_seconds` (2 s in GB) is an abandon. The clock starts at the answer, or, for packs with `abandon_clock_start: greeting_end` (US) and AMD on, when AMD hears the end of the greeting. The ACD's `max_wait_seconds` enforces it, then plays the abandon prompt and hangs up. Rate is kept per campaign over the pack's window (24 h or 30 days). |
@@ -83,6 +84,7 @@ dialer:
     NATS_APP_USER: ${NATS_APP_USER}
     NATS_APP_PASSWORD: ${NATS_APP_PASSWORD}
     AUTH_JWKS_URL: http://web-admin:8090/api/v1/auth/jwks.json
+    DIALER_TRUNK_RESERVE_PCT: ${DIALER_TRUNK_RESERVE_PCT:-20}
   ports: ["127.0.0.1:8105:8105"]
   mem_limit: 64m
   depends_on: [postgres, nats]

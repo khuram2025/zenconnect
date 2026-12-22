@@ -4,6 +4,7 @@
 //
 //	ops                          run the service
 //	ops healthcheck              exit 0 when the local service answers /healthz (container health check)
+//	ops host-checks              check the phone system from the host network and report over the event bus
 //	ops licence keygen  --id <key id> --out <dir>                       new licence signing key pair
 //	ops licence sign    --key <private> --in <licence.json> --out <file> sign a licence (offline machine)
 //	ops licence inspect <file> [--trust <dir>]                          show and verify a licence file
@@ -54,8 +55,10 @@ func main() {
 			err = healthcheck()
 		case "licence", "license":
 			err = licenceCmd(os.Args[2:])
+		case "host-checks":
+			err = hostChecks()
 		default:
-			err = fmt.Errorf("unknown command %q (healthcheck, licence)", os.Args[1])
+			err = fmt.Errorf("unknown command %q (healthcheck, host-checks, licence)", os.Args[1])
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "ops:", err)
@@ -100,8 +103,47 @@ func healthcheck() error {
 	return nil
 }
 
-// DefaultTargets are the compose stack's services (deploy/compose/docker-compose.yml).
-func DefaultTargets(sipIP string) []probe.Target {
+// hostChecks runs the helper on the host network (compose service ops-host, probe/host.go) until it is stopped.
+func hostChecks() error {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	bus, err := events.Connect(env("NATS_URL", "nats://127.0.0.1:4222"), "ops-host", os.Getenv("NATS_APP_USER"), os.Getenv("NATS_APP_PASSWORD"))
+	if err != nil {
+		return err
+	}
+	defer bus.NC.Close()
+	targets := probe.HostTargets(os.Getenv("OPS_SIP_IP"), os.Getenv("OPS_TURN_ADDR"))
+	log.Info("host checks started", "targets", len(targets))
+	probe.RunHostChecks(ctx, targets, 10*time.Second,
+		func(b []byte) error { return bus.NC.Publish(probe.HostSubject, b) },
+		func(err error) { log.Warn("send host checks", "err", err) })
+	return nil
+}
+
+// mailCompany picks the company whose mail account sends the appliance's own alerts: the named one (by id, or
+// by the short name web-admin uses), or on a one-company appliance its company. Never one of several customers.
+func mailCompany(cs []store.Company, id, slug, deployment string) string {
+	if id != "" {
+		return id
+	}
+	if slug != "" {
+		for _, c := range cs {
+			if c.Slug == slug {
+				return c.ID
+			}
+		}
+		return ""
+	}
+	if deployment == "multi" || len(cs) == 0 {
+		return ""
+	}
+	return cs[0].ID
+}
+
+// DefaultTargets are the compose stack's services (deploy/compose/docker-compose.yml). With host, the services
+// on the host network are included, with the results the ops-host helper reports; turn adds the media relay.
+func DefaultTargets(sipIP string, host, turn bool) []probe.Target {
 	h := func(name, label, group string, port int, ready bool, optional bool) probe.Target {
 		t := probe.Target{Name: name, Label: label, Group: group, Check: "http", URL: fmt.Sprintf("http://%s:%d/healthz", name, port), Optional: optional}
 		if ready {
@@ -112,8 +154,8 @@ func DefaultTargets(sipIP string) []probe.Target {
 	ts := []probe.Target{
 		{Name: "valkey", Label: "Session store (Valkey)", Group: "data", Check: "resp", URL: "valkey:6379"},
 		h("web-admin", "Web console", "apps", 8090, true, false),
-		h("acd", "Queues and routing", "contact_center", 8093, false, false),
-		h("dialer", "Outbound dialer", "contact_center", 8105, false, false),
+		h("acd", "Queues and routing", "contact_center", 8093, true, false),
+		h("dialer", "Outbound dialer", "contact_center", 8105, true, false),
 		h("ivr-studio", "IVR studio", "contact_center", 8092, false, false),
 		h("channels", "Messaging channels", "contact_center", 8100, false, false),
 		h("reporting", "Reporting", "contact_center", 8104, false, false),
@@ -128,7 +170,16 @@ func DefaultTargets(sipIP string) []probe.Target {
 		{Name: "pbx-control", Label: "Call control", Group: "telephony", Check: "bus"},
 		{Name: "pbx-provisioner", Label: "Phone system configuration", Group: "telephony", Check: "bus"},
 	}
-	if sipIP != "" {
+	if host {
+		ts = append(ts,
+			probe.Target{Name: "freeswitch", Label: "Calls and voicemail (FreeSWITCH)", Group: "telephony", Check: "host"},
+			probe.Target{Name: "kamailio", Label: "SIP edge (Kamailio)", Group: "telephony", Check: "host"},
+			probe.Target{Name: "rtpengine", Label: "Call audio relay (RTPEngine)", Group: "telephony", Check: "host"},
+			probe.Target{Name: "media-gateway", Label: "Call audio to AI (media gateway)", Group: "telephony", Check: "host"})
+		if turn {
+			ts = append(ts, probe.Target{Name: "turn", Label: "Browser audio relay (TURN)", Group: "telephony", Check: "host"})
+		}
+	} else if sipIP != "" {
 		ts = append(ts, probe.Target{Name: "kamailio", Label: "SIP edge (Kamailio)", Group: "telephony", Check: "sip", URL: sipIP + ":5060", Optional: true})
 	}
 	return ts
@@ -168,15 +219,27 @@ func run(log *slog.Logger, logStore *logs.Store) error {
 	}
 
 	var bus *events.Bus
-	queues := &events.Queues{}
+	queues, trunks := &events.Queues{}, &events.Trunks{}
+	var host *probe.HostChecks
+	if os.Getenv("OPS_HOST_CHECKS") == "1" {
+		host = &probe.HostChecks{}
+	}
 	if url := os.Getenv("NATS_URL"); url != "" {
-		bus, err = events.Connect(url, os.Getenv("NATS_APP_USER"), os.Getenv("NATS_APP_PASSWORD"))
+		bus, err = events.Connect(url, "ops", os.Getenv("NATS_APP_USER"), os.Getenv("NATS_APP_PASSWORD"))
 		if err != nil {
 			log.Warn("event bus", "err", err)
 		} else {
 			defer bus.NC.Close()
 			if err := bus.FollowQueues(queues); err != nil {
 				log.Warn("queue stats", "err", err)
+			}
+			if err := bus.FollowTrunks(trunks); err != nil {
+				log.Warn("trunk usage", "err", err)
+			}
+			if host != nil {
+				if err := bus.FollowHost(host); err != nil {
+					log.Warn("host checks", "err", err)
+				}
 			}
 		}
 	}
@@ -202,7 +265,7 @@ func run(log *slog.Logger, logStore *logs.Store) error {
 			return fmt.Errorf("%s: %w", f, err)
 		}
 	} else {
-		targets = DefaultTargets(os.Getenv("OPS_SIP_IP"))
+		targets = DefaultTargets(os.Getenv("OPS_SIP_IP"), host != nil, os.Getenv("OPS_TURN_ADDR") != "")
 	}
 	var disks []probe.Disk
 	for _, d := range strings.Split(env("OPS_DISKS", "data=/"), ",") {
@@ -213,6 +276,7 @@ func run(log *slog.Logger, logStore *logs.Store) error {
 	col := &probe.Collector{
 		Targets: targets, DB: db, NATSMonitorURL: os.Getenv("OPS_NATS_MONITOR_URL"),
 		ValkeyPassword: os.Getenv("VALKEY_PASSWORD"), Disks: disks, CertsDir: os.Getenv("OPS_CERTS_DIR"), Queues: queues,
+		Trunks: trunks, Host: host,
 		Backups: backups.Summary,
 		Licence: func(ctx context.Context) (probe.LicenceInfo, error) {
 			st, err := lic.Status(ctx)
@@ -227,15 +291,20 @@ func run(log *slog.Logger, logStore *logs.Store) error {
 		},
 	}
 	pg := &alerts.PGStore{DB: db}
-	host, _ := os.Hostname()
+	hostname, _ := os.Hostname()
 	if h := os.Getenv("OPS_HOSTNAME"); h != "" {
-		host = h
+		hostname = h
 	}
 	var pub alerts.Publisher
 	if bus != nil {
 		pub = bus
 	}
-	notifier := &alerts.MockNotifier{DB: db, Bus: pub, Log: log, Hostname: host, ConsoleURL: os.Getenv("OPS_CONSOLE_URL"),
+	deployment := env("ZC_DEPLOYMENT", "appliance")
+	notifier := &alerts.ChannelNotifier{DB: db, Bus: pub, Log: log, Hostname: hostname, ConsoleURL: os.Getenv("OPS_CONSOLE_URL"),
+		MailCompany: func(ctx context.Context) string {
+			cs, _ := db.Companies(ctx)
+			return mailCompany(cs, os.Getenv("ZC_SITE_COMPANY_ID"), os.Getenv("ZC_SITE_COMPANY"), deployment)
+		},
 		Site: func(ctx context.Context) []string {
 			cs, _ := db.Companies(ctx)
 			ids := make([]string, 0, len(cs))
@@ -292,8 +361,8 @@ func run(log *slog.Logger, logStore *logs.Store) error {
 	own := []string{"ai-gateway", "voice-agent"}
 	srv := &server.Server{
 		Verifier: ver, DB: db, Collector: col, Engine: engine, Alerts: pg, Logs: logStore, Licence: lic, Backups: backups,
-		Config: &cfgsync.Service{DB: db}, Log: log, Version: env("ZC_VERSION", version), Hostname: host,
-		Deployment: env("ZC_DEPLOYMENT", "appliance"), SiteCompany: os.Getenv("ZC_SITE_COMPANY_ID"),
+		Config: &cfgsync.Service{DB: db}, Log: log, Version: env("ZC_VERSION", version), Hostname: hostname,
+		Deployment: deployment, SiteCompany: os.Getenv("ZC_SITE_COMPANY_ID"),
 		MetricsToken: os.Getenv("OPS_METRICS_TOKEN"), OwnMetrics: own,
 		Ready: checked.Load, LastCollect: func() time.Duration { return time.Duration(lastDur.Load()) },
 	}

@@ -22,6 +22,9 @@ type Thresholds struct {
 	QueueWaiting        int           // contacts waiting at or above this: warning
 	QueueLongestWait    int           // seconds; longest wait at or above this: warning
 	QueueStatsMaxAge    time.Duration // queue stats older than this are ignored (the queue went quiet)
+	QueueSilentAfter    time.Duration // no stats for this long while contacts wait: the router has stopped
+	TrunkUseMaxAge      time.Duration // calls per trunk older than this are ignored
+	ValkeyPct           float64       // session store memory at or above this share of its limit
 	BackupMaxAge        time.Duration // no successful backup for this long: warning
 	RestoreTestMaxAge   time.Duration // no successful restore drill for this long: warning
 	LicenceWarnDays     int
@@ -31,7 +34,8 @@ type Thresholds struct {
 func DefaultThresholds() Thresholds {
 	return Thresholds{
 		DiskLowPct: 15, DiskCriticalPct: 5, CertWarn: 30 * 24 * time.Hour, PGConnPct: 80, NATSStoragePct: 80,
-		QueueWaiting: 10, QueueLongestWait: 300, QueueStatsMaxAge: 5 * time.Minute,
+		QueueWaiting: 10, QueueLongestWait: 300, QueueStatsMaxAge: 5 * time.Minute, QueueSilentAfter: time.Minute,
+		TrunkUseMaxAge: 35 * time.Second, ValkeyPct: 80,
 		BackupMaxAge: 26 * time.Hour, RestoreTestMaxAge: 35 * 24 * time.Hour, LicenceWarnDays: 30, MonitorSourceErrors: true,
 	}
 }
@@ -145,6 +149,23 @@ func Rules() []Rule {
 				}
 				return nil
 			}},
+		{ID: "session_store_full", Severity: "critical", Area: "Data", Title: "The session store is nearly full",
+			When: "The sign-ins in Valkey use 80% of its memory limit, or it has removed some to make room.", For: time.Minute,
+			Action: "When it is full nobody can sign in; people already signed in stay. Raise VALKEY_MAXMEMORY (and VALKEY_MEM_LIMIT to twice that) and restart valkey: sign-ins are kept on disk. If it removed sign-ins, its maxmemory-policy must be noeviction.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				v := s.Valkey
+				if v.MaxBytes <= 0 {
+					return nil
+				}
+				used := pct(float64(v.UsedBytes) * 100 / float64(v.MaxBytes))
+				if v.Evicted > 0 && v.Policy != "noeviction" {
+					return []Condition{site("valkey", fmt.Sprintf("The session store removed %d sign-ins to make room (%s full)", v.Evicted, used), used)}
+				}
+				if float64(v.UsedBytes)*100/float64(v.MaxBytes) >= t.ValkeyPct {
+					return []Condition{site("valkey", "The session store is "+used+" full", used)}
+				}
+				return nil
+			}},
 		{ID: "disk_space_low", Severity: "warning", Area: "Host", Title: "Disk space low",
 			When: "Less than 15% of a disk is free.", For: 5 * time.Minute,
 			Action: "Recordings and backups use most space. Check the recording retention, move old backups to other storage, or add disk.",
@@ -207,7 +228,7 @@ func Rules() []Rule {
 				return out
 			}},
 		{ID: "trunk_down", Severity: "critical", Area: "Telephony", Title: "A SIP trunk is down",
-			When: "A trunk's registration or keep-alive fails (state down or failed).", For: 2 * time.Minute,
+			When: "A trunk's registration fails, its carrier stopped answering the regular check, or its line has no link. A trunk that still carries calls is not down.", For: 2 * time.Minute,
 			Action: "Calls over this trunk fail or move to the next one in the fallback order. Check Lines > Trunk health for the carrier's answer (e.g. 403 = credentials).",
 			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
 				var out []Condition
@@ -215,6 +236,27 @@ func Rules() []Rule {
 					if tr.State == "down" || tr.State == "failed" {
 						out = append(out, Condition{TenantID: tr.TenantID, Subject: "trunk/" + tr.ID,
 							Summary: "Trunk " + tr.Name + " is " + tr.State + nzp(": ", tr.Detail), Value: tr.State})
+					}
+				}
+				return out
+			}},
+		{ID: "trunk_lines_full", Severity: "warning", Area: "Telephony", Title: "All lines of a SIP trunk are in use",
+			When: "The calls on a trunk reach the number the carrier allows (in total, or outgoing).", For: time.Minute,
+			Action: "New calls on this trunk are refused until one ends. If it happens often, order more channels from the carrier and raise the trunk's limit. Campaigns leave a share free for normal calls (DIALER_TRUNK_RESERVE_PCT).",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				var out []Condition
+				for _, tr := range s.Trunks {
+					if tr.UsageAt == nil || s.At.Sub(*tr.UsageAt) > t.TrunkUseMaxAge {
+						continue
+					}
+					v := ""
+					if n := tr.In + tr.Out; tr.MaxChannels > 0 && n >= tr.MaxChannels {
+						v = fmt.Sprintf("%d of %d calls", n, tr.MaxChannels)
+					} else if tr.MaxOutbound > 0 && tr.Out >= tr.MaxOutbound {
+						v = fmt.Sprintf("%d of %d outgoing calls", tr.Out, tr.MaxOutbound)
+					}
+					if v != "" {
+						out = append(out, Condition{TenantID: tr.TenantID, Subject: "trunk/" + tr.ID, Summary: "Trunk " + tr.Name + " is full: " + v, Value: v})
 					}
 				}
 				return out
@@ -254,6 +296,20 @@ func Rules() []Rule {
 					if s.At.Sub(q.At) <= t.QueueStatsMaxAge && q.Waiting > 0 && q.AgentsLoggedIn == 0 {
 						v := fmt.Sprintf("%d waiting", q.Waiting)
 						out = append(out, Condition{TenantID: q.TenantID, Subject: "queue/" + q.ID, Summary: "Queue " + q.Name + " has " + v + " and no agent logged in", Value: v})
+					}
+				}
+				return out
+			}},
+		{ID: "queue_updates_stopped", Severity: "critical", Area: "Contact center", Title: "A queue with contacts waiting has gone silent",
+			When:   "The queue router reported contacts waiting (it does so every 5 seconds) and then nothing for a minute.",
+			Action: "The router may be stuck, and callers may wait without being offered to anyone. Check the acd service and the event bus on System status; `docker compose restart acd` puts waiting calls back in their queues.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				var out []Condition
+				for _, q := range s.Queues {
+					// after half an hour the calls are gone, or the queue was deleted
+					if age := s.At.Sub(q.At); q.Waiting > 0 && age > t.QueueSilentAfter && age < 30*time.Minute {
+						out = append(out, Condition{TenantID: q.TenantID, Subject: "queue/" + q.ID,
+							Summary: fmt.Sprintf("Queue %s had %d waiting and has sent nothing since %s UTC", q.Name, q.Waiting, q.At.UTC().Format("15:04")), Value: "silent"})
 					}
 				}
 				return out

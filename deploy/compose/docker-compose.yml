@@ -1,6 +1,8 @@
 # ZenConnect Phase 0 development stack.
-# Memory limits: data plane 512 + 160 + 256 = 928 MiB; telephony 384 + 160 = 544 MiB.
+# Memory limits: data plane 1024 + 256 + 256 = 1536 MiB; telephony 384 + 160 = 544 MiB.
 # Limits are ceilings; the Phase 0/1 budget check is on actual usage (< 1.2 GB).
+# ci/check-limits.mjs checks that every service's database pool fits max_connections and the memory limit,
+# and that sign-ins are never evicted; run it after changing a pool or a limit here.
 # Data-store ports bind to 127.0.0.1 only: Docker-published ports bypass ufw.
 name: zenconnect
 
@@ -25,16 +27,19 @@ services:
       - -c
       - maintenance_work_mem=32MB
       - -c
-      - max_connections=50
+      # The services can open about 150 connections together (pools, Kamailio's processes); the rest is
+      # headroom for backups, migrations and an administrator. ops warns at 80%.
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-180}
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./initdb:/docker-entrypoint-initdb.d:ro
     ports:
       - "127.0.0.1:5432:5432"
-    # Sized for the 2 GB dev VM. On a bigger appliance set POSTGRES_MEM_LIMIT in .env (for example 2g on
-    # 16 GB): at 512m the container runs at its limit under a long test run and the kernel kills a backend,
-    # which restarts the database for every service (seen on the 16 GB build server, 2026-12-16).
-    mem_limit: ${POSTGRES_MEM_LIMIT:-512m}
+    # A ceiling, not a reservation: 128 MB shared buffers plus about 5 MB for each connection in use. On a
+    # bigger appliance set POSTGRES_MEM_LIMIT in .env (for example 2g on 16 GB). At 512m the container ran
+    # at its limit under a long test run and the kernel killed a backend, which restarts the database for
+    # every service (seen on the 16 GB build server, 2026-12-16).
+    mem_limit: ${POSTGRES_MEM_LIMIT:-1g}
     shm_size: 128m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\" -h 127.0.0.1"]
@@ -43,6 +48,9 @@ services:
       retries: 20
       start_period: 20s
 
+  # Sign-ins only (web-admin's sessions, each with a lifetime). When it is full it refuses new sign-ins
+  # instead of removing somebody's (noeviction); ops raises session_store_full at 80%. About 1 KB per
+  # sign-in, so 128 MB holds more than 100,000. A cache needs its own store: never share this one.
   valkey:
     image: valkey/valkey:8
     restart: unless-stopped
@@ -51,12 +59,13 @@ services:
     command:
       - sh
       - -c
-      - exec valkey-server --appendonly yes --maxmemory 96mb --maxmemory-policy allkeys-lru --requirepass "$$VALKEY_PASSWORD"
+      - exec valkey-server --appendonly yes --maxmemory ${VALKEY_MAXMEMORY:-128mb} --maxmemory-policy noeviction --requirepass "$$VALKEY_PASSWORD"
     volumes:
       - valkeydata:/data
     ports:
       - "127.0.0.1:6379:6379"
-    mem_limit: 160m
+    # twice maxmemory: rewriting the append-only file can copy the data
+    mem_limit: ${VALKEY_MEM_LIMIT:-256m}
     healthcheck:
       test: ["CMD-SHELL", "valkey-cli --no-auth-warning -a \"$$VALKEY_PASSWORD\" ping | grep -q PONG"]
       interval: 5s
@@ -324,6 +333,8 @@ services:
       AUTH_AUDIENCE: dialer
       # Test-only lab numbers (pseudo-country ZZ), tied to pbx-control's lab trunk; empty on a real install.
       DIALER_LAB_PREFIX: ${LAB_TRUNK_PREFIX-+99900}
+      # share (%) of the outgoing trunk's allowed calls that campaigns leave free for normal calls
+      DIALER_TRUNK_RESERVE_PCT: ${DIALER_TRUNK_RESERVE_PCT:-20}
       # web-admin's signing key + the dev key for tests (web-admin-keys.sh writes secrets/service-jwks.json)
       AUTH_JWKS_FILE: /keys/jwks.json
       # P4-14: campaign results to the CRM through the action framework, with the dialer's own key
@@ -369,6 +380,7 @@ services:
       TRUST_PROXY: "1"
       PGHOST: postgres
       PGPORT: "5432"
+      PG_POOL_MAX: ${WEB_ADMIN_DB_POOL_MAX:-10}
       POSTGRES_DB: ${POSTGRES_DB:-zenconnect}
       APP_DB_USER: ${APP_DB_USER:-zen_app}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}
@@ -391,6 +403,9 @@ services:
       PUBLIC_URL: ${ZC_PUBLIC_URL:-https://${SIP_IP}:9443}
       # phone app set-up QR codes carry this CA's fingerprint so the app trusts the console (migration 125)
       MOBILE_CA_CERT_FILE: /certs/ca.crt
+      # media relay for browser phones on strict networks (service turn; empty TURN_URLS = none)
+      TURN_URLS: ${TURN_URLS:-}
+      TURN_SECRET: ${TURN_SECRET:-}
     ports:
       # only the console's TLS proxy (webphone nginx, host network) talks to it
       - "127.0.0.1:8090:8090"
@@ -428,6 +443,7 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: "8092"
+      IVR_DB_POOL_SIZE: ${IVR_DB_POOL_SIZE:-5}
       DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
       NATS_URL: nats://nats:4222
       NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
@@ -601,6 +617,9 @@ services:
       AUTH_AUDIENCE: ops
       AUTH_JWKS_FILE: /keys/jwks.json
       OPS_SIP_IP: ${SIP_IP:?SIP_IP must be set in .env}
+      # FreeSWITCH, Kamailio, RTPEngine and the media gateway are checked by ops-host below
+      OPS_HOST_CHECKS: "1"
+      OPS_TURN_ADDR: ${TURN_URLS:+${SIP_IP}:3478}
       OPS_CERTS_DIR: /certs
       OPS_SYSLOG_ADDR: ":5514"
       OPS_LOG_RETENTION_DAYS: ${OPS_LOG_RETENTION_DAYS:-7}
@@ -610,6 +629,9 @@ services:
       # The log volume sits on the disk that holds Docker's data (database, recordings, voicemail).
       OPS_DISKS: data=/var/lib/zc-ops/logs
       ZC_DEPLOYMENT: ${ZC_DEPLOYMENT:-appliance}
+      # the company that sees the appliance-wide parts and whose mail account sends the appliance's alerts
+      ZC_SITE_COMPANY_ID: ${ZC_SITE_COMPANY_ID:-}
+      ZC_SITE_COMPANY: ${ZC_SITE_COMPANY:-}
       ZC_VERSION: ${ZC_VERSION:-dev}
     volumes:
       - ./secrets/service-jwks.json:/keys/jwks.json:ro
@@ -629,6 +651,28 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      nats:
+        condition: service_healthy
+
+  # Checks what ops cannot reach from the compose network (SIP, RTPEngine and the loopback health pages) and
+  # reports over the event bus every 10 s. No database access, no open port.
+  ops-host:
+    image: zenconnect/ops:dev
+    build: ../../services/ops
+    command: ["host-checks"]
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NATS_URL: nats://127.0.0.1:4222
+      NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
+      NATS_APP_PASSWORD: ${NATS_APP_PASSWORD:?NATS_APP_PASSWORD must be set in .env}
+      OPS_SIP_IP: ${SIP_IP:?SIP_IP must be set in .env}
+      OPS_TURN_ADDR: ${TURN_URLS:+${SIP_IP}:3478}
+    mem_limit: 32m
+    # the image's own check asks for the ops web server, which this one does not run; ops notices its silence
+    healthcheck:
+      disable: true
+    depends_on:
       nats:
         condition: service_healthy
 
@@ -711,6 +755,7 @@ services:
         required: false   # service-keys.sh creates it before every start; optional for `compose config` lint
     environment:
       REPORTING_ADDR: ":8104"
+      REPORTING_DB_MAX_CONNS: ${REPORTING_DB_MAX_CONNS:-10}
       DATABASE_URL: postgres://${APP_DB_USER:-zen_app}:${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-zenconnect}
       NATS_URL: nats://nats:4222
       NATS_APP_USER: ${NATS_APP_USER:?NATS_APP_USER must be set in .env}
@@ -970,6 +1015,35 @@ services:
       - "${SIP_IP}:7882:7882/udp"
     mem_limit: 512m
 
+  # Media relay (TURN) for browser phones on networks that block UDP or the call audio ports. Off unless
+  # started with `--profile turn` (or COMPOSE_PROFILES=turn in .env) and announced with TURN_URLS.
+  # Why it has its own network, and what it may reach: turn/start.sh. Set-up: docs/runbooks/operations.md.
+  turn:
+    profiles: [turn]
+    image: coturn/coturn:4.19.2-alpine
+    restart: unless-stopped
+    # Same owner as the host's certificate key, when one is given for TLS.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    entrypoint: ["/bin/sh", "/start.sh"]
+    environment:
+      TURN_SECRET: ${TURN_SECRET:-}
+      TURN_MAX_SESSIONS: ${TURN_MAX_SESSIONS:-300}
+      SIP_IP: ${SIP_IP:?SIP_IP must be set in .env}
+      ZC_RTP_ADVERTISE_IP: ${ZC_RTP_ADVERTISE_IP:-}
+    volumes:
+      - ./turn/start.sh:/start.sh:ro
+      - ${TURN_TLS_CERT_FILE:-/dev/null}:/tls/cert.pem:ro
+      - ${TURN_TLS_KEY_FILE:-/dev/null}:/tls/key.pem:ro
+    tmpfs:
+      - /tmp:mode=1777,size=8m
+    networks: [turn]
+    ports:
+      - "${SIP_IP}:3478:3478/udp"
+      - "${SIP_IP}:3478:3478/tcp"
+      # TLS (only with a certificate); 443 gets through the most firewalls when nothing else uses it
+      - "${SIP_IP}:${TURN_TLS_PORT:-5349}:5349/tcp"
+    mem_limit: 128m
+
   # Dev web phone (JsSIP) over HTTPS on 8080 (open in ufw), using the edge's dev certificate.
   webphone:
     build: ./webphone
@@ -991,6 +1065,10 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
+
+networks:
+  # the media relay alone: it cannot reach the database or the other services
+  turn:
 
 volumes:
   zc_notify_spool:

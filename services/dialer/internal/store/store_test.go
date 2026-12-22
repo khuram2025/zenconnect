@@ -345,6 +345,34 @@ func TestSimulatedHourOnPostgres(t *testing.T) {
 	}
 }
 
+// The trunk campaign calls leave through, with its limits: the enabled default one that allows outgoing calls.
+func TestOutboundTrunk(t *testing.T) {
+	s, a := open(t)
+	ctx := context.Background()
+	ta, tb := tenant(t, a), tenant(t, a)
+	if tr, err := s.OutboundTrunk(ctx, ta); err != nil || tr != nil {
+		t.Fatalf("no trunk: %+v %v", tr, err)
+	}
+	var id string
+	if err := a.QueryRow(ctx, `INSERT INTO sip_trunks (tenant_id, name, host, username, caller_id_mode, is_default_outbound, max_channels)
+	  VALUES ($1, 'main', 'sip.carrier.example', 'u', 'passthrough', true, 30) RETURNING id::text`, ta).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := s.OutboundTrunk(ctx, ta)
+	if err != nil || tr == nil || *tr != (campaign.Trunk{ID: id, MaxChannels: 30}) {
+		t.Fatalf("trunk %+v %v", tr, err)
+	}
+	if tr, _ := s.OutboundTrunk(ctx, tb); tr != nil {
+		t.Fatalf("another tenant's trunk: %+v", tr)
+	}
+	if _, err := a.Exec(ctx, `UPDATE sip_trunks SET allow_outbound = false WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if tr, _ := s.OutboundTrunk(ctx, ta); tr != nil {
+		t.Fatalf("incoming only: %+v", tr)
+	}
+}
+
 func TestDNCMatchesForImportAndPreview(t *testing.T) {
 	s, a := open(t)
 	ctx := context.Background()

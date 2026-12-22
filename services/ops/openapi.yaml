@@ -4,7 +4,7 @@ info:
   version: 0.1.0
   description: |
     Appliance operations (build plan P6-03, P6-04, P6-09, P6-13): system status and metrics for every
-    service, documented alerts with mocked notifications, central logs, a redacted support bundle,
+    service, documented alerts with notifications, central logs, a redacted support bundle,
     backup and restore-drill status, the offline licence, and the configuration history with revert,
     export and import. Follows ADR 0003 (REST, problem+json, EdDSA JWTs with aud "ops").
 
@@ -12,8 +12,8 @@ info:
     export/import. Appliance-wide parts (services, logs, support bundle, backups, licence, site
     alerts) are for the site company's admins on a one-company appliance (ZC_DEPLOYMENT=appliance)
     and for platform_admin. Everything a company sees is under row-level security on
-    app_current_tenant(). Notifications are never sent in this release: they are rendered and kept
-    with status "mocked".
+    app_current_tenant(). E-mail notifications are sent through the company's mail account; Teams, SNMP
+    and syslog ones are only rendered and kept, with status "mocked".
 servers:
   - url: http://127.0.0.1:8110
 security:
@@ -102,7 +102,6 @@ paths:
                 type: object
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/Channel" } }
-                  delivery: { type: string, const: mocked }
     post:
       summary: Add a channel (tenant_admin); ?scope=site adds an appliance channel (site admins)
       parameters: [{ name: scope, in: query, schema: { type: string, enum: [site] } }]
@@ -133,10 +132,10 @@ paths:
   /api/v1/tenants/{tenant_id}/system/notifications:
     parameters: [{ $ref: "#/components/parameters/TenantId" }]
     get:
-      summary: Recent notifications as they would have been sent (status mocked)
+      summary: Recent notifications and what became of them
       parameters: [{ $ref: "#/components/parameters/Limit" }]
       responses:
-        "200": { description: Notifications, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { type: object } }, delivery: { type: string } } } } } }
+        "200": { description: Notifications, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Notification" } } } } } } }
   /api/v1/tenants/{tenant_id}/system/logs:
     parameters: [{ $ref: "#/components/parameters/TenantId" }]
     get:
@@ -402,7 +401,19 @@ components:
         min_severity: { type: string }
         enabled: { type: boolean }
         configured: { type: boolean }
-        delivery: { type: string, const: mocked }
+        delivery: { type: string, enum: [sent, mocked], description: "e-mail is sent; the other kinds are only written down" }
+    Notification:
+      type: object
+      properties:
+        id: { type: integer }
+        alert_id: { type: integer }
+        kind: { type: string, enum: [email, teams, snmp, syslog] }
+        channel: { type: string }
+        transition: { type: string, enum: [fired, resolved] }
+        status: { type: string, enum: [queued, sent, failed, mocked], description: "queued: waiting in the company's mail queue" }
+        error: { type: string, description: why it was not sent }
+        rendered: { type: string }
+        created_at: { type: string, format: date-time }
     LogLine:
       type: object
       properties:

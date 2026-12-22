@@ -31,7 +31,8 @@ func healthy(at time.Time) *probe.Snapshot {
 		NATS:        probe.NATS{Up: true, JetStream: true, StorageUsed: 10, StorageReserved: 1000},
 		Disks:       []probe.Disk{{Name: "data", TotalBytes: 100, FreeBytes: 60}},
 		Certs:       []probe.Cert{{Name: "edge.crt", NotAfter: at.Add(200 * 24 * time.Hour)}},
-		Trunks:      []probe.Trunk{{TenantID: acme, ID: "t1", Name: "Carrier A", State: "up"}},
+		Valkey:      probe.Valkey{UsedBytes: 10, MaxBytes: 100, Policy: "noeviction"},
+		Trunks:      []probe.Trunk{{TenantID: acme, ID: "t1", Name: "Carrier A", State: "up", MaxChannels: 10, MaxOutbound: 8, In: 2, Out: 3, UsageAt: &at}},
 		Queues:      []probe.Queue{{TenantID: acme, ID: "q1", Name: "Sales", Waiting: 1, LongestWait: 20, AgentsLoggedIn: 2, At: at}},
 		Connectors:  []probe.Connector{{TenantID: acme, ID: "c1", Name: "CRM", Kind: "hubspot", Status: "ok"}},
 		AIProviders: []probe.AIProvider{{ID: "p1", Name: "Main", Provider: "mock", Status: "ok"}},
@@ -53,15 +54,18 @@ var breakers = map[string]func(s *probe.Snapshot){
 	"nats_down":                 func(s *probe.Snapshot) { s.NATS.Up = false },
 	"nats_storage_high":         func(s *probe.Snapshot) { s.NATS.StorageUsed = 900 },
 	"valkey_down":               func(s *probe.Snapshot) { s.Services[0].State = probe.Down },
+	"session_store_full":        func(s *probe.Snapshot) { s.Valkey.UsedBytes = 85 },
 	"disk_space_low":            func(s *probe.Snapshot) { s.Disks[0].FreeBytes = 10 },
 	"disk_space_critical":       func(s *probe.Snapshot) { s.Disks[0].FreeBytes = 2 },
 	"certificate_expiring":      func(s *probe.Snapshot) { s.Certs[0].NotAfter = s.At.Add(10 * 24 * time.Hour) },
 	"certificate_expired":       func(s *probe.Snapshot) { s.Certs[0].NotAfter = s.At.Add(-time.Hour) },
 	"certificate_unreadable":    func(s *probe.Snapshot) { s.Certs[0].Error = "not a PEM certificate" },
 	"trunk_down":                func(s *probe.Snapshot) { s.Trunks[0].State, s.Trunks[0].Detail = "failed", "403 Forbidden" },
+	"trunk_lines_full":          func(s *probe.Snapshot) { s.Trunks[0].In = 7 },
 	"queue_below_target":        func(s *probe.Snapshot) { s.Queues[0].BelowTarget = []string{"service_level"} },
 	"queue_waiting_high":        func(s *probe.Snapshot) { s.Queues[0].Waiting = 12 },
 	"queue_no_agents":           func(s *probe.Snapshot) { s.Queues[0].AgentsLoggedIn = 0 },
+	"queue_updates_stopped":     func(s *probe.Snapshot) { s.Queues[0].At = s.At.Add(-2 * time.Minute) },
 	"ai_provider_failing":       func(s *probe.Snapshot) { s.AIProviders[0].Status, s.AIProviders[0].Detail = "failed", "401" },
 	"connector_down":            func(s *probe.Snapshot) { s.Connectors[0].Status = "auth_failed" },
 	"backup_failed": func(s *probe.Snapshot) {
@@ -271,6 +275,67 @@ func TestRestartKeepsOpenAlerts(t *testing.T) {
 	}
 	if len(ms.Alerts) != 1 || ms.Alerts[0].State != "resolved" {
 		t.Fatalf("store: %+v", ms.Alerts)
+	}
+}
+
+// An alert stays open while its source cannot be read: that says nothing about the condition.
+func TestUnreadSourceDoesNotResolve(t *testing.T) {
+	e := &Engine{Rules: Rules(), T: DefaultThresholds(), Store: &MemStore{}}
+	ctx := context.Background()
+	for _, at := range []time.Time{t0, t0.Add(3 * time.Minute)} {
+		s := healthy(at)
+		s.Trunks[0].State = "down"
+		s.Services[2].State = probe.Down
+		e.Evaluate(ctx, s)
+	}
+	if n := len(e.Open()); n != 2 {
+		t.Fatalf("open: %+v", e.Open())
+	}
+	s := healthy(t0.Add(4 * time.Minute))
+	s.Trunks, s.CompaniesUnread = nil, true
+	s.Services[2].State = probe.Unknown
+	if tr, _ := e.Evaluate(ctx, s); hasRule(tr, "resolved", "trunk_down") || hasRule(tr, "resolved", "service_down") {
+		t.Fatalf("resolved without having looked: %+v", tr)
+	}
+	tr, _ := e.Evaluate(ctx, healthy(t0.Add(5*time.Minute)))
+	if !hasRule(tr, "resolved", "trunk_down") || !hasRule(tr, "resolved", "service_down") {
+		t.Fatalf("did not resolve: %+v", tr)
+	}
+}
+
+// Figures that cannot be trusted raise nothing, and a store that removes sign-ins alerts below 80%.
+func TestTrunkLinesAndSessionStoreLimits(t *testing.T) {
+	rule := func(id string) Rule {
+		for _, r := range Rules() {
+			if r.ID == id {
+				return r
+			}
+		}
+		t.Fatalf("no rule %s", id)
+		return Rule{}
+	}
+	holds := func(id string, change func(s *probe.Snapshot)) bool {
+		s := healthy(t0)
+		change(s)
+		return len(rule(id).Eval(s, DefaultThresholds())) > 0
+	}
+	old := t0.Add(-time.Minute)
+	for name, c := range map[string]struct {
+		id     string
+		change func(s *probe.Snapshot)
+		want   bool
+	}{
+		"outgoing limit":      {"trunk_lines_full", func(s *probe.Snapshot) { s.Trunks[0].In, s.Trunks[0].Out = 0, 8 }, true},
+		"no limit set":        {"trunk_lines_full", func(s *probe.Snapshot) { s.Trunks[0].In, s.Trunks[0].MaxChannels = 90, 0 }, false},
+		"old report":          {"trunk_lines_full", func(s *probe.Snapshot) { s.Trunks[0].In, s.Trunks[0].UsageAt = 10, &old }, false},
+		"never reported":      {"trunk_lines_full", func(s *probe.Snapshot) { s.Trunks[0].In, s.Trunks[0].UsageAt = 10, nil }, false},
+		"sign-ins removed":    {"session_store_full", func(s *probe.Snapshot) { s.Valkey.Policy, s.Valkey.Evicted = "allkeys-lru", 4 }, true},
+		"store not read":      {"session_store_full", func(s *probe.Snapshot) { s.Valkey = probe.Valkey{} }, false},
+		"empty queue is calm": {"queue_updates_stopped", func(s *probe.Snapshot) { s.Queues[0].Waiting, s.Queues[0].At = 0, t0.Add(-5 * time.Minute) }, false},
+	} {
+		if got := holds(c.id, c.change); got != c.want {
+			t.Errorf("%s: %s holds = %v, want %v", name, c.id, got, c.want)
+		}
 	}
 }
 

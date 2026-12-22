@@ -483,6 +483,16 @@ components:
             mode: {$ref: "#/components/schemas/Mode"}
             effective_mode: {type: string, description: "what pacing does now, e.g. progressive while predictive has no room for abandons"}
             pacing_note: {type: string}
+            trunk:
+              type: object
+              description: "only when the default outgoing trunk has a call limit: how campaigns share it with normal calls"
+              properties:
+                trunk_id: {type: string}
+                known: {type: boolean, description: "false: no fresh usage report from the phone system, nothing is dialled"}
+                limit: {type: integer}
+                used: {type: integer, description: "calls on the trunk now, normal and campaign"}
+                reserve: {type: integer, description: lines campaigns leave free (DIALER_TRUNK_RESERVE_PCT)}
+                room: {type: integer, description: lines campaigns may still use}
             in_flight: {type: integer}
             waiting_live: {type: integer}
             previews_open: {type: integer}

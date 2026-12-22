@@ -15,12 +15,29 @@ on **System > Alerts** in the console, where an admin can acknowledge it.
 ## Notifications
 
 Admins add notification channels on **System > Alerts > Channels**: email, Microsoft Teams, SNMP trap and
-syslog, each with a minimum severity. In this build every channel is a **mock**: the message is
-rendered exactly as it would be sent (email subject and body, Teams Adaptive Card JSON, SNMP trap
-varbinds under the placeholder enterprise OID 1.3.6.1.4.1.65535, RFC 5424 syslog line) and stored
-in `ops_notifications` with status `mocked`, but nothing leaves the appliance. A Teams webhook URL is a
-secret and is never shown back or exported. Every transition is also published on the event bus as
-`zc.<tenant>.ops.alert_fired` / `zc.<tenant>.ops.alert_resolved`.
+syslog, each with a minimum severity.
+
+- **Email is sent**, through the mail account the company set up under SMTP & email
+  (migration 145). ops puts the message in the company's mail queue and web-admin delivers it, trying again
+  when the mail server refuses. The appliance's own alerts use the account of the site company:
+  `ZC_SITE_COMPANY_ID` or `ZC_SITE_COMPANY` (its short name), or the oldest company on a one-company
+  appliance. With several companies (`ZC_DEPLOYMENT=multi`) set one of them, or they are not sent.
+- **Teams, SNMP and syslog are only written down** (status `mocked`): the message is rendered exactly as it
+  would be sent (Teams Adaptive Card JSON, SNMP trap varbinds under the placeholder enterprise OID
+  1.3.6.1.4.1.65535, RFC 5424 syslog line) but nothing leaves the appliance.
+
+Every message is kept in `ops_notifications`: `queued` (with the mail queue), `sent`, `failed` with the
+reason (for example e-mail delivery is off), or `mocked`. A Teams webhook URL is a secret and is never shown
+back or exported. Every transition is also published on the event bus as `zc.<tenant>.ops.alert_fired` /
+`zc.<tenant>.ops.alert_resolved`.
+
+An alert that the database is down can be neither stored nor sent, because the mail queue is in the database,
+and nothing is sent while web-admin is down (the messages go out when it is back). Watch `/metrics` from
+another machine to hear about those.
+
+FreeSWITCH, Kamailio, RTPEngine and the media gateway run on the host network, out of reach of the ops
+container. The small `ops-host` service checks them from there every 10 seconds and reports over the event
+bus. If it falls silent, they show as unknown and `monitoring_source_error` fires.
 
 ## Thresholds
 
@@ -70,125 +87,140 @@ Queue targets themselves are set per queue (service level goal and abandon limit
    - Holds for: 30 seconds
    - What to do: Nobody can sign in to the console while it is down. Check the valkey container.
 
+8. **`session_store_full`** (critical) The session store is nearly full.
+   - When: The sign-ins in Valkey use 80% of its memory limit, or it has removed some to make room.
+   - Holds for: 1 minute
+   - What to do: When it is full nobody can sign in; people already signed in stay. Raise VALKEY_MAXMEMORY (and VALKEY_MEM_LIMIT to twice that) and restart valkey: sign-ins are kept on disk. If it removed sign-ins, its maxmemory-policy must be noeviction.
+
 ### Host
 
-8. **`disk_space_low`** (warning) Disk space low.
+9. **`disk_space_low`** (warning) Disk space low.
    - When: Less than 15% of a disk is free.
    - Holds for: 5 minutes
    - What to do: Recordings and backups use most space. Check the recording retention, move old backups to other storage, or add disk.
 
-9. **`disk_space_critical`** (critical) Disk nearly full.
+10. **`disk_space_critical`** (critical) Disk nearly full.
    - When: Less than 5% of a disk is free.
    - Holds for: 1 minute
    - What to do: The database and recordings stop writing when the disk fills. Free space now (old backups first), then fix the cause.
 
-10. **`certificate_expiring`** (warning) A certificate expires soon.
+11. **`certificate_expiring`** (warning) A certificate expires soon.
    - When: A certificate the appliance serves expires within 30 days.
    - Holds for: at once
    - What to do: Renew it (deploy/compose/certs.sh for the built-in ones, or install the company's certificate) and restart the edge.
 
-11. **`certificate_expired`** (critical) A certificate has expired.
+12. **`certificate_expired`** (critical) A certificate has expired.
    - When: A certificate the appliance serves is past its expiry date.
    - Holds for: at once
    - What to do: Phones, browsers and trunks refuse expired certificates. Renew it now.
 
-12. **`certificate_unreadable`** (warning) A certificate cannot be read.
+13. **`certificate_unreadable`** (warning) A certificate cannot be read.
    - When: A certificate file is missing or not a valid certificate.
    - Holds for: at once
    - What to do: Check the file in the certs directory; regenerate it with certs.sh.
 
 ### Telephony
 
-13. **`trunk_down`** (critical) A SIP trunk is down.
-   - When: A trunk's registration or keep-alive fails (state down or failed).
+14. **`trunk_down`** (critical) A SIP trunk is down.
+   - When: A trunk's registration fails, its carrier stopped answering the regular check, or its line has no link. A trunk that still carries calls is not down.
    - Holds for: 2 minutes
    - What to do: Calls over this trunk fail or move to the next one in the fallback order. Check Lines > Trunk health for the carrier's answer (e.g. 403 = credentials).
 
+15. **`trunk_lines_full`** (warning) All lines of a SIP trunk are in use.
+   - When: The calls on a trunk reach the number the carrier allows (in total, or outgoing).
+   - Holds for: 1 minute
+   - What to do: New calls on this trunk are refused until one ends. If it happens often, order more channels from the carrier and raise the trunk's limit. Campaigns leave a share free for normal calls (DIALER_TRUNK_RESERVE_PCT).
+
 ### Contact center
 
-14. **`queue_below_target`** (warning) A queue misses its target.
+16. **`queue_below_target`** (warning) A queue misses its target.
    - When: A queue's service level is below its goal, or its abandon rate above its limit (judged by the queue router from 10 contacts a day).
    - Holds for: at once
    - What to do: See the wallboard: add agents to the queue or move skills. The alert clears when the queue is on target again.
 
-15. **`queue_waiting_high`** (warning) Many contacts waiting.
+17. **`queue_waiting_high`** (warning) Many contacts waiting.
    - When: 10 or more contacts wait in a queue, or the longest has waited 5 minutes.
    - Holds for: 2 minutes
    - What to do: Open the wallboard. Bring agents back from away, or turn on overflow or callbacks for the queue.
 
-16. **`queue_no_agents`** (critical) Contacts waiting with no agent signed in.
+18. **`queue_no_agents`** (critical) Contacts waiting with no agent signed in.
    - When: A queue has contacts waiting and no agent logged in to it.
    - Holds for: 2 minutes
    - What to do: Nobody can answer these contacts. Sign agents in, or set the queue's overflow when no agents.
 
+19. **`queue_updates_stopped`** (critical) A queue with contacts waiting has gone silent.
+   - When: The queue router reported contacts waiting (it does so every 5 seconds) and then nothing for a minute.
+   - Holds for: at once
+   - What to do: The router may be stuck, and callers may wait without being offered to anyone. Check the acd service and the event bus on System status; `docker compose restart acd` puts waiting calls back in their queues.
+
 ### AI
 
-17. **`ai_provider_failing`** (warning) An AI provider is failing.
+20. **`ai_provider_failing`** (warning) An AI provider is failing.
    - When: An AI provider key fails its test (AI settings).
    - Holds for: at once
    - What to do: AI features fall back to the next model in the list. Check the key and the provider's status in AI settings.
 
 ### Integrations
 
-18. **`connector_down`** (warning) A connected system is unreachable.
+21. **`connector_down`** (warning) A connected system is unreachable.
    - When: A connection's health check fails (unreachable, error or sign-in refused).
    - Holds for: 2 minutes
    - What to do: Screen pops and AI actions on that system stop. Open Integrations for the reason; renew credentials if sign-in was refused.
 
 ### Backups
 
-19. **`backup_failed`** (critical) The last backup failed.
+22. **`backup_failed`** (critical) The last backup failed.
    - When: The latest scheduled backup did not finish.
    - Holds for: at once
    - What to do: See System > Backups for the error (often disk space or the backup target not mounted). Run `zenctl backup --scheduled` by hand once fixed.
 
-20. **`backup_overdue`** (warning) No recent backup.
+23. **`backup_overdue`** (warning) No recent backup.
    - When: No backup has succeeded for 26 hours (backups run daily).
    - Holds for: at once
    - What to do: Check that the backup timer runs (`systemctl list-timers zenconnect-backup`) and that the target is mounted.
 
-21. **`backups_not_configured`** (info) Scheduled backups are not set up.
+24. **`backups_not_configured`** (info) Scheduled backups are not set up.
    - When: No scheduled backup has ever reported to this appliance.
    - Holds for: at once
    - What to do: Set up the backup policy and timers (docs/runbooks/backup-restore.md, section 1).
 
-22. **`restore_test_failed`** (critical) The restore drill failed.
+25. **`restore_test_failed`** (critical) The restore drill failed.
    - When: The latest monthly restore drill could not restore and check the newest backup.
    - Holds for: at once
    - What to do: A backup that does not restore is no backup. See the drill's report on System > Backups, fix it, and run `zenctl restore-test` again.
 
-23. **`restore_test_overdue`** (warning) No restore drill this month.
+26. **`restore_test_overdue`** (warning) No restore drill this month.
    - When: Backups run but no restore drill has passed for 35 days.
    - Holds for: at once
    - What to do: Check the monthly timer (`systemctl list-timers zenconnect-restore-test`) or run `zenctl restore-test`.
 
 ### Licence
 
-24. **`licence_expiring`** (warning) The licence expires soon, or a limit is near.
+27. **`licence_expiring`** (warning) The licence expires soon, or a limit is near.
    - When: The licence expires within 30 days, or 90% of a licensed limit is in use.
    - Holds for: at once
    - What to do: Ask your supplier for a renewed licence and install it in System > Licence.
 
-25. **`licence_breach`** (critical) The licence has expired or a limit is exceeded.
+28. **`licence_breach`** (critical) The licence has expired or a limit is exceeded.
    - When: The licence is past its expiry date, over a limit, or issued for other hardware. Calls continue; after 30 days nothing more can be added.
    - Holds for: at once
    - What to do: Install a new licence in System > Licence. Calls and chats are never cut by the licence.
 
-26. **`licence_missing`** (info) No licence installed.
+29. **`licence_missing`** (info) No licence installed.
    - When: No licence file is installed (evaluation).
    - Holds for: at once
    - What to do: Install the licence file from your supplier in System > Licence.
 
 ### Security
 
-27. **`audit_chain_broken`** (critical) The audit log was changed.
+30. **`audit_chain_broken`** (critical) The audit log was changed.
    - When: The latest audit-chain check found a changed, removed or inserted entry.
    - Holds for: at once
    - What to do: Treat as a security incident: the check names the first bad entry (Audit log page). Keep the database as it is and compare with the published chain heads.
 
 ### Monitoring
 
-28. **`monitoring_source_error`** (warning) Monitoring cannot read a source.
+31. **`monitoring_source_error`** (warning) Monitoring cannot read a source.
    - When: The monitor itself cannot read one of its sources (a table, a status file, the bus).
    - Holds for: 5 minutes
    - What to do: The status shown may be incomplete. The error names the source; check the ops service's logs.

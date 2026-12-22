@@ -43,6 +43,8 @@ type env struct {
 	priv   ed25519.PrivateKey
 	licKey ed25519.PrivateKey
 	dir    string
+	// superuser, for what other services write
+	adminURL string
 }
 
 func setup(t *testing.T) *env {
@@ -88,10 +90,11 @@ func setup(t *testing.T) *env {
 		Verifier: &auth.Verifier{Keys: auth.StaticKeys{"k1": pub}, Issuer: "zenconnect", Audience: "ops"},
 		DB:       db, Collector: col, Alerts: pgs, Logs: ls, Licence: lic, Backups: backups,
 		Engine: &alerts.Engine{Rules: alerts.Rules(), T: alerts.DefaultThresholds(), Store: pgs,
-			Notifier: &alerts.MockNotifier{DB: db, Hostname: "zcc-test", ConsoleURL: "https://console.test"}},
+			Notifier: &alerts.ChannelNotifier{DB: db, Hostname: "zcc-test", ConsoleURL: "https://console.test",
+				MailCompany: func(context.Context) string { return acme }}},
 		Config: &cfgsync.Service{DB: db}, Version: "test", Hostname: "zcc-test", Deployment: "appliance",
 	}
-	return &env{t: t, srv: s, h: s.Routes(), priv: priv, licKey: licPriv, dir: dir}
+	return &env{t: t, srv: s, h: s.Routes(), priv: priv, licKey: licPriv, dir: dir, adminURL: pg.AdminURL}
 }
 
 func (e *env) token(tid, sub string, roles ...string) string {
@@ -174,6 +177,71 @@ func TestAccessRules(t *testing.T) {
 	_, b = e.do("GET", base+acme+"/system/status", acmeAdmin, nil)
 	if st = decode[map[string]any](t, b); st["services"] == nil {
 		t.Errorf("site admin lacks services: %s", b)
+	}
+}
+
+// An e-mail channel's alert reaches the company's mail queue (145), and its state there shows in the console.
+// While the company's e-mail is off the console says so instead of pretending.
+func TestAlertEmailGoesToTheMailQueue(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, e.adminURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	adm := e.token(acme, alice, "tenant_admin")
+	base := "/api/v1/tenants/" + acme
+	if code, b := e.do("POST", base+"/system/channels?scope=site", adm, map[string]any{"kind": "email", "name": "On call", "target": "oncall@example.test"}); code != 201 || !strings.Contains(string(b), `"delivery":"sent"`) {
+		t.Fatalf("channel: %d %s", code, b)
+	}
+	type note struct {
+		Status, Error, Transition, Rendered string
+	}
+	latest := func() note {
+		t.Helper()
+		_, b := e.do("GET", base+"/system/notifications", adm, nil)
+		l := decode[struct {
+			Items []note `json:"items"`
+		}](t, b).Items
+		if len(l) == 0 {
+			t.Fatalf("no notification: %s", b)
+		}
+		return l[0]
+	}
+	fire := alerts.Alert{Rule: "backup_failed", Subject: "backup", Severity: "critical", State: "firing", Summary: "Backup failed: no space left", StartedAt: time.Now(), LastSeenAt: time.Now()}
+	if err := e.srv.Alerts.Fire(ctx, &fire); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.Engine.Notifier.Notify(ctx, fire, "fired")
+	if n := latest(); n.Status != "failed" || !strings.Contains(n.Error, "e-mail delivery is off") {
+		t.Fatalf("mail off: %+v", n)
+	}
+	if _, err := c.Exec(ctx, "INSERT INTO zc_company_mail (tenant_id, settings) VALUES ($1, '{\"enabled\": true}')", acme); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.Engine.Notifier.Notify(ctx, fire, "resolved")
+	if n := latest(); n.Status != "queued" || n.Error != "" || n.Transition != "resolved" {
+		t.Fatalf("mail on: %+v", n)
+	}
+	var kind, to, subject, body string
+	if err := c.QueryRow(ctx, "SELECT kind, payload->>'to', payload->>'subject', payload->>'body' FROM zc_mail_outbox WHERE tenant_id = $1", acme).Scan(&kind, &to, &subject, &body); err != nil {
+		t.Fatal(err)
+	}
+	if kind != "ops_alert" || to != "oncall@example.test" || subject != "[ZenConnect CRITICAL] RESOLVED Backup failed: no space left" || !strings.Contains(body, "https://console.test/system") {
+		t.Fatalf("queued mail: %s %s %q %q", kind, to, subject, body)
+	}
+	if _, err := c.Exec(ctx, "UPDATE zc_mail_outbox SET status = 'accepted'"); err != nil {
+		t.Fatal(err)
+	}
+	if n := latest(); n.Status != "sent" {
+		t.Fatalf("delivered: %+v", n)
+	}
+	if _, err := c.Exec(ctx, "UPDATE zc_mail_outbox SET status = 'failed', reason = 'SMTP refused the sender or recipient.'"); err != nil {
+		t.Fatal(err)
+	}
+	if n := latest(); n.Status != "failed" || n.Error != "SMTP refused the sender or recipient." {
+		t.Fatalf("refused: %+v", n)
 	}
 }
 

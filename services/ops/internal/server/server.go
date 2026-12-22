@@ -429,6 +429,14 @@ func hint(kind, target string) string {
 	return host + "/…"
 }
 
+// delivery says what happens to a kind of channel's messages: "sent", or "mocked" (written down only).
+func delivery(kind string) string {
+	if alerts.Sends(kind) {
+		return "sent"
+	}
+	return "mocked"
+}
+
 func (s *Server) channelList(w http.ResponseWriter, r *http.Request) {
 	tid := r.PathValue("tenant_id")
 	cs, err := alerts.Channels(r.Context(), s.DB, s.scopeFor(r, tid))
@@ -436,15 +444,18 @@ func (s *Server) channelList(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, r, err)
 		return
 	}
-	if cs == nil {
-		cs = []alerts.Channel{}
+	type item struct {
+		alerts.Channel
+		Delivery string `json:"delivery"`
 	}
-	for i := range cs {
-		if cs[i].Kind == "teams" {
-			cs[i].Target = ""
+	items := make([]item, 0, len(cs))
+	for _, c := range cs {
+		if c.Kind == "teams" {
+			c.Target = ""
 		}
+		items = append(items, item{c, delivery(c.Kind)})
 	}
-	writeJSON(w, 200, map[string]any{"items": cs, "delivery": "mocked"})
+	writeJSON(w, 200, map[string]any{"items": items})
 }
 
 func readJSON(r *http.Request, v any, max int64) error {
@@ -507,7 +518,7 @@ func (s *Server) channelCreate(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, r, err)
 		return
 	}
-	writeJSON(w, 201, map[string]any{"id": id, "kind": kind, "name": name, "target_hint": hint(kind, target), "min_severity": minSev, "enabled": enabled, "delivery": "mocked"})
+	writeJSON(w, 201, map[string]any{"id": id, "kind": kind, "name": name, "target_hint": hint(kind, target), "min_severity": minSev, "enabled": enabled, "delivery": delivery(kind)})
 }
 
 func deref(p *string) string {
@@ -623,21 +634,26 @@ func (s *Server) notificationList(w http.ResponseWriter, r *http.Request) {
 		AlertID    int64     `json:"alert_id"`
 		Kind       string    `json:"kind"`
 		Transition string    `json:"transition"`
-		Status     string    `json:"status"`
+		Status     string    `json:"status"` // queued (with the mail service), sent, failed, mocked
+		Error      string    `json:"error,omitempty"`
 		Rendered   string    `json:"rendered"`
 		CreatedAt  time.Time `json:"created_at"`
 		Channel    string    `json:"channel"`
 	}
 	items := []item{}
 	err := s.DB.Tx(r.Context(), s.scopeFor(r, tid), func(tx pgx.Tx) error {
-		rows, err := tx.Query(r.Context(), `SELECT n.id, n.alert_id, n.kind, n.transition, n.status, n.rendered, n.created_at, coalesce(c.name, '')
-			FROM ops_notifications n LEFT JOIN ops_notify_channels c ON c.id = n.channel_id ORDER BY n.id DESC LIMIT 100`)
+		// An e-mail's state is the mail queue's (kept 30 days there).
+		rows, err := tx.Query(r.Context(), `SELECT n.id, n.alert_id, n.kind, n.transition,
+				CASE m.status WHEN 'accepted' THEN 'sent' WHEN 'failed' THEN 'failed' WHEN 'cancelled' THEN 'failed' ELSE n.status END,
+				coalesce(n.error, m.reason, ''), n.rendered, n.created_at, coalesce(c.name, '')
+			FROM ops_notifications n LEFT JOIN ops_notify_channels c ON c.id = n.channel_id
+			LEFT JOIN zc_mail_outbox m ON m.tenant_id = n.mail_tenant AND m.id = n.mail_id ORDER BY n.id DESC LIMIT 100`)
 		if err != nil {
 			return err
 		}
 		items, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (item, error) {
 			var x item
-			err := r.Scan(&x.ID, &x.AlertID, &x.Kind, &x.Transition, &x.Status, &x.Rendered, &x.CreatedAt, &x.Channel)
+			err := r.Scan(&x.ID, &x.AlertID, &x.Kind, &x.Transition, &x.Status, &x.Error, &x.Rendered, &x.CreatedAt, &x.Channel)
 			return x, err
 		})
 		return err
@@ -646,7 +662,7 @@ func (s *Server) notificationList(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, r, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "delivery": "mocked"})
+	writeJSON(w, 200, map[string]any{"items": items})
 }
 
 // --- logs and support bundle ---

@@ -37,6 +37,9 @@ func DisableLab() {
 	delete(byISO, LabISO)
 }
 
+// IsLab reports whether an E.164 number is a lab number (always false when lab numbers are off).
+func IsLab(e164 string) bool { return isLab(strings.TrimPrefix(e164, "+")) }
+
 func isLab(digits string) bool {
 	return labDigits != "" && strings.HasPrefix(digits, labDigits)
 }

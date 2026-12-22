@@ -220,6 +220,8 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 		problem(w, 409, "wrong_mode", "Not possible in this campaign's mode", "")
 	case errors.Is(err, campaign.ErrAlreadyDialed):
 		problem(w, 409, "already_done", "Already done", err.Error())
+	case errors.Is(err, campaign.ErrLinesBusy):
+		problem(w, 409, "lines_busy", "All lines for campaign calls are in use. Try again in a moment", "")
 	case errors.Is(err, campaign.ErrNotYours):
 		problem(w, 403, "forbidden", "This preview belongs to another agent", "")
 	case errors.Is(err, campaign.ErrBadRequest):

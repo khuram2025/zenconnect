@@ -7,6 +7,9 @@
 #               docs/migrations-draft/ do not reuse an applied number
 #   identity    ADR 0025: no shared static AI gateway token anywhere; every service that calls the
 #               gateway on its own has a signing key wired in the stack file
+#   limits      every service's database pool fits max_connections and the database's memory limit, and
+#               the session store never evicts a sign-in (ci/check-limits.mjs)
+#   nightly     every tests/*_test.sh has a place in the nightly run or a reason to stay out (tests/nightly.list)
 # Needs node (npx) and python3 with PyYAML (installed into a throw-away venv when missing).
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -88,6 +91,12 @@ sys.exit(1 if problems else 0)
 PY
 then bad "identity: stack file breaks ADR 0025 (see above)"; id_failed=1; fi
 [ $id_failed = 0 ] && ok "identity: no static gateway token; signing keys wired for every gateway caller"
+
+# --- limits that only add up across services -------------------------------------------------
+if out=$(node ci/check-limits.mjs); then ok "$out"; else echo "$out"; bad "limits: the stack file's limits do not fit the services (see above)"; fi
+
+# --- nightly run -----------------------------------------------------------------------------
+if out=$(bash ci/nightly.sh check); then ok "$out"; else echo "$out"; bad "nightly: tests/nightly.list is out of step with tests/"; fi
 
 # P7-01: the acceptance journey map names only checks and browser tests that exist.
 if out=$(bash tests/journeys_test.sh --lint 2>&1); then ok "$out"; else echo "$out"; bad "journeys: tests/journeys/journeys.json is out of step with the tests"; fi
