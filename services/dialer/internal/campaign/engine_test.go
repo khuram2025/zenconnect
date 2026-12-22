@@ -16,6 +16,7 @@ type fakePlacer struct {
 	dials []DialRequest
 	origs []OriginateRequest
 	reply Reply
+	noID  bool // the agent has several phones: the reply cannot name the call yet
 }
 
 func (f *fakePlacer) Dial(_ context.Context, _ string, r DialRequest) Reply {
@@ -34,6 +35,9 @@ func (f *fakePlacer) Originate(_ context.Context, _ string, r OriginateRequest) 
 	f.origs = append(f.origs, r)
 	if f.reply.Code != "" {
 		return f.reply
+	}
+	if f.noID {
+		return Reply{OK: true}
 	}
 	return Reply{OK: true, CallID: fmt.Sprintf("call-%d", len(f.origs))}
 }
@@ -379,6 +383,27 @@ func TestPreviewFlow(t *testing.T) {
 	h.e.Tick(ctx)
 	if gx, _ := h.st.GetAttempt(ctx, "t", x.ID); gx.Outcome != OutSkipped || gx.BlockReason != "preview_timeout" {
 		t.Fatalf("timeout %+v", gx)
+	}
+}
+
+// Several phones of the agent ring: the call id comes with the first event, matched by origin.record_id.
+func TestPreviewCallIDFromTheFirstEvent(t *testing.T) {
+	h := newHarness(t, "preview", 1)
+	h.pl.noID = true
+	ctx := context.Background()
+	a, _, err := h.e.PreviewNext(ctx, "c1", "1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.e.PreviewDial(ctx, a.ID, "1001"); err != nil {
+		t.Fatal(err)
+	}
+	h.ev("answered", "phone-2", func(e *CallEvent) { e.AttemptID = a.ID })
+	h.now = h.now.Add(time.Minute)
+	h.ev("ended", "phone-2", nil)
+	got, err := h.st.GetAttempt(ctx, "t", a.ID)
+	if err != nil || got.CallID != "phone-2" || got.Outcome != OutPreviewEnded {
+		t.Fatalf("attempt %+v (%v)", got, err)
 	}
 }
 
