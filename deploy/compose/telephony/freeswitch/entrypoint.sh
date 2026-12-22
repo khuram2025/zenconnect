@@ -24,6 +24,15 @@ ACL="$CONF/autoload_configs/acl.conf.xml"
 grep -q 'name="zen_edge"' "$ACL" \
   || sed -i "s|<network-lists>|<network-lists>\n    <list name=\"zen_edge\" default=\"deny\">\n      <node type=\"allow\" cidr=\"${SIP_IP}/32\"/>\n    </list>|" "$ACL"
 
+# Size of the phone system (docs/ops/sizing.md). A call between two phones is two sessions and takes two audio
+# ports (even numbers) for each.
+SW="$CONF/autoload_configs/switch.conf.xml"
+sed -i -E \
+  -e "s|(<param name=\"max-sessions\" value=\")[0-9]+|\1${FS_MAX_SESSIONS:-1000}|" \
+  -e "s|(<param name=\"sessions-per-second\" value=\")[0-9]+|\1${FS_SESSIONS_PER_SECOND:-30}|" \
+  -e "s|(<param name=\"rtp-start-port\" value=\")[0-9]+|\1${FS_RTP_PORT_MIN:-20000}|" \
+  -e "s|(<param name=\"rtp-end-port\" value=\")[0-9]+|\1${FS_RTP_PORT_MAX:-21999}|" "$SW"
+
 # CDRs to PostgreSQL.
 sed -e "s|__DB_NAME__|${POSTGRES_DB}|" -e "s|__DB_PASSWORD__|${FS_CDR_DB_PASSWORD}|" \
   "$CONF/autoload_configs/cdr_pg_csv.conf.xml.tpl" > "$CONF/autoload_configs/cdr_pg_csv.conf.xml"

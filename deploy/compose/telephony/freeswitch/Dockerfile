@@ -56,7 +56,7 @@ RUN cd /etc/freeswitch \
  && sed -i -E 's|<gateways>|<gateways>\n    <X-PRE-PROCESS cmd="include" data="/etc/freeswitch/zen/gateways/*.xml"/>|' $P \
  && [ "$(grep -c 'zen/gateways/' $P)" = 1 ] \
  && grep -q 'zen/gateways/\*.xml' $P \
- # FreeSWITCH RTP on loopback, outside the RTPEngine range.
+ # FreeSWITCH RTP on loopback, outside the RTPEngine range (the entrypoint sets the final numbers).
  && sed -i -E 's|<!-- *<param name="rtp-start-port" value="[0-9]+"/> *-->|<param name="rtp-start-port" value="20000"/>|; s|<!-- *<param name="rtp-end-port" value="[0-9]+"/> *-->|<param name="rtp-end-port" value="20999"/>|' \
       autoload_configs/switch.conf.xml \
  && grep -q 'rtp-start-port" value="20000"' autoload_configs/switch.conf.xml \

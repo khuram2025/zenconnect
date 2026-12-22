@@ -13,6 +13,7 @@ umask 077
 sed -e "s|__SIP_IP__|${SIP_IP}|g" -e "s|__FS_PORT__|${FS_PORT}|g" \
     -e "s|__DB_URL__|${DB_URL}|g" -e "s|__AUTH_SECRET__|${KAM_AUTH_SECRET}|g" \
     -e "s|__TOPOH_KEY__|${KAM_TOPOH_KEY}|g" \
+    -e "s|__CHILDREN__|${KAM_CHILDREN:-4}|g" -e "s|__TCP_CHILDREN__|${KAM_TCP_CHILDREN:-4}|g" \
   /etc/kamailio/kamailio.cfg.tpl > /etc/kamailio/kamailio.cfg
 
 # Certificate signed by this install's CA (deploy/compose/certs.sh), mounted read-only.
