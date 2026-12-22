@@ -18,6 +18,8 @@ debug=2
 log_stderror=yes
 log_facility=LOG_LOCAL0
 children=__CHILDREN__
+# 16 waits at the gate, the way to FreeSWITCH and 3 more tries there
+max_branches=20
 tcp_children=__TCP_CHILDREN__
 auto_aliases=no
 listen=udp:__SIP_IP__:5060
@@ -240,6 +242,9 @@ route[TO_PBX] {
 
 route[GATE] {
 	if ($sht(zcgate=>mode) == $null) return;
+	# No answer at all: this edge restarts in a moment, and the phone repeats the request until
+	# the new one answers. (A held call would be lost with this process.)
+	if ($sht(zcgate=>mode) == "silent") exit;
 	if ($sht(zcgate=>mode) == "refuse") {
 		$var(em) = $rU + "@" + $rd;
 		# with one digit in front, for companies that dial 9 or 0 for a line
@@ -251,12 +256,14 @@ route[GATE] {
 	}
 	if ($avp(held) == $null) $avp(held) = 0;
 	$avp(held) = $avp(held) + 1;
-	if ($avp(held) > 40) {
+	# Each wait uses up one of the call's branches (max_branches): 5 of 1 s, then 11 of 3 s, 38 s in all.
+	if ($avp(held) > 16) {
 		append_to_reply("Retry-After: 30\r\n");
 		send_reply("503", "Update in progress");
 		exit;
 	}
-	async_route("HELD", "1");
+	if ($avp(held) > 5) async_route("HELD", "3");
+	else async_route("HELD", "1");
 	exit;
 }
 

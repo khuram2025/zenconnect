@@ -5,6 +5,10 @@
 //	zenctl verify  <bundle.zcb>                                    check a bundle's signature and contents
 //	zenctl install <bundle.zcb> [--set KEY=VALUE ...]              first install (offline)
 //	zenctl update  <bundle.zcb> [--allow-downgrade]                update; rolls back automatically on failure
+//	zenctl update  <bundle.zcb> --rolling [rollout flags]          update without cutting calls
+//	zenctl rollout [rollout flags] [--stack DIR [--project P] [-f FILE ...]] [service ...]
+//	                                                               replace changed services without cutting calls
+//	    rollout flags: --max-wait 30m, --refuse-after 0, --force, --dry-run (rollout only)
 //	zenctl recover                                                 finish/undo an interrupted update (boot)
 //	zenctl start | stop                                            start (after recover) or stop the stack
 //	zenctl status                                                  installed version, phase, history
@@ -34,6 +38,7 @@ import (
 	"github.com/khuram2025/zenconnect/deploy/appliance/zenctl/internal/appliance"
 	"github.com/khuram2025/zenconnect/deploy/appliance/zenctl/internal/bundle"
 	"github.com/khuram2025/zenconnect/deploy/appliance/zenctl/internal/docker"
+	"github.com/khuram2025/zenconnect/deploy/appliance/zenctl/internal/rollout"
 	"github.com/khuram2025/zenconnect/deploy/appliance/zenctl/internal/sign"
 	"github.com/khuram2025/zenconnect/deploy/appliance/zenctl/keys"
 )
@@ -58,12 +63,15 @@ func main() {
 		if errors.Is(err, appliance.ErrRolledBack) {
 			os.Exit(3)
 		}
+		if errors.Is(err, rollout.ErrBusy) {
+			os.Exit(4)
+		}
 		os.Exit(1)
 	}
 }
 
 func usage() error {
-	return errors.New("usage: zenctl [--root DIR] [--keys-dir DIR] [--bin-dir DIR] <keygen|bundle|verify|install|update|recover|start|stop|status|backup|restore-test|restore|version> ...")
+	return errors.New("usage: zenctl [--root DIR] [--keys-dir DIR] [--bin-dir DIR] <keygen|bundle|verify|install|update|rollout|recover|start|stop|status|backup|restore-test|restore|version> ...")
 }
 
 func run(args []string) error {
@@ -138,11 +146,19 @@ func run(args []string) error {
 	case "update":
 		fs := flag.NewFlagSet("update", flag.ContinueOnError)
 		down := fs.Bool("allow-downgrade", false, "allow installing an older or equal version")
-		b, err := oneArg(fs, rest, "zenctl update <bundle.zcb> [--allow-downgrade]")
+		rolling := fs.Bool("rolling", false, "replace the services without cutting calls")
+		ro := rolloutFlags(fs)
+		b, err := oneArg(fs, rest, "zenctl update <bundle.zcb> [--allow-downgrade] [--rolling [--max-wait 30m] [--refuse-after 10m] [--force]]")
 		if err != nil {
 			return err
 		}
-		return m.Update(ctx, b, appliance.UpdateOptions{AllowDowngrade: *down})
+		opt := appliance.UpdateOptions{AllowDowngrade: *down}
+		if *rolling {
+			opt.Rolling = ro
+		}
+		return m.Update(ctx, b, opt)
+	case "rollout":
+		return cmdRollout(ctx, m, rest)
 	case "recover":
 		return m.Recover(ctx)
 	case "start":
@@ -237,6 +253,68 @@ func run(args []string) error {
 	}
 	return usage()
 }
+
+func rolloutFlags(fs *flag.FlagSet) *rollout.Options {
+	o := &rollout.Options{}
+	fs.DurationVar(&o.MaxWait, "max-wait", 30*time.Minute, "how long to wait for a moment without calls")
+	fs.DurationVar(&o.RefuseAfter, "refuse-after", 0, "refuse new calls after waiting this long, except to emergency numbers (0: never)")
+	fs.BoolVar(&o.Force, "force", false, "after --max-wait, go on and cut the calls that are still up")
+	return o
+}
+
+// cmdRollout works on the installed appliance, or with --stack on any directory that holds the
+// compose project (a server that was not set up by zenctl).
+func cmdRollout(ctx context.Context, m *appliance.Manager, args []string) error {
+	fs := flag.NewFlagSet("rollout", flag.ContinueOnError)
+	opt := rolloutFlags(fs)
+	fs.BoolVar(&opt.DryRun, "dry-run", false, "only say what would be replaced, and when")
+	fs.BoolVar(&opt.Recreate, "recreate", false, "replace the named services even when nothing changed")
+	stack := fs.String("stack", "", "compose project directory (default: the installed appliance)")
+	project := fs.String("project", appliance.Product, "compose project name, with --stack")
+	var files listFlag
+	fs.Var(&files, "f", "compose file in --stack (repeatable, default docker-compose.yml and docker-compose.override.yml)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	opt.Only = fs.Args()
+	if opt.Recreate && len(opt.Only) == 0 {
+		return errors.New("--recreate needs the names of the services")
+	}
+	var rep *rollout.Report
+	var err error
+	if *stack == "" {
+		rep, err = m.Rollout(ctx, *opt)
+	} else {
+		rep, err = rolloutDir(ctx, *stack, *project, files, *opt)
+	}
+	if rep != nil {
+		out, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(out))
+	}
+	return err
+}
+
+func rolloutDir(ctx context.Context, dir, project string, files []string, opt rollout.Options) (*rollout.Report, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		files = []string{"docker-compose.yml"}
+		if _, err := os.Stat(filepath.Join(dir, "docker-compose.override.yml")); err == nil {
+			files = append(files, "docker-compose.override.yml")
+		}
+	}
+	c := &docker.Compose{Dir: dir, Log: os.Stderr, Cfg: &appliance.Config{Project: project, ComposeFiles: files,
+		Database: appliance.Database{Service: "postgres", UserEnv: "POSTGRES_USER", DBEnv: "POSTGRES_DB"}}}
+	r := &rollout.Roller{Stack: c, Plan: rollout.DefaultPlan(), Log: os.Stderr}
+	return r.Run(ctx, opt)
+}
+
+type listFlag []string
+
+func (l *listFlag) String() string     { return strings.Join(*l, ",") }
+func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 
 // oneArg parses flags that may come before or after the single positional argument.
 func oneArg(fs *flag.FlagSet, args []string, use string) (string, error) {

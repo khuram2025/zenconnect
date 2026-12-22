@@ -191,6 +191,7 @@ services:
   pbx-provisioner:
     build: ../../services/pbx-provisioner
     image: zenconnect/pbx-provisioner:dev
+    init: true  # Python as process 1 ignores the stop signal and would be killed after 10 s
     restart: unless-stopped
     # Same owner as the host files it writes (zen-generated/, secrets/), which make env records in .env.
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
@@ -228,6 +229,7 @@ services:
   pbx-control:
     build: ../../services/pbx-control
     image: zenconnect/pbx-control:dev
+    init: true  # Python as process 1 ignores the stop signal and would be killed after 10 s
     restart: unless-stopped
     network_mode: host
     environment:
@@ -289,6 +291,7 @@ services:
   media-gateway:
     build: ../../services/media-gateway
     image: zenconnect/media-gateway:dev
+    init: true  # Python as process 1 ignores the stop signal and would be killed after 10 s
     restart: unless-stopped
     network_mode: host
     environment:

@@ -25,6 +25,8 @@ type Compose struct {
 	Dir string
 	Cfg *appliance.Config
 	Log io.Writer
+
+	emergencyAt time.Time // when the edge last got the emergency numbers
 }
 
 func New(log io.Writer) appliance.RuntimeFactory {
@@ -123,14 +125,15 @@ func (c *Compose) LoadImages(ctx context.Context, tarPath string) error {
 
 func (c *Compose) RemoveImages(ctx context.Context, version string) error {
 	var out bytes.Buffer
-	if err := c.docker(ctx, ioSpec{stdout: &out}, "images", "-q", "--filter", "reference="+ImagePrefix+"/*:"+version); err != nil {
+	if err := c.docker(ctx, ioSpec{stdout: &out}, "images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", "reference="+ImagePrefix+"/*:"+version); err != nil {
 		return err
 	}
-	ids := strings.Fields(out.String())
-	if len(ids) == 0 {
+	// By name: a release shares the images it did not change with other releases.
+	names := strings.Fields(out.String())
+	if len(names) == 0 {
 		return nil
 	}
-	return c.docker(ctx, ioSpec{}, append([]string{"rmi", "-f"}, ids...)...)
+	return c.docker(ctx, ioSpec{}, append([]string{"rmi"}, names...)...)
 }
 
 func (c *Compose) Up(ctx context.Context, services []string, wait time.Duration) error {

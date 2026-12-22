@@ -46,12 +46,14 @@ variant() { # version, then commands run inside the copy
     --compose-dir "$d" --appliance-json "$d/appliance.json" --no-build >"$WORK/build-$v.log" 2>&1 \
     || { cat "$WORK/build-$v.log"; echo "bundle $v failed"; exit 1; }
 }
-step "build bundles 1.0.0, 1.1.0, 1.2.0 (broken), 1.3.0 (hangs)"
+step "build bundles 1.0.0, 1.1.0, 1.2.0 (broken), 1.3.0 (hangs), 1.4.0 and 1.5.0 (broken) for rolling updates"
 variant 1.0.0 true
 variant 1.1.0 "echo 'ALTER TABLE notes ADD COLUMN tag text;' > migrations/002_tag.sql"
 # 1.2.0 deletes data in a migration, then its app never becomes healthy: rollback must undo both.
 variant 1.2.0 "cp ../src-1.1.0/migrations/002_tag.sql migrations/ && echo 'DELETE FROM notes;' > migrations/003_wipe.sql && sed -i 's#\"/data/started\"#\"/data/never\"#' docker-compose.yml"
 variant 1.3.0 "cp ../src-1.1.0/migrations/002_tag.sql migrations/ && sed -i 's/^set -euo pipefail$/set -euo pipefail; sleep 600/' migrate.sh"
+variant 1.4.0 "cp ../src-1.1.0/migrations/002_tag.sql migrations/ && echo 'ALTER TABLE notes ADD COLUMN done boolean;' > migrations/003_done.sql && sed -i 's#echo started#echo started 1.4#' docker-compose.yml"
+variant 1.5.0 "cp ../src-1.4.0/migrations/*.sql migrations/ && sed -i 's#\"/data/started\"#\"/data/never\"#; s#echo started#echo started 1.5#' docker-compose.yml"
 grep -q never "$WORK/src-1.2.0/docker-compose.yml" || { echo "1.2.0 variant not broken as intended"; exit 1; }
 ls -lh "$DIST"
 
@@ -175,6 +177,24 @@ mv "$WORK/nas" "$WORK/nas-unmounted"
 if zc2 backup --scheduled >/dev/null 2>&1; then fail "missing target fails"; else pass "missing target fails"; fi
 last=$(ls -t "$runs"/*backup*.json | grep -v restore_test | head -1)
 [ "$(jq -r .ok "$last")" = false ] && jq -r .error "$last" | grep -q "not mounted" && pass "failed backup status written" || fail "failed backup status written"
+
+step "rolling update 1.1.0 -> 1.4.0 replaces only what changed, without stopping the rest"
+cid() { docker inspect -f '{{.Id}} {{.State.StartedAt}}' "$(docker compose -p "$PROJECT" ps -q "$1")"; }
+db_before=$(cid postgres) app_before=$(cid app)
+if zc2 update "$DIST/zenconnect-1.4.0.zcb" --rolling && [ "$(state .current "$ROOT2")" = 1.4.0 ]; then pass "rolling update to 1.4.0"; else fail "rolling update to 1.4.0"; fi
+[ "$(cid postgres)" = "$db_before" ] && [ "$(cid app)" != "$app_before" ] && pass "app replaced, database never stopped" || fail "app replaced, database never stopped"
+[ "$(docker compose -p "$PROJECT" exec -T app cat /data/started)" = "started 1.4" ] && pass "1.4.0 runs" || fail "1.4.0 runs"
+[ "$(psql1 "SELECT count(*) FROM schema_migrations WHERE version = '003_done'")" = 1 ] && pass "1.4.0 migration applied" || fail "1.4.0 migration applied"
+
+step "rolling update to a broken release goes back and keeps what was written meanwhile"
+(for i in $(seq 1 40); do psql1 "INSERT INTO notes (body) VALUES ('during-$i')" >/dev/null 2>&1; echo $? ; sleep 1; done >"$WORK/writes") & writer=$!
+zc2 update "$DIST/zenconnect-1.5.0.zcb" --rolling; rc=$?
+[ $rc -eq 3 ] && [ "$(state .current "$ROOT2")" = 1.4.0 ] && [ "$(state .phase "$ROOT2")" = idle ] && pass "rolling update to broken 1.5.0 exits 3, back on 1.4.0" || fail "rolling update to broken 1.5.0 (exit $rc)"
+kill "$writer" 2>/dev/null; wait "$writer" 2>/dev/null
+n=$(grep -c '^0$' "$WORK/writes")
+[ "$n" -gt 0 ] && ! grep -qv '^0$' "$WORK/writes" && [ "$(psql1 "SELECT count(*) FROM notes WHERE body LIKE 'during-%'")" -ge "$n" ] \
+  && pass "all $n rows written during the update are kept" || fail "rows written during the update are kept"
+[ "$(cid postgres)" = "$db_before" ] && [ "$(docker compose -p "$PROJECT" exec -T app cat /data/started)" = "started 1.4" ] && pass "1.4.0 runs again, database never stopped" || fail "1.4.0 runs again"
 
 echo
 echo "================ appliance e2e summary ================"
