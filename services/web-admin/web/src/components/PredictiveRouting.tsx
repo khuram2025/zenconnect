@@ -21,12 +21,12 @@ interface Report {
 
 const MODES = [
   { value: "off", label: "Off" },
-  { value: "shadow", label: "Watch only, don't change routing" },
+  { value: "shadow", label: "Watch only" },
   { value: "on", label: "On" },
 ];
 const GOALS = [
-  { value: "resolution", label: "Callers don't have to call again" },
-  { value: "satisfaction", label: "Callers give a good survey rating" },
+  { value: "resolution", label: "Solved in one call" },
+  { value: "satisfaction", label: "Good survey rating" },
 ];
 const points = (n: number) => `${n > 0 ? "+" : ""}${n}`;
 
@@ -46,16 +46,16 @@ export function PredictiveRouting({ tid, queueId, value, onChange, error }: {
         <p className="text-[12px] text-muted-fg">When several agents are free, learns from this queue's past calls who does best with each caller, by reason, language and earlier calls. It never makes a caller wait longer or skips the required skills. Whenever it can't help, "Who gets the next call" decides.</p>
       </div>
       <div className="grid gap-4 sm:grid-cols-3">
-        <Field label="Use it" htmlFor="predictive-mode" error={fe(error, "predictive_mode")}>
+        <Field label="Use it" htmlFor="predictive-mode" hint={value.predictive_mode === "shadow" ? "Learns, but does not change who gets a call." : undefined} error={fe(error, "predictive_mode")}>
           <Select id="predictive-mode" value={value.predictive_mode} onValueChange={(v) => onChange({ predictive_mode: v as PredictiveMode })} options={MODES} />
         </Field>
         {on && (
-          <Field label="What a good call is" htmlFor="predictive-goal" hint={value.predictive_goal === "satisfaction" ? "Needs a survey after calls." : undefined} error={fe(error, "predictive_goal")}>
+          <Field label="What a good call is" htmlFor="predictive-goal" hint={value.predictive_goal === "satisfaction" ? "Needs a survey after calls." : "The caller does not call again."} error={fe(error, "predictive_goal")}>
             <Select id="predictive-goal" value={value.predictive_goal} onValueChange={(v) => onChange({ predictive_goal: v as PredictiveGoal })} options={GOALS} />
           </Field>
         )}
         {value.predictive_mode === "on" && (
-          <Field label="Callers kept on normal routing" htmlFor="predictive-control" hint="Picked at random, to measure the difference." error={fe(error, "predictive_control_pct")}>
+          <Field label="Kept on normal routing" htmlFor="predictive-control" hint="Callers picked at random, to measure the difference." error={fe(error, "predictive_control_pct")}>
             <div className="relative">
               <Input id="predictive-control" type="number" min={5} max={50} value={Number.isFinite(value.predictive_control_pct) ? value.predictive_control_pct : ""} onChange={(e) => onChange({ predictive_control_pct: e.target.value === "" ? NaN : Number(e.target.value) })} className="pr-10" />
               <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[12px] text-muted-fg">%</span>

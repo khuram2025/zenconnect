@@ -88,7 +88,7 @@ try {
   await open();
   check("off by default, nothing asked of the ACD", (await card.innerText()).includes("Off") && (await card.getByRole("status").count()) === 0 && reads === 0);
   await pick("Use it", "On");
-  check("switched on, not saved yet", await card.getByLabel("Callers kept on normal routing").inputValue() === "20");
+  check("switched on, not saved yet", await card.getByLabel("Kept on normal routing").inputValue() === "20");
   report = { ...base, mode: "off", model: null, predictive: arm(0, null), control: arm(0, null) };
   await save();
   check("saves the settings", saved[0]?.predictive_mode === "on" && saved[0]?.predictive_goal === "resolution" && saved[0]?.predictive_control_pct === 20, saved[0]);
