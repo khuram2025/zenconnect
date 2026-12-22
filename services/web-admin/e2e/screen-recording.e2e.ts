@@ -71,12 +71,12 @@ try {
   h.cfg.recordingsDir = files;
   h.cfg.recordingKeys = parseKeyRing(key, "RECORDING_KEYS");
   const recPort = port();
-  const db = new URL(process.env.TEST_PG_ADMIN_URL!);
+  const pgHost = process.env.TEST_PGHOST ?? dbi.host; // a socket folder in ci.sh
   children.push(spawn(join(work, "recordings-server"), [], {
     stdio: ["ignore", "inherit", "inherit"],
     env: {
       PATH: process.env.PATH, RECORDINGS_ADDR: `127.0.0.1:${recPort}`, RECORDINGS_DIR: files, RECORDING_KEYS: key, RECORDING_ENCRYPTION: "on",
-      DATABASE_URL: `postgres://zen_app:test-app-pass@${db.hostname}:${db.port || 5432}/${dbi.name}`, NATS_URL: `nats://127.0.0.1:${natsPort}`,
+      DATABASE_URL: `postgres://zen_app:test-app-pass@/${dbi.name}?host=${encodeURIComponent(pgHost)}&port=${dbi.port}&sslmode=disable`, NATS_URL: `nats://127.0.0.1:${natsPort}`,
       AUTH_JWKS_FILE: join(work, "jwks.json"), LOG_LEVEL: "warn",
     },
   }));
