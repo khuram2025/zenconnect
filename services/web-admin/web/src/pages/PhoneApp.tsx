@@ -1,7 +1,7 @@
 import { displayZone } from "@/lib/zone";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDownLeft, ArrowUpRight, ChevronLeft, ContactRound, Delete, Download, Grid3x3, History, Phone, QrCode, Settings, Video, Volume2 } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, ChevronLeft, ContactRound, Delete, Download, Grid3x3, History, Phone, QrCode, Settings, Video, Voicemail, Volume2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, ApiError, del, errorText, post } from "@/lib/api";
 import { useSoftphone } from "@/lib/softphone";
@@ -12,6 +12,7 @@ import { UserPhoneQr } from "@/components/UserPhoneQr";
 import { ImagePair, PairScanner } from "@/components/phone/PairScanner";
 import { InCall, Keypad } from "@/components/phone/parts";
 import { CallAlerts, PendingCall, useAlerts } from "@/components/phone/CallAlerts";
+import { AppVoicemail } from "@/components/phone/AppVoicemail";
 import { Permissions } from "@/components/phone/PhoneDetails";
 import { Avatar } from "@/components/ui/misc";
 import { Button } from "@/components/ui/button";
@@ -19,7 +20,7 @@ import "./phone-app.css";
 
 type Identity={tid:string;name:string;extension:string};
 type Person={name:string;extension:string;is_me:boolean};
-const tabs=[["dial",Grid3x3,"Keypad"],["calls",History,"Recents"],["people",ContactRound,"People"],["details",Settings,"Details"]] as const;
+const tabs=[["dial",Grid3x3,"Keypad"],["calls",History,"Recents"],["people",ContactRound,"People"],["voicemail",Voicemail,"Voicemail"],["details",Settings,"Details"]] as const;
 type View=typeof tabs[number][0];
 const homeIcon=phonePath+"192.png";
 const start=new URLSearchParams(location.search).get("view");
@@ -199,6 +200,7 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
             <button className="zp-icon" aria-label={"Call "+p.name} disabled={!ready} onClick={()=>dial(p.extension,p.name)}><Phone size={18}/></button></div>)}
         {directory.data?.truncated&&<p className="pt-3 text-xs">Search to see more people.</p>}
       </>}
+      {view==="voicemail" && <AppVoicemail tid={me.tid} extension={me.extension} canCall={ready} call={dial}/>}
       {view==="details" && <><h2>Phone details</h2>
         <div className="mb-5 rounded-2xl border border-border bg-card p-4"><b>{me.name}</b><p className="text-sm text-muted-fg">Extension {me.extension} · {location.host}</p></div>
         <CallAlerts alerts={alerts}/><Permissions sp={sp}/><Install/>

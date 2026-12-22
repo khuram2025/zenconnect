@@ -61,8 +61,11 @@ export function ownVoicemailPath(rel: string | null | undefined, domain: string,
   return rel;
 }
 
+/** Voicemail to text (migration 156): text only when status is done. */
+interface VmText { status: "pending" | "done" | "no_speech" | "failed"; text: string | null; language: string | null }
+
 /** Public shape of a message: no file path. */
-const publicMessage = (m: VmMessage) => ({
+const publicMessage = (m: VmMessage, transcript: VmText | null) => ({
   id: m.id,
   folder: m.folder,
   created_at: m.created_at,
@@ -71,6 +74,7 @@ const publicMessage = (m: VmMessage) => ({
   caller_number: m.caller_number,
   duration_seconds: m.duration_seconds,
   audio: !!m.path,
+  transcript,
 });
 
 export async function phoneRoutes(api: FastifyInstance, ctx: Ctx) {
@@ -192,8 +196,14 @@ export async function phoneRoutes(api: FastifyInstance, ctx: Ctx) {
     const { tid, ext } = await mailbox(req);
     const res = await pbx(tid, "vm_list", { extension: ext });
     const msgs = (Array.isArray(res.messages) ? res.messages : []) as VmMessage[];
+    // The texts of this box, for the messages the phone system just listed.
+    const texts = new Map((await ctx.db.tenant(tid, (c) => c.query<VmText & { id: string }>(
+      `SELECT message_id::text AS id, status, text, language FROM voicemail_transcripts
+        WHERE tenant_id = $1 AND extension = $2 AND message_id::text = ANY($3::text[])`,
+      [tid, ext, msgs.map((m) => m.id)]))).rows.map(({ id, ...t }) => [id, t]));
     reply.header("Cache-Control", "no-store");
-    return { extension: ext, new: msgs.filter((m) => !m.read_at).length, total: msgs.length, items: msgs.map(publicMessage) };
+    return { extension: ext, new: msgs.filter((m) => !m.read_at).length, total: msgs.length,
+      items: msgs.map((m) => publicMessage(m, texts.get(m.id) ?? null)) };
   });
 
   // Plays (or downloads) one of the caller's own messages: the id is looked up again in their box,

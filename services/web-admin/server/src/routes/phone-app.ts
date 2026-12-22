@@ -13,7 +13,8 @@ type Binding = NonNullable<SessionData["phone"]>;
 const PAIR = 300;
 const LIFE = 30 * 86400;
 const invalid = () => new Problem(401, "phone_pairing", "Code expired or already used. Generate a new QR code on your computer.");
-const allowed = new Set(["/agent/sip", "/directory", "/me/calls", "/me/voicemail"].map(path => "/api/v1/tenants/:tid" + path));
+const allowed = new Set(["GET /agent/sip", "GET /directory", "GET /me/calls", "GET /me/voicemail", "GET /me/voicemail/:id/audio",
+  "POST /me/voicemail/:id", "DELETE /me/voicemail/:id"].map(route => route.replace(" ", " /api/v1/tenants/:tid")));
 
 // The cookie is inert on ordinary console requests, including bearer and WebSocket sign-ins.
 export function phoneRequest(req: FastifyRequest, s: SessionData) {
@@ -23,7 +24,7 @@ export function phoneRequest(req: FastifyRequest, s: SessionData) {
   if (path === "/api/v1/phone-app/push" && ["GET","POST","DELETE"].includes(req.method)) return b.uid;
   if (path === "/api/v1/phone-app/push/test" && req.method === "POST") return b.uid;
   if (path === "/api/v1/phone-app/session" && ["GET","DELETE"].includes(req.method)) return b.uid;
-  if (req.method === "GET" && path && allowed.has(path) && (req.params as {tid?: string}).tid === b.tid) return b.uid;
+  if (path && allowed.has(req.method + " " + path) && (req.params as {tid?: string}).tid === b.tid) return b.uid;
 }
 
 export async function phoneUser(ctx: Ctx, b: Binding, epoch?: number) {

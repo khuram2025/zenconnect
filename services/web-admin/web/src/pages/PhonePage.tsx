@@ -18,6 +18,7 @@ import { agentStatus } from "@/lib/presence-status";
 import { LinkExtension } from "@/components/phone/LinkExtension";
 import { PeopleView, SpeedDialDialog } from "@/components/phone/PeopleView";
 import { CallHistoryView } from "@/components/phone/CallHistoryView";
+import { VoicemailText, type Transcript } from "@/components/phone/VoicemailText";
 import { tenantPath, useMe, useTenantId } from "@/lib/session";
 import { audioPrefs, canPickOutput, isTestDevice, listAudioDevices, micConstraints, micProblem, routeOutput, setAudioPrefs, type DeviceList } from "@/lib/audio";
 import type { Softphone } from "@/lib/softphone";
@@ -31,6 +32,8 @@ export interface DirectoryEntry { extension: string; name: string; label: string
 export interface VoicemailMessage {
   id: string; folder: string; created_at: string | null; read_at: string | null;
   caller_name: string | null; caller_number: string | null; duration_seconds: number; audio: boolean;
+  /** Voicemail to text; null when the company has not switched it on (or the message is older than that). */
+  transcript?: Transcript | null;
 }
 export interface AgentProfile {
   eligible: boolean;
@@ -275,6 +278,7 @@ function VoicemailPanel({ tid, sp, hasExtension, q }: {
                       {m.caller_name && m.caller_number && <span className="font-mono">{fmtPhone(m.caller_number)} · </span>}
                       {duration(m.duration_seconds)}{m.created_at && <> · {relative(m.created_at)}</>}
                     </div>
+                    {open !== m.id && <VoicemailText transcript={m.transcript} short />}
                   </div>
                 </button>
                 {m.caller_number && (
@@ -293,13 +297,14 @@ function VoicemailPanel({ tid, sp, hasExtension, q }: {
                 </Button>
               </div>
               {open === m.id && (
-                <div className="mt-2 pl-7">
+                <div className="mt-2 ps-7">
                   {m.audio ? (
                     // eslint-disable-next-line jsx-a11y/media-has-caption
                     <audio controls autoPlay preload="none" className="h-9 w-full" src={`/api/v1/tenants/${tid}/me/voicemail/${m.id}/audio`} aria-label={`Voicemail from ${who}`} data-testid="vm-audio" />
                   ) : (
                     <p className="text-[12.5px] text-muted-fg">This message has no audio.</p>
                   )}
+                  {m.transcript && <div className="mt-2"><VoicemailText transcript={m.transcript} /></div>}
                 </div>
               )}
             </li>

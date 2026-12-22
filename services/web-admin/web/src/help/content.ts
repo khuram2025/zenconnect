@@ -326,7 +326,7 @@ export const TASKS: HelpTask[] = [
     title: "Make calls, use voicemail and find colleagues",
     steps: [
       "Open Workspace > Phone & people to call a number or a colleague, see who is free, and start a video call.",
-      "\"My calls\" lists your calls; \"Voicemail\" plays your messages.",
+      "\"My calls\" lists your calls; \"Voicemail\" plays your messages and, when your company has switched it on, shows them as text.",
       "Team chat (Collaborate > Team chat) is for quick questions to colleagues during a call.",
     ],
   },
@@ -389,7 +389,8 @@ export const PAGES: PageHelp[] = [
   { path: "call-rules", title: "Call rules and costs", menu: "Routing > Call rules and costs", audience: ["admin"], tasks: [],
     summary: "Who may call where (local, mobile, international), call rates and spending limits, and fraud protection for outgoing calls." },
   { path: "dial-codes", title: "Dial codes and voicemail", menu: "Routing > Dial codes and voicemail", audience: ["admin"], tasks: [],
-    summary: "The codes people dial on their phone (voicemail, call pickup, conference, status) and the company's voicemail rules." },
+    summary: "The codes people dial on their phone (voicemail, call pickup, conference, status) and the company's voicemail rules.",
+    tips: ["\"Turn new voicemail into text\" adds the words of a message to the phone page, the phone app and the voicemail e-mail. It needs a speech provider in AI models and keys, and works for messages left after you switch it on."] },
   { path: "users", title: "Users", menu: "Administration > Users", audience: ["admin"], tasks: ["add-a-user"],
     summary: "Everyone who can sign in, their role and extension. Open a person to change their call handling, voicemail and permissions.",
     tips: ["\"Import\" adds many people from a CSV file; \"Export\" downloads the list.", "\"Set password\" (in a person's menu or on their page) lets you type a new sign-in password or generate one. They sign in with their e-mail or extension.", "\"Disable sign-in\" keeps the person's history but stops them signing in.", "\"Locked\" means too many wrong passwords: \"Unlock\" in the person's menu lets them try again. \"Sign out everywhere\" ends their sessions on every browser and app, for a lost phone.", "\"Set up phone app\" in a person's menu shows a QR code that the ZenConnect app on their phone scans: it works once, for that person, for 10 minutes. \"Phone app sheets\" prints a 24-hour code for each person you pick. The person's Mobile app tab lists their phones, their last test call, and signs one phone out."] },

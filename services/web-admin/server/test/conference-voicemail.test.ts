@@ -146,6 +146,34 @@ suite("conference rooms and voicemail policy (migrations 056/057)", () => {
       expect(h.events.find((e) => e.type === "zc.pbx.routing.updated")?.data).toMatchObject({ tenant_id: acme, what: "voicemail_policy" });
     });
 
+    it("turns voicemail into text only when switched on, and other saves keep the switch", async () => {
+      expect((await root.get(vm())).body.transcribe).toBe(false);
+      let r = await root.put(vm(), { transcribe: true });
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      expect(r.body.transcribe).toBe(true);
+      expect((await root.put(vm(), { retention_days: 30 })).body.transcribe).toBe(true);
+      expect((await root.put(vm(), { transcribe: "yes" })).status).toBe(422);
+      r = await root.put(vm(), { transcribe: false });
+      expect(r.body.transcribe).toBe(false);
+      expect((await q("SELECT detail FROM audit_log WHERE tenant_id = $1 AND action = 'voicemail_policy.updated' ORDER BY id DESC LIMIT 1", [acme])).rows[0].detail)
+        .toMatchObject({ transcribe: false });
+    });
+
+    it("lets the phone system delete a text but never read one", async () => {
+      const id = "0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0077";
+      await q("INSERT INTO voicemail_transcripts (tenant_id, message_id, extension, status, text) VALUES ($1, $2, '1001', 'done', 'secret')", [acme, id]);
+      await q("SET ROLE zen_pbx_provisioner");
+      try {
+        await expect(q("SELECT text FROM voicemail_transcripts")).rejects.toThrow(/permission denied/);
+        await expect(q("INSERT INTO voicemail_transcripts (tenant_id, message_id, extension) VALUES ($1, $1, '1001')", [acme])).rejects.toThrow(/permission denied/);
+        expect((await q("SELECT tenant_id::text, extension, message_id::text FROM voicemail_transcripts WHERE created_at < now() + interval '1 hour'")).rows)
+          .toEqual([{ tenant_id: acme, extension: "1001", message_id: id }]);
+        expect((await q("DELETE FROM voicemail_transcripts WHERE tenant_id = $1 AND message_id = ANY($2::uuid[])", [acme, [id]])).rowCount).toBe(1);
+      } finally {
+        await q("RESET ROLE");
+      }
+    });
+
     it("does not delete anything until deletion is turned on with confirmation", async () => {
       let r = await root.put(vm(), { purge_enabled: true });
       expect(r.status).toBe(422);
