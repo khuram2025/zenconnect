@@ -62,6 +62,14 @@ func TestStatusPageAndTakeovers(t *testing.T) {
 		t.Error("a removed notice is still public")
 	}
 
+	// A restore of the whole server is listed, and is the time to recover in the summary.
+	os.MkdirAll(filepath.Join(e.dir, "runs"), 0o755)
+	os.WriteFile(filepath.Join(e.dir, "runs", "r.json"), []byte(`{"format":"zenconnect-backup-run/v1","id":"0b8f2d1c-5a51-4f0b-9a53-0d3a5b1f7c11","kind":"restore",
+		"started_at":"2026-12-21T06:00:00Z","finished_at":"2026-12-21T06:03:32Z","ok":true,"duration_ms":212000,"report":{"steps":[{"name":"start","seconds":60}]}}`), 0o644)
+	if _, b = e.do("GET", base+"/system/backups", adm, nil); !strings.Contains(string(b), `"last_recovery":{`) || !strings.Contains(string(b), `"duration_ms":212000`) {
+		t.Errorf("no recovery: %s", b)
+	}
+
 	// The takeover is kept once, with its time, however often the file is read.
 	_, b = e.do("GET", base+"/system/backups", adm, nil)
 	if n := strings.Count(string(b), `"kind":"takeover"`); n != 1 || !strings.Contains(string(b), `"duration_ms":16000`) {

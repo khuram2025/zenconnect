@@ -136,6 +136,7 @@ type Backups struct {
 	LastSuccess     *time.Time `json:"last_success,omitempty"`
 	LastRestoreTest *BackupRun `json:"last_restore_test,omitempty"`
 	LastRestoreOK   *time.Time `json:"last_restore_ok,omitempty"`
+	LastRecovery    *BackupRun `json:"last_recovery,omitempty"` // a whole server restored from a backup
 }
 
 // LicenceInfo is the part of the licence status the alerts read.

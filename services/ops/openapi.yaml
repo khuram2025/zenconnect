@@ -533,7 +533,7 @@ components:
       type: object
       properties:
         id: { type: string, format: uuid }
-        kind: { type: string, enum: [backup, restore_test, takeover] }
+        kind: { type: string, enum: [backup, restore_test, takeover, restore] }
         started_at: { type: string, format: date-time }
         finished_at: { type: [string, "null"], format: date-time }
         ok: { type: boolean }

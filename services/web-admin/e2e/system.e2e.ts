@@ -89,11 +89,14 @@ const logLines = [
   { at: ago(30), service: "channels", level: "error", message: "dial tcp 10.0.0.5:5432: connection refused" },
   { at: ago(60), service: "acd", level: "warn", message: "queue support below target" },
 ];
-const backups = () => ({ summary: status().backups, runs: [
+const recovered = { id: "s1", kind: "restore", started_at: ago(86400 * 20), ok: true, file_name: "zenconnect-zc-appliance-20261201T023000Z.zcbackup", duration_ms: 212_000,
+  report: { steps: [{ name: "unpack", seconds: 12 }, { name: "stop", seconds: 9 }, { name: "files", seconds: 30 }, { name: "database", seconds: 101 }, { name: "start", seconds: 60 }] } };
+const backups = () => ({ summary: { ...status().backups, last_recovery: recovered }, runs: [
   { id: "t1", kind: "takeover", started_at: ago(7216), ok: true, duration_ms: 16_200, report: { from: "a", to: "b", reason: "failure" } },
   { id: "b2", kind: "backup", started_at: ago(3600), ok: false, error: "backup target /mnt/backup is not there (not mounted?)" },
   { id: "b1", kind: "backup", started_at: ago(90_000), ok: true, file_name: "zenconnect-zc-appliance-20261215T023000Z.zcbackup", size_bytes: 52_000_000, encrypted: true, duration_ms: 31_000 },
-  { id: "r1", kind: "restore_test", started_at: ago(86400 * 9), ok: true, duration_ms: 412_000, report: { tables: 312, rows_counted: 48210 } },
+  { id: "r1", kind: "restore_test", started_at: ago(86400 * 9), ok: true, duration_ms: 412_000, report: { tables: 312, rows_counted: 48210, target_minutes: 120, steps: [{ name: "unpack", seconds: 40.2 }, { name: "database", seconds: 371.1 }] } },
+  recovered,
 ], status_dir_mounted: true });
 const licence = { status: {
   state: "grace", days_left: -3,
@@ -366,7 +369,8 @@ try {
     const bk = await flat(page);
     check(bk.includes("Failed: backup target /mnt/backup is not there (not mounted?)"), "failed backup shows why");
     check(bk.includes("Takeover by the standby server") && bk.includes("From a to b, the other server had failed") && bk.includes("16 s"), "takeover with its time", bk);
-    check(bk.includes("Restore drill") && bk.includes("312 tables, 48210 rows checked") && bk.includes("Restored and checked in 412 s (target 2 h)"), "restore drill with its checks and time");
+    check(bk.includes("Restore drill") && bk.includes("312 tables, 48210 rows checked") && bk.includes("Restored and checked in 6 min 52 s (target 120 min)") && bk.includes("unpack 40 s, database 371 s"), "restore drill with its checks and time", bk);
+    check(bk.includes("Time to recover the server") && bk.includes("3 min 32 s") && bk.includes("Server restored from a backup") && bk.includes("start services 60 s"), "full restore with its time", bk);
     check(bk.includes("zenconnect-zc-appliance-20261215T023000Z.zcbackup") && bk.includes("encrypted"), "backup file, encrypted");
     check((await axe(page)).length === 0, "axe: backups tab", await axe(page));
 

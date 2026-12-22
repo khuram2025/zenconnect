@@ -35,6 +35,9 @@ type RunFile struct {
 
 const RunFormat = "zenconnect-backup-run/v1"
 
+// What zenctl reports: a backup, the monthly drill in a scratch database, a restore of the whole server.
+var runKinds = map[string]bool{"backup": true, "restore_test": true, "restore": true}
+
 var sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // BackupSource reads zenctl's status files into ops_backup_runs and summarises the runs.
@@ -61,7 +64,7 @@ func (b *BackupSource) Ingest(ctx context.Context) error {
 				continue
 			}
 			var r RunFile
-			if json.Unmarshal(raw, &r) != nil || r.Format != RunFormat || !store.IsUUID(r.ID) || (r.Kind != "backup" && r.Kind != "restore_test") || r.StartedAt.IsZero() {
+			if json.Unmarshal(raw, &r) != nil || r.Format != RunFormat || !store.IsUUID(r.ID) || !runKinds[r.Kind] || r.StartedAt.IsZero() {
 				bad = append(bad, filepath.Base(f))
 				continue
 			}
@@ -168,6 +171,9 @@ func (b *BackupSource) Summary(ctx context.Context) (Backups, error) {
 		if rok != nil {
 			t := rok.StartedAt
 			out.LastRestoreOK = &t
+		}
+		if out.LastRecovery, err = latest("restore", true); err != nil {
+			return err
 		}
 		out.Configured = out.LastBackup != nil
 		return nil

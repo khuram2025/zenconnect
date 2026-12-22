@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -122,7 +123,7 @@ func (p *Policy) readPassphrase() (string, error) {
 type RunStatus struct {
 	Format     string         `json:"format"`
 	ID         string         `json:"id"`
-	Kind       string         `json:"kind"` // backup, restore_test
+	Kind       string         `json:"kind"` // backup, restore_test, restore
 	StartedAt  time.Time      `json:"started_at"`
 	FinishedAt *time.Time     `json:"finished_at"`
 	OK         bool           `json:"ok"`
@@ -151,6 +152,27 @@ func newRunID() string {
 
 // writeRun stores a status file atomically (0644: it holds no secrets, and ops reads it) and keeps
 // the newest keep files.
+// RestorePart is one part of a restore with the time it took.
+type RestorePart struct {
+	Name    string  `json:"name"` // unpack, stop, files, database, start, checks
+	Seconds float64 `json:"seconds"`
+}
+
+// restoreParts times the parts of a restore one after another.
+type restoreParts struct {
+	list []RestorePart
+	last time.Time
+}
+
+func newRestoreParts() *restoreParts { return &restoreParts{last: time.Now()} }
+
+// done ends the part that ran since the last call.
+func (s *restoreParts) done(name string) {
+	now := time.Now()
+	s.list = append(s.list, RestorePart{Name: name, Seconds: math.Round(now.Sub(s.last).Seconds()*10) / 10})
+	s.last = now
+}
+
 func (m *Manager) writeRun(rs *RunStatus, keep int) error {
 	dir := filepath.Join(m.StatusDir(), "runs")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -341,7 +363,8 @@ func (m *Manager) RestoreTest(ctx context.Context, p *Policy, file string) (*Run
 		if sum, n, err := sha256File(file); err == nil {
 			rs.SHA256, rs.SizeBytes = sum, n
 		}
-		t0 := time.Now()
+		t0, parts := time.Now(), newRestoreParts()
+		defer func() { rs.Report["steps"] = parts.list }()
 		dir, bm, err := extractBackup(file, pass, filepath.Join(m.Root, "tmp"))
 		if err != nil {
 			return fmt.Errorf("unpack: %w", err)
@@ -350,6 +373,7 @@ func (m *Manager) RestoreTest(ctx context.Context, p *Policy, file string) (*Run
 		rs.Report["backup_version"] = bm.Version
 		rs.Report["backup_created"] = bm.Created
 		rs.Report["unpack_seconds"] = int(time.Since(t0).Seconds())
+		parts.done("unpack")
 
 		// Site files the new hardware needs.
 		env, err := ReadEnv(filepath.Join(dir, "config", ".env"))
@@ -379,6 +403,7 @@ func (m *Manager) RestoreTest(ctx context.Context, p *Policy, file string) (*Run
 			vols[strings.TrimSuffix(filepath.Base(vf), ".tar")] = map[string]int64{"files": int64(n), "bytes": size}
 		}
 		rs.Report["volumes"] = vols
+		parts.done("files")
 
 		// Database: restore into a scratch PostgreSQL, then count.
 		rt, _, err := m.runtime()
@@ -409,7 +434,9 @@ func (m *Manager) RestoreTest(ctx context.Context, p *Policy, file string) (*Run
 			return fmt.Errorf("database restore: %w", err)
 		}
 		rs.Report["db_restore_seconds"] = int(time.Since(t1).Seconds())
+		parts.done("database")
 		checks, err := drillChecks(ctx, db)
+		parts.done("checks")
 		for k, v := range checks {
 			rs.Report[k] = v
 		}
