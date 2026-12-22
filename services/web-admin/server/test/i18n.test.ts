@@ -41,6 +41,9 @@ describe("texts found by the build", () => {
     expect(built(`const a = <ol>{["Scan the code", "agent"].map((s) => <li>{s}</li>)}</ol>;`)).toBe(`const a = <ol>{[_t("Scan the code"), "agent"].map((s) => <li>{s}</li>)}</ol>;`);
     expect(built("const a = <Tile sub={`${goal ? \"Target\" : \"Reference\"} ${n}%`} />;")).toContain(`_t("Target")`);
   });
+  it("finds a choice with a number in the middle", () => {
+    expect(keys(`const ENDS = [{ value: "30", label: "In 30 days" }];`)).toEqual(["In 30 days"]);
+  });
   it("leaves data alone", () => {
     for (const code of [
       `const a = <div className="flex items-center" id="Main" data-testid="Big one" />;`,

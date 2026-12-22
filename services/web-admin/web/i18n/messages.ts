@@ -57,6 +57,7 @@ const looksHuman = (s: string) => {
   if (/^[A-Z][a-z]+ \(\)$/.test(x)) return true; // a tab with its count: "Away ({0})"
   if (!/[A-Za-z]{2}/.test(x) || looksLikeClasses(x)) return false;
   if (/^[A-Z][a-z]+([ ’'-][A-Za-z]|$|[.?!…:,])/.test(x)) return true;
+  if (/^[A-Z][a-z]+ [a-z]/.test(s.replace(/\{\d+(:s)?\}|\d[\d.,:]*/g, "").replace(/\s+/g, " "))) return true; // a number between: "In 30 days"
   return /^\W*[A-Z0-9“]/.test(x) && /[A-Za-z]{2,}[^\w]* \S*[A-Za-z]/.test(x) && !/^[A-Z]+ \//.test(x);
 };
 /** "{0} min", "{0} of {1}", "last {0} days": a number with its unit, wherever it is put together. */
