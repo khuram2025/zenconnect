@@ -42,7 +42,7 @@ env:
   # (echo rtpengine topo ext cdr voicemail conf) still fail on runners and join this list once
   # the telephony build has them passing here; timing-sensitive checks (hunt timecond attxfer
   # mwi load flood) come after. Run any set by hand: Actions -> telephony -> Run workflow.
-  P1_CHECKS: edge tls tenant xtenant register echo rtpengine topo srtp ext cdr voicemail conf
+  P1_CHECKS: edge tls tenant xtenant register echo rtpengine topo srtp ext cdr voicemail conf two_phones queue_phones
   COMPOSE: docker compose -f deploy/compose/docker-compose.yml
 
 jobs:

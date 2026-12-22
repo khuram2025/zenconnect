@@ -11,7 +11,7 @@ Runs against the compose stack: SIP phones of this process register through the 
 customer), commands go over NATS, rows are read from PostgreSQL. Needs nats-py (tests/.venv). The queue part stops the
 ACD and answers for it.
 Env: IP, DOMAIN, TID, CREDS (sip-credentials.json), COMPOSE (docker-compose.yml), POSTGRES_USER, POSTGRES_DB,
-NATS_APP_USER, NATS_APP_PASSWORD; RACES (simultaneous answers per kind of call, default 24).
+NATS_APP_USER, NATS_APP_PASSWORD; RACES (calls per kind that both phones really answered, default 20).
 Prints a line per check; the last line is {"passed": n, "failed": [...]}."""
 import asyncio
 import collections
@@ -27,7 +27,7 @@ from zc_nats import connect, envelope
 
 IP, DOM, TID = os.environ["IP"], os.environ["DOMAIN"], os.environ["TID"]
 EDGE = (IP, 5060)
-RACES = int(os.environ.get("RACES", "24"))
+RACES = int(os.environ.get("RACES", "20"))
 AGENT, CUSTOMER = "1001", "1003"
 KINDS = ("callback", "originate")
 with open(os.environ["CREDS"]) as f:
@@ -344,7 +344,9 @@ class Lab:
         gaps = (0, 0, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02)
         for kind in KINDS:
             per_call, both, bad = collections.Counter(), 0, []
-            for i in range(RACES):
+            i = -1
+            while both < RACES and i < 3 * RACES:  # in some calls the second phone is cancelled before its answer
+                i += 1
                 await self.ring(kind)
                 first, second = self.phones if i % 2 else self.phones[::-1]
                 first.pick()
@@ -356,9 +358,9 @@ class Lab:
                 per_call[len(d["rows"])] += 1
                 if not ok:
                     bad.append({"run": i, "gap_ms": gaps[i % 8] * 1000, **d})
-            print(f"     {kind}: both phones answered in {both} of {RACES} calls; rows per call {dict(per_call)}", flush=True)
-            check(f"{kind}: {RACES} times both phones answer together: always one row, for the phone that got the call",
-                  not bad and both >= min(20, RACES), bad[:3])
+            print(f"     {kind}: both phones answered in {both} of {i + 1} calls; rows per call {dict(per_call)}", flush=True)
+            check(f"{kind}: {both} times both phones answer together: always one row, for the phone that got the call",
+                  not bad and both >= RACES, bad[:3])
 
     async def cancelled(self):
         cancel = lambda: self.cmd("cancel_bridge", {"contact_id": self.contact, "attempt": 1})
@@ -594,6 +596,8 @@ async def main(which):
     total = len(await rows(lab.first))
     check("no row was added later", total == lab.expected, f"{total} rows, {lab.expected} expected")
     await lab.nc.close()
+    for ext in (AGENT, CUSTOMER):  # the checks that run next must not ring these phones
+        await fs(f"sofia profile internal flush_inbound_reg {ext}@{DOM}")
     if which == "queue":
         await compose("start", "acd")
     print(json.dumps({"passed": len(passed), "failed": failed}))
