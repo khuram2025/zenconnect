@@ -10,7 +10,7 @@ import {Button} from "@/components/ui/button";
 import {Input,Field} from "@/components/ui/input";
 import {PageHeader} from "@/components/ui/misc";
 
-const labels={welcome:"Welcome",reset:"Password reset",mobile:"Mobile setup",changed:"Password changed",pwa:"Web phone setup",missed_call:"Missed calls",voicemail:"Voicemail",queue:"Queue alerts",trunk:"SIP trunks"};
+const labels={welcome:"Welcome",reset:"Password reset",mobile:"Mobile setup",changed:"Password changed",pwa:"Web phone setup",missed_call:"Missed calls",voicemail:"Voicemail",queue:"Queue alerts",trunk:"SIP trunks",emergency:"Emergency calls"};
 type Kind=keyof typeof labels;
 type Template={subject:string;body:string};
 type Templates=Record<Kind,Template>;
@@ -19,7 +19,8 @@ const topics = {
  missed_call:["Missed calls","Notify the extension owner when missed-call email is on in their user settings."],
  voicemail:["Voicemail","Respect each mailbox’s notification and audio attachment preferences. Queue mailboxes also need queue alerts."],
  queue:["Queue alerts","Use the recipients set on each queue for lost calls, service level breaches and callback results."],
- trunk:["SIP trunk alerts","Notify the address below when a monitored carrier disconnects, degrades or recovers."]
+ trunk:["SIP trunk alerts","Notify the address below when a monitored carrier disconnects, degrades or recovers."],
+ emergency:["Emergency calls","Notify the address below as soon as someone dials an emergency number."]
 } as const;
 type Topic=keyof typeof topics;
 const manual=["welcome","reset","mobile","pwa"] as const;
@@ -99,7 +100,7 @@ function EmailForm({path,initial}:{path:string;initial:Config}){
  const [error,fail]=useState("");
  const changed=!!password||JSON.stringify(s)!==JSON.stringify(saved.settings);
  const template=s.templates[kind];
- const notice=["queue","trunk","missed_call","voicemail"].includes(kind);
+ const notice=["queue","trunk","missed_call","voicemail","emergency"].includes(kind);
  const edit=(ch:Partial<Template>)=>set({...s,templates:{...s.templates,[kind]:{...template,...ch}}});
  const preview=(str:string)=>str.replace(/\{\{(name|company|extension|link|event|details)\}\}/g,(_,k:string)=>({name:"Sara",company:"Example Company",extension:"1001",link:"[Open ZenConnect]",event:"Service alert",details:"Example event details"}[k]||""));
  async function check(){
@@ -128,7 +129,7 @@ function EmailForm({path,initial}:{path:string;initial:Config}){
   {(Object.keys(topics) as Topic[]).map(k=><label key={k} className="flex cursor-pointer items-center gap-4 border-t border-border py-4">
     <span className="flex-1"><b className="block text-sm">{topics[k][0]}</b><small className="text-muted-fg">{topics[k][1]}</small></span>
     <input type="checkbox" role="switch" aria-label={topics[k][0]} className="size-5 accent-blue-600" checked={s.notifications[k]} onChange={e=>set({...s,notifications:{...s.notifications,[k]:e.target.checked}})}/></label>)}
-  <Field label="Carrier alert recipient" htmlFor="alert-to"><Input id="alert-to" value={s.alert_to} type="email" placeholder="operations@example.com" onChange={e=>set({...s,alert_to:e.target.value})}/></Field>
+  <Field label="Carrier and emergency alert recipient" htmlFor="alert-to"><Input id="alert-to" value={s.alert_to} type="email" placeholder="operations@example.com" onChange={e=>set({...s,alert_to:e.target.value})}/></Field>
   <div className="mt-5 flex flex-wrap gap-4 text-sm text-primary"><Link to={tenantPath(tid,"users")}>User preferences →</Link><Link to={tenantPath(tid,"queues")}>Queue recipients →</Link><Link to={tenantPath(tid,"lines?tab=trunks")}>Trunk monitoring →</Link></div>
  </Card>}
  {section==="Provisioning"&&<Provision tid={tid} enabled={saved.settings.enabled&&!changed}/>}

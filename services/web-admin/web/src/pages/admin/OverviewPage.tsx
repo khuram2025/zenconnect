@@ -10,6 +10,8 @@ import {
 import { api } from "@/lib/api";
 import { useTenantId, useMe, rolesIn, tenantPath } from "@/lib/session";
 import { useLive, useNow, type LiveCall, type QueueStat } from "@/lib/live";
+import { emergencyAlerts } from "@server/live/projection";
+import { EmergencyBanner } from "@/components/EmergencyBanner";
 import { duration, relative, shortDuration } from "@/lib/format";
 import { SERVICE_LABEL, svc } from "@/lib/svc";
 import { type Trunk, stateOf, STATE } from "@/lib/lines";
@@ -295,6 +297,7 @@ function Dashboard({tid,admin,stream}:{tid:string;admin:boolean;stream?:ReturnTy
   },[calls.length,live,refetch]);
   const errors=[overview.isError&&"Call records",services.isError&&"Service checks",monitor&&trunks.isError&&"Trunks",monitor&&usage.isError&&"Channel usage",admin&&ops.isError&&"Alerts"].filter(Boolean);
   return <div className="ov-page" data-testid="company-dashboard">
+    {live&&<EmergencyBanner alerts={emergencyAlerts(live.alerts)}/>}
     <header className="ov-header">
       <div><h1>Company dashboard</h1>
         <div className="ov-subtitle">{data?.tenant.name} · {new Date().toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric",timeZone:"UTC"})} · UTC</div>

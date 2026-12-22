@@ -15,8 +15,10 @@ describe("workspace links",()=>{
    const me={user:{roles:["supervisor"]},tenants:[{id:"id",slug:"pilot"}],site:{deployment:"appliance",company_id:"id"}} as Me;
    rememberTenants(me);
    try{
-     expect(userHome(me,"id")).toBe("/phone?tab=home");
+     expect(userHome(me,"id")).toBe("/wallboard");
      me.user.roles=["agent"];expect(userHome(me,"id")).toBe("/agent");
+     me.user.extension="1001";expect(userHome(me,"id")).toBe("/phone?tab=home");
+     me.user.extension=null;
      me.user.roles=["tenant_admin"];expect(userHome(me,"id")).toBe("/phone");
    }finally{rememberTenants(null)}
  });

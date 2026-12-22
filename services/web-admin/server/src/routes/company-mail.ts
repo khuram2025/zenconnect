@@ -22,6 +22,7 @@ const templates={
  missed_call:{subject:"Missed call on extension {{extension}}",body:"You missed a call at {{company}}.\n\n{{details}}\n\nOpen your call history.\n{{link}}"},
  voicemail:{subject:"New voicemail at {{company}}",body:"{{details}}\n\nOpen your voicemail.\n{{link}}"},
  queue:{subject:"{{event}}",body:"{{details}}\n\nOpen ZenConnect.\n{{link}}"},
+ emergency:{subject:"{{company}} · {{event}}",body:"{{details}}\n\nCheck on this person now.\n{{link}}"},
  trunk:{subject:"{{company}} · {{event}}",body:"{{details}}\n\nReview the carrier status and connectivity history.\n{{link}}"},
 
  welcome:{subject:"Welcome to {{company}}",body:"Hello {{name}},\n\nYour ZenConnect extension is {{extension}}. Set your password using this private link within 20 minutes.\n\n{{link}}\n\nAfter signing in, open Account and choose Mobile app to connect your phone."},
@@ -37,9 +38,9 @@ const config=z.object({
  port:z.union([z.literal(465),z.literal(587),z.literal(2525)]),from:address,sender:heading,
  username:z.string().trim().max(254).regex(/^[^\r\n]*$/),
  alert_to:z.union([address,z.literal("")]).default(""),
- notifications:z.object({welcome:z.boolean(),missed_call:z.boolean(),voicemail:z.boolean(),queue:z.boolean(),trunk:z.boolean()}).default(()=>({...flags})),
+ notifications:z.object({welcome:z.boolean(),missed_call:z.boolean(),voicemail:z.boolean(),queue:z.boolean(),trunk:z.boolean(),emergency:z.boolean().default(false)}).default(()=>({...flags})),
  templates:z.object({welcome:template,reset:template,mobile:template,changed:template,pwa:template.default(templates.pwa),
-   missed_call:template.default(templates.missed_call),voicemail:template.default(templates.voicemail),queue:template.default(templates.queue),trunk:template.default(templates.trunk)})
+   missed_call:template.default(templates.missed_call),voicemail:template.default(templates.voicemail),queue:template.default(templates.queue),trunk:template.default(templates.trunk),emergency:template.default(templates.emergency)})
 });
 type Settings=z.infer<typeof config>;
 type Kind=keyof typeof templates;
@@ -102,7 +103,7 @@ async function send(tid:string,row:any,to:string,mail:ReturnType<typeof render>|
 type Invite=(tid:string,uid:string,kind:Kind,actor:string|null,expected?:string)=>Promise<void>;
 type Job={id:string;kind:string;attempts:number;created_at:Date;payload:Record<string,string>};
 const queueKinds=["lost_call","sla_breach","callback_completed","callback_failed"];
-const flags={welcome:false,missed_call:false,voicemail:false,queue:false,trunk:false};
+const flags={welcome:false,missed_call:false,voicemail:false,queue:false,trunk:false,emergency:false};
 const category=(kind:string)=>queueKinds.includes(kind)?"queue":kind as keyof typeof flags;
 
 export async function deliverNext(ctx:Ctx,tid:string,make:Invite,site:()=>string){
@@ -133,6 +134,11 @@ export async function deliverNext(ctx:Ctx,tid:string,make:Invite,site:()=>string
     event=tr.name+" · "+({up:"Operational",down:"Disconnected",degraded:"Degraded"}[p.state!]??"Unknown");
     details=event+"\n"+p.detail+"\n"+new Date(job.created_at).toISOString();
     dest="lines?tab=trunks&health="+p.trunk_id;
+   }else if(kind==="emergency"){
+    to=row.settings.alert_to;
+    event="Emergency call to "+p.number;
+    details="Extension "+p.ext+" dialled "+p.number+".\n"+new Date(job.created_at).toISOString();
+    dest="wallboard";
    }else if(kind==="missed_call"){
     const ok=await ctx.db.tenant(tid,async c=>(await c.query(`SELECT 1 FROM web_users u JOIN sip_subscribers s ON s.id=u.sip_subscriber_id
       JOIN extension_settings e ON e.subscriber_id=s.id WHERE u.tenant_id=$1 AND u.id=$2 AND lower(u.email)=lower($3)
@@ -209,11 +215,11 @@ export async function mailRoutes(api:FastifyInstance,ctx:Ctx){
   const {tid}=req.params;
   const {principal}=await requireTenant(req,ctx.db,tid,["tenant_admin"]);
   const {password,...s}=parse(config.extend({password:z.string().max(1024).optional()}),req.body);
-  if(s.notifications.trunk&&!s.alert_to)throw failure("Enter an address for carrier alerts.");
+  if((s.notifications.trunk||s.notifications.emergency)&&!s.alert_to)throw failure("Enter an address for carrier and emergency alerts.");
   if(s.enabled)site();
   for(const [kind,t] of Object.entries(s.templates)){
    if(["mobile","welcome","reset","pwa"].includes(kind)&&!t.body.includes("{{link}}"))throw failure("The "+kind+" template requires {{link}} in its body.");
-   if(["missed_call","voicemail","queue","trunk"].includes(kind)&&!t.body.includes("{{details}}"))throw failure("Keep {{details}} in the notification body.");
+   if(["missed_call","voicemail","queue","trunk","emergency"].includes(kind)&&!t.body.includes("{{details}}"))throw failure("Keep {{details}} in the notification body.");
    if(t.subject.includes("{{details}}")||t.subject.includes("{{link}}")||/\{\{|\}\}/.test((t.subject+t.body).replace(/\{\{(name|company|extension|link|details|event)\}\}/g,"")))throw failure("Check the "+kind+" placeholders. Links belong in the body only.");
   }
   await ctx.db.tenant(tid,async c=>{

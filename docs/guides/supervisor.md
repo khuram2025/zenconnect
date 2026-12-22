@@ -7,7 +7,7 @@ For supervisors running the floor: watching queues live, helping agents on calls
 ## Contents
 
 1. [Watch queues and agents live](#watch-live)
-2. [Listen to a call, coach the agent or join it](#listen-whisper-barge)
+2. [Follow a live call](#follow-live-call)
 3. [Approve an action an agent asked for](#approve-copilot-action)
 4. [Review quality and coach](#review-quality)
 5. [Read reports and ask questions](#read-reports)
@@ -22,14 +22,15 @@ For supervisors running the floor: watching queues live, helping agents on calls
 4. "Queues" shows who is waiting, each queue's service level against its goal, and its "AI share". "Customer sentiment · live conversations" lists every conversation in progress, those at risk first.
 5. The chart shows today by the hour; the grey columns are the forecast for the hours to come.
 6. "Definitions" explains how each number is counted. "Full screen" is for a wall display.
-7. "AI alerts" appears when a call needs attention (an angry customer, a risk of escalation, a missed compliance line).
+7. A red banner shows for 30 minutes when someone dials an emergency number.
+8. "AI alerts" appears when a call needs attention (an angry customer, a risk of escalation, a missed compliance line).
 
-<a id="listen-whisper-barge"></a>
-## Listen to a call, coach the agent or join it
+<a id="follow-live-call"></a>
+## Follow a live call
 
 1. On the Live wallboard, click the agent's call under "Customer sentiment · live conversations", or the agent's initials under "Agents on shift".
-2. "Listen": hear the call without being heard. "Whisper": speak to the agent only. "Barge": join so everyone hears you.
-3. The "Live transcript" shows what is being said as it happens.
+2. The "Live transcript" shows what is being said as it happens.
+3. Listening in, speaking to the agent only and joining the call are not available yet.
 
 <a id="approve-copilot-action"></a>
 ## Approve an action an agent asked for
@@ -68,7 +69,7 @@ For supervisors running the floor: watching queues live, helping agents on calls
 - **Business hours** (Routing > Business hours): Opening hours, breaks, public holidays and one-off closures, used by IVRs and queues.
 - **Team call history** (Contact center > Team call history): Every call with its path, outcome and recording; open a call to hear it and read its transcript and summary.
 - **Quality** (Contact center > Quality): Scores for every analysed call, topics and reasons for calling, transcript search and coaching. Agents see their own calls and coaching.
-- **Live wallboard** (Contact center > Live wallboard): Queues, agents and AI agents live: waiting callers, service level, sentiment and alerts. Listen, whisper or barge from here.
+- **Live wallboard** (Contact center > Live wallboard): Queues, agents and AI agents live: waiting callers, service level, sentiment and alerts. Open a call to read its transcript.
 - **AI agents** (Contact center > AI agents): The AI agents that answer calls and chats: their instructions, versions, who they hand over to, and their live calls.
 - **Knowledge** (AI agents > Knowledge base): The articles and documents AI agents and the agent copilot answer from, in knowledge sets with their own audience.
 - **Reports** (Contact center > Reports): Standard and scheduled reports with exports.

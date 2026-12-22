@@ -108,15 +108,15 @@ suite("web-admin API against PostgreSQL with RLS", () => {
 
     // A linked user's sign-in password can be set to a custom one too, and they can then change it themselves.
     const u = await root.post(`/tenants/${acme}/users`, { email: "custom@acme.test", display_name: "Custom", roles: ["agent"], sip_subscriber_id: id });
-    expect((await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`, { password: "abcd" })).status).toBe(422);
-    const set = await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`, { password: "hello" });
+    expect((await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`, { password: "hello" })).status).toBe(422);
+    const set = await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`, { password: "Blue-Kettle-81" });
     expect(set.status).toBe(200);
     expect(set.body).toEqual({ custom: true });
     const person = client(h.app);
-    expect((await person.login("custom@acme.test", "hello")).status).toBe(200);
-    expect((await person.post("/auth/password", { current_password: "hello", new_password: "four" })).status).toBe(422);
-    expect((await person.post("/auth/password", { current_password: "hello", new_password: "five5" })).status).toBe(204);
-    expect((await client(h.app).login("custom@acme.test", "five5")).status).toBe(200);
+    expect((await person.login("custom@acme.test", "Blue-Kettle-81")).status).toBe(200);
+    expect((await person.post("/auth/password", { current_password: "Blue-Kettle-81", new_password: "five5" })).status).toBe(422);
+    expect((await person.post("/auth/password", { current_password: "Blue-Kettle-81", new_password: "Green-Lamp-42" })).status).toBe(204);
+    expect((await client(h.app).login("custom@acme.test", "Green-Lamp-42")).status).toBe(200);
     expect((await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`)).body.initial_password).toMatch(/^[A-Za-z0-9]{16}$/);
 
     await root.del(`/tenants/${acme}/users/${u.body.id}`);
@@ -129,7 +129,7 @@ suite("web-admin API against PostgreSQL with RLS", () => {
     expect(u.status).toBe(201);
     expect(u.body.email).toBe("agent@acme.test");
     expect(u.body.extension).toBe("1001");
-    await root.post(`/tenants/${globex}/users`, { email: "boss@globex.test", display_name: "Globex Admin", roles: ["tenant_admin"], password: "Globex-Passw0rd!" });
+    await root.post(`/tenants/${globex}/users`, { email: "boss@globex.test", display_name: "Globex Admin", roles: ["tenant_admin"], password: "Harbour-Passw0rd!" });
 
     const agent = client(h.app);
     expect((await agent.login("agent@acme.test", u.body.initial_password)).status).toBe(200);
@@ -145,7 +145,7 @@ suite("web-admin API against PostgreSQL with RLS", () => {
 
   it("keeps tenant admins inside their tenant", async () => {
     const g = client(h.app);
-    expect((await g.login("boss@globex.test", "Globex-Passw0rd!")).status).toBe(200);
+    expect((await g.login("boss@globex.test", "Harbour-Passw0rd!")).status).toBe(200);
     const users = await g.get(`/tenants/${globex}/users`);
     expect(users.body.items.map((u: any) => u.email)).toEqual(["boss@globex.test"]);
     expect((await g.get(`/tenants/${acme}/users`)).status).toBe(404);
@@ -183,8 +183,8 @@ suite("web-admin API against PostgreSQL with RLS", () => {
 
   it("disabling a user ends their session on the next request", async () => {
     const c = client(h.app);
-    await root.post(`/tenants/${acme}/users`, { email: "temp@acme.test", display_name: "Temp", roles: ["agent"], password: "Temp-Passw0rd!" });
-    expect((await c.login("temp@acme.test", "Temp-Passw0rd!")).status).toBe(200);
+    await root.post(`/tenants/${acme}/users`, { email: "temp@acme.test", display_name: "Temp", roles: ["agent"], password: "Brief-Passw0rd!" });
+    expect((await c.login("temp@acme.test", "Brief-Passw0rd!")).status).toBe(200);
     expect((await c.get("/auth/me")).status).toBe(200);
     const id = (await dbi.admin.query("SELECT id FROM web_users WHERE email = 'temp@acme.test'")).rows[0].id;
     expect((await root.patch(`/tenants/${acme}/users/${id}`, { disabled: true })).status).toBe(200);
@@ -239,8 +239,8 @@ suite("web-admin API against PostgreSQL with RLS", () => {
   });
 
   it("ends a bearer session when the user is disabled", async () => {
-    await root.post(`/tenants/${acme}/users`, { email: "gone@acme.test", display_name: "Gone", roles: ["agent"], password: "Gone-Passw0rd!" });
-    const r = await h.app.inject({ method: "POST", url: "/api/v1/auth/token", headers: { "x-requested-with": "zenconnect" }, payload: { email: "gone@acme.test", password: "Gone-Passw0rd!", client: "android" } });
+    await root.post(`/tenants/${acme}/users`, { email: "gone@acme.test", display_name: "Gone", roles: ["agent"], password: "Left-Passw0rd!" });
+    const r = await h.app.inject({ method: "POST", url: "/api/v1/auth/token", headers: { "x-requested-with": "zenconnect" }, payload: { email: "gone@acme.test", password: "Left-Passw0rd!", client: "android" } });
     const auth = { authorization: `Bearer ${JSON.parse(r.body).access_token}` };
     expect((await h.app.inject({ url: "/api/v1/auth/me", headers: auth })).statusCode).toBe(200);
     const id = (await dbi.admin.query("SELECT id FROM web_users WHERE email = 'gone@acme.test'")).rows[0].id;
@@ -281,9 +281,9 @@ suite("live wallboard and agent desktop (simulated)", () => {
       await root.post(`/tenants/${tid}/extensions`, { extension: e, display_name: n });
     }
     const ext = (await root.get(`/tenants/${tid}/extensions`)).body.items[0];
-    await root.post(`/tenants/${tid}/users`, { email: "alice@acme.test", display_name: "Alice", roles: ["agent"], sip_subscriber_id: ext.id, password: "Alice-Passw0rd!" });
+    await root.post(`/tenants/${tid}/users`, { email: "alice@acme.test", display_name: "Alice", roles: ["agent"], sip_subscriber_id: ext.id, password: "Agent-One-Passw0rd!" });
     alice = client(h.app);
-    await alice.login("alice@acme.test", "Alice-Passw0rd!");
+    await alice.login("alice@acme.test", "Agent-One-Passw0rd!");
     rootC = root;
   });
   afterAll(async () => {
@@ -291,8 +291,16 @@ suite("live wallboard and agent desktop (simulated)", () => {
     await dbi?.drop();
   });
 
+  it("shows an agent colleagues' states, but no queue they do not answer", async () => {
+    const s = await alice.get(`/tenants/${tid}/live/snapshot`);
+    expect(s.status).toBe(200);
+    expect(s.body.agents.map((a: any) => a.extension)).toEqual(["1001", "1002", "1003", "1004"]);
+    expect(s.body.queues).toEqual([]);
+    for (const c of s.body.calls) expect(c.agent_extension).toBe("1001");
+  });
+
   it("returns a warmed-up snapshot with queues and agents", async () => {
-    const c = alice;
+    const c = rootC;
     const s = await c.get(`/tenants/${tid}/live/snapshot`);
     expect(s.status).toBe(200);
     expect(s.body.simulated).toBe(true);

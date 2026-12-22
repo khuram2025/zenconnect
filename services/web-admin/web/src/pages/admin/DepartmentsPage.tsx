@@ -62,7 +62,7 @@ const RIGHTS: Array<{ id: Right; label: string }> = [
   { id: "view_call_history", label: "See the department's call history" },
   { id: "listen_recordings", label: "Listen to the department's recordings" },
   { id: "view_reports", label: "See the department's reports" },
-  { id: "monitor_calls", label: "Listen in, whisper and barge on calls" },
+  { id: "monitor_calls", label: "Listen in, whisper and barge on calls (not available yet)" },
   { id: "manage_members", label: "Add and remove members" },
   { id: "manage_groups", label: "Edit its ring and paging groups" },
   { id: "edit_settings", label: "Change office hours and call routing" },

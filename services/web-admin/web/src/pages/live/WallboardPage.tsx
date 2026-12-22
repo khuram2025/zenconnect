@@ -4,7 +4,8 @@ import { toast } from "sonner";
 import { AlertTriangle, Bell, BookOpen, Bot, Ear, Hourglass, Megaphone, MessagesSquare, Minimize2, Monitor, PhoneForwarded, PhoneIncoming, PhoneMissed, Sparkles, Timer, Users, Volume2 } from "lucide-react";
 import { tenantPath, useTenantId } from "@/lib/session";
 import { useLive, useNow, type LiveAgent, type LiveCall, type Segment, type Suggestion } from "@/lib/live";
-import { segmentFrom, suggestionFrom } from "@server/live/projection";
+import { emergencyAlerts, segmentFrom, suggestionFrom } from "@server/live/projection";
+import { EmergencyBanner } from "@/components/EmergencyBanner";
 import { BOARD_VIEWS } from "@server/live/board";
 import { api, errorText, post } from "@/lib/api";
 import { Skeleton, EmptyState, Avatar } from "@/components/ui/misc";
@@ -98,7 +99,8 @@ export function WallboardPage() {
   }
 
   const callOpen = (uuid: string | null | undefined) => !!uuid && live.calls.has(uuid) && live.calls.get(uuid)?.state !== "ended";
-  const openAlerts = live.alerts.filter((a) => callOpen(a.call_uuid));
+  const openAlerts = live.alerts.filter((a) => a.kind !== "emergency" && callOpen(a.call_uuid));
+  const aiAlerts = live.alerts.filter((a) => a.kind !== "emergency");
   const nouns = m.noun;
   const noBoard = boardQ.isError && !board;
   return (
@@ -124,6 +126,7 @@ export function WallboardPage() {
         </div>
       </div>
 
+      <EmergencyBanner alerts={emergencyAlerts(live.alerts, now)} />
       <ApprovalsPanel tid={tid} className="!mb-0" />
 
       {noBoard && (
@@ -152,10 +155,10 @@ export function WallboardPage() {
         </p>
       )}
 
-      <Dialog open={alertsOpen} onOpenChange={setAlertsOpen} title="AI alerts" description="Raised by the supervisor AI while calls are in progress. Open one to read the call and listen, whisper or barge.">
+      <Dialog open={alertsOpen} onOpenChange={setAlertsOpen} title="AI alerts" description="Raised by the supervisor AI while calls are in progress. Open one to read the call.">
         <div className="max-h-[60vh] space-y-2 overflow-y-auto scroll-thin">
-          {live.alerts.length === 0 && <p className="py-6 text-center text-[13px] text-muted-fg">No alerts. All calls look healthy.</p>}
-          {live.alerts.slice(0, 20).map((al) => {
+          {aiAlerts.length === 0 && <p className="py-6 text-center text-[13px] text-muted-fg">No alerts. All calls look healthy.</p>}
+          {aiAlerts.slice(0, 20).map((al) => {
             const open = callOpen(al.call_uuid);
             return (
               <button
@@ -177,7 +180,7 @@ export function WallboardPage() {
         </div>
       </Dialog>
       <DefinitionsDialog open={defsOpen} onClose={() => setDefsOpen(false)} view={view} noun={nouns} board={board} />
-      <MonitorDialog tid={tid} uuid={openCall} onClose={() => setOpenCall(null)} call={openCall ? live.calls.get(openCall) : undefined} agent={openCall ? live.agents.get(live.calls.get(openCall)?.agent_extension ?? "") : undefined} onEvent={onEvent} />
+      <MonitorDialog tid={tid} simulated={simulated} uuid={openCall} onClose={() => setOpenCall(null)} call={openCall ? live.calls.get(openCall) : undefined} agent={openCall ? live.agents.get(live.calls.get(openCall)?.agent_extension ?? "") : undefined} onEvent={onEvent} />
     </div>
   );
 }
@@ -587,7 +590,7 @@ function ConversationLine({ tid, c, now, onOpen }: { tid: string; c: Conversatio
   return (
     <tr className="hover:bg-subtle/70">
       <td className={cn(TD, "!py-[5px]")} title={`${c.handler} · ${role}`}>
-        {c.callId ? <button type="button" className={cls} onClick={() => onOpen(c.callId!)} title="Open the live transcript. Listen, whisper or barge.">{who}</button>
+        {c.callId ? <button type="button" className={cls} onClick={() => onOpen(c.callId!)} title="Open the live transcript.">{who}</button>
           : ai ? <Link className={cls} to={tenantPath(tid, "ai-agents")} title="Open AI agents">{who}</Link>
           : <Link className={cls} to={tenantPath(tid, "inbox")} title="Open the Inbox">{who}</Link>}
       </td>
@@ -697,8 +700,10 @@ function TargetBanner({ items }: { items: QueueRow[] }) {
   );
 }
 
-function MonitorDialog({ tid, uuid, call, agent, onClose, onEvent }: {
+function MonitorDialog({ tid, simulated, uuid, call, agent, onClose, onEvent }: {
   tid: string;
+  /** Listen, whisper and barge exist only on simulated calls until the phone system supports them. */
+  simulated: boolean;
   uuid: string | null;
   call?: LiveCall;
   agent?: LiveAgent;
@@ -744,7 +749,7 @@ function MonitorDialog({ tid, uuid, call, agent, onClose, onEvent }: {
       title={call ? `${call.caller_name ?? phone(call.caller_id_number)} with ${agent?.name ?? call.agent_extension ?? "queue"}` : "Call"}
       description={call ? `${call.queue ?? ""} · ${call.topic ?? ""} · ${call.state === "ended" ? "Call ended" : duration((now - (call.answered_at ?? call.started_at)) / 1000)}` : undefined}
       footer={
-        call && call.state !== "ended" ? (
+        simulated && call && call.state !== "ended" ? (
           <div className="flex w-full flex-wrap items-center gap-2">
             <span className="mr-auto text-[12px] text-muted-fg">{mode ? `Mode: ${mode}` : "Join the call"}</span>
             <Tip label="Hear the call without being heard"><Button variant={mode === "listen" ? "primary" : "secondary"} onClick={() => monitor("listen")}><Ear className="h-4 w-4" />Listen</Button></Tip>

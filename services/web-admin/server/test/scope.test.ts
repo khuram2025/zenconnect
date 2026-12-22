@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
+import { makeEvent } from "../src/events/envelope.js";
 import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, makeApp } from "./helpers.js";
 import { callInScope, rolesForService, scopeSnapshot } from "../src/auth/scope.js";
 
@@ -214,6 +215,36 @@ suite("Supervisors scoped by queue (P6-05)", () => {
     for (const q of r.body.queues) expect(q.id).toBe(sales);
     const all = await c.boss!.get(`/tenants/${acme}/live/snapshot`);
     expect(all.status).toBe(200);
+  });
+
+  it("shows an agent only their own calls, their queues and colleagues' states", async () => {
+    const own = randomUUID(), other = randomUUID();
+    const send = (type: string, data: Record<string, unknown>) => {
+      const ev = makeEvent({ tenantId: acme, domain: "call", event: type, data });
+      h.bus.publishLocal(ev.subject, ev.envelope);
+    };
+    send("started", { call_id: own, direction: "inbound", caller_id_number: "+971500000001", started_at: new Date().toISOString() });
+    send("answered", { call_id: own, answered_by_extension: "1002" });
+    send("started", { call_id: other, direction: "inbound", caller_id_number: "+971500000002", started_at: new Date().toISOString() });
+    send("answered", { call_id: other, answered_by_extension: "1003" });
+    send("emergency", { call_id: other, extension: "1003", number: "999", trunk_id: null });
+    const r = await c.bob!.get(`/tenants/${acme}/live/snapshot`);
+    expect(r.status).toBe(200);
+    expect(r.body.calls.map((x: any) => x.call_uuid)).toEqual([own]);
+    expect(JSON.stringify(r.body)).not.toContain("+971500000002");
+    expect(r.body.alerts).toEqual([]);
+    for (const q of r.body.queues) expect(q.id).toBe(sales);
+    const all = (await c.boss!.get(`/tenants/${acme}/live/snapshot`)).body;
+    expect(all.calls.map((x: any) => x.call_uuid).sort()).toEqual([own, other].sort());
+    expect(all.alerts[0]).toMatchObject({ kind: "emergency", severity: "critical", message: "Emergency call: extension 1003 dialled 999" });
+  });
+
+  it("does not claim a command worked when there is no phone system, and offers no listening in", async () => {
+    const act = await c.bob!.post(`/tenants/${acme}/agent/control`, { action: "set_state", state: "away" });
+    expect([act.status, act.body.code]).toEqual([503, "phone_system_unavailable"]);
+    const call = (await c.boss!.get(`/tenants/${acme}/live/snapshot`)).body.calls[0].call_uuid;
+    const m = await c.boss!.post(`/tenants/${acme}/live/monitor`, { call_uuid: call, mode: "listen" });
+    expect([m.status, m.body.code]).toEqual([501, "not_available"]);
   });
 
   it("marks limited supervisors in the access report", async () => {

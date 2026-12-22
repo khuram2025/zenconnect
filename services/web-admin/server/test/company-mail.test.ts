@@ -119,8 +119,16 @@ suite("company delivery",()=>{
   }finally{await db.admin.query("RESET ROLE");}
   expect(await next()).toBe(true);expect(await next()).toBe(true);expect(await next()).toBe(false);
   expect(inbox.length).toBe(7);
-  await db.admin.query("INSERT INTO zc_mail_outbox(tenant_id,kind,payload) VALUES($1,'voicemail',$2)",[tid,{to,path:"profile/other.test/1034/msg_1.wav",ext:"1034"}]);
+  await db.admin.query("INSERT INTO zc_mail_outbox(tenant_id,kind,payload) VALUES($1,'emergency',$2)",[tid,{ext:"1034",number:"997"}]);
   await next();expect(inbox.length).toBe(7);
+  const on=(await admin.get(path)).body.settings;
+  expect(on.notifications.emergency).toBe(false);
+  expect((await admin.post(path,{...on,alert_to:"",notifications:{...on.notifications,trunk:false,emergency:true}})).status).toBe(422);
+  expect((await admin.post(path,{...on,notifications:{...on.notifications,emergency:true}})).status).toBe(200);
+  await db.admin.query("INSERT INTO zc_mail_outbox(tenant_id,kind,payload) VALUES($1,'emergency',$2)",[tid,{ext:"1034",number:"997"}]);
+  await next();expect(inbox.length).toBe(8);expect(inbox.at(-1)).toContain("Extension 1034 dialled 997");
+  await db.admin.query("INSERT INTO zc_mail_outbox(tenant_id,kind,payload) VALUES($1,'voicemail',$2)",[tid,{to,path:"profile/other.test/1034/msg_1.wav",ext:"1034"}]);
+  await next();expect(inbox.length).toBe(8);
   const history=await admin.get(path+"/activity");
   expect(history.status).toBe(200);expect(history.body.items.some((x:any)=>x.kind==="trunk"&&x.status==="accepted")).toBe(true);
   expect(JSON.stringify(history.body).includes(to)).toBe(false);

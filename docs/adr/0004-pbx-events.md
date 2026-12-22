@@ -259,14 +259,16 @@ common at first; the dialer treats `unknown` as a live answer.
   hangs up and `play` plays `prompt` and then hangs up. On `human` and
   `unknown` the call goes to the queue.
 
-**Agent desktop commands** (added 2026-12-03). web-admin publishes these with no reply:
+**Agent desktop commands** (added 2026-12-03, replies added 2026-12-22). web-admin requests
 `zc.<tid>.pbx.cmd.set_state | answer | hold | resume | hangup | transfer`. Each carries
-`{agent_extension, state?, call_id? (or call_uuid), target?}`. pbx-control handles them as follows:
+`{agent_extension, state?, call_id? (or call_uuid), target?}` and is answered `{ok: true}` or
+`{ok: false, code, message}`, so the screen reports what happened. pbx-control handles them as follows:
 - `set_state` becomes `zc.<tid>.queue.cmd.agent_state` at the ACD. `available` and `away` pass through
   as they are, and `offline` becomes `logged_out`.
 - `hangup`, `hold`, `resume` and `transfer` (to an extension) act on the call. The call must belong
-  to this tenant.
-- `answer` is ignored, because the phone answers.
+  to this tenant, and `agent_extension` must be on it now: the extension that placed it or the one it is
+  bridged to. Anyone else gets `not_your_call`, also an agent who already transferred it away.
+- `answer` is refused (`unsupported`), because the phone answers.
 
 **`zc.<tid>.pbx.cmd.device_check_sync`** (desk-phone config push)
 

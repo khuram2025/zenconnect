@@ -38,7 +38,7 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 1. Open Administration > Users and press "Add user".
 2. Fill in "Full name" and "Sign-in e-mail". Pick their role (agent, supervisor or company admin).
 3. Under "Extension" pick a free extension, or leave it empty for someone who never takes calls.
-4. Under "Password" type one for them (at least 5 characters), or leave it empty and copy the "Temporary password" shown once. They sign in with their e-mail or their extension and this password, and can change it under Account.
+4. Under "Password" type one for them (it must meet your company's sign-in rules), or leave it empty and copy the "Temporary password" shown once. They sign in with their e-mail or their extension and this password, and can change it under Account.
 5. Press "Add user" to save. To let them answer queue calls, also add them to a queue (see "Create a queue").
 
 **Done when:** The person is in the Users list with their extension, and can sign in.

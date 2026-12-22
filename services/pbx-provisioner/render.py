@@ -568,7 +568,8 @@ def public_xml(t):
 NUMBER = r"\+?[1-9][0-9]{6,14}"
 E164_DIGITS = r"[1-9][0-9]{6,14}"
 # emergency numbers when tenant_dialing.emergency_numbers is NULL, by country code
-EMERGENCY_DEFAULTS = {"971": ["999", "998", "997", "112"]}
+# (keep in step with web-admin's dialing.ts and the database's default_emergency_numbers, migration 146)
+EMERGENCY_DEFAULTS = {"971": ["999", "998", "997", "112"], "966": ["999", "998", "997", "112", "911"]}
 EMERGENCY_FALLBACK = ["112", "911"]
 # a call that is refused by the far end for one of these reasons is not tried on a failover trunk
 # (486 busy, 404, 403/603, 484, 410); 5xx, 408, 480, a down gateway or a timeout are

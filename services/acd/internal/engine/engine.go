@@ -27,6 +27,11 @@ const maxHops = 5
 // a new ring at once (and the ACD and pbx-control do not spin).
 const ringAllPause = 2 * time.Second
 
+// phoneBusyPause is how long an agent whose phone was busy is left out of
+// voice routing. The agent did nothing wrong (a direct or outgoing call), so
+// the state stays available and the next offer comes after the pause.
+const phoneBusyPause = 10 * time.Second
+
 // minRingSeconds is the shortest ring pbx-control accepts.
 const minRingSeconds = 5
 
@@ -43,6 +48,7 @@ type agent struct {
 	digital        map[string]*contact // offered or connected digital contacts by id
 	load           map[string]int      // digital contacts held per channel
 	wrapUntil      time.Time
+	phoneBusyUntil time.Time // no voice offers until then (phoneBusyPause)
 	answeredToday  int
 	deleted        bool // removed from config; dropped when its contact ends
 }
@@ -771,6 +777,9 @@ func (e *Engine) eligible(c *contact, a *agent, now time.Time) (int, bool) {
 	if !q.cfg.Members[a.cfg.ID] {
 		return 0, false
 	}
+	if !c.digital() && now.Before(a.phoneBusyUntil) {
+		return 0, false
+	}
 	if now.Before(c.stickyUntil) {
 		if p := e.preferred(c); p != nil && p != a {
 			return 0, false
@@ -974,6 +983,9 @@ func (c *contact) groupLeg(attempt int, ext string) *ringLeg {
 func (e *Engine) releaseRinger(a *agent, c *contact, cause string) {
 	if a.contact == c {
 		a.contact = nil
+	}
+	if cause == "busy" {
+		a.phoneBusyUntil = e.clock.Now().Add(phoneBusyPause)
 	}
 	switch {
 	case a.pending != "":
@@ -1186,11 +1198,17 @@ func (e *Engine) offerFailed(c *contact, now time.Time, cause string, retryLater
 		e.digitalOfferMissed(a, c, cause, retryLater)
 	} else if a != nil {
 		a.contact = nil
+		if cause == "busy" {
+			a.phoneBusyUntil = now.Add(phoneBusyPause)
+		}
 		switch {
 		case a.pending != "":
 			e.applyPending(a, nil)
 		case cause == "unregistered":
 			e.setState(a, Away, "unregistered", nil)
+		case cause == "busy":
+			// On another call: not a missed offer.
+			e.setState(a, Available, "", nil)
 		case retryLater:
 			// The PBX link failed, not the agent.
 			e.setState(a, Available, "", nil)
@@ -1491,6 +1509,9 @@ func (e *Engine) CommandFailed(cmd Command, code string) {
 			e.endContact(c, now, code)
 		case "agent_offline":
 			e.offerFailed(c, now, "agent_offline", false)
+		case "busy":
+			// Same news as call.bridge_failed, whichever arrives first.
+			e.offerFailed(c, now, "busy", false)
 		default:
 			e.offerFailed(c, now, "command_failed", true)
 		}
@@ -1555,6 +1576,9 @@ func (e *Engine) setAgentState(a *agent, state AgentState, reason string) StateR
 		return StateResult{OK: true, State: a.state, Pending: a.pending != ""}
 	}
 	a.pending, a.pendingReason = "", ""
+	if state == Available {
+		a.phoneBusyUntil = time.Time{}
+	}
 	if a.state == state && a.reason == reason {
 		return StateResult{OK: true, State: a.state}
 	}

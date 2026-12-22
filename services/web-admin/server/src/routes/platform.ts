@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../app.js";
 import { requirePlatformAdmin } from "../auth/principal.js";
 import { generatePassword, hashPassword, passwordProblem } from "../auth/password.js";
+import { startSignInRules } from "../auth/policy.js";
 import { badRequest, conflict, notFound } from "../lib/problem.js";
 import { isUuid } from "../lib/db.js";
 import { parse, z } from "../lib/validate.js";
@@ -51,6 +52,7 @@ export async function platformRoutes(api: FastifyInstance, ctx: Ctx) {
       c.query("SELECT platform_create_tenant($1, $2, $3, $4) AS id", [p.id, b.slug, b.name, b.sip_domain]),
     );
     const id = r.rows[0].id as string;
+    await startSignInRules(ctx.db, id);
     ctx.site.forget();
     const ev = makeEvent({ tenantId: PLATFORM, domain: "admin", event: "tenant.created", subject: `tenant/${id}`, data: { tenant_id: id, slug: b.slug, name: b.name, sip_domain: b.sip_domain } });
     await ctx.bus.publish(ev.subject, ev.envelope);

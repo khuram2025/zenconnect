@@ -187,26 +187,27 @@ function StatusBar(p: {
   );
 }
 
+/** How long callers wait in the agent's queues. Who they are stays private until a call rings here. */
 function QueueColumn({ live, now }: { live: NonNullable<ReturnType<typeof useLive>["live"]>; now: number }) {
-  const waiting = [...live.calls.values()].filter((c) => c.state === "queued").sort((a, b) => (a.queued_at ?? a.started_at) - (b.queued_at ?? b.started_at));
+  const queues = [...live.queues.values()].filter((q) => q.waiting > 0).sort((a, b) => (a.longest_wait_since ?? now) - (b.longest_wait_since ?? now));
+  const waiting = queues.reduce((n, q) => n + q.waiting, 0);
 
   const avail = [...live.agents.values()].filter((a) => a.state === "available").length;
   return (
     <Card className="flex min-h-0 flex-col">
-      <CardHeader title="Queues" description={`${waiting.length} waiting · ${avail} agent${avail===1?"":"s"} free`} />
+      <CardHeader title="Queues" description={`${waiting} waiting · ${avail} agent${avail===1?"":"s"} free`} />
       <div className="px-5 pb-1 pt-2 text-[11.5px] font-medium uppercase tracking-wide text-muted-fg">Waiting callers</div>
       <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 scroll-thin focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" tabIndex={0} role="region" aria-label="Waiting callers">
-        {waiting.length === 0 && <p className="px-2 py-6 text-center text-[12.5px] text-muted-fg">Nobody is waiting.</p>}
-        {waiting.map((c) => {
-          const w = (now - (c.queued_at ?? c.started_at)) / 1000;
+        {waiting === 0 && <p className="px-2 py-6 text-center text-[12.5px] text-muted-fg">Nobody is waiting.</p>}
+        {queues.map((q) => {
+          const w = Math.max(0, now - (q.longest_wait_since ?? now)) / 1000;
           return (
-            <div key={c.call_uuid} className="flex items-center gap-2.5 rounded-lg px-2 py-2 animate-slide-up">
-              <Avatar name={c.caller_name ?? "?"} size={28} />
+            <div key={q.id ?? q.name} className="flex items-center gap-2.5 rounded-lg px-2 py-2 animate-slide-up">
               <div className="min-w-0 flex-1">
-                <div className="truncate text-[12.5px] font-medium">{c.caller_name ?? phone(c.caller_id_number)}</div>
-                <div className="truncate text-[11.5px] text-muted-fg">{c.queue} · {LANG_NAME[c.language] ?? c.language}</div>
+                <div className="truncate text-[12.5px] font-medium">{q.name.replace(/_/g, " ")}</div>
+                <div className="truncate text-[11.5px] text-muted-fg">{q.waiting} waiting</div>
               </div>
-              <span className={cn("font-mono text-[12px] tabular", w > 30 ? "font-semibold text-danger" : "text-muted-fg")}>{duration(w)}</span>
+              <span title="Longest wait" className={cn("font-mono text-[12px] tabular", w > 30 ? "font-semibold text-danger" : "text-muted-fg")}>{duration(w)}</span>
             </div>
           );
         })}
@@ -410,7 +411,8 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
           <>
             {!wrapping && (!sp?.call || simulated) && (
               <div className="flex flex-wrap items-center gap-2 border-b border-border bg-subtle px-5 py-2.5">
-                <Button variant={muted ? "primary" : "secondary"} size="sm" onClick={() => {sp?.toggleMute();setMuted(!muted)}} aria-pressed={muted}>{muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}{muted ? "Unmute" : "Mute"}</Button>
+                {/* A desk phone is muted on the phone itself, and the browser phone has its own button in the call panel. */}
+                {simulated && <Button variant={muted ? "primary" : "secondary"} size="sm" onClick={() => setMuted(!muted)} aria-pressed={muted}>{muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}{muted ? "Unmute" : "Mute"}</Button>}
                 {!publicPilot && <><Button variant={call.state === "held" ? "primary" : "secondary"} size="sm" onClick={() => control(call.state === "held" ? "resume" : "hold", { call_uuid: call.call_uuid })}>
                   {call.state === "held" ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}{call.state === "held" ? "Resume" : "Hold"}<Kbd className="ml-0.5">H</Kbd>
                 </Button>
@@ -518,7 +520,7 @@ function ActiveColumn({ tid, call, state, now, simulated, phone: sp, control, on
         onTransfer={async (target) => {
           if (!await control("transfer", { call_uuid: call.call_uuid, target })) return;
           setTransferOpen(false);
-          toast.success(`Transfer requested for ${target}`);
+          toast.success(`Call transferred to ${target}`);
         }}
       />
     </>

@@ -138,6 +138,16 @@ class Mailer:
             return conn.execute("SELECT status FROM zc_mail_outbox WHERE tenant_id=%s AND id=%s", (tid,key)).fetchone()[0]
         return self.ctl.fc.db.run(enqueue)
 
+    async def emergency(self, tid, call_id, ext, number):
+        """Tell the company's alert address that someone dialled an emergency number, when it asked for that."""
+        if self.policies.get(tid, {}).get("emergency") is not True:
+            return
+        def enqueue(conn):
+            conn.execute("INSERT INTO zc_mail_outbox(tenant_id,id,kind,payload) VALUES(%s,%s,'emergency',%s::jsonb) "
+                         "ON CONFLICT (tenant_id,id) DO NOTHING",
+                         (tid, str(uuid.uuid5(uuid.UUID(call_id), "emergency")), json.dumps({"ext": ext, "number": number})))
+        await asyncio.to_thread(self.ctl.fc.db.run, enqueue)
+
     def add(self, job):
         """Store a job: {kind, to: [..], subject, body, attach?: {local, filename}, delete?: {box, domain, uuid}}."""
         job = dict(job, company_relay=job.get("tenant") in self.policies, id=str(uuid.uuid4()), created=time.time(), next_at=0, tries=0, sent=[], refused=[])

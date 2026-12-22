@@ -335,10 +335,74 @@ func TestNoAnswerKeepsAgentAvailableWhenConfigured(t *testing.T) {
 	login(t, e, clk, "a1")
 	enqueue(t, e, "c1", "sales")
 	cmd := onlyBridge(t, s)
-	e.BridgeFailed("c1", cmd.Data.ContactID, 1, "1001", "busy")
+	e.BridgeFailed("c1", cmd.Data.ContactID, 1, "1001", "no_answer")
 	// Agent stays available and the only agent is offered again.
 	if again := onlyBridge(t, s); again.Data.Attempt != 2 {
 		t.Fatal("not re-offered")
+	}
+}
+
+func TestBusyPhoneKeepsAgentAvailableAndPausesOffers(t *testing.T) {
+	e, clk, s := setup(t, Config{
+		Queues: []QueueConfig{baseQueue("q1", "sales", "a1", "a2")}, // no_answer_away is on
+		Agents: []AgentConfig{agentCfg("a1", "1001", nil), agentCfg("a2", "1002", nil)},
+	})
+	login(t, e, clk, "a1")
+	enqueue(t, e, "c1", "sales")
+	cmd := onlyBridge(t, s)
+	e.BridgeFailed("c1", cmd.Data.ContactID, 1, "1001", "busy")
+	if state(e, "a1") != Available {
+		t.Fatalf("a1 = %s, want available: a busy phone is not a missed call", state(e, "a1"))
+	}
+	// The command's own error reply says the same again: no effect.
+	e.CommandFailed(cmd, "busy")
+	clk.Add(phoneBusyPause - time.Second)
+	e.Tick()
+	if got := s.takeCommands(); len(got) != 0 {
+		t.Fatalf("offered to a busy phone: %+v", got)
+	}
+	// Someone else who logs in gets the caller at once.
+	login(t, e, clk, "a2")
+	if second := onlyBridge(t, s); second.Data.Target.Value != "1002" {
+		t.Fatalf("second offer = %+v", second.Data)
+	}
+}
+
+func TestBusyPhoneIsOfferedAgainAfterThePause(t *testing.T) {
+	e, clk, s := setup(t, Config{
+		Queues: []QueueConfig{baseQueue("q1", "sales", "a1")},
+		Agents: []AgentConfig{agentCfg("a1", "1001", nil)},
+	})
+	login(t, e, clk, "a1")
+	enqueue(t, e, "c1", "sales")
+	cmd := onlyBridge(t, s)
+	// The error reply can come before the event.
+	e.CommandFailed(cmd, "busy")
+	if state(e, "a1") != Available {
+		t.Fatalf("a1 = %s", state(e, "a1"))
+	}
+	clk.Add(phoneBusyPause)
+	e.Tick()
+	if again := onlyBridge(t, s); again.Data.Attempt != 2 {
+		t.Fatalf("again = %+v", again.Data)
+	}
+}
+
+func TestRingAllSkipsABusyPhone(t *testing.T) {
+	q := baseQueue("q1", "sales", "a1", "a2")
+	q.Strategy = RingAll
+	e, clk, s := setup(t, Config{Queues: []QueueConfig{q},
+		Agents: []AgentConfig{agentCfg("a1", "1001", nil), agentCfg("a2", "1002", nil)}})
+	login(t, e, clk, "a1", "a2")
+	enqueue(t, e, "c1", "sales")
+	d := onlyBridge(t, s).Data
+	e.BridgeFailed("c1", d.ContactID, d.Targets[0].Attempt, d.Targets[0].Value, "busy")
+	e.BridgeFailed("c1", d.ContactID, d.Targets[1].Attempt, d.Targets[1].Value, "no_answer")
+	clk.Add(ringAllPause)
+	e.Tick()
+	next := onlyBridge(t, s).Data
+	if len(next.Targets) != 1 || next.Targets[0].Value != d.Targets[1].Value {
+		t.Fatalf("second round = %+v", next.Targets)
 	}
 }
 

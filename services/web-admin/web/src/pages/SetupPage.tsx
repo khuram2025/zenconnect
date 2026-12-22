@@ -8,7 +8,7 @@ import { Field, Input } from "@/components/ui/input";
 import { Logo } from "@/components/Logo";
 import { api, ApiError, post } from "@/lib/api";
 import { homePath, useSignOut } from "@/lib/session";
-import { MIN_PASSWORD, type Me } from "@/lib/types";
+import { NEW_COMPANY_MIN_PASSWORD, type Me } from "@/lib/types";
 
 /** Suggests a short name from the company name: "Acme Trading LLC" gives "acme-trading-llc". */
 const slugFrom = (name: string) =>
@@ -102,7 +102,7 @@ export function SetupPage() {
             <Field label="Work e-mail" htmlFor="admin-email" error={errors["admin.email"]}>
               <Input id="admin-email" type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="it@acme.com" />
             </Field>
-            <Field label="Password" htmlFor="admin-password" error={errors["admin.password"]} hint={`At least ${MIN_PASSWORD} characters`}>
+            <Field label="Password" htmlFor="admin-password" error={errors["admin.password"]} hint={`At least ${NEW_COMPANY_MIN_PASSWORD} characters, with three of: lower-case letters, capitals, digits and symbols`}>
               <div className="relative">
                 <Input id="admin-password" type={show ? "text" : "password"} autoComplete="new-password" required value={password} onChange={(e) => setPassword(e.target.value)} className="pr-10" />
                 <button type="button" onClick={() => setShow(!show)} className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-muted-fg hover:text-fg" aria-label={show ? "Hide password" : "Show password"}>
@@ -112,7 +112,7 @@ export function SetupPage() {
             </Field>
           </Card>
 
-          <Button type="submit" size="lg" className="w-full" loading={busy} disabled={!name.trim() || !shortName || !sipDomain || !adminName.trim() || !email || password.length < MIN_PASSWORD}>
+          <Button type="submit" size="lg" className="w-full" loading={busy} disabled={!name.trim() || !shortName || !sipDomain || !adminName.trim() || !email || password.length < NEW_COMPANY_MIN_PASSWORD}>
             Create company and continue
           </Button>
         </form>

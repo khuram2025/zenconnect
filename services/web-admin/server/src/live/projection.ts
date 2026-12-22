@@ -196,7 +196,13 @@ export function briefFrom(env: Envelope): { callId: string; brief: AiBrief } | n
   };
 }
 
-export interface Alert { id: string; at: number; severity: "info" | "warning" | "critical"; message: string; call_uuid?: string; agent_extension?: string }
+export interface Alert { id: string; at: number; severity: "info" | "warning" | "critical"; message: string; call_uuid?: string; agent_extension?: string;
+  /** "emergency": someone dialled an emergency number. Others come from the supervisor AI. */
+  kind?: "emergency" }
+
+/** How long an emergency call stays on the supervisors' screens. */
+export const EMERGENCY_ALERT_MS = 30 * 60_000;
+export const emergencyAlerts = (alerts: Alert[], now = Date.now()) => alerts.filter((a) => a.kind === "emergency" && now - a.at < EMERGENCY_ALERT_MS);
 
 /** The call an event is about: ADR 0004 `call_id`, or the simulator's `call_uuid`. */
 export function callIdOf(env: Envelope): string | null {
@@ -458,6 +464,14 @@ export class TenantLive {
       case "zc.agent.state_changed":
         this.agentChanged(d, at);
         break;
+
+      // Someone dialled an emergency number: shown until it is EMERGENCY_ALERT_MS old, also after the call ends.
+      case "zc.call.emergency": {
+        const alertId = `emergency-${id ?? env.id}`;
+        if (this.alerts.some((x) => x.id === alertId)) break;
+        this.alerts.unshift({ id: alertId, at, severity: "critical", kind: "emergency", message: `Emergency call: extension ${d.extension ?? "unknown"} dialled ${d.number ?? "an emergency number"}`, call_uuid: id ?? undefined, agent_extension: d.extension ?? undefined });
+        break;
+      }
 
       // ---- calls (pbx-control, ADR 0004; the simulator uses the same types) ----
       case "zc.call.started": {

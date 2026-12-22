@@ -468,7 +468,7 @@ paths:
       responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/live/snapshot:
     parameters: [{ $ref: "#/components/parameters/tid" }]
-    get: { summary: "Live calls, agents, queues and AI alerts", responses: { "200": { description: OK } } }
+    get: { summary: "Live calls, agents, queues and alerts. An agent gets only their own calls and alerts, their own queues' figures, and colleagues' names and states", responses: { "200": { description: OK } } }
   /tenants/{tid}/ai-agents/live:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
@@ -548,17 +548,17 @@ paths:
       responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/live/stream:
     parameters: [{ $ref: "#/components/parameters/tid" }]
-    get: { summary: "Server-sent events: `snapshot` event, then every zc.<tid>.(call|agent|ai).* CloudEvent", responses: { "200": { description: text/event-stream } } }
+    get: { summary: "Server-sent events: `snapshot` event, then every zc.<tid>.(call|agent|ai).* CloudEvent. Agents and supervisors limited to their queues get events about their own calls only, and a new snapshot when anything else changes", responses: { "200": { description: text/event-stream } } }
   /tenants/{tid}/live/calls/{id}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
     get: { summary: "One live call: {call, transcript, suggestions, brief}. brief is the AI agent's handover brief (P2-06: agent, brief, summary, sentiment, intent, reason, language, identity {verified, otp_verified?, method?}, actions [{tool, label, outcome}], queue, at) or null. Supervisors and admins, or the agent the call rings or talks on.", responses: { "200": { description: OK } } }
   /tenants/{tid}/live/monitor:
     parameters: [{ $ref: "#/components/parameters/tid" }]
-    post: { summary: "Supervisor listen / whisper / barge (publishes zc.<tid>.pbx.cmd.monitor)", responses: { "202": { description: Accepted } } }
+    post: { summary: "Supervisor listen / whisper / barge. Simulated (demo) companies only: a real company gets 501 not_available, because the phone system cannot join a supervisor to a call yet", responses: { "202": { description: Accepted }, "501": { $ref: "#/components/responses/Problem" } } }
   /tenants/{tid}/agent/control:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     post:
-      summary: "Agent actions: set_state, answer, hold, resume, hangup, transfer (publishes zc.<tid>.pbx.cmd.<action>)"
+      summary: "Agent actions: set_state, answer, hold, resume, hangup, transfer (requests zc.<tid>.pbx.cmd.<action>; 202 only when the phone system did it). 403 not_your_call: the call is not on the caller's extension now. 409 call_gone, 422 invalid or unsupported, 502, 503 phone_system_unavailable or no_acd."
       requestBody: { content: { application/json: { schema: { type: object, required: [action], properties: { action: { type: string, enum: [set_state, answer, hold, resume, hangup, transfer] }, call_uuid: { type: string }, state: { type: string, enum: [available, away, wrap_up, offline] }, disposition: { type: string }, notes: { type: string }, target: { type: string } } } } } }
       responses: { "202": { description: Accepted } }
   /tenants/{tid}/agent/profile:

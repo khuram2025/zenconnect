@@ -222,11 +222,11 @@ try {
     check(shift.includes("On a call 1") && shift.includes("Available 1") && shift.includes("Wrap-up 1") && shift.includes("Away 1") && ["AR", "OK", "PM", "DR"].every((x) => shift.includes(x)), "agents on shift by state, as initials", shift);
     check(!(await page.getByTestId("replay-note").count()), "a real company's board carries no demo note");
 
-    // A person's call opens the live transcript with listen / whisper / barge.
+    // A person's call opens the live transcript. Listen, whisper and barge are not offered for a real company.
     await page.getByRole("button", { name: /Aisha Rahman/ }).first().click();
     const monitor = page.getByRole("dialog");
     await monitor.waitFor({ timeout: 4000 }).catch(() => {});
-    check(/Listen|Whisper|Barge/.test(await monitor.innerText().catch(() => "")), "a live call opens with listen, whisper and barge", (await monitor.innerText().catch(() => "")).slice(0, 120));
+    check(/Live transcript/.test(await monitor.innerText().catch(() => "")) && !(await monitor.getByRole("button", { name: /Listen|Whisper|Barge/ }).count()), "a live call opens its transcript, without buttons that do nothing", (await monitor.innerText().catch(() => "")).slice(0, 120));
     await page.keyboard.press("Escape");
 
     // AI alerts: no button on a quiet floor; one alert brings it, and the alert opens its call.
@@ -239,8 +239,8 @@ try {
     const alerts = page.getByRole("dialog", { name: "AI alerts" });
     await alerts.waitFor({ timeout: 4000 }).catch(() => {});
     await alerts.getByRole("button", { name: /Customer threatens to cancel/ }).click();
-    await page.getByRole("dialog").filter({ hasText: /Listen|Whisper|Barge/ }).waitFor({ timeout: 4000 }).catch(() => {});
-    check(/Listen|Whisper|Barge/.test(await page.getByRole("dialog").innerText({ timeout: 1000 }).catch(() => "")), "and the alert opens its call");
+    await page.getByRole("dialog").filter({ hasText: /Live transcript/ }).waitFor({ timeout: 4000 }).catch(() => {});
+    check(/Live transcript/.test(await page.getByRole("dialog").innerText({ timeout: 1000 }).catch(() => "")), "and the alert opens its call");
     await page.keyboard.press("Escape");
 
     // The filter: each view asks for its own board and keeps the choice in the address.

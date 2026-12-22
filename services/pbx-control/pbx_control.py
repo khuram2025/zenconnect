@@ -53,9 +53,10 @@ the call/extension (else tenant_mismatch):
                                     now (desk phone, softphone, app); collab seeds presence with it.
 Registration events (core NATS, not stored): zc.<tid>.pbx.registration.changed {extension, registered} when an
   extension goes from no phone registered to at least one, or back (sofia::register|unregister|expire).
-Agent desktop (web-admin), fire-and-forget, no reply: zc.<tid>.pbx.cmd.set_state|hangup|hold|resume|transfer|answer
-  {agent_extension, state?, call_id? (or call_uuid), target?}: set_state -> zc.<tid>.queue.cmd.agent_state at the ACD
-  (offline = logged_out); hangup/hold/resume/transfer act on the call (it must be this tenant's).
+Agent desktop (web-admin): zc.<tid>.pbx.cmd.set_state|hangup|hold|resume|transfer|answer
+  {agent_extension, state?, call_id? (or call_uuid), target?} -> {ok} or {ok:false, code, message}: set_state ->
+  zc.<tid>.queue.cmd.agent_state at the ACD (offline = logged_out); hangup/hold/resume/transfer act on the call,
+  which must be this tenant's and have agent_extension on it now (else not_your_call).
 Streams never capture command subjects (ZC_CALL = zc.*.call.*), so the reply always comes from here.
 
 Queue entry: tenant numbers 8000-8099 answer, hold on music and fire CUSTOM zc::queue; pbx-control
@@ -537,6 +538,7 @@ class Call:
         self.original_identity = {}
         self.answered_by = None
         self.first_bridge = None
+        self.peer_ext = None     # the extension this A-leg is bridged to now (see call_parties)
         self.pickup_extension = None
         self.dial = False        # placed by call.cmd.dial: the customer answers, not an extension
         self.app_answered = False  # answered by an application (queue, IVR, voicemail...), not by a bridge
@@ -909,6 +911,7 @@ class Control:
             call = self.calls.get(leg)
             if call:
                 call.add_ext(ext)
+                call.peer_ext = ext
                 if at and call.first_bridge is None and call.direction in ("internal", "inbound"):
                     call.first_bridge = (at, ext)
                 if call.answered_by is None and not call.app_answered and call.direction in ("internal", "inbound"):
@@ -1351,6 +1354,7 @@ class Control:
                     call = self.calls.get(leg["call_id"])
                     if call:
                         call.add_ext(leg["extension"])
+                        call.peer_ext = leg["extension"]
                     # A fast queue pickup can precede the delayed answered event.
                     # Give recording consumers the same policy inputs in either order.
                     context = {"direction": call.direction, "extensions": list(call.extensions)} if call else {}
@@ -1365,6 +1369,9 @@ class Control:
                     await self.bridge_failed(leg, "call_gone")
             elif name == "CHANNEL_HANGUP_COMPLETE":
                 self.agent_legs.pop(e["Unique-ID"], None)
+                left = self.calls.get(leg["call_id"])
+                if leg.get("joined") and left and left.peer_ext == leg["extension"]:
+                    left.peer_ext = None  # the agent is off the call, which may go on elsewhere
                 # After transfer the caller can outlive the agent leg. Keep the
                 # call itself alive and let the ACD finish just this contact.
                 if leg.get("joined") and leg["call_id"] in self.calls and leg.get("contact_id"):
@@ -1400,6 +1407,7 @@ class Control:
                                                   "number": e.get("zc_number") or e.get("variable_zc_dial"),
                                                   "trunk_id": e.get("zc_trunk") or None}, call_id)
             log.warning("emergency call %s from %s to %s", call_id, ext, e.get("zc_number"))
+            await self.mailer.emergency(tid, call_id, ext, e.get("zc_number") or e.get("variable_zc_dial"))
         except Exception as ex:  # noqa: BLE001
             log.error("emergency event failed: %s", ex)
 
@@ -1527,6 +1535,28 @@ class Control:
             return {"ok": False, "code": "tenant_mismatch", "message": "call belongs to another tenant"}
         return None
 
+    async def call_parties(self, tid, call_id):
+        """The extensions on this call now: the one that placed it and the one it is bridged to. Not everyone
+        it ever rang or was transferred away from (call.extensions)."""
+        call, found = self.calls.get(call_id), set()
+        if call:
+            if call.direction != "inbound" and not call.dial and call.extensions:
+                found.add(call.extensions[0])
+            if call.peer_ext:
+                found.add(call.peer_ext)
+                return found
+        # Not seen from here (a restart during the call): FreeSWITCH knows the other leg.
+        peer = await self.getvar(call_id, "signal_bond") or await self.getvar(call_id, "bridge_uuid")
+        if peer and UUID_RE.match(peer):
+            ext, dom = await self.getvar(peer, "dialed_user"), await self.getvar(peer, "dialed_domain")
+            if ext and EXT_RE.match(ext) and (dom or "").lower() == (self.domain(tid) or "").lower():
+                found.add(ext)
+        if not call:
+            ext = await self.getvar(call_id, "zc_from_extension") or await self.getvar(call_id, "zc_caller_ext")
+            if ext and EXT_RE.match(ext):
+                found.add(ext)
+        return found
+
     async def transfer(self, tid, call_id, target):
         err = await self.check_call(tid, call_id)
         if err:
@@ -1572,7 +1602,11 @@ class Control:
         else:
             return {"ok": False, "code": "invalid", "message": "unsupported target"}
         await self.cancel_agent_legs(call_id)
-        return {"ok": True} if out.startswith("+OK") else {"ok": False, "code": "call_gone", "message": out[:120]}
+        if not out.startswith("+OK"):
+            return {"ok": False, "code": "call_gone", "message": out[:120]}
+        if call_id in self.calls:
+            self.calls[call_id].peer_ext = None  # until the next bridge
+        return {"ok": True}
 
     async def cancel_agent_legs(self, call_id, contact_id=None, attempt=None):
         """Hang up agent legs still ringing for this call (optionally only one offer). Returns count."""
@@ -1637,6 +1671,9 @@ class Control:
         leg = {"call_id": call_id, "contact_id": contact_id, "queue_id": req.get("queue_id"), "extension": ext,
                "attempt": attempt, "tid": tid, "t0": time.monotonic(),
                "ringing": asyncio.get_running_loop().create_future()}
+        if await self.busy(ext, dom):  # on a direct or outgoing call: do not ring a second one at the agent
+            await self.bridge_failed(leg, "busy")
+            return {"ok": False, "code": "busy", "message": "the agent is on another call"}
         self.agent_legs[agent] = leg
         for k, var in (("contact_id", "zc_contact_id"), ("queue_id", "zc_queue_id")):
             if req.get(k):
@@ -1690,12 +1727,16 @@ class Control:
         cid = await self.esl.api(f"uuid_getvar {call_id} caller_id_number")
         cname = re.sub(r"[^A-Za-z0-9 _.\[\]@+-]", "", str(req.get("caller_id_name") or ""))[:48]
         group = {"won": False}
+        on_call = await self.busy_of([ext for ext, _ in legs], dom)
         started = []
         for ext, leg_attempt in legs:
             agent = str(uuid.uuid4())
             leg = {"call_id": call_id, "contact_id": contact_id, "queue_id": req.get("queue_id"), "extension": ext,
                    "attempt": leg_attempt, "round": attempt, "group": group, "tid": tid, "t0": time.monotonic(),
                    "ringing": asyncio.get_running_loop().create_future()}
+            if ext in on_call:
+                await self.bridge_failed(leg, "busy")
+                continue
             self.agent_legs[agent] = leg
             vars_ = (f"origination_uuid={agent},originate_timeout={ring},ignore_early_media=true,hangup_after_bridge=true,"
                      f"zc_tenant_id={tid},"
@@ -2011,14 +2052,21 @@ class Control:
         return {"ok": True, "call_id": x}
 
     async def busy(self, ext, dom):
+        return bool(await self.busy_of([ext], dom))
+
+    async def busy_of(self, exts, dom):
+        """Which of these extensions have a call (ringing or talking) on any of their phones."""
         out = await self.esl.api("show channels as json")
         try:
             rows = json.loads(out).get("rows") or []
-        except ValueError:
-            return False
-        me = f"{ext}@{dom}"
-        return any(r.get("presence_id") == me or (r.get("cid_num") == ext and r.get("context") == dom)
-                   or me in (r.get("name") or "") for r in rows)
+        except (ValueError, AttributeError):
+            return set()
+
+        def on_call(ext):
+            me = f"{ext}@{dom}"
+            return any(r.get("presence_id") == me or (r.get("cid_num") == ext and r.get("context") == dom)
+                       or f"/{me}" in (r.get("name") or "") for r in rows)
+        return {ext for ext in exts if on_call(ext)}
 
     async def send_check_sync(self, ext, dom, event):
         cmd = (f"sendevent NOTIFY\nprofile: internal\nevent-string: {event}\nuser: {ext}\nhost: {dom}\n"
@@ -2685,41 +2733,58 @@ class Control:
         try:
             env = json.loads(msg.data)
             if not isinstance(env, dict) or env.get("tenantid") != tid or not UUID_RE.match(tid):
-                return
-            d = env.get("data") or {}
-            ext, call_id = str(d.get("agent_extension") or ""), d.get("call_id") or d.get("call_uuid")
-            if not EXT_RE.match(ext):
-                return
-            if action == "set_state":
-                state = self.DESK_STATES.get(d.get("state"))
-                if not state:
-                    log.info("desktop %s: state %s is not an ACD state, ignored", ext, d.get("state"))
-                    return
-                body = {"specversion": "1.0", "id": uuid7(), "type": "zc.queue.cmd.agent_state", "source": SOURCE,
-                        "time": now_iso(), "tenantid": tid, "datacontenttype": "application/json",
-                        "dataschema": "zc.queue.cmd.agent_state/v1", "data": {"extension": ext, "state": state}}
-                try:
-                    m = await self.nc.request(f"zc.{tid}.queue.cmd.agent_state", json.dumps(body).encode(), timeout=2)
-                    rep = json.loads(m.data)
-                except Exception:  # noqa: BLE001
-                    rep = {"ok": False, "code": "no_acd"}
-                log.info("desktop %s set_state %s -> %s", ext, state, rep.get("state") if rep.get("ok") else rep.get("code"))
-                return
-            if action == "answer":
-                return  # the phone (or web phone) answers the offered leg
-            if await self.check_call(tid, call_id):
-                return
-            if action == "hangup":
-                out = await self.esl.api(f"uuid_kill {call_id} NORMAL_CLEARING")
-            elif action in ("hold", "resume"):
-                out = await self.esl.api(f"uuid_hold {'off ' if action == 'resume' else ''}{call_id}")
-            elif action == "transfer" and EXT_RE.match(str(d.get("target") or "")):
-                out = str(await self.transfer(tid, call_id, {"type": "extension", "value": str(d["target"])}))
+                reply = {"ok": False, "code": "invalid", "message": "bad envelope"}
             else:
-                return
-            log.info("desktop %s %s %s -> %s", ext, action, call_id, out[:60])
+                reply = await self.desktop(tid, action, env.get("data") or {})
+        except ValueError:
+            reply = {"ok": False, "code": "invalid", "message": "body must be a JSON object"}
         except Exception as ex:  # noqa: BLE001
             log.error("desktop command %s failed: %s", action, ex)
+            reply = {"ok": False, "code": "internal", "message": "command failed"}
+        if msg.reply:
+            await msg.respond(json.dumps(reply).encode())
+
+    async def desktop(self, tid, action, d):
+        """One agent desktop command. The reply says what the phone system did, so the screen never claims more."""
+        ext, call_id = str(d.get("agent_extension") or ""), d.get("call_id") or d.get("call_uuid")
+        if not EXT_RE.match(ext):
+            return {"ok": False, "code": "invalid", "message": "agent_extension is required"}
+        if action == "set_state":
+            state = self.DESK_STATES.get(d.get("state"))
+            if not state:
+                return {"ok": False, "code": "invalid", "message": "state must be available, away or offline"}
+            body = {"specversion": "1.0", "id": uuid7(), "type": "zc.queue.cmd.agent_state", "source": SOURCE,
+                    "time": now_iso(), "tenantid": tid, "datacontenttype": "application/json",
+                    "dataschema": "zc.queue.cmd.agent_state/v1", "data": {"extension": ext, "state": state}}
+            try:
+                m = await self.nc.request(f"zc.{tid}.queue.cmd.agent_state", json.dumps(body).encode(), timeout=2)
+                rep = json.loads(m.data)
+            except Exception:  # noqa: BLE001
+                rep = {"ok": False, "code": "no_acd", "message": "the queue service did not answer"}
+            log.info("desktop %s set_state %s -> %s", ext, state, rep.get("state") if rep.get("ok") else rep.get("code"))
+            return rep
+        if action == "answer":
+            return {"ok": False, "code": "unsupported", "message": "answer on the phone"}
+        err = await self.check_call(tid, call_id)
+        if err:
+            return err
+        if ext not in await self.call_parties(tid, call_id):
+            log.warning("desktop %s %s %s refused: not on this call", ext, action, call_id)
+            return {"ok": False, "code": "not_your_call", "message": "this call is not on your extension"}
+        if action == "transfer":
+            if not EXT_RE.match(str(d.get("target") or "")):
+                return {"ok": False, "code": "invalid", "message": "target must be an extension"}
+            rep = await self.transfer(tid, call_id, {"type": "extension", "value": str(d["target"])})
+        elif action in ("hangup", "hold", "resume"):
+            out = await self.esl.api(f"uuid_kill {call_id} NORMAL_CLEARING" if action == "hangup"
+                                     else f"uuid_hold {'off ' if action == 'resume' else ''}{call_id}")
+            rep = {"ok": True} if out.startswith("+OK") else {"ok": False, "code": "failed", "message": "the phone system refused"}
+            if not rep["ok"]:
+                log.warning("desktop %s %s %s: %s", ext, action, call_id, out.strip()[:120])
+        else:
+            return {"ok": False, "code": "invalid", "message": f"unknown command {action}"}
+        log.info("desktop %s %s %s -> %s", ext, action, call_id, "ok" if rep.get("ok") else rep.get("code"))
+        return rep
 
     async def on_command(self, msg):
         parts = msg.subject.split(".")  # zc.<tid>.<domain>.cmd.<action>

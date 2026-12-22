@@ -93,7 +93,9 @@ or at once if an offer fails); the reply says `pending: true`. Asking for
    answer within `ring_timeout_seconds + 5`, the contact goes back to the
    queue in its old place and the agent goes `away` with reason `no_answer`
    (or stays `available` if the queue's `no_answer_away` is false; for
-   `unregistered` the agent always goes `away`).
+   `unregistered` the agent always goes `away`). For `busy` the agent always
+   stays `available` and gets no voice offer for 10 s: pbx-control does not ring
+   an agent who is on any other call, and that is not a missed offer.
 8. **Overflow**: when a contact has waited `max_wait_seconds` (queue setting,
    or the smaller value sent with the enqueue), or the queue has no
    logged-in member and `overflow_when_no_agents` is set, the ACD sends the

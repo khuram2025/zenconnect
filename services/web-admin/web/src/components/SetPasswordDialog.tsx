@@ -101,7 +101,7 @@ export function SetPasswordDialog({ user, tid, onClose }: { user: Pick<WebUser, 
           </div>
         </div>
         {mode === "custom" ? (
-          <Field label="Sign-in password" htmlFor="user-pw" error={err?.fieldError("password")} hint={`At least ${MIN_PASSWORD} characters.`}>
+          <Field label="Sign-in password" htmlFor="user-pw" error={err?.fieldError("password")} hint={`At least ${MIN_PASSWORD} characters, or what your company's sign-in rules ask.`}>
             <PasswordInput id="user-pw" autoComplete="new-password" autoFocus value={pw} onChange={(e) => setPw(e.target.value)} className="font-mono" aria-invalid={!!err?.fieldError("password")} />
           </Field>
         ) : (

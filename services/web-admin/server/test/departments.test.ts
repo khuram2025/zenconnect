@@ -27,7 +27,7 @@ suite("departments, ring groups and paging groups (migrations 033/034)", () => {
     }
     for (const [n, name] of [["1001", "Sara"], ["1002", "Omar"], ["1003", "Lina"]]) {
       usr[n!] = (await root.post(`/tenants/${acme}/users`, {
-        email: `${name!.toLowerCase()}@acme.test`, display_name: name, roles: ["agent"], sip_subscriber_id: ext[n!], password: "Passw0rd-1",
+        email: `${name!.toLowerCase()}@acme.test`, display_name: name, roles: ["agent"], sip_subscriber_id: ext[n!], password: "Blue-Kettle-81",
       })).body.id;
     }
     // a shared business-hours schedule (018), Sunday-Thursday 08:00-17:00 Riyadh, National Day off

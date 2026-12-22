@@ -23,7 +23,7 @@ import { relative } from "@/lib/format";
 
 const ROLE_INFO: Array<{ role: Role; text: string }> = [
   { role: "agent", text: "Takes calls in the agent desktop" },
-  { role: "supervisor", text: "Wallboard, listen, whisper and barge" },
+  { role: "supervisor", text: "Live wallboard, call transcripts and reports" },
   { role: "tenant_admin", text: "Manages extensions, users and settings" },
   { role: "developer", text: "API keys, webhooks and flow drafts" },
   { role: "quality", text: "Scores calls, scorecards, coaching and recordings; nothing live" },
@@ -384,7 +384,7 @@ function UserDialog({ open, user, tid, selfId, extensions, onClose, onSaved }: {
             label="Password (optional)"
             htmlFor="u-pw"
             error={err?.fieldError("password")}
-            hint={`Leave empty to generate one. At least ${MIN_PASSWORD} characters. They sign in with their e-mail or extension and this password.`}
+            hint={`Leave empty to generate one. At least ${MIN_PASSWORD} characters, or what your company's sign-in rules ask. They sign in with their e-mail or extension and this password.`}
           >
             <PasswordInput id="u-pw" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} className="font-mono" aria-invalid={!!err?.fieldError("password")} />
           </Field>

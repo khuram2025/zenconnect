@@ -16,6 +16,8 @@ export interface Me {
 
 /** Shortest password the server accepts (web sign-in and custom SIP passwords). */
 export const MIN_PASSWORD = 5;
+/** Shortest password in a new company (server/src/auth/policy.ts NEW_COMPANY_RULES). */
+export const NEW_COMPANY_MIN_PASSWORD = 10;
 
 export interface Extension {
   id: string; extension: string; domain: string; display_name: string | null; record_calls: boolean; created_at: string;
