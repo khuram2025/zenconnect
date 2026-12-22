@@ -530,6 +530,10 @@ check_two_phones() {
 check_queue_phones() {
   phones_test queue_phones queue "queue call to an agent with three phones: one cdrs row, on the caller's leg"
 }
+# Not in the default list: shows what FreeSWITCH does with rows PostgreSQL refuses; restarts FreeSWITCH.
+check_refused_rows() {
+  phones_test refused_rows kept "rows PostgreSQL refuses: see the lines above for what is kept, loaded and removed"
+}
 
 check_load() {
   local total=200 rate=10 conc=40 rc failed ok peak cdr_ok

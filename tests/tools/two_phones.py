@@ -4,8 +4,11 @@
 
   two_phones.py agent-first   call.cmd.callback and call.cmd.originate to two phones: one row, for the phone that answered
   two_phones.py queue         a queue call offered to an agent with three phones (call.cmd.bridge with target and with
-                              targets): one row, on the caller's leg. While pbx_control.py lacks process_cdr=false on the
-                              agent legs it is first measured as it is, then with that added in the running container only.
+                              targets): one row, on the caller's leg, and none that PostgreSQL has to refuse. While
+                              pbx_control.py lacks process_cdr=false on the agent legs it is first measured as it is,
+                              then with that added in the running container only.
+  two_phones.py kept          what becomes of a row PostgreSQL refuses: is it kept on FreeSWITCH's disk, does anything load
+                              it later or remove it. Restarts FreeSWITCH and creates its container again.
 
 Runs against the compose stack: SIP phones of this process register through the edge (1001 several times, 1003 as the
 customer), commands go over NATS, rows are read from PostgreSQL. Needs nats-py (tests/.venv). The queue part stops the
@@ -15,6 +18,7 @@ NATS_APP_USER, NATS_APP_PASSWORD; RACES (calls per kind that both phones really 
 Prints a line per check; the last line is {"passed": n, "failed": [...]}."""
 import asyncio
 import collections
+import datetime
 import hashlib
 import json
 import os
@@ -86,6 +90,16 @@ async def rows(since):
 
 async def last_id():
     return int(await sql("SELECT coalesce(max(id), 0) FROM cdrs"))
+
+
+async def refused(since):
+    """Rows FreeSWITCH tried to write and PostgreSQL refused (such as a leg without a tenant), from its log."""
+    log = await compose("logs", "--no-color", "--no-log-prefix", "--since", since, "postgres")
+    out = []
+    for names, vals in re.findall(r"STATEMENT: +INSERT INTO cdrs \(([^)]*)\) VALUES \((.*?)\);", log):
+        r = dict(zip(names.split(","), (v.strip("'") for v in vals.split(","))))
+        out.append({"sip": r["sip_call_id"], "cause": r["hangup_cause"], "billsec": int(r["billsec"])})
+    return out
 
 
 async def channels():
@@ -260,6 +274,7 @@ class Lab:
                 self.events.append((kind, json.loads(msg.data).get("data") or {}))
         await self.nc.subscribe(f"zc.{TID}.call.>", cb=on_event)
         self.first = self.mark = await last_id()
+        self.since = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.expected = 0
         n = (await fs(f"sofia_contact */{AGENT}@{DOM}")).count("sofia/")
         check(f"{phones} phones are registered on one extension", n == phones, n)
@@ -303,6 +318,16 @@ class Lab:
         if r:
             self.mark = r[-1]["id"]
         return r
+
+    async def files(self, when):
+        """The files FreeSWITCH keeps refused rows in, name -> lines; prints sizes only, the rows have phone numbers."""
+        out = await compose("exec", "-T", "freeswitch", "sh", "-c",
+                            "find / -xdev -type f \\( -name '*cdr-spool*' -o -path '*/cdr-pg-csv/*' \\) 2>/dev/null | sort "
+                            "| while read -r f; do echo \"$f $(wc -l < \"$f\") $(wc -c < \"$f\")\"; done")
+        got = [x.split() for x in out.splitlines()]
+        print(f"     kept on disk {when}: {'; '.join(f'{n} {k} lines {b} bytes' for n, k, b in got) or 'no file'}"
+              f" | stored in cdrs since the start: {len(await rows(self.first))}", flush=True)
+        return {n: int(k) for n, k, _ in got}
 
     async def finish(self, events=True):
         """The call is up with one phone and the customer; the customer hangs up. Returns (as expected, details)."""
@@ -495,7 +520,7 @@ class QueueLab(Lab):
     async def start(self, phones):
         await compose("stop", "acd")
         await super().start(phones)
-        self.enqueued = asyncio.Queue()
+        self.enqueued, self.refused = asyncio.Queue(), 0
 
         async def on_enqueue(msg):
             d = json.loads(msg.data).get("data") or {}
@@ -530,6 +555,8 @@ class QueueLab(Lab):
             await fs("hupall")
         r = await self.new_rows()
         self.expected += len(r)
+        no = await refused(self.since)
+        self.no, self.refused = no[self.refused:], len(no)
         return idle, r
 
     async def measure(self, label, must):
@@ -549,15 +576,16 @@ class QueueLab(Lab):
                     talking = True
                     await asyncio.sleep(0.5)
                 idle, r = await self.end()
-                rows_ = self.describe(r)
-                seen[name][rows_] += 1
-                if not (talking and idle and len(r) == 1 and r[0]["uuid"] == self.q["call_id"] and rows_[0].startswith("caller")):
-                    bad.append({"case": name, "talking": talking, "idle": idle, "rows": rows_})
+                rows_, no = self.describe(r), self.describe(self.no)
+                seen[name][rows_, no] += 1
+                if no or not (talking and idle and len(r) == 1 and r[0]["uuid"] == self.q["call_id"] and rows_[0].startswith("caller")):
+                    bad.append({"case": name, "talking": talking, "idle": idle, "rows": rows_, "refused": no})
             for name, c in seen.items():
-                for rows_, k in c.items():
-                    print(f"     {label}, {way}, {name}: {k} x {len(rows_)} row(s): {'; '.join(rows_) or 'none'}", flush=True)
+                for (rows_, no), k in c.items():
+                    print(f"     {label}, {way}, {name}: {k} x {len(rows_)} row(s): {'; '.join(rows_) or 'none'}"
+                          f" | refused by PostgreSQL {len(no)}: {'; '.join(no) or 'none'}", flush=True)
             if must:
-                check(f"queue, {way}, {label}: every call one row, on the caller's leg", not bad, bad[:3])
+                check(f"queue, {way}, {label}: every call one row, on the caller's leg, and no other row is tried", not bad, bad[:3])
             else:
                 check(f"queue, {way}, {label}: the calls connect", connected == len(cases) - 1, bad[:3])
 
@@ -566,7 +594,9 @@ class QueueLab(Lab):
         code = await compose("exec", "-T", "pbx-control", "cat", "/app/pbx_control.py")
         if code.count(new) == 2:
             return await self.measure("as shipped", True)
+        await self.files("before")
         await self.measure("as shipped", False)
+        await self.files("after the calls as shipped")
         try:
             await compose("exec", "-T", "-u", "root", "pbx-control", "sed", "-i", f"s/{old}/{new}/", "/app/pbx_control.py")
             code = await compose("exec", "-T", "pbx-control", "cat", "/app/pbx_control.py")
@@ -574,15 +604,60 @@ class QueueLab(Lab):
             await compose("restart", "pbx-control")
             await self.back()
             await self.measure("with process_cdr=false", True)
+            await self.files("after the calls with process_cdr=false")
         finally:
             await compose("up", "-d", "--no-deps", "--force-recreate", "pbx-control")
 
 
+class KeptLab(Lab):
+    async def call(self, tenant):
+        """A call that nobody answers; one row is tried per phone."""
+        v = f"originate_timeout=2,ignore_early_media=true{f',zen_tenant_id={TID}' if tenant else ''}"
+        await fs(f"originate {{{v}}}user/{AGENT}@{DOM} &park()")
+        await self.idle()
+        await asyncio.sleep(1)
+
+    async def up(self):
+        for _ in range(60):
+            if "RUNNING" in await fs("sofia status"):
+                return await asyncio.sleep(5)
+            await asyncio.sleep(1)
+        raise RuntimeError("FreeSWITCH did not come back")
+
+    async def kept(self):
+        before = await self.files("before")
+        await self.call(tenant=False)
+        no_tenant = await self.files("after a call without a tenant (2 rows refused)")
+        await sql("REVOKE INSERT ON cdrs FROM zen_cdr")
+        try:
+            await self.call(tenant=True)
+        finally:
+            await sql("GRANT INSERT ON cdrs TO zen_cdr")
+        denied = await self.files("after a good call while the table took no rows (2 more refused)")
+        n = len(await refused(self.since))
+        check("PostgreSQL refused the four rows", n == 4, n)
+        print(f"     kept: without a tenant {sum(no_tenant.values()) - sum(before.values())}, while refused {sum(denied.values()) - sum(no_tenant.values())}")
+        await self.call(tenant=True)
+        await self.files("after the next good call (2 rows stored if nothing old is loaded)")
+        await fs("fsctl send_sighup")
+        await asyncio.sleep(3)
+        await self.files("after a log rotation")
+        await asyncio.sleep(60)
+        await self.files("a minute later")
+        await compose("restart", "freeswitch")
+        await self.up()
+        await self.files("after a restart of FreeSWITCH")
+        await compose("up", "-d", "--no-deps", "--force-recreate", "freeswitch")
+        await self.up()
+        await self.files("after creating its container again (as an update does)")
+        self.expected = len(await rows(self.first))
+
+
 async def main(which):
-    lab = QueueLab() if which == "queue" else Lab()
+    lab = {"queue": QueueLab, "kept": KeptLab}.get(which, Lab)()
     await lab.start(3 if which == "queue" else 2)
-    parts = (lab.rows_per_call,) if which == "queue" else (
-        lab.one_answers, lab.both_answer, lab.cancelled, lab.cancelled_at_answer, lab.without_pbx_control, lab.old_way)
+    parts = {"queue": lambda: (lab.rows_per_call,), "kept": lambda: (lab.kept,)}.get(which, lambda: (
+        lab.one_answers, lab.both_answer, lab.cancelled, lab.cancelled_at_answer, lab.without_pbx_control, lab.old_way))()
     for part in parts:
         print(f"-- {part.__name__}", flush=True)
         try:
@@ -595,6 +670,9 @@ async def main(which):
     await asyncio.sleep(3)
     total = len(await rows(lab.first))
     check("no row was added later", total == lab.expected, f"{total} rows, {lab.expected} expected")
+    if which == "agent-first":
+        no = await refused(lab.since)
+        check("PostgreSQL refused no row", not no, no[:3])
     await lab.nc.close()
     for ext in (AGENT, CUSTOMER):  # the checks that run next must not ring these phones
         await fs(f"sofia profile internal flush_inbound_reg {ext}@{DOM}")
