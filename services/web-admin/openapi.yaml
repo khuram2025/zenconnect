@@ -555,7 +555,43 @@ paths:
     get: { summary: "One live call: {call, transcript, suggestions, brief}. brief is the AI agent's handover brief (P2-06: agent, brief, summary, sentiment, intent, reason, language, identity {verified, otp_verified?, method?}, actions [{tool, label, outcome}], queue, at) or null. Supervisors and admins, or the agent the call rings or talks on.", responses: { "200": { description: OK } } }
   /tenants/{tid}/live/monitor:
     parameters: [{ $ref: "#/components/parameters/tid" }]
-    post: { summary: "Supervisor listen / whisper / barge. Simulated (demo) companies only: a real company gets 501 not_available, because the phone system cannot join a supervisor to a call yet", responses: { "202": { description: Accepted }, "501": { $ref: "#/components/responses/Problem" } } }
+    post:
+      summary: "A supervisor joins a live call, or changes how (ADR 0060). The supervisor's own phone rings. Recorded before the phone system is asked. 403 monitoring_off, forbidden, mode_off or direct_call; 404 not a call of the caller's queues; 409 the call cannot be joined now; 422 own_call or no extension; 503 phone_system_unavailable"
+      requestBody: { content: { application/json: { schema: { type: object, required: [call_uuid, mode], properties: { call_uuid: { type: string, format: uuid }, mode: { type: string, enum: [listen, whisper, barge] } } } } } }
+      responses: { "202": { description: "The session: {id, call_id, mode, state, supervisor_user_id, supervisor_name, agent_extension, agent_notified, since}" }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/live/monitor/stop:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post: { summary: "Leave the call the caller is listening to", responses: { "200": { description: OK }, "503": { $ref: "#/components/responses/Problem" } } }
+  /tenants/{tid}/live/monitor/settings:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: "The company's rule for listening to live calls and the limits of the live team page, with `me` {allowed, reason, session} and can_change (supervisor, tenant_admin)", responses: { "200": { description: OK } } }
+    put:
+      summary: "Change the rule (tenant_admin). Sessions that are no longer allowed end at once"
+      requestBody: { content: { application/json: { schema: { type: object, required: [enabled, who, modes, notify_agent, include_direct_calls], properties: { enabled: { type: boolean, default: false }, who: { type: string, enum: [supervisors, admins] }, modes: { type: array, items: { type: string, enum: [listen, whisper, barge] } }, notify_agent: { type: boolean, default: true }, include_direct_calls: { type: boolean, default: false }, long_call_seconds: { type: integer }, long_away_seconds: { type: integer }, long_wrap_seconds: { type: integer } } } } } }
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/live/monitor/sessions:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: "Who listened to whose calls, how and for how long (?days=30). Administrators see everyone's sessions, supervisors their own", responses: { "200": { description: OK } } }
+  /tenants/{tid}/coaching/settings:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: "{ai_moments, can_change}: whether the AI looks for coaching moments in finished calls (off by default). Supervisors, quality reviewers, tenant_admin", responses: { "200": { description: OK } } }
+    put:
+      summary: "Switch AI coaching moments on or off (tenant_admin)"
+      requestBody: { content: { application/json: { schema: { type: object, required: [ai_moments], properties: { ai_moments: { type: boolean } } } } } }
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/coaching/feedback:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: "Written feedback with the moments it is about: coaches see their team's, agents their own", responses: { "200": { description: OK } } }
+    post:
+      summary: "Send feedback to an agent (coaches). moment_ids: at most ten, all of that agent"
+      requestBody: { content: { application/json: { schema: { type: object, required: [agent_user_id, body], properties: { agent_user_id: { type: string, format: uuid }, body: { type: string, maxLength: 4000 }, moment_ids: { type: array, maxItems: 10, items: { type: string, format: uuid } }, ai_drafted: { type: boolean } } } } } }
+      responses: { "201": { description: Created }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/coaching/feedback/{id}/read:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    post:
+      summary: "The agent has read the feedback, and may answer it once"
+      requestBody: { content: { application/json: { schema: { type: object, properties: { reply: { type: string, maxLength: 1000 } } } } } }
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/agent/control:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     post:

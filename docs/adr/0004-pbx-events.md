@@ -270,6 +270,18 @@ common at first; the dialer treats `unknown` as a live answer.
   bridged to. Anyone else gets `not_your_call`, also an agent who already transferred it away.
 - `answer` is refused (`unsupported`), because the phone answers.
 
+**`zc.<tid>.call.cmd.monitor`** (supervisor listen, whisper, barge; ADR 0060, added 2026-12-22). Only web-admin sends
+it, after it has checked the company's rule and written the record:
+`{monitor_id, call_id, agent_extension, supervisor_extension, mode, notify_agent}`. `mode` is `listen`, `whisper` or `barge`. The
+same `monitor_id` again changes the mode. Answer: `{ok: true, monitor_id, state, mode}`, or `{ok: false, code, message}` with `code`
+`invalid`, `agent_left`, `own_call`, `payment`, `unknown_extension`, `unregistered`, `busy`, `no_answer`, `rejected`, `not_answered`,
+`call_gone` or `failed`, or one of the codes for a call of another company or a finished call (section 4).
+- `zc.<tid>.call.cmd.monitor_stop` `{monitor_id}` takes the supervisor off the call; it is fine to repeat it.
+- `zc.<tid>.call.cmd.monitor_list` `{}` answers `{ok: true, monitors: [{monitor_id, call_id, state, mode}]}`.
+- `zc.<tid>.monitor.leg` (event, core NATS only) `{monitor_id, call_id, state, mode, reason}`: `state` is `active`, `paused` (a payment) or
+  `ended`. It is not a `call.*` event, because agents' screens follow those and the company decides whether agents are told.
+- The supervisor's leg has no `cdrs` row and no `call.*` events of its own.
+
 **`zc.<tid>.pbx.cmd.device_check_sync`** (desk-phone config push)
 
 Request fields: `extension`, `sip_domain`, `event`. `event` is one of
