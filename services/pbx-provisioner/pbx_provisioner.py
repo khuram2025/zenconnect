@@ -568,6 +568,27 @@ def sync_greetings(tenants):
                 d.rmdir()
 
 
+def sync_sounds(src=None):
+    """The recorded system prompts that ship with this service (sounds/README.md) ->
+    /zen-generated/sounds/<lang>/<group>/<name>.wav, in FreeSWITCH /etc/freeswitch/zen/sounds. Only files that
+    differ are written; prompts that no longer ship are removed. FreeSWITCH opens them per call: no reload."""
+    src = src or Path(__file__).with_name("sounds")
+    root = OUT / "sounds"
+    want = {f.relative_to(src): f for f in src.glob("*/*/*.wav")}
+    n = 0
+    for rel, f in want.items():
+        data, out = f.read_bytes(), root / rel
+        if not out.exists() or out.stat().st_size != len(data) or out.read_bytes() != data:
+            write_atomic_bytes(out, data)
+            n += 1
+    for old in root.glob("*/*/*.wav"):
+        if old.relative_to(root) not in want:
+            old.unlink()
+    if n:
+        log.info("%d system prompts installed", n)
+    return n
+
+
 def ext_status_doc(tenants):
     """What pbx-control needs to keep each handled extension's status in FreeSWITCH (no secrets: no
     PIN). Only include a mailbox address when a notification setting needs it."""
@@ -657,6 +678,12 @@ def render_all():
         sync_queue_notify()
     except Exception as e:  # noqa: BLE001  (notifications are optional: calls route without them)
         log.error("queue notification settings sync failed: %s", e)
+    if not STATE.get("sounds_ready"):  # they only change with a new image, so once per start is enough
+        try:
+            sync_sounds()
+            STATE["sounds_ready"] = True
+        except OSError as e:  # tried again with the next change; calls route without them
+            log.error("system prompts could not be installed: %s", e)
     features = load_features()
     pins = ensure_pins(tenants)
     try:

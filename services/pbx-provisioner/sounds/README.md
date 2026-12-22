@@ -11,6 +11,9 @@ appliance needs no speech engine and no internet to play them.
 
 Groups: `num` holds 0 to 100 as whole recordings, because Arabic says the units before the tens ("three and twenty").
 
+The service copies the audio to its output folder when it starts, so FreeSWITCH and pbx-control find it under
+`/etc/freeswitch/zen/sounds/<lang>/<group>/<name>.wav`.
+
 Change a word: edit the text, run `build.py`, listen, commit both. Change the voice: edit `VOICE` in `build.py` and run it;
 every file is made again.
 
