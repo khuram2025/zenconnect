@@ -1,6 +1,7 @@
 {
  ", open": "، مفتوح",
  "90 days ago": "قبل 90 يومًا",
+ "A call between two phones counts as two": "تُحسب المكالمة بين هاتفين اثنتين",
  "A new call without a free port is refused": "تُرفض المكالمة الجديدة إذا لم يوجد منفذ شاغر",
  "AI assistants": "المساعدون الأذكياء",
  "All cores together; audio suffers above 85%": "كل الأنوية معًا؛ يتأثر الصوت فوق 85%",
@@ -19,6 +20,7 @@
  "Empty: now. Your own time.": "فارغ: الآن. بتوقيتك المحلي.",
  "Empty: until you end it.": "فارغ: إلى أن تنهيه.",
  "End now": "إنهاء الآن",
+ "Ended for safety: the phone system did not confirm a step": "أُنهيت للسلامة: لم يؤكد النظام الهاتفي إحدى الخطوات",
  "Everybody can read it on the status page. Do not name customers or people.": "يمكن للجميع قراءته في صفحة الحالة. لا تذكر أسماء عملاء أو أشخاص.",
  "Everybody who can reach this server can open {0}/status": "يمكن لكل من يصل إلى هذا الخادم فتح {0}/status",
  "Everything works": "كل شيء يعمل",
@@ -51,6 +53,7 @@
  "Notices": "الإشعارات",
  "Parts of the service have a problem": "توجد مشكلة في أجزاء من الخدمة",
  "Phone calls": "المكالمات الهاتفية",
+ "Phones and lines on a call": "الهواتف والخطوط في مكالمة",
  "Planned work": "أعمال مخططة",
  "Processor": "المعالج",
  "Public page": "الصفحة العامة",
