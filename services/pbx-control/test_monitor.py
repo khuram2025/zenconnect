@@ -81,6 +81,17 @@ class Monitoring(Base):
         self.assertEqual(self.states(), [("active", "listen", None)])
         self.assertEqual(self.sent_events[0][:2], (TID, "monitor.leg"))
 
+    async def test_an_agent_with_two_phones_is_joined_on_the_one_that_answered(self):
+        # One record for all phones of the agent; the phone that lost is listed first until its hangup arrives.
+        lost, record = "44444444-2222-4333-8444-555555555555", {"call_id": CALL, "extension": "1001", "joined": True, "tid": TID, "winner": AGENT_LEG}
+        self.esl.vars[lost] = {"read_rate": "48000"}
+        self.ctl.agent_legs = {lost: record, AGENT_LEG: record}
+        self.assertTrue((await self.start())["ok"])
+        self.assertTrue(self.esl.sent("bgapi originate")[0].endswith(f"&eavesdrop({AGENT_LEG})"))
+        await self.answered()
+        await self.ev("CHANNEL_HANGUP_COMPLETE", lost)  # the losing phone's end is not the agent's end
+        self.assertEqual(self.states(), [("active", "listen", None)])
+
     async def test_the_agent_hears_a_beep_only_when_told(self):
         await self.start()
         await self.answered()

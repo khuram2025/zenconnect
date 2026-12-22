@@ -138,7 +138,9 @@ class Monitors:
         leg the call is bridged to."""
         ctl = self.ctl
         for leg_id, leg in ctl.agent_legs.items():
-            if leg["call_id"] == call_id and leg.get("joined") and leg["extension"] == agent:
+            # An agent with several phones can have one entry per phone, all sharing one record: "winner" is the
+            # phone that answered. The others stay until their hangup arrives, and must never be listened to.
+            if leg["call_id"] == call_id and leg.get("joined") and leg["extension"] == agent and leg.get("winner", leg_id) == leg_id:
                 return leg_id
         call = ctl.calls.get(call_id)
         placed_by = call.extensions[0] if call and call.direction != "inbound" and not call.dial and call.extensions else \
