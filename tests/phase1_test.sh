@@ -610,13 +610,15 @@ check_pay_voicemail() {
       [ -n "$u" ] && break; sleep 0.25
     done
     [ -n "$u" ] || { bad=no_call; wait $c; break; }
-    if ! fs "uuid_setvar $u zc_pci_paused $marker" | grep -q '^+OK' ||
+    # Read the full fs_cli response. With pipefail, grep -q can close the pipe
+    # after +OK and turn a successful command into a SIGPIPE failure (141).
+    if ! fs "uuid_setvar $u zc_pci_paused $marker" | grep '^+OK' >/dev/null ||
        [ "$(fs "uuid_getvar $u zc_pci_paused" | tr -d '\r')" != "$marker" ]; then
       bad=marker
       wait "$c"
       break
     fi
-    if ! fs "uuid_transfer $u *991005 XML $A" | grep -q '^+OK'; then
+    if ! fs "uuid_transfer $u *991005 XML $A" | grep '^+OK' >/dev/null; then
       bad=transfer
       wait "$c"
       break
