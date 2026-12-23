@@ -26,3 +26,31 @@ CREATE ROLE "odd""name";`
 		t.Errorf("quoted role name:\n%s", out)
 	}
 }
+
+func TestParseCount(t *testing.T) {
+	if n, err := parseCount("\n12 total.\n"); err != nil || n != 12 {
+		t.Errorf("got %d, %v", n, err)
+	}
+	// An answer that says nothing about calls must never pass for "no calls".
+	for _, s := range []string{"", "+OK", "-ERR no reply", "[ERROR] fs_cli.c:1679 Error Connecting"} {
+		if _, err := parseCount(s); err == nil {
+			t.Errorf("%q taken for a count", s)
+		}
+	}
+}
+
+func TestProbeCommand(t *testing.T) {
+	for _, c := range []struct {
+		in   []string
+		want string
+	}{
+		{nil, ""},
+		{[]string{"NONE"}, ""},
+		{[]string{"CMD", "pg_isready", "-U", "x"}, "pg_isready -U x"},
+		{[]string{"CMD-SHELL", "a | b"}, "/bin/sh -c a | b"},
+	} {
+		if got := strings.Join(probeCommand(c.in), " "); got != c.want {
+			t.Errorf("%v: got %q, want %q", c.in, got, c.want)
+		}
+	}
+}

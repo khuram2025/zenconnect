@@ -702,6 +702,17 @@ func customerCard(t *testing.T, e *env, omar, layla string) {
 		t.Fatalf("card by merged id: %v", c)
 	}
 	e.must(e.call("GET", base+"/card?phone=%2B15550000000", a1, nil), 404)
+	// Somebody who called before and hung up while waiting is not a new caller, and is made a customer once.
+	e.admin(`INSERT INTO cdrs (tenant_id, call_uuid, caller_id_number, destination_number, start_stamp, end_stamp, duration, billsec)
+	  VALUES ($1, 'c1d2e3f4-0000-4000-8000-00000000c361', '+15550000001', '8000', now(), now(), 30, 0)`, tA)
+	early := e.must(e.call("GET", base+"/card?phone=%2B15550000001", a1, nil), 200).m(t)
+	if fmt.Sprint(early["counts_90d"].(map[string]any)["calls"]) != "1" || len(early["timeline"].([]any)) != 1 {
+		t.Fatalf("card of an earlier caller: %v", early)
+	}
+	again := e.must(e.call("GET", base+"/card?phone=%2B15550000001", a1, nil), 200).m(t)
+	if again["customer"].(map[string]any)["id"] != early["customer"].(map[string]any)["id"] {
+		t.Fatalf("a second customer was made: %v %v", early["customer"], again["customer"])
+	}
 	e.must(e.call("GET", base+"/card?phone=abc", a1, nil), 400)
 	e.must(e.call("GET", base+"/card?phone=%2B971501234567", e.token(tB, agent1, "tenant_admin"), nil), 403)
 	e.must(e.call("GET", "/api/v1/tenants/"+tB+"/customers/card?phone=%2B971501234567", e.token(tB, agent1, "tenant_admin"), nil), 404)

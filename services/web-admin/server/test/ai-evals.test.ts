@@ -153,10 +153,14 @@ suite("AI agent evaluations (P2-18)", () => {
     // No cases yet: publishing needs no evaluation, and no run is started.
     expect((await admin.get(`/tenants/${acme}/ai-agents/noor/eval-runs`)).body.items).toEqual([]);
 
-    const st = await admin.post(`/tenants/${acme}/ai-agents/noor/eval-cases/starter`, {});
+    const create = () => admin.post(`/tenants/${acme}/ai-agents/noor/eval-cases/starter`, {});
+    const [st, concurrent] = await Promise.all([create(), create()]);
+    expect(concurrent.body.items.map((c: any) => c.id)).toEqual(st.body.items.map((c: any) => c.id));
     expect(st.status).toBe(201);
     expect(st.body.items).toHaveLength(6);
     expect(new Set(st.body.items.map((c: any) => c.language))).toEqual(new Set(["en", "ar"]));
+    // Repeating after completion must not consume a second evaluation.
+    await settle(admin);
     // Starter cases are made once; a second call returns the same set.
     expect((await admin.post(`/tenants/${acme}/ai-agents/noor/eval-cases/starter`, {})).body.items).toHaveLength(6);
 

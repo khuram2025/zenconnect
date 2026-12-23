@@ -14,6 +14,7 @@ import { Field, Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { CopyField, EmptyState, Skeleton, Table, Td, Th } from "@/components/ui/misc";
+import { AiToolsSection } from "./AiToolsSection";
 
 
 /** Status pill. Success and danger use a coloured dot on a neutral pill: the tinted badges miss 4.5:1 in dark mode at this size. */
@@ -46,13 +47,13 @@ const DELIVERY: Record<Delivery["status"], { label: string; tone: "success" | "n
   delivered: { label: "Delivered", tone: "success" }, pending: { label: "Retrying", tone: "neutral" }, sending: { label: "Sending", tone: "info" }, failed: { label: "Failed", tone: "danger" },
 };
 
-export function DevelopersTab({ tid, isAdmin }: { tid: string; isAdmin: boolean }) {
+export function DevelopersTab({ tid, isAdmin, isCompanyAdmin }: { tid: string; isAdmin: boolean; isCompanyAdmin: boolean }) {
   return (
     <div className="space-y-6" data-testid="integrations-developers">
       <Card className="flex flex-wrap items-center gap-3 p-4">
         <BookOpen className="h-5 w-5 text-primary" aria-hidden />
         <p className="min-w-[12rem] flex-1 text-[13px]">
-          Your own systems can ask for callbacks through the public API and get signed webhooks when things happen. The developer guide lists every call, scope and event.
+          Your own systems can read people, queues and calls and ask for callbacks through the public API, and get signed webhooks when things happen. The developer guide lists every call, scope and event.
         </p>
         <a href="/api/public/docs" target="_blank" rel="noopener"
           className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-[13px] font-medium shadow-sm transition-colors hover:bg-muted">
@@ -61,6 +62,7 @@ export function DevelopersTab({ tid, isAdmin }: { tid: string; isAdmin: boolean 
       </Card>
       <ApiKeys tid={tid} />
       {isAdmin && <Webhooks tid={tid} />}
+      {isCompanyAdmin && <AiToolsSection tid={tid} />}
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import { word } from "@/lib/words";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
@@ -9,7 +10,8 @@ import {
 import { api, errorText } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { duration } from "@/lib/format";
-import { rolesIn, useMe, useTenantId } from "@/lib/session";
+import { displayZone, ymd } from "@/lib/zone";
+import { tenantPath, rolesIn, useMe, useTenantId } from "@/lib/session";
 import { marks, scoreTone } from "@/lib/quality";
 import {
   activeFilters, customerLabel, DEFAULT_FILTERS, hoursMinutes, libraryQuery, MOOD_LABEL, readFilters, retentionLeft, writeFilters,
@@ -141,7 +143,7 @@ export function RecordingsLibrary() {
             <div role="status" className="mb-4 flex items-start gap-3 rounded-xl border border-warning/40 bg-warning/10 p-4 text-sm">
               <Lock size={17} className="mt-0.5 shrink-0" />
               <div><strong>Playback is locked for {me.user.extension ? `extension ${me.user.extension}` : "this account"}</strong>
-                <p className="mt-1">You can search and filter recordings, but listening, transcripts and summaries need the recording playback permission. An administrator can turn it on in Users.</p></div>
+                <p className="mt-1">You can search and filter recordings, but listening, transcripts and summaries need the recording playback permission. {admin && me.user.tenant_id === tid ? <a className="font-medium underline" href={tenantPath(tid,"users/roles?user="+me.user.id)}>Manage my playback permission</a> : "Ask an administrator to enable playback in Roles & permissions."}</p></div>
             </div>
           )}
 
@@ -363,8 +365,8 @@ function Row({ i, on, onSelect, canPlay }: { i: LibraryItem; on: boolean; onSele
               <span className="shrink-0 font-mono text-[12px] tabular text-muted-fg">{i.seconds != null ? duration(i.seconds) : "–"}</span>
             </div>
             <div className="mt-0.5 truncate text-[11.5px] text-muted-fg">
-              <span className="sr-only">{i.direction} call, </span>
-              {when.toLocaleDateString(undefined, { day: "numeric", month: "short" })} {when.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}
+              <span className="sr-only">{word(i.direction)} call, </span>
+              {when.toLocaleDateString(undefined, { timeZone: displayZone(), day: "numeric", month: "short" })} {when.toLocaleTimeString(undefined, { timeZone: displayZone(), hour: "2-digit", minute: "2-digit" })}
               {i.agent && <> · {i.agent.name ?? `Ext ${i.agent.extension}`}</>}
               {i.queue?.name && <> · {i.queue.name}</>}
               {i.customer.name && i.customer.number && <> · {i.customer.number}</>}
@@ -436,7 +438,7 @@ function RecordingPane({ tid, item: i, find, canPlay, privileged, admin, canDele
     <>
       {i.recording.legal_hold && <StatusPill tone="warning" icon={<Gavel />}>Legal hold</StatusPill>}
       {i.recording.stereo && <StatusPill tone="neutral" title="Customer and agent on separate channels">Stereo</StatusPill>}
-      {left && <StatusPill tone="neutral" title={`Retention deletes the file on ${new Date(i.recording.delete_after!).toLocaleDateString()}`}>Deleted automatically {left}</StatusPill>}
+      {left && <StatusPill tone="neutral" title={`Retention deletes the file on ${new Date(i.recording.delete_after!).toLocaleDateString(undefined, { timeZone: displayZone() })}`}>Deleted automatically {left}</StatusPill>}
     </>
   );
   const switcher = canPlay && (
@@ -466,9 +468,9 @@ function RecordingPane({ tid, item: i, find, canPlay, privileged, admin, canDele
               {i.customer.name && i.customer.number && <span className="font-mono text-[13px] font-normal text-muted-fg">{i.customer.number}</span>}
             </h2>
             <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted-fg">
-              <span className="inline-flex items-center gap-1 capitalize"><Dir className="h-3.5 w-3.5" aria-hidden />{i.direction}</span>
+              <span className="inline-flex items-center gap-1 capitalize"><Dir className="h-3.5 w-3.5" aria-hidden />{word(i.direction)}</span>
               <span aria-hidden>·</span>
-              <span>{when.toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
+              <span>{when.toLocaleString(undefined, { timeZone: displayZone(), weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
               <span aria-hidden>·</span>
               <span className="inline-flex items-center gap-1"><Clock3 className="h-3.5 w-3.5" aria-hidden />{i.seconds != null ? duration(i.seconds) : "–"}</span>
               {i.queue?.name && <><span aria-hidden>·</span><span>{i.queue.name}</span></>}
@@ -523,4 +525,4 @@ function Glance({ i }: { i: LibraryItem }) {
   );
 }
 
-const localDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const localDay = (d: Date) => ymd(d);

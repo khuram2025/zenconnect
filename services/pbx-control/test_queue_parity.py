@@ -6,6 +6,7 @@ Run: python -m unittest -v test_queue_parity   (needs nats-py, as in the Dockerf
 """
 import asyncio
 import os
+import re
 import struct
 import tempfile
 import unittest
@@ -37,6 +38,12 @@ class FakeEsl:
     async def api(self, cmd):
         self.cmds.append(cmd)
         parts = cmd.split(" ")
+        if parts[0] == "uuid_buglist":
+            call = self.vars.get(parts[1], {})
+            path = call.get("zen_recording")
+            active = path and call.get("zc_rec_state") != "stopped"
+            body = f"<media-bug><function>session_record</function><target>{path}</target></media-bug>" if active else ""
+            return f"<media-bugs>{body}</media-bugs>"
         if parts[0] == "uuid_getvar":
             return self.vars.get(parts[1], {}).get(parts[2], "_undef_")
         if parts[0] == "uuid_setvar":
@@ -45,12 +52,19 @@ class FakeEsl:
             else:
                 self.vars.get(parts[1], {}).pop(parts[2], None)
             return "+OK"
+        if parts[0] == "eval":  # commands in ${...}, one after the other
+            return "".join([await self.api(c) for c in re.findall(r"\$\{(\w+)\((.*?)\)\}", cmd) for c in [f"{c[0]} {c[1]}"]])
         return "+OK"
 
     async def bgapi(self, cmd):
         self.cmds.append("bgapi " + cmd)
         fut = asyncio.get_running_loop().create_future()
         leg = cmd.split("origination_uuid=")[1].split(",")[0] if "origination_uuid=" in cmd else ""
+        if "zc_agent_offer=" in cmd:
+            offer = cmd.split("zc_agent_offer=")[1].split(",")[0]
+            leg = str(pc.uuid.uuid4())
+            await self.ctl.on_event({"Event-Name": "CHANNEL_CREATE", "Unique-ID": leg,
+                                     "variable_zc_agent_offer": offer, "variable_zc_tenant_id": TID})
         self.jobs[leg] = fut
         return fut
 
@@ -75,6 +89,7 @@ def pin_paths(test):
         ("QUEUE_PROMPT_DIRS", ((Path(TMP) / "queue" / "prompts", "/etc/freeswitch/zen/queue/prompts"),
                                (Path(TMP) / "ivr" / "prompts", "/etc/freeswitch/zen/ivr/prompts"))),
         ("QUEUE_MEDIA_DELAY", 0.0),
+        ("DENIED_DIR", Path(tempfile.mkdtemp(dir=TMP)) / "no-recording"),
     ):
         p = mock.patch.object(pc, name, value)
         p.start()
@@ -88,6 +103,11 @@ class Base(unittest.IsolatedAsyncioTestCase):
         self.ctl = pc.Control(None, self.js)
         self.esl = FakeEsl()
         self.ctl.esl = self.esl
+        self.esl.ctl = self.ctl
+
+        async def no_gateway(*_):  # never the one of this machine
+            raise ConnectionRefusedError
+        self.ctl.gw = no_gateway
         self.ctl.tenants = {TID: "acme.test"}
         self.ctl.domain = lambda tid: "acme.test" if tid == TID else None
         pc.STATE["esl"] = True
@@ -102,7 +122,13 @@ class Base(unittest.IsolatedAsyncioTestCase):
         e = {"Event-Name": name, "Unique-ID": uid}
         e.update(extra)
         await self.ctl.on_event(e)
-        for _ in range(5):
+        job = self.esl.jobs.get(uid)
+        if job and not job.done():
+            if name == "CHANNEL_ANSWER":
+                job.set_result("+OK " + uid)
+            if name == "CHANNEL_HANGUP_COMPLETE":
+                job.set_result("-ERR " + extra.get("Hangup-Cause", "NORMAL_CLEARING"))
+        for _ in range(8):
             await asyncio.sleep(0)
 
 
@@ -209,6 +235,60 @@ class RingAll(Base):
         for lid in by_ext.values():
             self.assertIn(f"uuid_kill {lid} ORIGINATOR_CANCEL", kills)
 
+    async def test_stale_device_does_not_block_other_registered_phone(self):
+        by_ext = await self.start_round()
+        stale = by_ext["1002"]
+        leg = self.ctl.agent_legs[stale]
+        for cmd in self.esl.sent("bgapi originate"):
+            self.assertNotIn("origination_uuid=", cmd)
+            self.assertIn("process_cdr=false,", cmd)  # the caller's leg is the only call record
+        actual = str(pc.uuid.uuid4())
+        info = {"variable_zc_agent_offer": leg["offer"], "variable_zc_tenant_id": TID}
+        await self.ev("CHANNEL_PROGRESS", actual, **info)
+        await self.ctl.on_event({"Event-Name": "CHANNEL_HANGUP_COMPLETE", "Unique-ID": stale,
+                                 "Hangup-Cause": "NORMAL_TEMPORARY_FAILURE", **info})
+        await asyncio.sleep(0)
+        self.assertFalse(self.events("bridge_failed"))
+        await self.ev("CHANNEL_ANSWER", actual, **info)
+        self.assertFalse(self.esl.sent("uuid_bridge"))
+        self.esl.jobs[stale].set_result("+OK " + actual)
+        for _ in range(8):
+            await asyncio.sleep(0)
+        self.assertEqual(self.esl.sent("uuid_bridge"), [f"uuid_bridge {CALL} {actual}"])
+        self.assertEqual(len(self.events("bridged")), 1)
+        self.assertFalse(self.events("bridge_failed"))
+
+    async def test_offer_to_one_agent_writes_no_call_record(self):
+        offer = asyncio.create_task(self.ctl.bridge(TID, {
+            "call_id": CALL, "contact_id": "k1", "queue_id": "q1", "attempt": 1, "ring_timeout_seconds": 20,
+            "target": {"type": "extension", "value": "1002"}}))
+        while not self.legs():
+            await asyncio.sleep(0)
+        cmd, = self.esl.sent("bgapi originate")
+        self.assertIn("process_cdr=false,", cmd)
+        leg, = self.legs()
+        await self.ev("CHANNEL_HANGUP_COMPLETE", leg, **{"Hangup-Cause": "NO_ANSWER"})
+        self.assertEqual((await offer)["ok"], False)
+        self.assertFalse(self.esl.sent(f"uuid_setvar {CALL} process_cdr"))  # the caller's own record stays
+
+    async def test_cancelled_offer_cannot_bridge_a_late_answer(self):
+        by_ext = await self.start_round()
+        await self.ctl.cancel_agent_legs(CALL)
+        await self.ev("CHANNEL_ANSWER", by_ext["1002"])
+        self.assertFalse(self.esl.sent("uuid_bridge"))
+        self.assertFalse(self.events("bridge_failed"))
+
+    async def test_duplicate_events_and_wrong_tenant(self):
+        by_ext = await self.start_round()
+        first = by_ext["1002"]
+        alien = str(pc.uuid.uuid4())
+        await self.ev("CHANNEL_PROGRESS", alien, variable_zc_agent_offer=self.ctl.agent_legs[first]["offer"],
+                      variable_zc_tenant_id="other")
+        self.assertNotIn(alien, self.ctl.agent_legs)
+        await self.ev("CHANNEL_ANSWER", first)
+        await self.ev("CHANNEL_ANSWER", first)
+        self.assertEqual(len(self.esl.sent("uuid_bridge")), 1)
+
     async def test_bad_targets(self):
         for targets in ([], [{"type": "extension", "value": "1001"}, {"type": "extension", "value": "1001"}],
                         [{"type": "voicemail", "value": "1001"}], ["1001"]):
@@ -236,7 +316,7 @@ class QueueMedia(Base):
             f"uuid_broadcast {CALL} playback::/etc/freeswitch/zen/queue/prompts/{TID}/ar/support-intro.wav aleg",
             f"uuid_broadcast {CALL} playback::/etc/freeswitch/zen/queue/prompts/{TID}/en/support-comfort.wav aleg",
         ])
-        self.assertEqual(self.esl.vars[CALL]["zc_queue_recording"], "policy")
+        self.assertEqual(self.esl.vars[CALL]["zc_queue_recording"], "policy_waiting")
 
     async def test_prompts_stop_when_an_agent_answers(self):
         await self.ctl.queue_media(TID, CALL, {"media": {"intro_prompt": "support-intro", "comfort_prompt": "support-comfort",

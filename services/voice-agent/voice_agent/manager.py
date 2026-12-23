@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -187,7 +187,10 @@ class SessionManager:
         return None
 
     def list(self, tenant_id: str) -> list[dict[str, Any]]:
-        return [s.snapshot() for s in self.live.values() if s.info.tenant_id == tenant_id]
+        return [s.snapshot() for s in self.sessions(tenant_id)]
+
+    def sessions(self, tenant_id: str) -> Iterable[VoiceSession]:
+        return [s for s in self.live.values() if s.info.tenant_id == tenant_id]
 
     async def command(self, tenant_id: str, action: str, req: dict[str, Any], *, by: str,
                       role: str = "supervisor") -> dict[str, Any]:

@@ -237,4 +237,4 @@ class ExtStatus:
             return
         dom, ext = e.get("VM-Domain"), e.get("VM-User")
         tid = self.ctl.tenant_of_domain(dom) if dom else None
-        self.ctl.mailer.on_voicemail(e, tid, self.entry(dom, ext))
+        await self.ctl.vmtext.on_message(e, tid, self.entry(dom, ext))

@@ -46,9 +46,9 @@ The app role never reads a trunk password back. `set_trunk_secret(trunk_id, pass
 sets the password, or clears it when the password is NULL or empty, and writes an audit row
 (`trunk.secret_set` or `trunk.secret_cleared`) without the value. `sip_trunks_with_secret()`
 lists which trunks have one, so forms can say "Saved". FreeSWITCH needs the plain password for
-digest authentication, so it is stored as-is and protected by access control (only the
-provisioner can select it), the same as the subscriber HA1 boundary. Disk encryption on the
-appliance covers it at rest.
+digest authentication, so only the provisioner can select it, the same as the subscriber HA1
+boundary. Since migration 168 it can be stored encrypted: web-admin seals it before
+`set_trunk_secret()` and the provisioner opens it (ADR 0167).
 
 ### 3. Events (subject `zc.<tenant_id>.pbx.<entity>.<event>`, CloudEvents envelope, ADR 0003)
 
@@ -132,3 +132,19 @@ tables directly under RLS as `zen_app`, like extensions. Tenant admins edit; sup
 - **Call events**: an extension calling out through a trunk is `direction: outbound`, with
   `answered_by_extension` set to the caller once the far end answers. DID calls answered directly or
   through a ring group set `answered_by_extension`.
+
+## Addendum (migration 050): dedicated carrier interface
+
+- A trunk may be bound to a local carrier interface address (`sip_trunks.local_bind`) with static carrier
+  server addresses (`peer_addresses`, used instead of DNS) and optional `media_cidrs`. Its signalling and
+  RTP then use only that address; Contact, Via, Record-Route and SDP name it. Off by default: the appliance
+  lists its carrier addresses in `ZC_CARRIER_IPS` (overlay `deploy/compose/carrier-interface.yml`); a trunk
+  bound to any other address is not used at all. Gateways carry two more edge options: `zb` (local
+  address) and `za` (further peers, `~`-separated); `zh` is then always the first peer's address.
+- The edge accepts traffic on a carrier address only from the peers of an enabled trunk bound to it and
+  drops everything else without an answer. `kamailio_trunk_address.tag` gains `@<local address>` for such
+  trunks; `grp 2` rows hold their media networks.
+- A disabled bound trunk gets no traffic at all: no gateway, no edge rows, and the trunk check sends
+  nothing. The provisioner no longer looks up any disabled trunk's host name in DNS (an IP-literal host is
+  still refused 403 at the edge; a host name now gets the phone challenge like any unknown source).
+  Details, host routing/firewall examples and the lab: [docs/carrier-interface.md](../carrier-interface.md).

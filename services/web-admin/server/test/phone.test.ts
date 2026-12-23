@@ -121,7 +121,18 @@ suite("phone features for native clients and the console", () => {
     expect((await phone.post("/phone-app/my-qr",{},headers)).status).toBe(401);
     expect((await phone.get(base+"/agent/sip",headers)).body.extension).toBe("1001");
     expect((await phone.get(base+"/me/calls",headers)).status).toBe(200);
+    // The phone app parks and keeps calls too (503: no phone system in this test), but only with these methods.
+    expect((await phone.get(base+"/agent/parked",headers)).status).toBe(503);
+    expect((await phone.post(base+"/agent/park",{sip_call_id:"a"},headers)).status).toBe(503);
+    expect((await phone.post(base+"/agent/phone-calls",{action:"back",sip_call_ids:["a"],at:1},headers)).status).toBe(503);
+    expect((await phone.post(base+"/directory",{},headers)).status).not.toBe(200);
+    expect((await phone.post(base+"/agent/dial",{to:"1002"},headers)).status).toBe(401);
     expect((await phone.get(base+"/directory",headers)).status).toBe(200);
+    // Its owner's voicemail (no phone system in this test, so "unavailable" rather than "not signed in").
+    const message=base+"/me/voicemail/0b0c9f60-5a59-4a4e-9a51-2c1f3f0b0001";
+    for(const r of [await phone.get(base+"/me/voicemail",headers),await phone.get(message+"/audio",headers),
+      await phone.post(message,{action:"read"},headers),await phone.del(message,headers)]) expect(r.body.code).toBe("voicemail_unavailable");
+    expect((await phone.get(`/tenants/${globex}/me/voicemail`,headers)).status).toBe(401);
     expect((await phone.get(base+"/agent/sip")).status).toBe(401);
     expect((await phone.get("/auth/me",headers)).status).toBe(401);
     expect((await phone.get(`/tenants/${globex}/directory`,headers)).status).toBe(401);
@@ -140,9 +151,9 @@ suite("phone features for native clients and the console", () => {
     const send=vi.spyOn(push,"sendNotification").mockResolvedValue({statusCode:201,headers:{},body:""});
     try {
       const attempt=randomUUID();
-      const publish=(tenantId:string,extension:string,ringing:boolean,id=attempt)=>{
+      const publish=(tenantId:string,extension:string,ringing:boolean,id=attempt,source?:string)=>{
         const e=makeEvent({tenantId,domain:"phone",event:"offer",source:"service/pbx-control",
-          data:{attempt:id,extension,ringing,seconds:30}});
+          data:{attempt:id,extension,ringing,seconds:30,...(source?{source}:{})}});
         h.bus.publishLocal(e.subject,e.envelope);
       };
       publish(globex,"1001",true);
@@ -153,6 +164,16 @@ suite("phone features for native clients and the console", () => {
       await vi.waitFor(()=>expect(send).toHaveBeenCalledTimes(1));
       expect(send.mock.calls[0]![1]).not.toContain(attempt);
       publish(acme,"1001",false,randomUUID());
+      expect((await phone.get(path,headers)).body.offer.attempt).toBe(attempt);
+      expect(JSON.parse(String(send.mock.calls[0]![1]))).toMatchObject({kind:"call",source:"direct"});
+      // A queue call rings as well: the app shows the latest, and the first one again when that ends.
+      const queue=randomUUID();
+      publish(acme,"1001",true,queue,"queue");
+      await vi.waitFor(()=>expect(send).toHaveBeenCalledTimes(2));
+      expect(Object.keys(JSON.parse(String(send.mock.calls[1]![1]))).sort()).toEqual(["kind","source","until"]);
+      expect(JSON.parse(String(send.mock.calls[1]![1])).source).toBe("queue");
+      expect((await phone.get(path,headers)).body.offer).toMatchObject({attempt:queue,source:"queue"});
+      publish(acme,"1001",false,queue);
       expect((await phone.get(path,headers)).body.offer.attempt).toBe(attempt);
       publish(acme,"1001",false);
       expect((await phone.get(path,headers)).body.offer).toBeNull();
@@ -299,6 +320,47 @@ suite("phone features for native clients and the console", () => {
     }
   });
 
+  it("parks and keeps calls only for the caller's own extension, and says why not", async () => {
+    const base = `/tenants/${acme}/agent`;
+    expect((await alice.post(`${base}/park`, { sip_call_id: "abc@x" })).body.code).toBe("phone_system_unavailable");
+    const asked: Array<{ subject: string; data: any }> = [];
+    let answer: Record<string, unknown> = { ok: true, slot: "7001", code: "7001" };
+    const bus = h.bus as any;
+    const orig = bus.request;
+    Object.defineProperty(bus, "hasNats", { get: () => true, configurable: true });
+    bus.request = async (subject: string, env: any) => {
+      asked.push({ subject, data: env.data });
+      return answer;
+    };
+    try {
+      const parked = await alice.post(`${base}/park`, { sip_call_id: "abc@x", peer: "1002", peer_name: "Bob", extension: "1002" });
+      expect(parked).toMatchObject({ status: 200, body: { slot: "7001", code: "7001" } });
+      // The extension comes from the session, never from the request.
+      expect(asked.at(-1)).toEqual({ subject: `zc.${acme}.pbx.cmd.park`, data: { extension: "1001", sip_call_id: "abc@x", peer: "1002", peer_name: "Bob" } });
+      expect((await alice.post(`${base}/phone-calls`, { action: "leaving", sip_call_ids: ["a", "b"], at: 5 })).status).toBe(204);
+      expect(asked.at(-1)).toEqual({ subject: `zc.${acme}.pbx.cmd.phone_calls`, data: { extension: "1001", action: "leaving", sip_call_ids: ["a", "b"], at: 5 } });
+      expect((await alice.post(`${base}/phone-calls`, { action: "leaving", sip_call_ids: [], at: 5 })).status).toBe(422);
+      expect((await alice.post(`${base}/park`, { sip_call_id: "a b" })).status).toBe(422);
+
+      answer = { ok: true, enabled: true, calls: [{ slot: "7001", code: "7001", number: "1002", name: "", parked_at: 1700000000, parked_by: "1001" }] };
+      expect((await alice.get(`${base}/parked`)).body).toEqual({ enabled: true, items: [{ slot: "7001", code: "7001", number: "1002", name: null, parked_at: "2023-11-14T22:13:20.000Z", parked_by: "1001" }] });
+      for (const [code, status, words] of [["park_off", 409, /turned off/], ["park_full", 409, /in use/], ["call_gone", 409, /ended/], ["odd", 502, /could not/]] as const) {
+        answer = { ok: false, code };
+        const r = await alice.post(`${base}/park`, { sip_call_id: "abc" });
+        expect([r.status, r.body.code]).toEqual([status, code]);
+        expect(r.body.detail).toMatch(words);
+      }
+      const n = asked.length;
+      expect((await dev.post(`${base}/park`, { sip_call_id: "abc" })).status).toBe(403);
+      expect((await alice.get(`/tenants/${globex}/agent/parked`)).status).toBe(404);
+      expect((await client(h.app).get(`${base}/parked`)).status).toBe(401);
+      expect(asked).toHaveLength(n);
+    } finally {
+      bus.request = orig;
+      delete bus.hasNats;
+    }
+  });
+
   it("serves only the caller's own voicemail, from their own box, through pbx-control", async () => {
     // No phone system connection: a clear "unavailable" state.
     expect((await alice.get(`/tenants/${acme}/me/voicemail`)).body.code).toBe("voicemail_unavailable");
@@ -333,12 +395,17 @@ suite("phone features for native clients and the console", () => {
       return { ok: true, id: env.data.id, action: env.data.action, new: 0, total: 1 };
     };
     h.cfg.voicemailDir = dir;
+    await dbi.admin.query(`INSERT INTO voicemail_transcripts (tenant_id, message_id, extension, status, text, language) VALUES
+      ($1, $3, '1001', 'done', 'أرجو الاتصال بي', 'ar'), ($1, $4, '1002', 'done', 'other box', 'en'), ($2, $5, '1001', 'done', 'other company', 'en')`,
+      [acme, globex, m1, m2, m3]);
     try {
       const l = await alice.get(`/tenants/${acme}/me/voicemail`);
       expect(l.status).toBe(200);
       expect(l.headers["cache-control"]).toBe("no-store");
       expect(l.body).toMatchObject({ extension: "1001", new: 2, total: 3 });
-      expect(l.body.items[0]).toEqual({ id: m1, folder: "inbox", created_at: "2026-12-05T10:00:00Z", read_at: null, caller_name: "Bob", caller_number: "1002", duration_seconds: 7, audio: true });
+      expect(l.body.items[0]).toEqual({ id: m1, folder: "inbox", created_at: "2026-12-05T10:00:00Z", read_at: null, caller_name: "Bob", caller_number: "1002", duration_seconds: 7, audio: true,
+        transcript: { status: "done", text: "أرجو الاتصال بي", language: "ar" } });
+      expect(l.body.items.slice(1).map((m: any) => m.transcript)).toEqual([null, null]);  // another box or company: not shown
       expect(JSON.stringify(l.body)).not.toContain("default/");
       // The extension and tenant come from the session, never from the request.
       expect(asked[0]).toEqual({ subject: `zc.${acme}.pbx.cmd.vm_list`, data: { extension: "1001" } });

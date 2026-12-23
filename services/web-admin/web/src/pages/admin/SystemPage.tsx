@@ -1,9 +1,11 @@
+import { word } from "@/lib/words";
+import { displayZone } from "@/lib/zone";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import {
   Activity, AlertTriangle, Archive, BellRing, CheckCircle2, CircleDashed, Database, Download, FileKey2, HardDrive,
-  History, LifeBuoy, RotateCcw, Search, ServerCog, ShieldCheck, Trash2, Upload, XCircle,
+  History, LifeBuoy, RotateCcw, Search, ServerCog, ShieldCheck, Timer, Trash2, Upload, XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiError, errorText } from "@/lib/api";
@@ -20,6 +22,8 @@ import { Switch } from "@/components/ui/switch";
 import { Dialog } from "@/components/ui/dialog";
 import { EmptyState, PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 import { ConfirmDelete, Tabs } from "@/components/admin";
+import { CapacityTab, StandbyCard, TAKEOVER_REASON, type Standby } from "./SystemCapacity";
+import { StatusPageTab } from "./SystemStatusPage";
 
 // ---- shapes (services/ops/openapi.yaml) ----
 
@@ -30,7 +34,7 @@ interface Alert {
   summary: string; value?: string; started_at: string; last_seen_at: string; resolved_at?: string | null; acked_by?: string; acked_at?: string | null;
 }
 interface BackupRun {
-  id: string; kind: "backup" | "restore_test"; started_at: string; finished_at?: string | null; ok: boolean; error?: string; file_name?: string;
+  id: string; kind: "backup" | "restore_test" | "takeover" | "restore"; started_at: string; finished_at?: string | null; ok: boolean; error?: string; file_name?: string;
   size_bytes?: number; sha256?: string; encrypted?: boolean | null; duration_ms?: number; report?: Record<string, unknown>;
 }
 interface Status {
@@ -45,13 +49,14 @@ interface Status {
   connectors: Array<{ id: string; name: string; kind: string; status: string; detail?: string }>;
   ai_providers: Array<{ id: string; name: string; provider: string; status: string }>;
   alerts_firing: Alert[];
+  standby?: Standby | null;
   licence?: { state: string; message?: string };
-  backups?: { configured: boolean; last_backup?: BackupRun; last_success?: string; last_restore_test?: BackupRun; last_restore_ok?: string };
+  backups?: { configured: boolean; last_backup?: BackupRun; last_success?: string; last_restore_test?: BackupRun; last_restore_ok?: string; last_recovery?: BackupRun };
   collect_errors?: string[];
 }
 interface Rule { id: string; severity: string; area: string; title: string; when: string; for: string; action: string }
-interface Channel { id: string; tenant_id?: string; kind: "email" | "teams" | "snmp" | "syslog"; name: string; target?: string; target_hint?: string; min_severity: string; enabled: boolean; configured: boolean }
-interface Notification { id: number; alert_id: number; kind: string; transition: string; status: string; rendered: string; created_at: string; channel: string }
+interface Channel { id: string; tenant_id?: string; kind: "email" | "teams" | "snmp" | "syslog"; name: string; target?: string; target_hint?: string; min_severity: string; enabled: boolean; configured: boolean; delivery?: "sent" | "mocked" }
+interface Notification { id: number; alert_id: number; kind: string; transition: string; status: "queued" | "sent" | "failed" | "mocked"; error?: string; rendered: string; created_at: string; channel: string }
 interface LogLine { at: string; service: string; level: "error" | "warn" | "info" | "debug"; message: string }
 interface LicenceStatus {
   state: "unlicensed" | "valid" | "warning" | "grace" | "restricted"; days_left?: number;
@@ -148,7 +153,7 @@ function StatusTab({ tid, st }: { tid: string; st: Status }) {
           <ul className="divide-y divide-border" aria-label="Alerts firing">
             {firing.map((a) => (
               <li key={a.id} className="flex flex-wrap items-center gap-2 px-5 py-2.5 text-[13px]">
-                <Badge tone={SEV_TONE[a.severity]}>{a.severity}</Badge>
+                <Badge tone={SEV_TONE[a.severity]}>{word(a.severity)}</Badge>
                 <span className="min-w-[12rem] flex-1">{a.summary}</span>
                 <span className="text-muted-fg">since {relative(a.started_at)}</span>
               </li>
@@ -156,6 +161,8 @@ function StatusTab({ tid, st }: { tid: string; st: Status }) {
           </ul>
         </Card>
       )}
+
+      {st.standby && <StandbyCard s={st.standby} />}
 
       {st.services && (
         <Card>
@@ -191,7 +198,7 @@ function StatusTab({ tid, st }: { tid: string; st: Status }) {
             {st.trunks.map((t) => (
               <li key={t.id} className="flex items-center gap-2 px-5 py-2">
                 <Dot tone={t.state === "up" ? "success" : t.state === "down" || t.state === "failed" ? "danger" : "neutral"} />
-                <span className="flex-1">Trunk {t.name}</span><span className="text-muted-fg">{t.state}{t.detail ? `: ${t.detail}` : ""}</span>
+                <span className="flex-1">Trunk {t.name}</span><span className="text-muted-fg">{word(t.state)}{t.detail ? `: ${t.detail}` : ""}</span>
               </li>
             ))}
             {st.queues.map((q) => (
@@ -293,6 +300,11 @@ const KINDS = [
   { value: "email", label: "E-mail" }, { value: "teams", label: "Microsoft Teams" }, { value: "snmp", label: "SNMP trap" }, { value: "syslog", label: "Syslog" },
 ];
 const SEVS = [{ value: "info", label: "Info and up" }, { value: "warning", label: "Warning and up" }, { value: "critical", label: "Critical only" }];
+/** What became of a message. Teams, SNMP and syslog messages are only written down. */
+const SENT: Record<Notification["status"], { label: string; tone: "success" | "info" | "danger" | "neutral" }> = {
+  queued: { label: "Waiting to be sent", tone: "info" }, sent: { label: "Sent", tone: "success" },
+  failed: { label: "Not sent", tone: "danger" }, mocked: { label: "Recorded only", tone: "neutral" },
+};
 const TARGET_HINT: Record<string, string> = { email: "noc@example.com", teams: "https://… (workflow or incoming webhook)", snmp: "snmp-manager.example.com:162", syslog: "siem.example.com:514" };
 
 function ChannelDialog({ tid, open, onClose, site }: { tid: string; open: boolean; onClose: () => void; site: boolean }) {
@@ -314,7 +326,7 @@ function ChannelDialog({ tid, open, onClose, site }: { tid: string; open: boolea
   const err = (f: string) => (save.error instanceof ApiError ? save.error.fieldError(f) : undefined);
   return (
     <Dialog open={open} onOpenChange={(v) => !v && onClose()} title="Add an alert channel"
-      description="Alerts are written as they would be sent and kept on the appliance. Sending is turned off in this release."
+      description="E-mail alerts are sent through the company's mail account (SMTP & email). Microsoft Teams, SNMP and syslog alerts are recorded only."
       footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button loading={save.isPending} onClick={() => save.mutate()}>Add channel</Button></>}>
       <div className="space-y-3">
         <div>
@@ -330,6 +342,7 @@ function ChannelDialog({ tid, open, onClose, site }: { tid: string; open: boolea
           <label htmlFor="ch-target" className="mb-1 block text-[13px] font-medium">{kind === "email" ? "E-mail address" : kind === "teams" ? "Webhook address" : "Host and port"}</label>
           <Input id="ch-target" value={target} onChange={(e) => setTarget(e.target.value)} placeholder={TARGET_HINT[kind]} aria-invalid={!!err("target")} aria-describedby={err("target") ? "ch-target-err" : undefined} />
           {err("target") && <p id="ch-target-err" className="mt-1 text-[12px] text-danger">{err("target")}</p>}
+          {kind !== "email" && <p className="mt-1 text-[12px] text-muted-fg">Recorded only: each alert is written as it would be sent and kept here, but nothing is sent.</p>}
           {kind === "teams" && <p className="mt-1 text-[12px] text-muted-fg">The address is a secret: it is stored and never shown again.</p>}
         </div>
         <div>
@@ -408,7 +421,7 @@ function AlertsTab({ tid, admin, site }: { tid: string; admin: boolean; site: bo
 
       {admin && (
         <Card>
-          <CardHeader title="Where alerts go" description="Sending is turned off in this release: each alert is written exactly as it would be sent and kept below, and nothing leaves the appliance."
+          <CardHeader title="Where alerts go" description="E-mail alerts are sent through the company's mail account (SMTP & email). Microsoft Teams, SNMP and syslog alerts are recorded only: written as they would be sent and kept below."
             action={<Button size="sm" onClick={() => setAdding(true)}>Add channel</Button>} />
           {(chans.data?.items ?? []).length === 0 ? <p className="px-5 pb-5 text-[13px] text-muted-fg">No channels yet. Alerts still show here and on System status.</p> : (
             <ul className="divide-y divide-border border-t border-border" aria-label="Alert channels">
@@ -416,6 +429,7 @@ function AlertsTab({ tid, admin, site }: { tid: string; admin: boolean; site: bo
                 <li key={c.id} className="flex flex-wrap items-center gap-3 px-5 py-2.5 text-[13px]">
                   <Badge>{KINDS.find((k) => k.value === c.kind)?.label ?? c.kind}</Badge>
                   <span className="min-w-0 flex-1"><span className="font-medium">{c.name}</span> <span className="text-muted-fg">{c.target || c.target_hint}{!c.tenant_id ? " · appliance alerts" : ""}{!c.configured ? " · webhook not entered" : ""}</span></span>
+                  {c.delivery === "mocked" && <span className="text-muted-fg">recorded only</span>}
                   <span className="text-muted-fg">{SEVS.find((s) => s.value === c.min_severity)?.label}</span>
                   <Switch checked={c.enabled} onCheckedChange={() => toggle.mutate(c)} id={`ch-${c.id}`} />
                   <label htmlFor={`ch-${c.id}`} className="sr-only">{c.enabled ? `Pause ${c.name}` : `Turn on ${c.name}`}</label>
@@ -430,7 +444,8 @@ function AlertsTab({ tid, admin, site }: { tid: string; admin: boolean; site: bo
               <ul className="mt-2 space-y-2" aria-label="Messages written">
                 {notes.data!.items.slice(0, 20).map((n) => (
                   <li key={n.id} className="rounded-lg border border-border p-2.5">
-                    <div className="mb-1 text-[12px] text-muted-fg">{dateTime(n.created_at)} · {n.channel || n.kind} · {n.transition} · <Badge>{n.status === "mocked" ? "not sent" : n.status}</Badge></div>
+                    <div className="mb-1 text-[12px] text-muted-fg">{dateTime(n.created_at)} · {n.channel || n.kind} · {n.transition} · <Badge tone={SENT[n.status]?.tone}>{SENT[n.status]?.label ?? n.status}</Badge></div>
+                    {n.error && <p className="mb-1 text-[12px]">{n.error}</p>}
                     <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11.5px]" tabIndex={0}>{n.rendered}</pre>
                   </li>
                 ))}
@@ -449,7 +464,7 @@ function AlertsTab({ tid, admin, site }: { tid: string; admin: boolean; site: bo
               {(rules.data?.items ?? []).map((r) => (
                 <tr key={r.id}>
                   <Td><div className="font-medium">{r.title}</div><div className="font-mono text-[11.5px] text-muted-fg">{r.id}</div></Td>
-                  <Td><Badge tone={SEV_TONE[r.severity as keyof typeof SEV_TONE] ?? "neutral"}>{r.severity}</Badge></Td>
+                  <Td><Badge tone={SEV_TONE[r.severity as keyof typeof SEV_TONE] ?? "neutral"}>{word(r.severity)}</Badge></Td>
                   <Td className="min-w-[16rem] text-[12.5px]">{r.when}<div className="mt-0.5 text-muted-fg">{r.action}</div></Td>
                   <Td className="whitespace-nowrap text-muted-fg">{r.for}</Td>
                 </tr>
@@ -516,22 +531,35 @@ function LogsTab({ tid }: { tid: string }) {
 
 // ---- Backups ----
 
+const RUN_KIND: Record<BackupRun["kind"], string> = { backup: "Backup", restore_test: "Restore drill", takeover: "Takeover by the standby server", restore: "Server restored from a backup" };
+const RESTORE_STEP: Record<string, string> = { unpack: "unpack", stop: "stop services", files: "files", database: "database", checks: "checks", start: "start services" };
+const span = (ms = 0) => { const s = Math.max(1, Math.round(ms / 1000)); return s < 120 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; };
+/** The parts of a restore with their times, from zenctl's report. */
+function RestoreSteps({ report }: { report?: BackupRun["report"] }) {
+  const steps = (report?.steps ?? []) as { name: string; seconds: number }[];
+  if (!Array.isArray(steps) || steps.length === 0) return null;
+  return <div className="mt-0.5 text-[12px] text-muted-fg">{steps.map((s) => `${RESTORE_STEP[s.name] ?? s.name} ${Math.round(s.seconds)} s`).join(", ")}</div>;
+}
+
 function BackupsTab({ tid }: { tid: string }) {
   const res = useQuery({ queryKey: ["ops", tid, "backups"], queryFn: () => ops<{ summary: Status["backups"]; runs: BackupRun[]; status_dir_mounted: boolean }>(tid, "system/backups") });
   const runs = res.data?.runs ?? [];
   const sum = res.data?.summary;
   const drill = sum?.last_restore_test;
+  const recovery = sum?.last_recovery;
   return (
     <div className="space-y-4">
-      <div className="grid gap-3 sm:grid-cols-3">
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Tile icon={<Archive className="h-4 w-4" />} label="Last backup" value={sum?.last_backup ? relative(sum.last_backup.started_at) : "None"}
           tone={!sum?.last_backup ? "neutral" : sum.last_backup.ok ? "success" : "danger"} sub={sum?.last_backup ? (sum.last_backup.ok ? `${bytes(sum.last_backup.size_bytes)}, encrypted` : `Failed: ${sum.last_backup.error}`) : "Set up scheduled backups (runbook below)"} />
         <Tile icon={<RotateCcw className="h-4 w-4" />} label="Last restore drill" value={drill ? relative(drill.started_at) : "None"}
-          tone={!drill ? "neutral" : drill.ok ? "success" : "danger"} sub={drill ? (drill.ok ? `Restored and checked in ${Math.round((drill.duration_ms ?? 0) / 1000)} s (target 2 h)` : `Failed: ${drill.error}`) : "Runs monthly once backups are set up"} />
+          tone={!drill ? "neutral" : drill.ok ? "success" : "danger"} sub={drill ? (drill.ok ? `Restored and checked in ${span(drill.duration_ms)} (target ${Number(drill.report?.target_minutes ?? 120)} min)` : `Failed: ${drill.error}`) : "Runs monthly once backups are set up"} />
+        <Tile icon={<Timer className="h-4 w-4" />} label="Time to recover the server" value={recovery ? span(recovery.duration_ms) : "Not measured"} tone={recovery ? "success" : "neutral"}
+          sub={recovery ? `Whole server restored ${relative(recovery.started_at)}, calls possible after this time` : "Restore a backup onto a spare server twice a year"} />
         <Tile icon={<ShieldCheck className="h-4 w-4" />} label="Where backups go" value="Your storage" sub="Daily, encrypted, kept 7 days and 3 months" />
       </div>
       <Card>
-        <CardHeader title="Runs" description="Backups and restore drills reported by the appliance. A failed or missing backup raises an alert. Setting up, and restoring onto new hardware: docs/runbooks/backup-restore.md." />
+        <CardHeader title="Runs" description="Backups, restore drills, restores and takeovers reported by the appliance. Took is how long a restore needed, or how long nobody could call. A failed or missing backup raises an alert. Setting up, and restoring onto new hardware: docs/runbooks/backup-restore.md." />
         {runs.length === 0 ? <EmptyState icon={<Database />} title="No scheduled backup has run yet" description="Write /opt/zenconnect/backup-policy.json and turn on the zenconnect-backup and zenconnect-restore-test timers." /> : (
           <div className="overflow-x-auto">
             <Table aria-label="Backup runs">
@@ -540,11 +568,13 @@ function BackupsTab({ tid }: { tid: string }) {
                 {runs.map((r) => (
                   <tr key={r.id}>
                     <Td className="whitespace-nowrap text-muted-fg">{dateTime(r.started_at)}</Td>
-                    <Td>{r.kind === "backup" ? "Backup" : "Restore drill"}</Td>
+                    <Td>{RUN_KIND[r.kind]}</Td>
                     <Td>{r.ok ? <Badge tone="success">passed</Badge> : <Badge tone="danger">failed</Badge>}{r.error && <div className="mt-0.5 text-[12px] text-danger">{r.error}</div>}
-                      {r.kind === "restore_test" && r.ok && r.report && <div className="mt-0.5 text-[12px] text-muted-fg">{String(r.report.tables ?? "?")} tables, {String(r.report.rows_counted ?? 0)} rows checked</div>}</Td>
+                      {r.kind === "takeover" && <div className="mt-0.5 text-[12px] text-muted-fg">From {String(r.report?.from ?? "?")} to {String(r.report?.to ?? "?")}, {TAKEOVER_REASON[String(r.report?.reason)] ?? "started"}</div>}
+                      {r.kind === "restore_test" && r.ok && r.report && <div className="mt-0.5 text-[12px] text-muted-fg">{String(r.report.tables ?? "?")} tables, {String(r.report.rows_counted ?? 0)} rows checked</div>}
+                      {(r.kind === "restore_test" || r.kind === "restore") && <RestoreSteps report={r.report} />}</Td>
                     <Td className="font-mono text-[12px]">{r.file_name}{r.size_bytes ? <span className="block text-muted-fg">{bytes(r.size_bytes)}{r.encrypted ? " · encrypted" : ""}</span> : null}</Td>
-                    <Td className="whitespace-nowrap text-muted-fg">{r.duration_ms ? `${Math.max(1, Math.round(r.duration_ms / 1000))} s` : ""}</Td>
+                    <Td className="whitespace-nowrap text-muted-fg">{r.duration_ms ? span(r.duration_ms) : ""}</Td>
                   </tr>
                 ))}
               </tbody>
@@ -593,7 +623,7 @@ function LicenceTab({ tid, admin }: { tid: string; admin: boolean }) {
           <div className="min-w-0 flex-1">
             <h2 className="text-[15px] font-semibold">{s.label}</h2>
             <p className="text-[13px] text-muted-fg">
-              {st.licence ? `${st.licence.customer} · licence ${st.licence.id} · valid until ${new Date(st.licence.expires_at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}` : "ZenConnect runs as an evaluation until the licence file from your supplier is installed."}
+              {st.licence ? `${st.licence.customer} · licence ${st.licence.id} · valid until ${new Date(st.licence.expires_at).toLocaleDateString("en-GB", { timeZone: displayZone(), day: "numeric", month: "long", year: "numeric" })}` : "ZenConnect runs as an evaluation until the licence file from your supplier is installed."}
             </p>
             <p className="mt-1 text-[12.5px] font-medium">Calls, chats and AI conversations are never stopped by the licence.</p>
           </div>
@@ -818,8 +848,8 @@ function TransferTab({ tid }: { tid: string }) {
 
 // ---- page ----
 
-type Tab = "status" | "alerts" | "logs" | "backups" | "licence" | "history" | "transfer";
-const TABS: Tab[] = ["status", "alerts", "logs", "backups", "licence", "history", "transfer"];
+type Tab = "status" | "capacity" | "alerts" | "logs" | "backups" | "licence" | "history" | "transfer" | "public";
+const TABS: Tab[] = ["status", "capacity", "alerts", "logs", "backups", "licence", "history", "transfer", "public"];
 
 export function SystemPage() {
   const tid = useTenantId();
@@ -838,10 +868,12 @@ export function SystemPage() {
   const firing = status.data?.alerts_firing.length ?? 0;
   const tabs: Array<{ id: Tab; label: ReactNode }> = [
     { id: "status", label: "Status" },
+    ...(site ? [{ id: "capacity" as Tab, label: "Capacity" }] : []),
     { id: "alerts", label: <>Alerts{firing > 0 && <span className="rounded-full bg-danger px-1.5 text-[11px] text-white">{firing}</span>}</> },
     ...(site && admin ? [{ id: "logs" as Tab, label: "Logs" }] : []),
     ...(site ? [{ id: "backups" as Tab, label: "Backups" }, { id: "licence" as Tab, label: "Licence" }] : []),
     ...(admin ? [{ id: "history" as Tab, label: "Change history" }, { id: "transfer" as Tab, label: "Export and import" }] : []),
+    ...(site && admin ? [{ id: "public" as Tab, label: "Public page" }] : []),
   ];
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
@@ -851,6 +883,8 @@ export function SystemPage() {
         {tab === "status" && (status.isLoading ? <Skeleton className="h-64" /> : status.data ? <StatusTab tid={tid} st={status.data} /> : (
           <Card><EmptyState icon={<FileKey2 />} title="Status is not available yet" description={status.error ? errorText(status.error) : undefined} /></Card>
         ))}
+        {tab === "capacity" && <CapacityTab tid={tid} />}
+        {tab === "public" && <StatusPageTab tid={tid} />}
         {tab === "alerts" && <AlertsTab tid={tid} admin={admin} site={site} />}
         {tab === "logs" && <LogsTab tid={tid} />}
         {tab === "backups" && <BackupsTab tid={tid} />}

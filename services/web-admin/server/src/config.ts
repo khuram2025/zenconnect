@@ -1,6 +1,8 @@
 // Configuration from environment variables only (ADR 0001 / 0003).
 import type { LiveKitConfig } from "./meetings/livekit.js";
+import { parseKeyRing, parseMode, type EncryptionMode, type KeyRing } from "./lib/at-rest.js";
 import { parseKey } from "./lib/totp.js";
+import { turnConfig, type TurnConfig } from "./lib/turn.js";
 
 export interface Config {
   port: number;
@@ -12,6 +14,8 @@ export interface Config {
   jwtPrivateKeyPem: string | null;
   cookieSecure: boolean;
   sessionTtlSeconds: number;
+  /** How long one read of the start page's figures serves everyone in the company (0: always read again). */
+  sharedAnswerMs: number;
   /** Idle lifetime of bearer tokens for native clients (extension, Android, desktop); sliding. */
   clientTokenTtlSeconds: number;
   bootstrapAdmin: { email: string; password: string; name: string } | null;
@@ -20,6 +24,8 @@ export interface Config {
   acdUrl: string | null;
   /** Browser softphone WebSocket URL; null = wss://<console host>/sip/ws (proxied to Kamailio). */
   sipWssUrl: string | null;
+  /** The media relay for browser phones on strict networks (TURN_URLS and TURN_SECRET); null = none. */
+  turn: TurnConfig | null;
   /** The console address people are sent (meeting invites, .ics); null = the address of the request. */
   publicUrl: string | null;
   /** Read-only mount of the zc_recordings volume; null = playback off (dev without the volume). */
@@ -27,6 +33,10 @@ export interface Config {
   voicemailDir: string | null;
   /** Where FreeSWITCH writes recordings; cdrs.recording_path starts with it. */
   fsRecordingsDir: string;
+  /** Opens encrypted recordings (RECORDING_KEYS, docs/adr/0167); empty = plain recordings only. */
+  recordingKeys: KeyRing;
+  /** Encrypts trunk passwords before they are stored (TRUNK_SECRET_KEYS, TRUNK_SECRET_ENCRYPTION, docs/adr/0167). */
+  trunkSecrets: { mode: EncryptionMode; keys: KeyRing };
   webRoot: string | null;
   /**
    * "appliance" (default): an on-site install for one company. The console hides companies: no
@@ -85,6 +95,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       ? env.JWT_PRIVATE_KEY_PEM.replace(/\\n/g, "\n")
       : null,
     cookieSecure: env.COOKIE_SECURE ? env.COOKIE_SECURE !== "false" : production,
+    sharedAnswerMs: production ? 5_000 : 0,
     sessionTtlSeconds: int(env.SESSION_TTL_HOURS, 12) * 3600,
     clientTokenTtlSeconds: int(env.CLIENT_TOKEN_TTL_DAYS, 30) * 86400,
     bootstrapAdmin:
@@ -101,9 +112,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     // In the compose stack the ACD is reachable by service name.
     acdUrl: env.ACD_URL ? env.ACD_URL : env.ACD_URL === "" ? null : production ? "http://acd:8093" : null,
     sipWssUrl: env.SIP_WSS_URL || null,
+    turn: turnConfig(env.TURN_URLS, env.TURN_SECRET),
     publicUrl: env.PUBLIC_URL ? env.PUBLIC_URL.replace(/\/+$/, "") : null,
     recordingsDir: env.RECORDINGS_DIR ? env.RECORDINGS_DIR.replace(/\/$/, "") : env.RECORDINGS_DIR === "" ? null : production ? "/recordings" : null,
     fsRecordingsDir: (env.FS_RECORDINGS_DIR ?? "/var/lib/freeswitch/recordings").replace(/\/$/, ""),
+    recordingKeys: parseKeyRing(env.RECORDING_KEYS, "RECORDING_KEYS"),
+    trunkSecrets: { mode: parseMode(env.TRUNK_SECRET_ENCRYPTION, "TRUNK_SECRET_ENCRYPTION"), keys: parseKeyRing(env.TRUNK_SECRET_KEYS, "TRUNK_SECRET_KEYS") },
     // FreeSWITCH voicemail boxes (zc_voicemail volume, read-only) for personal voicemail playback.
     voicemailDir: env.VOICEMAIL_DIR ? env.VOICEMAIL_DIR.replace(/\/$/, "") : env.VOICEMAIL_DIR === "" ? null : production ? "/voicemail" : null,
     webRoot: env.WEB_ROOT ?? null,
@@ -127,6 +141,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (env.ZC_DEPLOYMENT && env.ZC_DEPLOYMENT !== "multi" && env.ZC_DEPLOYMENT !== "appliance") {
     throw new Error('ZC_DEPLOYMENT must be "appliance" or "multi"');
   }
+  if (cfg.trunkSecrets.mode === "on" && !cfg.trunkSecrets.keys.current) throw new Error("TRUNK_SECRET_ENCRYPTION=on needs TRUNK_SECRET_KEYS");
   if (production) {
     if (!cfg.valkeyUrl) throw new Error("VALKEY_URL or VALKEY_PASSWORD is required in production");
     if (!cfg.jwtPrivateKeyPem) throw new Error("JWT_PRIVATE_KEY_PEM is required in production");

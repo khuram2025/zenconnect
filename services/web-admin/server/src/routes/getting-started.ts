@@ -36,7 +36,11 @@ export async function gettingStarted(tx: Tx, tid: string): Promise<Step[]> {
        (SELECT count(*) FROM web_users WHERE NOT disabled AND 'tenant_admin' = ANY(roles))::int AS admins,
        coalesce((SELECT require_for_admins FROM auth_mfa_policy WHERE tenant_id = $1), false) AS admin_two_step,
        (SELECT count(*) FROM sip_trunks)::int AS trunks,
-       (SELECT count(*) FROM sip_trunk_status WHERE state = 'up')::int AS trunks_up,
+       (SELECT count(*) FROM sip_trunks t WHERE t.enabled
+          -- Not every carrier accepts a registration: a trunk that carried a call today works too (lib/trunk-status.ts).
+          AND (EXISTS (SELECT 1 FROM sip_trunk_status s WHERE s.trunk_id = t.id AND s.state = 'up')
+            OR EXISTS (SELECT 1 FROM cdrs c WHERE c.tenant_id = t.tenant_id AND c.trunk_id = t.id AND c.start_stamp > now() - interval '24 hours'
+                        AND (c.direction = 'inbound' OR c.answer_stamp IS NOT NULL))))::int AS trunks_up,
        (SELECT count(*) FROM did_numbers WHERE enabled)::int AS numbers,
        (SELECT count(*) FROM web_users WHERE NOT disabled AND sip_subscriber_id IS NOT NULL)::int AS people,
        (SELECT count(*) FROM acd_queues)::int AS queues,

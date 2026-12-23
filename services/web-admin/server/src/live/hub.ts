@@ -3,11 +3,32 @@ import type { Envelope } from "../events/envelope.js";
 import { makeEvent } from "../events/envelope.js";
 import type { Db } from "../lib/db.js";
 import type { TokenIssuer } from "../auth/jwt.js";
+import { Problem } from "../lib/problem.js";
 import { TenantLive } from "./projection.js";
 import { Simulator } from "./simulator.js";
 
-export const CONTROL_ACTIONS = ["set_state", "answer", "hold", "resume", "hangup", "transfer"] as const;
+export const CONTROL_ACTIONS = ["set_state", "answer", "hold", "resume", "hangup", "transfer", "payment_start", "payment_end"] as const;
 export type ControlAction = (typeof CONTROL_ACTIONS)[number];
+
+/** What the agent reads when the phone system refuses a command: pbx-control's reply codes (ADR 0004). */
+const REFUSED: Record<string, [status: number, detail: string]> = {
+  not_your_call: [403, "This call is not on your extension."],
+  call_gone: [409, "This call has already ended."],
+  no_acd: [503, "The queue service did not answer. Your status has not changed. Try again in a moment."],
+  unsupported: [422, "Answer this call on your phone."],
+  invalid: [422, "That action is not possible right now."],
+  not_hidden: [502, "The call may still be recorded or heard. Do not ask for card details. Try again."],
+  monitored: [502, "A supervisor may still hear this call. Do not ask for card details. Try again."],
+  still_paused: [502, "The call is still hidden for the payment. Try again."],
+};
+
+/** Throws unless the phone system said it did what was asked. */
+export function commandDone(res: Record<string, unknown>): void {
+  if (res.ok === true) return;
+  const code = String(res.code ?? "failed");
+  const [status, detail] = REFUSED[code] ?? [502, "The phone system could not do this. Try again in a moment."];
+  throw new Problem(status, code, "Not done", detail);
+}
 
 /** Domains the live screens read: pbx-control (call), ACD (queue, agent), conv-intel (insight), simulator (ai). */
 const LIVE_DOMAINS = ["call", "queue", "agent", "insight", "ai"];
@@ -24,7 +45,7 @@ export interface LiveOptions {
 /**
  * Live state for the wallboard and agent desktop. Consumes the live domains from the bus
  * into per-tenant projections and fans events out to SSE clients.
- * Call control goes to the simulator in dev, or to the PBX as zc.<tid>.pbx.cmd.<action>.
+ * Call control goes to the simulator in dev, or to the PBX as a zc.<tid>.pbx.cmd.<action> request.
  */
 export class LiveHub {
   private tenants = new Map<string, TenantLive>();
@@ -57,6 +78,8 @@ export class LiveHub {
       const slim = { ...env, data: { call_id: d.call_id ?? null, session_id: d.session_id ?? null, handed_over_at: d.handed_over_at ?? env.time } } as Envelope;
       this.listeners.get(tid)?.forEach((fn) => fn(slim));
     });
+    // Supervisors on calls (ADR 0060): only what live/monitoring.ts has recorded, never pbx-control's raw events.
+    bus.subscribe("zc.*.monitor.updated", (subject, env) => this.onEvent(subject.split(".")[1]!, env));
     this.pruneTimer = setInterval(() => this.tenants.forEach((t) => t.prune()), 10_000);
   }
 
@@ -112,7 +135,9 @@ export class LiveHub {
     // Real ACD and phone events that arrived before the simulation started (after a restart, before
     // anyone opened a live view) are keyed by ACD queue id; the simulation keys queues by name, so the
     // wallboard would show every queue twice. The simulated company starts from a clean state.
-    this.tenants.set(tid, new TenantLive());
+    const fresh = new TenantLive();
+    fresh.monitors = this.tenant(tid).monitors;
+    this.tenants.set(tid, fresh);
     // Simulated queues are judged against the company's own targets (P1-10), as the ACD does for real ones.
     for (const x of rows) this.tenant(tid).setTargets(x.display_name, x.goal, x.lim);
     // A demo company runs a little below the dev load, so its wallboard shows a well-staffed floor.
@@ -147,6 +172,10 @@ export class LiveHub {
     return this.tenant(tid).callDetail(uuid);
   }
 
+  monitors(tid: string) {
+    return [...this.tenant(tid).monitors.values()];
+  }
+
   agent(tid: string, ext: string) {
     return this.tenant(tid).agents.get(ext) ?? null;
   }
@@ -158,13 +187,24 @@ export class LiveHub {
     return () => set!.delete(fn);
   }
 
-  async control(tid: string, ext: string, name: string, actorId: string, action: ControlAction, arg: Record<string, string | undefined>): Promise<boolean> {
-    if (this.simulatedFor(tid)) return this.sim!.control(tid, ext, name, action, arg);
-    // Real PBX: publish a command (ADR 0004 "Agent desktop commands"); pbx-control executes it.
+  async control(tid: string, ext: string, name: string, actorId: string, action: ControlAction, arg: Record<string, string | undefined>): Promise<void> {
+    if (this.simulatedFor(tid)) {
+      if (!this.sim!.control(tid, ext, name, action, arg)) throw new Problem(422, "invalid", "Not done", "That action is not possible right now");
+      return;
+    }
+    // Real PBX: a request (ADR 0004 "Agent desktop commands"). pbx-control checks the call is on this
+    // extension, acts and answers; only its "ok" is reported as done.
     const data = { agent_extension: ext, actor_user_id: actorId, ...arg, ...(arg.call_uuid ? { call_id: arg.call_uuid } : {}) };
     const ev = makeEvent({ tenantId: tid, domain: "pbx", event: `cmd.${action}`, correlationId: arg.call_uuid, data });
-    await this.bus.publish(ev.subject, ev.envelope);
-    return true;
+    let res: Record<string, unknown>;
+    try {
+      // A payment waits until everything that hears the call has confirmed it.
+      res = await this.bus.request(ev.subject, ev.envelope, action.startsWith("payment_") ? 20_000 : 5000);
+    } catch {
+      if (action.startsWith("payment_")) throw new Problem(503, "phone_system_unavailable", "Phone system did not answer", REFUSED.not_hidden![1]);
+      throw new Problem(503, "phone_system_unavailable", "Phone system did not answer", "The phone system did not answer. Check your phone before trying again.");
+    }
+    commandDone(res);
   }
 
   stop() {

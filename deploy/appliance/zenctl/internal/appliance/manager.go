@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/khuram2025/zenconnect/deploy/appliance/zenctl/internal/bundle"
+	"github.com/khuram2025/zenconnect/deploy/appliance/zenctl/internal/rollout"
 	"github.com/khuram2025/zenconnect/deploy/appliance/zenctl/internal/sign"
 	"github.com/khuram2025/zenconnect/deploy/appliance/zenctl/internal/version"
 )
@@ -222,6 +223,9 @@ func mustConfig(releaseDir string) *Config {
 
 type UpdateOptions struct {
 	AllowDowngrade bool
+	// Rolling replaces the services without stopping the stack, so that no call is cut
+	// (nil = stop everything, switch, start). See rolling.go.
+	Rolling *rollout.Options
 }
 
 // ErrRolledBack wraps an update failure after which the previous release was restored.
@@ -272,21 +276,33 @@ func (m *Manager) Update(ctx context.Context, bundlePath string, opt UpdateOptio
 	if err := os.MkdirAll(m.backupDir(), 0o700); err != nil {
 		return err
 	}
+	if opt.Rolling != nil {
+		if _, ok := oldRT.(rollout.Stack); !ok {
+			return errors.New("this runtime cannot update without stopping the stack")
+		}
+		if why := mustConfig(m.releaseDir(man.Version)).RollingBlocked; why != "" {
+			return fmt.Errorf("%s cannot be installed while calls go on (%s): leave out --rolling and pick a quiet hour", man.Version, why)
+		}
+	}
 	backup := filepath.Join(m.backupDir(), fmt.Sprintf("pre-update-%s-to-%s-%s.zcbackup", from, man.Version, m.now().Format("20060102T150405Z")))
 	m.logf("taking pre-update backup %s", backup)
 	if _, err := m.writeBackup(ctx, oldRT, oldCfg, from, backup, ""); err != nil {
 		return fmt.Errorf("pre-update backup failed, nothing was changed: %w", err)
 	}
 
-	st.Phase, st.Target, st.Backup, st.LastError = PhaseUpdating, man.Version, backup, ""
+	st.Phase, st.Target, st.Backup, st.LastError, st.Rolling = PhaseUpdating, man.Version, backup, "", opt.Rolling != nil
 	if err := m.saveState(st); err != nil {
 		return err
 	}
 
 	m.logf("switching %s -> %s", from, man.Version)
-	err = m.switchTo(ctx, oldRT, man.Version)
+	if opt.Rolling != nil {
+		err = m.rollTo(ctx, man.Version, *opt.Rolling)
+	} else {
+		err = m.switchTo(ctx, oldRT, man.Version)
+	}
 	if err == nil {
-		st.Previous, st.Current, st.Phase, st.Target = from, man.Version, PhaseIdle, ""
+		st.Previous, st.Current, st.Phase, st.Target, st.Rolling = from, man.Version, PhaseIdle, "", false
 		st.record(Event{Time: m.now(), Action: "update", From: from, To: man.Version, Result: "ok"})
 		if err := m.saveState(st); err != nil {
 			return err
@@ -326,14 +342,19 @@ func (m *Manager) rollback(ctx context.Context, st *State, cause error) error {
 	if err := m.saveState(st); err != nil {
 		return err
 	}
-	if rt, _, err := m.runtime(); err == nil {
-		if err := rt.Down(ctx); err != nil {
-			m.logf("warning: stopping failed release: %v", err)
+	var err error
+	if st.Rolling {
+		err = m.rollBackTo(ctx, from)
+	} else {
+		if rt, _, err := m.runtime(); err == nil {
+			if err := rt.Down(ctx); err != nil {
+				m.logf("warning: stopping failed release: %v", err)
+			}
 		}
-	}
-	err := SyncStack(filepath.Join(m.releaseDir(from), "stack"), m.stackDir(), mustConfig(m.releaseDir(from)))
-	if err == nil {
-		err = m.restoreFrom(ctx, st.Backup, "", nil, false)
+		err = SyncStack(filepath.Join(m.releaseDir(from), "stack"), m.stackDir(), mustConfig(m.releaseDir(from)))
+		if err == nil {
+			err = m.restoreFrom(ctx, st.Backup, "", nil, false, nil)
+		}
 	}
 	if err != nil {
 		st.Phase, st.LastError = PhaseFailed, fmt.Sprintf("rollback to %s failed: %v (update error: %v)", from, err, cause)
@@ -341,7 +362,7 @@ func (m *Manager) rollback(ctx context.Context, st *State, cause error) error {
 		m.saveState(st)
 		return err
 	}
-	st.Phase, st.Target = PhaseIdle, ""
+	st.Phase, st.Target, st.Rolling = PhaseIdle, "", false
 	st.LastError = fmt.Sprintf("update to %s failed and was rolled back: %v", to, cause)
 	st.record(Event{Time: m.now(), Action: "rollback", From: to, To: from, Result: "ok", Detail: fmt.Sprint(cause)})
 	if err := m.saveState(st); err != nil {
@@ -471,7 +492,23 @@ func (m *Manager) Restore(ctx context.Context, backupPath, passphrase string, se
 	if err := m.saveState(st); err != nil {
 		return err
 	}
-	if err := m.restoreFrom(ctx, backupPath, passphrase, set, true); err != nil {
+	run := &RunStatus{Format: RunFormat, ID: newRunID(), Kind: "restore", StartedAt: m.now().UTC(), File: filepath.Base(backupPath), Report: map[string]any{}}
+	enc := IsEncryptedBackup(backupPath)
+	run.Encrypted = &enc
+	if fi, err := os.Stat(backupPath); err == nil {
+		run.SizeBytes = fi.Size()
+	}
+	err = m.restoreFrom(ctx, backupPath, passphrase, set, true, run.Report)
+	// The time to recover, for System > Backups. It does not decide whether the restore worked.
+	end := m.now().UTC()
+	run.FinishedAt, run.DurationMS, run.OK = &end, end.Sub(run.StartedAt).Milliseconds(), err == nil
+	if err != nil {
+		run.Error = oneLine(err.Error())
+	}
+	if werr := m.writeRun(run, 0); werr != nil {
+		m.logf("the restore's time could not be written down: %v", werr)
+	}
+	if err != nil {
 		st.LastError = err.Error()
 		st.record(Event{Time: m.now(), Action: "restore", To: st.Current, Result: "failed", Detail: err.Error()})
 		m.saveState(st)
@@ -483,13 +520,24 @@ func (m *Manager) Restore(ctx context.Context, backupPath, passphrase string, se
 }
 
 // restoreFrom replaces config, volumes and database from a backup and starts the stack in the
-// stack directory. newHost enables the address fix-up for restores onto other hardware.
-func (m *Manager) restoreFrom(ctx context.Context, backupPath, passphrase string, set map[string]string, newHost bool) error {
+// stack directory. newHost enables the address fix-up for restores onto other hardware. report, when
+// given, gets what was restored and how long each part took.
+func (m *Manager) restoreFrom(ctx context.Context, backupPath, passphrase string, set map[string]string, newHost bool, report map[string]any) error {
+	parts := newRestoreParts()
+	defer func() {
+		if report != nil {
+			report["steps"] = parts.list
+		}
+	}()
 	dir, bm, err := extractBackup(backupPath, passphrase, filepath.Join(m.Root, "tmp"))
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
+	parts.done("unpack")
+	if report != nil {
+		report["backup_version"], report["backup_created"] = bm.Version, bm.Created
+	}
 	st, _ := m.LoadState()
 	if st != nil && st.Current != "" {
 		if newer, err := version.Less(st.Current, bm.Version); err == nil && newer && newHost {
@@ -504,6 +552,7 @@ func (m *Manager) restoreFrom(ctx context.Context, backupPath, passphrase string
 	if err := rt.Down(ctx); err != nil {
 		return fmt.Errorf("stopping stack: %w", err)
 	}
+	parts.done("stop")
 	for _, p := range cfg.PersistentFiles {
 		src := filepath.Join(dir, "config", p)
 		if _, err := os.Stat(src); err != nil {
@@ -561,6 +610,7 @@ func (m *Manager) restoreFrom(ctx context.Context, backupPath, passphrase string
 			return fmt.Errorf("volume %s: %w", v, err)
 		}
 	}
+	parts.done("files")
 	m.logf("restoring database")
 	if err := rt.Up(ctx, []string{cfg.Database.Service}, cfg.Wait()); err != nil {
 		return fmt.Errorf("starting database: %w", err)
@@ -578,7 +628,10 @@ func (m *Manager) restoreFrom(ctx context.Context, backupPath, passphrase string
 	if err := rt.RestoreDatabase(ctx, roles, dump); err != nil {
 		return fmt.Errorf("database restore: %w", err)
 	}
-	return m.start(ctx, rt, cfg)
+	parts.done("database")
+	err = m.start(ctx, rt, cfg)
+	parts.done("start")
+	return err
 }
 
 func (m *Manager) isLocalAddress(a string) bool {

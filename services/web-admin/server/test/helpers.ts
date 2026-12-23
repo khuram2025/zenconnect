@@ -8,6 +8,7 @@ import { MemorySessions } from "../src/auth/sessions.js";
 import { TokenIssuer } from "../src/auth/jwt.js";
 import { Bus } from "../src/events/bus.js";
 import { LiveHub } from "../src/live/hub.js";
+import type { ClientDocs } from "../src/public/client-docs.js";
 import { hashPassword } from "../src/auth/password.js";
 
 /**
@@ -59,7 +60,7 @@ export async function freshDatabase(): Promise<{ name: string; admin: pg.Client;
   };
 }
 
-export async function makeApp(dbInfo: { name: string; host: string; port: number }, opts: { simulate?: boolean; deployment?: "appliance" | "multi"; siteCompany?: string; livekit?: boolean; webRoot?: string } = {}) {
+export async function makeApp(dbInfo: { name: string; host: string; port: number }, opts: { simulate?: boolean; deployment?: "appliance" | "multi"; siteCompany?: string; livekit?: boolean; webRoot?: string; sharedAnswerMs?: number; publicUrl?: string; aiClients?: ClientDocs } = {}) {
   const cfg = loadConfig({
     NODE_ENV: "test",
     PGHOST: process.env.TEST_PGHOST ?? dbInfo.host,
@@ -73,15 +74,17 @@ export async function makeApp(dbInfo: { name: string; host: string; port: number
     // appliance.test.ts covers the default one-company appliance.
     ZC_DEPLOYMENT: opts.deployment ?? "multi",
     ...(opts.siteCompany ? { ZC_SITE_COMPANY: opts.siteCompany } : {}),
+    ...(opts.publicUrl ? { PUBLIC_URL: opts.publicUrl } : {}),
     // Meetings: point at a LiveKit (or a test stand-in) given by the test's environment.
     ...(opts.livekit ? { LIVEKIT_URL: process.env.LIVEKIT_URL, LIVEKIT_API_KEY: process.env.LIVEKIT_API_KEY, LIVEKIT_API_SECRET: process.env.LIVEKIT_API_SECRET } : {}),
   });
+  if (opts.sharedAnswerMs !== undefined) cfg.sharedAnswerMs = opts.sharedAnswerMs;
   const db = new Db(cfg.db);
   const sessions = new MemorySessions(3600);
   const { issuer } = await TokenIssuer.create(null);
   const bus = await Bus.create(null);
   const live = new LiveHub(bus, db, { simulate: !!opts.simulate });
-  const app = await buildApp({ cfg, db, sessions, issuer, bus, live });
+  const app = await buildApp({ cfg, db, sessions, issuer, bus, live, ...(opts.aiClients ? { aiClients: opts.aiClients } : {}) });
   app.log.level = "silent";
   const events: Array<{ subject: string; type: string; data: any }> = [];
   bus.subscribe("zc.>", (subject, env) => events.push({ subject, type: env.type, data: env.data }));
@@ -119,7 +122,7 @@ export function client(app: App) {
     post: (u: string, b: unknown = {}, h?: Record<string, string>) => call("POST", u, b, h),
     patch: (u: string, b: unknown) => call("PATCH", u, b),
     put: (u: string, b: unknown) => call("PUT", u, b),
-    del: (u: string) => call("DELETE", u),
+    del: (u: string, h?: Record<string, string>) => call("DELETE", u, undefined, h),
     login: (email: string, password: string) => call("POST", "/auth/login", { email, password }),
     /** Headers a signed-in browser sends, for raw app.inject calls. */
     headers: (): Record<string, string> => ({ ...(cookie ? { cookie } : {}), "x-requested-with": "zenconnect" }),

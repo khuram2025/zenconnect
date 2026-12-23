@@ -155,6 +155,8 @@ suite("call intelligence: calls", () => {
       c[name] = client(h.app);
       expect((await c[name]!.login(`${name}@acme.test`, PW)).status).toBe(200);
     }
+    // These reviewers are exercising the full transcript and summary endpoints.
+    await q("UPDATE web_users SET recording_playback_allowed=true WHERE tenant_id=$1 AND roles && ARRAY['tenant_admin','supervisor','quality']", [acme]);
     await q(`INSERT INTO acd_queues (id, tenant_id, name, display_name, number, supervisor_extensions) VALUES
                ($1, $3, 'sales', 'Sales', '8000', '{1005}'), ($2, $3, 'support', 'Support', '8001', '{}')`, [sales, support, acme]);
     const bob = (await q("INSERT INTO acd_agents (tenant_id, sip_subscriber_id, display_name) VALUES ($1, $2, 'Bob Agent') RETURNING id", [acme, ext["1002"]])).rows[0]!.id;
@@ -175,7 +177,7 @@ suite("call intelligence: calls", () => {
       conv: { sentiment: -0.6, summary: "Customer complained about a late delivery.", topic: "Delivery delay", score: 62, needsReview: true, lines: [["agent", "Hello"], ["customer", "My order is late"]] } });
     await call("person", { from: "+971508888888", ago: 120, talk: 90, answeredBy: "1002", queue: sales, recorded: true, csat: 5,
       conv: { lang: "ar", sentiment: 0.7, summary: "Customer asked for a refund. Agent confirmed it.", topic: "Refund status", action: true, score: 91,
-        lines: [["agent", "مرحبا", "Hello"], ["customer", "أريد استرداد المبلغ", "I want a refund"], ["agent", "تم", "Done"]] } });
+        lines: [["agent", "Ù…Ø±Ø­Ø¨Ø§", "Hello"], ["customer", "Ø£Ø±ÙŠØ¯ Ø§Ø³ØªØ±Ø¯Ø§Ø¯ Ø§Ù„Ù…Ø¨Ù„Øº", "I want a refund"], ["agent", "ØªÙ…", "Done"]] } });
     await call("aiOnly", { from: "+971507777777", ago: 90, ai: { agent: "noor", name: "Noor", outcome: "contained", intent: "Opening hours", seconds: 40 },
       aiConv: { sentiment: 0.3, summary: "Noor (AI agent) answered a question about opening hours.", score: 100, lines: [["agent", "Hello, this is Noor, an AI assistant"], ["customer", "When do you open?"]] } });
     await call("handoff", { from: "+971506666666", ago: 60, talk: 70, answeredBy: "1002", queue: sales, recorded: true, name: "Omar Caller",
@@ -320,7 +322,7 @@ suite("call intelligence: calls", () => {
     expect(d.line).toMatchObject({ codec: "PCMA", mos: 4.2 });
 
     const p = (await c.admin!.get(`${base()}/calls/${uuid.person}`)).body;
-    expect(p.parts[0].segments[1]).toMatchObject({ text: "أريد استرداد المبلغ", lang: "ar", translation: "I want a refund" });
+    expect(p.parts[0].segments[1]).toMatchObject({ text: "Ø£Ø±ÙŠØ¯ Ø§Ø³ØªØ±Ø¯Ø§Ø¯ Ø§Ù„Ù…Ø¨Ù„Øº", lang: "ar", translation: "I want a refund" });
     expect(p.insights).toMatchObject({ reason: "Refund status", action_items: [{ owner: "agent", text: "Call the customer back", due: "tomorrow" }], agent_talk_ratio: 0.6 });
     expect(p.customer).toMatchObject({
       name: "Fatima Customer", number: "+971508888888", language: "ar", calls: 2, calls_90d: 2, csat: { average: 5, answers: 1 },

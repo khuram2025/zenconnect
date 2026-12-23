@@ -119,6 +119,7 @@ class Retention:
                 out = await self.ctl.esl.api(f"vm_delete {box}@{dom} {mid}")
                 if out.startswith("+OK"):
                     run["deleted"] += 1
+                    await self.ctl.vmtext.forget(tid, mid)
                 else:
                     run["errors"] += 1
         if run["deleted"]:
@@ -155,6 +156,7 @@ class Retention:
             if state.get("esl"):
                 try:
                     await self.run_once()
+                    await self.ctl.vmtext.reconcile()
                 except Exception as ex:  # noqa: BLE001
                     log.warning("voicemail retention pass failed: %s", ex)
             await asyncio.sleep(RETENTION_S)

@@ -64,11 +64,11 @@ check_b() {
   local role_flags A B out notice attempts leaks problems=()
 
   role_flags=$(admin_psql -c "SELECT rolsuper::text || ',' || rolbypassrls::text FROM pg_roles WHERE rolname = '$APP_DB_USER'")
-  [ "$role_flags" = "false,false" ] || problems+=("app role flags superuser,bypassrls=$role_flags (want false,false)")
+  [ "$role_flags" = "false,false" ] || problems+=("app_role_flags=wrong (superuser,bypassrls $role_flags, want false,false)")
 
   A=$(admin_psql -c "INSERT INTO tenants (slug, name) VALUES ('test-a-$RUN_ID', 'Test Tenant A') RETURNING id")
   B=$(admin_psql -c "INSERT INTO tenants (slug, name) VALUES ('test-b-$RUN_ID', 'Test Tenant B') RETURNING id")
-  if [ -z "$A" ] || [ -z "$B" ]; then fail b "could not create test tenants"; return; fi
+  if [ -z "$A" ] || [ -z "$B" ]; then fail b "could not create test tenants: tenants=missing"; return; fi
   info "tenant A=$A  tenant B=$B"
 
   # Insert as the app role: 5 contacts for A, 7 for B.
@@ -80,22 +80,22 @@ SET app.tenant_id = '$B';
 INSERT INTO contacts (tenant_id, display_name, phone_e164)
   SELECT '$B', 'B contact ' || g, '+1555100' || lpad(g::text, 4, '0') FROM generate_series(1, 7) g;
 SQL
-  then problems+=("app role insert failed"); fi
+  then problems+=("app_role_insert=failed"); fi
 
   # With tenant A: plain SELECT must return exactly A's 5 rows and nothing else.
   out=$(app_psql -c "SET app.tenant_id = '$A'" \
                  -c "SELECT count(*) || '|' || count(*) FILTER (WHERE tenant_id <> '$A') FROM contacts")
-  [ "$out" = "5|0" ] || problems+=("tenant A SELECT returned total|foreign = $out (want 5|0)")
+  [ "$out" = "5|0" ] || problems+=("tenant_a_select=wrong (total|foreign $out, want 5|0)")
   info "tenant A SELECT * -> total|foreign = $out"
 
   # With tenant A, explicitly asking for B's rows must return 0.
   out=$(app_psql -c "SET app.tenant_id = '$A'" -c "SELECT count(*) FROM contacts WHERE tenant_id = '$B'")
-  [ "$out" = "0" ] || problems+=("tenant A reading B returned $out rows")
+  [ "$out" = "0" ] || problems+=("tenant_b_rows_seen=$out")
   info "tenant A SELECT WHERE tenant_id=B -> $out rows"
 
   # No tenant set must return 0 rows.
   out=$(app_psql -c "SELECT count(*) FROM contacts")
-  [ "$out" = "0" ] || problems+=("no tenant set returned $out rows")
+  [ "$out" = "0" ] || problems+=("rows_without_tenant=$out")
   info "no app.tenant_id set -> $out rows"
 
   # 100 rounds x 6 attack types = 600 cross-tenant attempts, alternating A->B and B->A.
@@ -148,7 +148,7 @@ SQL
   leaks=$(sed -n 's/.*RLS_RESULT attempts=\([0-9]*\) leaks=\([0-9]*\).*/\2/p' <<<"$notice")
   info "cross-tenant attempts=${attempts:-?} leaks=${leaks:-?}"
   if [ -z "$attempts" ] || [ "$attempts" -lt 100 ] || [ "$leaks" != "0" ]; then
-    problems+=("cross-tenant loop: attempts=${attempts:-?} leaks=${leaks:-?} ($notice)")
+    problems+=("cross-tenant loop: attempts=${attempts:-none} leaks=${leaks:-none}")
   fi
 
   # Ground truth as admin: data untouched by the attacks.
@@ -156,7 +156,7 @@ SQL
       (SELECT count(*) FROM contacts WHERE tenant_id = '$A' AND display_name LIKE 'A contact %') || '|' ||
       (SELECT count(*) FROM contacts WHERE tenant_id = '$B' AND display_name LIKE 'B contact %') || '|' ||
       (SELECT count(*) FROM contacts WHERE tenant_id IN ('$A', '$B') AND display_name IN ('pwned', 'smuggled'))")
-  [ "$out" = "5|7|0" ] || problems+=("admin ground truth A|B|tampered = $out (want 5|7|0)")
+  [ "$out" = "5|7|0" ] || problems+=("ground_truth=wrong (A|B|tampered $out, want 5|7|0)")
   info "admin ground truth A|B|tampered = $out"
 
   admin_psql -c "DELETE FROM tenants WHERE id IN ('$A', '$B')" >/dev/null
@@ -176,7 +176,7 @@ check_c() {
   got=$(vk GET "$key" | tr -d '\r')
   vk DEL "$key" >/dev/null
   if [ "$got" = "$val" ]; then pass c "Valkey SET/GET round trip ok"
-  else fail c "Valkey GET returned '$got' (want '$val')"; fi
+  else fail c "Valkey GET did not return what was set: value=wrong"; fi
 }
 
 # (d) NATS JetStream durability across restart ----------------------------------
@@ -186,17 +186,17 @@ check_d() {
   nats_cli stream rm -f "$stream" >/dev/null 2>&1 || true
   if ! nats_cli stream add "$stream" --subjects "zen.phase0.>" --storage file --replicas 1 \
        --retention limits --discard old --defaults >/dev/null; then
-    fail d "could not create JetStream stream"; return
+    fail d "could not create JetStream stream: stream=missing"; return
   fi
   if ! nats_cli pub "$subj" "msg {{Count}}" --count 1000 --jetstream >/dev/null 2>&1; then
-    fail d "publishing 1000 messages failed"; return
+    fail d "publishing 1000 messages: publish=failed"; return
   fi
   before=$(nats_cli stream info "$stream" --json | jq -r '.state.messages')
   storage=$(nats_cli stream info "$stream" --json | jq -r '.config.storage')
   info "stream $stream storage=$storage messages before restart=$before"
 
   "${DC[@]}" restart nats >/dev/null 2>&1
-  if ! wait_healthy nats 90; then fail d "nats not healthy after restart"; return; fi
+  if ! wait_healthy nats 90; then fail d "after the restart: nats=unhealthy"; return; fi
 
   after=$(nats_cli stream info "$stream" --json | jq -r '.state.messages')
   nats_cli consumer add "$stream" PHASE0_READER --pull --deliver all --ack none \
@@ -239,7 +239,7 @@ check_e() {
   if awk -v t="$total" 'BEGIN{exit !(t < 1228.8)}' && [ "$avail_gb" -gt 10 ]; then
     pass e "container memory ${total}MiB < 1.2GB; free disk ${avail_gb}G > 10G"
   else
-    fail e "container memory ${total}MiB (limit 1228.8MiB), free disk ${avail_gb}G (min 10G)"
+    fail e "memory_mib=$total (limit 1228.8), free_disk_gb=$avail_gb (min 10)"
   fi
 }
 

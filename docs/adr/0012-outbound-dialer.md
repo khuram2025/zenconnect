@@ -53,6 +53,14 @@ Aggressiveness rises slightly on every connected live answer and drops by 0.05
 on every abandon. The two steps are set so that the controller settles at the
 target abandon rate (default 75% of the legal limit).
 
+**Lines for normal calls (all modes, added December 2026).** On a trunk with a
+call limit, campaigns use only the lines other calls leave free, minus a reserve
+of 20% of the lines, at least one (`DIALER_TRUNK_RESERVE_PCT`). The calls in use
+come from pbx-control every 10 seconds; without a report for 35 seconds nothing
+new is dialled. Running campaigns take turns on the free lines. When the phone
+system answers `capacity`, the campaign waits 10 seconds, and the contact does
+not lose an attempt.
+
 **Abandon guard (power and predictive).** Over the compliance window (24 hours
 or 30 days, rolling, per campaign) the pacer keeps an abandon budget:
 `budget = guard x (live answers + 1) - (abandons + 1)`, where the guard level
@@ -244,6 +252,12 @@ campaign `max_attempts`. These outcomes finish the record:
 `ext`. When the claim is present, the dialer refuses preview actions and
 dispositions for any other extension. Until `web-admin` adds the claim, the
 extension in the request body is trusted.
+
+**Supervisors limited to their own queues** (migration 115, ADR 0035 section 8) see and run only the campaigns that
+use one of those queues. Any other campaign answers 404, and the overview counts only theirs and leaves out the
+best-time comparison, which is the whole company's. A campaign without a queue is an AI agent campaign with nobody to
+take over: such a supervisor does not see it. One who is an agent too can still work another queue's campaign as an
+agent (its settings, previews and the results of their own calls). Do-not-call lists and country packs are not limited.
 
 Schema: `services/dialer/openapi.yaml`.
 

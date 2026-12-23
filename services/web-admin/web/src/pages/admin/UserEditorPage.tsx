@@ -265,6 +265,7 @@ function settingsBody(s: ExtSettings) {
 function GeneralTab({ u, setU, exts, selfId, fieldErr, tid }: {
   u: WebUser; setU: (u: WebUser) => void; exts: Extension[]; selfId?: string; fieldErr: (f: string) => string | undefined; tid: string;
 }) {
+  const { data: session } = useMe();
   const set = <K extends keyof WebUser>(k: K, v: WebUser[K]) => setU({ ...u, [k]: v });
   const zones = useMemo(() => {
     try { return (Intl as unknown as { supportedValuesOf(k: string): string[] }).supportedValuesOf("timeZone"); } catch { return [] as string[]; }
@@ -328,11 +329,20 @@ function GeneralTab({ u, setU, exts, selfId, fieldErr, tid }: {
         <CardHeader title="Access" description="What they can do in ZenConnect." />
         <CardBody className="space-y-4">
           <div>
-            <div className="mb-2 text-[13px] font-medium">Roles</div>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <strong className="text-sm">{u.access_role_name || "Individual access"}</strong>
+              {rolesIn(session).has("tenant_admin") && <Link className="text-sm font-medium text-primary hover:underline" to={tenantPath(tid, "users/roles?user="+u.id)}>Manage roles &amp; permissions</Link>}
+            </div>
+            <div className="mb-3 flex flex-wrap gap-2">
+              <Badge tone={u.recording_playback_allowed?"success":"neutral"}>Playback {u.recording_playback_allowed?"on":"off"}</Badge>
+              <Badge tone={u.recording_controls_allowed?"success":"neutral"}>Recording controls {u.recording_controls_allowed?"on":"off"}</Badge>
+              <Badge tone={u.recording_delete_allowed && u.recording_playback_allowed && u.roles.includes("tenant_admin")?"warning":"neutral"}>Deletion {u.recording_delete_allowed && u.recording_playback_allowed && u.roles.includes("tenant_admin")?"on":"off"}</Badge>
+            </div>
+            <div className="mb-2 text-[13px] font-medium">Permission groups</div>
             <div className="flex flex-wrap gap-2">
               {TENANT_ROLES.map((r) => {
                 const on = u.roles.includes(r);
-                const locked = isSelf && r === "tenant_admin";
+                const locked = !!u.access_role_name || (isSelf && r === "tenant_admin");
                 return (
                   <button
                     key={r}

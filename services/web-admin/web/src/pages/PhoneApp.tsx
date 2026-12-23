@@ -1,16 +1,20 @@
+import { word } from "@/lib/words";
+import { displayZone } from "@/lib/zone";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDownLeft, ArrowUpRight, ChevronLeft, ContactRound, Delete, Download, Grid3x3, History, Phone, QrCode, Settings, Video, Volume2 } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, ChevronLeft, ContactRound, Delete, Download, Grid3x3, History, Phone, QrCode, Settings, Video, Voicemail, Volume2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, ApiError, del, errorText, post } from "@/lib/api";
-import { useSoftphone } from "@/lib/softphone";
+import { useSoftphone, type Softphone } from "@/lib/softphone";
 import { dialDigits } from "@/lib/saudi-dial";
 import { clearInstall, installEvent, type InstallEvent, phonePath, readPairCode } from "@/lib/phone-app";
 import type { HistoryItem } from "@/lib/call-history";
 import { UserPhoneQr } from "@/components/UserPhoneQr";
 import { ImagePair, PairScanner } from "@/components/phone/PairScanner";
+import { ParkedCalls } from "@/components/phone/Calls";
 import { InCall, Keypad } from "@/components/phone/parts";
 import { CallAlerts, PendingCall, useAlerts } from "@/components/phone/CallAlerts";
+import { AppVoicemail } from "@/components/phone/AppVoicemail";
 import { Permissions } from "@/components/phone/PhoneDetails";
 import { Avatar } from "@/components/ui/misc";
 import { Button } from "@/components/ui/button";
@@ -18,7 +22,7 @@ import "./phone-app.css";
 
 type Identity={tid:string;name:string;extension:string};
 type Person={name:string;extension:string;is_me:boolean};
-const tabs=[["dial",Grid3x3,"Keypad"],["calls",History,"Recents"],["people",ContactRound,"People"],["details",Settings,"Details"]] as const;
+const tabs=[["dial",Grid3x3,"Keypad"],["calls",History,"Recents"],["people",ContactRound,"People"],["voicemail",Voicemail,"Voicemail"],["details",Settings,"Details"]] as const;
 type View=typeof tabs[number][0];
 const homeIcon=phonePath+"192.png";
 const start=new URLSearchParams(location.search).get("view");
@@ -68,12 +72,9 @@ export default function PhoneApp({pairing}:{pairing:string}){
     finally{working(false);}
   };
   async function logout(){
-    try{
-      await del("/phone-app/session");
-      qc.clear();
-      location.replace(phonePath);
-    }
-    catch(e){toast.error(errorText(e));}
+    await del("/phone-app/session");
+    qc.clear();
+    location.replace(phonePath);
   }
   return <div className="zp-root">
     {session.data && !ticket ? <Handset key={session.data.tid+session.data.extension} me={session.data} logout={logout}/> :
@@ -108,7 +109,9 @@ export default function PhoneApp({pairing}:{pairing:string}){
 }
 
 function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
-  const sp=useSoftphone(me.tid,true);
+  const line=useSoftphone(me.tid,true);
+  const sp:Softphone={...line,missed:0,markMissedSeen:()=>{}};
+  const qc=useQueryClient();
   const [signingOut,signOut]=useState(false);
   const alerts=useAlerts(me.tid+":"+me.extension,signingOut);
   const [view,select]=useState<View>(tabs.find(t=>t[0]===start)?.[0]??"dial");
@@ -131,7 +134,9 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
     if(!sp.lastEnded)return;
     if(sp.lastEnded.result==="missed") toast.message("Missed call from "+(sp.lastEnded.peerName||sp.lastEnded.peer));
     if(sp.lastEnded.result==="failed") toast.error(sp.lastEnded.reason||"Call failed. Check the number and microphone.");
-    if(view==="calls")void recent.refetch();
+    // The phone system writes a call to the history when it ends.
+    const timer=setTimeout(()=>void qc.invalidateQueries({queryKey:["my-calls",me.tid]}),1500);
+    return ()=>clearTimeout(timer);
   },[sp.lastEnded]);
   useEffect(()=>{
     const update=()=>{network(navigator.onLine);if(!document.hidden && navigator.onLine && !sp.call && sp.status==="failed")sp.retry();};
@@ -160,9 +165,10 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
     </header>
     <main className="zp-main" key={sp.call?.id||view}>
       {sp.call?<section className="zp-active" role={sp.call.state==="ringing"?"alertdialog":"region"} aria-label={sp.call.state==="ringing"?"Incoming call":"Call controls"}>
-        <InCall sp={sp} now={clock}/>
+        <InCall sp={sp} now={clock} tenant={me.tid}/>
       </section>:<>
       <PendingCall alerts={alerts} sp={sp}/>
+      {view==="dial"&&online&&<div className="mb-3 empty:hidden"><ParkedCalls tid={me.tid} sp={sp}/></div>}
       {!online?<p className="zp-install">Reconnect to make and receive calls.</p>:!sp.enabled?<Button onClick={()=>sp.setEnabled(true)}>Enable phone</Button>:sp.status==="failed"?
         <div role="alert" className="mb-4 text-sm">{sp.error}<Button variant="secondary" onClick={sp.retry}>Retry</Button></div>:
         !armed && view==="dial"?<button className="zp-arm" onClick={()=>void enable()}><Volume2 size={18}/>Enable microphone &amp; test ring</button>:null}
@@ -179,7 +185,7 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
       {view==="calls" && (record?<section className="space-y-4">
         <Button variant="ghost" onClick={()=>inspect(null)}><ChevronLeft size={17}/>Recents</Button>
         <h2>{record.party.name||selected||"Unknown caller"}</h2>
-        <p>{selected} · {new Date(record.started_at).toLocaleString()}</p>
+        <p>{selected} · {new Date(record.started_at).toLocaleString(undefined, { timeZone: displayZone() })}</p>
         <p className="capitalize">{record.direction} · {record.status} · {record.talk_seconds}s talking</p>
         <Button size="lg" disabled={!ready||!selected} onClick={()=>selected&&dial(selected,record.party.name??undefined)}><Phone size={18}/>Call back</Button>
       </section>:<><h2>Recent calls</h2>
@@ -187,7 +193,7 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
           const Arrow=c.direction==="incoming"?ArrowDownLeft:ArrowUpRight;
           const number=c.party.number||c.party.extension;
           return <div className="zp-row" key={c.id}><Arrow size={21} className={c.status==="missed"?"text-danger":"text-primary"}/>
-            <button className="min-w-0 flex-1 text-left" onClick={()=>inspect(c)}><b>{c.party.name||number||"Unknown"}</b><small>{c.status} · {new Date(c.started_at).toLocaleString(undefined,{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}</small></button>
+            <button className="min-w-0 flex-1 text-left" onClick={()=>inspect(c)}><b>{c.party.name||number||"Unknown"}</b><small>{word(c.status)} · {new Date(c.started_at).toLocaleString(undefined, { timeZone: displayZone(), month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}</small></button>
             <button className="zp-icon" disabled={!number||!ready} aria-label={"Call back "+number} onClick={()=>number&&dial(number,c.party.name??undefined)}><Phone size={18}/></button></div>;
         })}</>)}
       {view==="people" && <><h2>People</h2><input type="search" aria-label="Search people" placeholder="Name or extension" className="mb-3 w-full rounded-xl border border-border bg-card p-3" value={search} onChange={e=>find(e.target.value)}/>
@@ -198,13 +204,21 @@ function Handset({me,logout}:{me:Identity;logout:()=>Promise<void>}){
             <button className="zp-icon" aria-label={"Call "+p.name} disabled={!ready} onClick={()=>dial(p.extension,p.name)}><Phone size={18}/></button></div>)}
         {directory.data?.truncated&&<p className="pt-3 text-xs">Search to see more people.</p>}
       </>}
+      {view==="voicemail" && <AppVoicemail tid={me.tid} extension={me.extension} canCall={ready} call={dial}/>}
       {view==="details" && <><h2>Phone details</h2>
         <div className="mb-5 rounded-2xl border border-border bg-card p-4"><b>{me.name}</b><p className="text-sm text-muted-fg">Extension {me.extension} · {location.host}</p></div>
         <CallAlerts alerts={alerts}/><Permissions sp={sp}/><Install/>
         <Button variant="outlineDanger" disabled={signingOut} onClick={async()=>{
           if(!window.confirm("Disconnect this phone? You’ll need a new QR code."))return;
           signOut(true);
-          try{await sp.unregisterPhone();await logout();}finally{signOut(false);}
+          // Keep alerts paused through navigation. Restart the line only if sign-out failed and the session is still valid.
+          try{await sp.unregisterPhone();await logout();}
+          catch(e){
+            toast.error(errorText(e));
+            const identity = await qc.refetchQueries({queryKey:["phone-identity"],exact:true}).then(()=>qc.getQueryState<Identity|null>(["phone-identity"]));
+            if(identity?.status==="success" && identity.data?.tid===me.tid && identity.data.extension===me.extension && !sp.call)sp.retry();
+            signOut(false);
+          }
         }}>Sign out of this phone</Button>
       </>}
       </>}

@@ -1,3 +1,5 @@
+import { word } from "@/lib/words";
+import { displayZone } from "@/lib/zone";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
@@ -71,7 +73,7 @@ export function PhoneDetails({tid,uid,extension,name,sp}:{tid:string;uid:string;
         <div className="min-w-0 flex-1"><p className="text-xs font-medium text-blue-200">My extension · {extension}</p>
           <h2 className="truncate text-xl font-semibold">{name}</h2></div>
         <span className="flex items-center gap-2 rounded-full bg-white/10 px-3 py-1.5 text-xs capitalize">
-          <span className={sp.status==="ready"?"h-2 w-2 rounded-full bg-emerald-400":"h-2 w-2 rounded-full bg-amber-300"}/>{sp.status}</span>
+          <span className={sp.status==="ready"?"h-2 w-2 rounded-full bg-emerald-400":"h-2 w-2 rounded-full bg-amber-300"}/>{word(sp.status)}</span>
       </section>
       <div className="flex items-center justify-between gap-3"><h2 className="font-semibold">This browser</h2>
         <Button variant="secondary" onClick={()=>sp.setEnabled(!sp.enabled)} disabled={!!sp.call}>{sp.enabled?"Turn phone off":"Enable phone"}</Button>
@@ -80,7 +82,7 @@ export function PhoneDetails({tid,uid,extension,name,sp}:{tid:string;uid:string;
       <h2 className="border-t border-border pt-5 font-semibold">Connected web phones</h2>
       {phones.isError?<Button variant="secondary" onClick={()=>void phones.refetch()}>Retry devices</Button>:!devices?.length?<p className="text-sm text-muted-fg">{phones.isLoading?"Checking devices…":"No web phones connected yet."}</p>:devices.map(d=>
         <div key={d.id} className="flex items-center gap-3 text-sm"><Smartphone size={19}/><div className="min-w-0 flex-1"><strong>{d.name}</strong>
-          <p className="text-xs text-muted-fg">Last active {new Date(d.last_seen_at).toLocaleString()}</p></div>
+          <p className="text-xs text-muted-fg">Last active {new Date(d.last_seen_at).toLocaleString(undefined, { timeZone: displayZone() })}</p></div>
           <Button variant="secondary" size="sm" onClick={()=>void remove(d)}>Sign out</Button></div>)}
     </div>
     <section className="rounded-2xl border border-border bg-muted/40 p-4 sm:p-6" data-testid="phone-qr">
@@ -144,7 +146,7 @@ export function Permissions({sp}:{sp:Softphone}){
     <div className="divide-y divide-border rounded-2xl border border-border bg-card px-4">
       {([["microphone",Mic,"Voice calls"],["camera",Camera,"Video and QR scanning"],["notifications",Bell,"Incoming call alerts"]] as const).filter(([key])=>key!=="notifications"||!isPhoneApp).map(([key,Icon,hint])=>
         <div key={key} className="flex items-center gap-3 py-3"><Icon size={19} className="text-primary"/>
-          <div className="flex-1"><b className="capitalize">{key}</b><p className="text-xs text-muted-fg">{hint}</p></div>
+          <div className="flex-1"><b className="capitalize">{word(key)}</b><p className="text-xs text-muted-fg">{hint}</p></div>
           <Button variant="secondary" size="sm" disabled={!!busy||!!sp.call} onClick={()=>void request(key)}>{access[key]==="Allowed"&&<Check size={13}/>}{busy===key?"Checking…":access[key]}</Button></div>)}
       <div className="flex items-center gap-3 py-3"><Volume2 size={19} className="text-primary"/><b className="flex-1">Ringtone</b><Button size="sm" variant="secondary" disabled={!!sp.call} onClick={()=>sp.testRinger()}>Play test</Button></div>
     </div>

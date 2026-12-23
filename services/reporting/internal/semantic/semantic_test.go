@@ -128,8 +128,14 @@ func TestToolSchemaListsTheCatalog(t *testing.T) {
 	s := semantic.Default.ToolSchema()
 	props := s["properties"].(map[string]any)
 	enum := props["metrics"].(map[string]any)["items"].(map[string]any)["enum"].([]any)
-	if len(enum) != len(semantic.Default.MetricOrder) {
-		t.Fatalf("schema lists %d metrics, catalog has %d", len(enum), len(semantic.Default.MetricOrder))
+	want := 0
+	for _, m := range semantic.Default.MetricOrder {
+		if !semantic.Default.Metrics[m].NotForAI {
+			want++
+		}
+	}
+	if len(enum) != want {
+		t.Fatalf("schema lists %d metrics, catalog has %d for the AI planner", len(enum), want)
 	}
 	if s["additionalProperties"] != false {
 		t.Fatal("schema must refuse unknown fields")

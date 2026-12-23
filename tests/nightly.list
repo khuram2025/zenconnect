@@ -1,0 +1,103 @@
+# What the nightly run does with every test script in this folder (ci/nightly.sh, .github/workflows/nightly.yml).
+# ci/check-contracts.sh fails when a tests/*_test.sh is missing here, so a new script must be given a place or a
+# reason to stay out.
+#
+#   suite | shard | state | minutes | checks to run (empty = all)
+#   suite | -     |       |         | why it does not run at night
+#
+# A shard is one runner with its own stack; its suites run one after another in this order. State:
+#   proven   passes on a GitHub runner: a failure turns the night red
+#   trial    written for the development server and not yet seen passing on a runner: a failure is listed in the
+#            summary but does not turn the night red. Change it to proven after its first green night.
+
+# --- core: as before sharding
+phase0   | core     | proven | 20 | a b c d e
+phase1   | core     | proven | 20 | edge tls tenant xtenant register echo rtpengine topo srtp ext cdr voicemail conf
+phase1g  | core     | proven | 20 |
+phase1l  | core     | proven | 20 |
+phase1m  | core     | proven | 20 |
+phase1n  | core     | proven | 20 |
+phase1o  | core     | proven | 20 |
+
+# --- calls: SIPp plays the carrier and the phones
+# phase1c without latency and load: they measure delays, which a shared runner cannot promise
+phase1b  | calls    | trial  | 20 |
+phase1c  | calls    | trial  | 20 | gateway listen bidi pci recording ai play_dial auto_answer
+# needs a recorded call, which phase1c leaves behind
+phase2r  | calls    | trial  | 15 |
+phase1d  | calls    | trial  | 20 |
+phase1e  | calls    | trial  | 20 |
+phase1f  | calls    | trial  | 20 |
+
+phase1h  | rules    | trial  | 20 |
+phase1i  | rules    | trial  | 20 |
+phase1j  | rules    | trial  | 20 |
+phase1k  | rules    | trial  | 10 |
+phase1p  | rules    | trial  | 15 |
+phase2o  | rules    | trial  | 15 |
+phase4b  | rules    | trial  | 20 |
+phase6o  | rules    | trial  | 10 |
+
+# --- ai: agents, copilot and guardrails on the offline mock model
+phase2a  | ai       | trial  | 15 |
+phase2b  | ai       | trial  | 10 |
+phase2c  | ai       | trial  | 10 |
+phase2d  | ai       | trial  | 10 |
+phase2e  | ai       | trial  | 10 |
+phase2f  | ai       | trial  | 10 |
+phase2h  | ai       | trial  | 10 |
+phase2i  | ai       | trial  | 10 |
+phase2m  | ai       | trial  | 10 |
+phase2n  | ai       | trial  | 10 |
+phase2p  | ai       | trial  | 15 |
+phase2q  | ai       | trial  | 15 |
+phase2t  | ai       | trial  | 15 |
+phase2u  | ai       | trial  | 10 |
+phase2v  | ai       | trial  | 10 |
+phase2w  | ai       | trial  | 15 |
+
+# --- business: connected systems, messaging, campaigns' lists
+phase2j  | business | trial  | 10 |
+phase2k  | business | trial  | 10 |
+phase2l  | business | trial  | 10 |
+# includes a ten-minute outage
+phase3a  | business | trial  | 30 |
+phase3b  | business | trial  | 10 |
+phase3c  | business | trial  | 10 |
+phase4a  | business | trial  | 15 |
+phase4c  | business | trial  | 10 |
+phase4d  | business | trial  | 15 |
+phase5a  | business | trial  | 10 |
+phase5b  | business | trial  | 10 |
+
+# --- security: sign-in, roles, records, monitoring. phase6d last: it reads everything the others logged
+phase6a  | security | trial  | 15 |
+phase6c  | security | trial  | 10 |
+phase6e  | security | trial  | 10 |
+phase6f  | security | trial  | 10 |
+phase6g  | security | trial  | 10 |
+phase6h  | security | trial  | 10 |
+phase6i  | security | trial  | 10 |
+phase6j  | security | trial  | 10 |
+phase6k  | security | trial  | 10 |
+phase6l  | security | trial  | 10 |
+phase6n  | security | trial  | 10 |
+phase6p  | security | trial  | 10 |
+phase8a  | security | trial  | 10 |
+phase9g  | security | trial  | 10 |
+phase6d  | security | trial  | 15 |
+
+# --- demo: on the Northwind demo company, which the workflow seeds first (made-up data)
+demo     | demo     | trial  | 20 |
+phase2g  | demo     | trial  | 15 |
+phase2s  | demo     | trial  | 20 |
+phase6m  | demo     | trial  | 10 |
+phase7a  | demo     | trial  | 10 |
+phase7b  | demo     | trial  | 15 |
+phase9a  | demo     | trial  | 10 |
+phase9c  | demo     | trial  | 15 |
+phase9e  | demo     | trial  | 10 |
+
+# --- not at night
+journeys | -        |        |    | runs checks of the suites above a second time; its map is checked on every push (journeys_test.sh --lint)
+rollout  | -        |        |    | replaces running services and turns new calls away while it counts them: only on a stack of its own, by hand (LOAD_TEST_ISOLATED=yes)

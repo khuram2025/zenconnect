@@ -40,15 +40,6 @@ jobs:
         with:
           cache-write: 'false'
       - name: package, install, check, back up, wipe, restore, check
-        env:
-          SIPP_DEBUG: '1'
+        # A failed check prints its name and results. SIP messages and service logs stay out of the public job log.
         run: |
           deploy/appliance/test/real-stack.sh --no-build
-      - name: SIPp output and traces
-        if: failure()
-        run: |
-          shopt -s nullglob
-          for f in tests/output/phase1-sipp/*; do
-            [ -f "$f" ] || continue
-            echo "::group::$(basename "$f")"; tail -n 80 "$f"; echo "::endgroup::"
-          done

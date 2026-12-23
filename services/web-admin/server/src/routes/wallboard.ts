@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../app.js";
 import { requireTenant, requireUser } from "../auth/principal.js";
 import { supervisorScope } from "../auth/scope.js";
+import { validZone } from "../lib/company-zone.js";
 import {
   BOARD_VIEWS, Timed, WEEK_MS, aiLiveFromHistory, aiLiveFromVoiceAgent, aiLiveMessaging, boardContext, buildBoard, loadForecastWeeks, loadHabits,
   loadQueues, localDay, messagingDay, messagingWaiting, peopleLiveMessaging, readMessages, replayWeeks, voiceDay, voiceServiceLevel,
@@ -28,12 +29,12 @@ export async function wallboardRoutes(api: FastifyInstance, ctx: Ctx) {
   const habits = new Timed<{ home: AiHome; languages: Map<string, Map<string, number>> }>(10 * 60_000);
   const forecasts = new Timed<ForecastWeeks>(10 * 60_000);
 
-  async function board(tid: string, userId: string, view: BoardView, scope: Set<string> | null): Promise<Board> {
+  async function board(tid: string, userId: string, view: BoardView, scope: Set<string> | null, zone: string | null): Promise<Board> {
     await ctx.live.ensure(tid);
     const simulated = ctx.live.simulatedFor(tid);
     const now = new Date();
     const head = await ctx.db.tenant(tid, async (c) => {
-      const cx = await boardContext(c, tid, now);
+      const cx = await boardContext(c, tid, now, zone);
       const weeks = simulated ? replayWeeks(now.getTime(), cx.last) : 0;
       const ref = new Date(now.getTime() - weeks * WEEK_MS);
       const day = await localDay(c, ref, cx.tz);
@@ -67,17 +68,18 @@ export async function wallboardRoutes(api: FastifyInstance, ctx: Ctx) {
     });
   }
 
-  api.get<{ Params: { tid: string }; Querystring: { view?: string } }>("/tenants/:tid/wallboard/board", async (req): Promise<Board> => {
+  api.get<{ Params: { tid: string }; Querystring: { view?: string; time_zone?: string } }>("/tenants/:tid/wallboard/board", async (req): Promise<Board> => {
     const { tid } = req.params;
     const { principal } = await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor"]);
     const user = requireUser(req);
     const view = (BOARD_VIEWS as readonly string[]).includes(req.query.view ?? "") ? (req.query.view as BoardView) : "all";
     const sc = await supervisorScope(ctx.db, tid, principal);
     const scope = sc ? sc.queueIds : null;
-    const key = `${tid}|${view}|${scope ? [...scope].sort().join(",") : "*"}`;
+    const zone = validZone(req.query.time_zone); // only for a company without a zone of its own
+    const key = `${tid}|${view}|${zone ?? ""}|${scope ? [...scope].sort().join(",") : "*"}`;
     const hit = boards.get(key);
     if (hit && Date.now() - hit.at < 4000) return hit.body;
-    const body = board(tid, user.id, view, scope);
+    const body = board(tid, user.id, view, scope, zone);
     boards.set(key, { at: Date.now(), body });
     body.catch(() => boards.delete(key));
     if (boards.size > 500) for (const [k, v] of boards) if (Date.now() - v.at > 4000) boards.delete(k);

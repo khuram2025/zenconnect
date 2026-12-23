@@ -168,11 +168,49 @@ func TestScheduledBackupEncryptsPrunesAndReports(t *testing.T) {
 	if dr.Report["tables"] != 142 || dr.Report["within_target"] != true {
 		t.Fatalf("report: %+v", dr.Report)
 	}
+	if s := dr.Report["steps"].([]RestorePart); len(s) != 4 || s[2].Name != "database" {
+		t.Fatalf("steps: %+v", s)
+	}
 	if rows := dr.Report["rows"].(map[string]int); rows["tenants"] != 2 {
 		t.Fatalf("rows: %+v", dr.Report["rows"])
 	}
 	if vols := dr.Report["volumes"].(map[string]any); vols["zc_voicemail"] == nil {
 		t.Fatalf("volumes: %+v", dr.Report["volumes"])
+	}
+}
+
+// A restore of the whole server is written down with its time, also when it fails.
+func TestRestoreIsTimed(t *testing.T) {
+	ctx := context.Background()
+	m, _, p, now := scheduledSetup(t)
+	rs, err := m.ScheduledBackup(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Now = func() time.Time { *now = now.Add(20 * time.Second); return *now }
+	file := filepath.Join(p.TargetDir, rs.File)
+	if err := m.Restore(ctx, file, "correct horse battery staple", nil); err != nil {
+		t.Fatal(err)
+	}
+	rr := runs(t, m)
+	r := rr[len(rr)-1]
+	if r.Kind != "restore" || !r.OK || r.File != rs.File || r.DurationMS < 20_000 || r.Encrypted == nil || !*r.Encrypted || r.Report["backup_version"] != "1.0.0" {
+		t.Fatalf("run: %+v", r)
+	}
+	var names []string
+	for _, s := range r.Report["steps"].([]any) {
+		names = append(names, s.(map[string]any)["name"].(string))
+	}
+	if got := strings.Join(names, " "); got != "unpack stop files database start" {
+		t.Fatalf("steps: %s", got)
+	}
+
+	if err := m.Restore(ctx, file, "not the passphrase", nil); err == nil {
+		t.Fatal("restored with a wrong passphrase")
+	}
+	rr = runs(t, m)
+	if r := rr[len(rr)-1]; len(rr) != 3 || r.OK || !strings.Contains(r.Error, "passphrase") {
+		t.Fatalf("failed run: %+v", rr)
 	}
 }
 

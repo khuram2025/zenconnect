@@ -1,5 +1,4 @@
 import { recordedSql } from "../lib/recording-status.js";
-import { createReadStream } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { sep } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -10,6 +9,7 @@ import { Problem, forbidden, notFound } from "../lib/problem.js";
 import { isMyCall } from "./call-history.js";
 import { supervisorScope } from "../auth/scope.js";
 import { wavPeaks } from "../lib/wav-peaks.js";
+import { RecordingDamaged, RecordingFile, RecordingLocked } from "../lib/at-rest.js";
 
 /**
  * Call recording playback (ADR 0004 §7). FreeSWITCH writes recordings to the zc_recordings
@@ -58,10 +58,10 @@ export function parseRange(h: string | undefined, size: number): { start: number
 
 /**
  * The recording file of a call, checked to sit under <recordings>/<company sip domain>/ after resolving
- * symlinks (the files have no protection of their own). Throws the problem to show when it cannot be used.
- * Callers decide who may hear it first.
+ * symlinks (the files have no access rules of their own). Throws the problem to show when it cannot be used.
+ * Callers decide who may hear it first, and close the file. Encrypted recordings read as the plain audio.
  */
-export async function locateRecording(ctx: Ctx, recordingPath: string, sipDomain: string): Promise<{ file: string; size: number }> {
+export async function openRecording(ctx: Ctx, recordingPath: string, sipDomain: string): Promise<{ path: string; file: RecordingFile }> {
   const dir = ctx.cfg.recordingsDir;
   if (!dir) throw new Problem(503, "recordings_unavailable", "Recordings unavailable", "This console cannot reach the recordings storage yet.");
   const rel = relativeRecording(recordingPath, ctx.cfg.fsRecordingsDir);
@@ -72,8 +72,14 @@ export async function locateRecording(ctx: Ctx, recordingPath: string, sipDomain
     if (!file.startsWith(`${root}${sep}${sipDomain}${sep}`)) throw new Error("outside");
     const st = await stat(file);
     if (!st.isFile()) throw new Error("not a file");
-    return { file, size: st.size };
-  } catch {
+    return { path: file, file: await RecordingFile.open(file, rel, ctx.cfg.recordingKeys) };
+  } catch (e) {
+    if (e instanceof RecordingLocked) {
+      throw new Problem(503, "recording_locked", "Recording locked", "This recording is encrypted and the console does not have its key. Ask the person who runs the system.");
+    }
+    if (e instanceof RecordingDamaged) {
+      throw new Problem(422, "recording_damaged", "Recording damaged", "The stored file was changed or cut short, so it cannot be played.");
+    }
     throw new Problem(404, "recording_missing", "Recording not found", "The recording file is not on this system. It may still be writing, or it was removed.");
   }
 }
@@ -99,13 +105,15 @@ export async function recordingRoutes(api: FastifyInstance, ctx: Ctx) {
   // playback; it holds no words, so it is not written to the audit log as a playback.
   api.get<{ Params: { tid: string; id: string }; Querystring: { n?: string } }>("/tenants/:tid/cdrs/:id/recording/peaks", async (req, reply) => {
     if (!/^\d{1,18}$/.test(req.params.id)) throw notFound("Call");
-    const { file, size, row } = await authorize(req, { id: req.params.id });
+    const { path, file, row } = await authorize(req, { id: req.params.id });
     const n = Math.min(2000, Math.max(100, Number(req.query.n) || 800));
     let peaks;
     try {
-      peaks = await wavPeaks(file, size, n);
+      peaks = await wavPeaks(path, file, n);
     } catch {
       throw new Problem(422, "recording_unreadable", "Waveform unavailable", "This recording's file format can't be drawn as a waveform.");
+    } finally {
+      await file.close();
     }
     const roles = await ctx.db.tenant(req.params.tid, (c) => c.query<{ channel_roles: string[] | null }>(
       "SELECT channel_roles FROM rec_recordings WHERE call_id = $1 AND status <> 'deleted' ORDER BY started_at DESC LIMIT 1", [row.call_uuid]));
@@ -156,13 +164,22 @@ export async function recordingRoutes(api: FastifyInstance, ctx: Ctx) {
     }
     if (!row.recording_path) throw new Problem(404, "not_recorded", "Not recorded", "This call was not recorded.");
 
-    const { file, size } = await locateRecording(ctx, row.recording_path, row.sip_domain);
-    return { row, file, size, principal, recordingPath: row.recording_path };
+    const { path, file } = await openRecording(ctx, row.recording_path, row.sip_domain);
+    return { row, path, file, principal };
   }
 
   async function serve(req: FastifyRequest<P>, reply: FastifyReply, by: { id: string } | { uuid: string }) {
     const { tid } = req.params;
-    const { row, file, size, principal } = await authorize(req, by);
+    const { row, file, principal } = await authorize(req, by);
+    try {
+      return await send(file);
+    } catch (e) {
+      await file.close();
+      throw e;
+    }
+
+    async function send(file: RecordingFile) {
+    const size = file.size;
     const range = parseRange(req.headers.range, size);
     if (range === "invalid") {
       reply.header("Content-Range", `bytes */${size}`);
@@ -188,9 +205,10 @@ export async function recordingRoutes(api: FastifyInstance, ctx: Ctx) {
       .header("Content-Disposition", `${download ? "attachment" : "inline"}; filename="call-${id}.wav"`);
     if (range) {
       reply.status(206).header("Content-Range", `bytes ${range.start}-${range.end}/${size}`).header("Content-Length", String(range.end - range.start + 1));
-      return reply.send(createReadStream(file, { start: range.start, end: range.end }));
+      return reply.send(file.stream(range.start, range.end));
     }
     reply.header("Content-Length", String(size));
-    return reply.send(createReadStream(file));
+    return reply.send(file.stream());
+    }
   }
 }

@@ -7,20 +7,24 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 ## Contents
 
 1. [Follow the getting started checklist](#follow-getting-started)
-2. [Add a person who can sign in and take calls](#add-a-user)
-3. [Connect a phone line from your carrier](#connect-a-phone-line)
-4. [Send calls to a phone number where they should go](#route-a-number)
-5. [Set opening hours and holidays](#set-business-hours)
-6. [Create a queue and add agents](#create-a-queue)
-7. [Build a phone menu (IVR)](#build-an-ivr)
-8. [Record calls and choose what AI does with them](#turn-on-recording)
-9. [Give the AI a model to use](#add-ai-keys)
-10. [Set up an AI agent that answers calls or chats](#set-up-ai-agent)
-11. [Add knowledge for AI agents and the agent copilot](#add-knowledge)
-12. [Connect your CRM or business system](#connect-crm)
-13. [Take web chat, WhatsApp or e-mail](#add-messaging-channel)
-14. [Set how long customer data is kept, and erase a customer on request](#keep-customer-data)
-15. [Secure sign-in: two-step sign-in, single sign-on, and who can do what](#secure-sign-in)
+2. [Move from 3CX or Genesys](#move-from-another-system)
+3. [Add a person who can sign in and take calls](#add-a-user)
+4. [Connect a phone line from your carrier](#connect-a-phone-line)
+5. [Send calls to a phone number where they should go](#route-a-number)
+6. [Set opening hours and holidays](#set-business-hours)
+7. [Create a queue and add agents](#create-a-queue)
+8. [Build a phone menu (IVR)](#build-an-ivr)
+9. [Record calls and choose what AI does with them](#turn-on-recording)
+10. [Give the AI a model to use](#add-ai-keys)
+11. [Set up an AI agent that answers calls or chats](#set-up-ai-agent)
+12. [Add knowledge for AI agents and the agent copilot](#add-knowledge)
+13. [Connect your CRM or business system](#connect-crm)
+14. [Let an outside AI assistant answer from ZenConnect](#approve-ai-tool)
+15. [Let ChatGPT or another AI tool sign in](#connect-chatgpt)
+16. [Take web chat, WhatsApp or e-mail](#add-messaging-channel)
+17. [Decide who may listen to live calls](#allow-live-listening)
+18. [Set how long customer data is kept, and erase a customer on request](#keep-customer-data)
+19. [Secure sign-in: two-step sign-in, single sign-on, and who can do what](#secure-sign-in)
 
 <a id="follow-getting-started"></a>
 ## Follow the getting started checklist
@@ -32,13 +36,26 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 
 **Done when:** The page says "Ready to go live" and the card on the Overview is gone.
 
+<a id="move-from-another-system"></a>
+## Move from 3CX or Genesys
+
+1. On the old system, export what you have. 3CX: Users > Export for people (CSV), and the configuration API's answers for Queues, RingGroups and Receptionists (JSON). Genesys Cloud: the CX as Code export (genesyscloud.tf.json), the people CSV and each inbound call flow as YAML.
+2. Open Administration > Overview > "Continue setup" and press "Coming from 3CX or Genesys?". Pick the language your phone menus speak, press "Choose files" and pick all the files together.
+3. Look through the preview. Nothing exists yet. "Only items to check" shows what needs your eye: numbers that change, keys that can't be moved, recordings to upload again.
+4. Type another number where one is marked "Needs a number", and untick what you don't want. Queues here have numbers from 8000 to 8099; phone menus have four digits.
+5. Press "Create". Save the first passwords right away: they are shown once.
+6. If something could not be created, press "Create the rest" later. Nothing is made twice, and what was already here is never changed.
+7. Work down the move-over checklist: phones, business hours, recordings, phone lines, a trial with a few people, and last of all your main numbers. Keep the old system running for two weeks.
+
+**Done when:** The import says "Moved", every line of the checklist is ticked, and a call to each of your numbers reaches the right place.
+
 <a id="add-a-user"></a>
 ## Add a person who can sign in and take calls
 
 1. Open Administration > Users and press "Add user".
 2. Fill in "Full name" and "Sign-in e-mail". Pick their role (agent, supervisor or company admin).
 3. Under "Extension" pick a free extension, or leave it empty for someone who never takes calls.
-4. Under "Password" type one for them (at least 5 characters), or leave it empty and copy the "Temporary password" shown once. They sign in with their e-mail or their extension and this password, and can change it under Account.
+4. Under "Password" type one for them (it must meet your company's sign-in rules), or leave it empty and copy the "Temporary password" shown once. They sign in with their e-mail or their extension and this password, and can change it under Account.
 5. Press "Add user" to save. To let them answer queue calls, also add them to a queue (see "Create a queue").
 
 **Done when:** The person is in the Users list with their extension, and can sign in.
@@ -84,7 +101,9 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 3. Under "Agents in this queue" press "Add agent" for each person. "Who gets the next call" decides the order (for example, the longest idle).
 4. Set the "Service level goal" and "Service level time" (for example 80% answered within 20 seconds) and the "Abandon limit".
 5. Choose the "Intro, played once" and the "Comfort message, repeated" callers hear while waiting, and where callers go "After the longest wait".
-6. Save. Point a phone number or an IVR option at the queue.
+6. Optional: under "Predictive routing" choose "Watch only" first. It learns from past calls which free agent suits each caller and shows when it is ready; "On" uses it and measures the difference against normal routing.
+7. To tell callers where they stand, switch on "Say the caller's place in line" and "Say the expected wait". They are spoken in Arabic or English, or both.
+8. Save. Point a phone number or an IVR option at the queue.
 
 **Done when:** The queue appears on the Live wallboard and agents in it get its calls.
 
@@ -105,7 +124,8 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 1. Open Services > Recording and AI.
 2. Under "Call recording" choose what to "Record" (all calls, queues only, or by extension) and "Keep recordings for (days)".
 3. Press "Save recording policy".
-4. Under "Transcripts, summaries and scoring" choose whether to "Analyse calls" and when the "Transcript after the call" is made, then "Save".
+4. To record agents' screens as well, check the law and your agreements with staff first. Then under "Screen recording" choose whose screens and for how many days, read the "Notice" your agents must agree to, and press "Save". It needs "Encrypted storage" to be on for recordings.
+5. Under "Transcripts, summaries and scoring" choose whether to "Analyse calls" and when the "Transcript after the call" is made, then "Save".
 
 **Done when:** New calls show a recording (and, when analysed, a transcript) in Team call history.
 
@@ -153,6 +173,26 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 
 **Done when:** An incoming call from a known customer shows their record on the agent desktop.
 
+<a id="approve-ai-tool"></a>
+## Let an outside AI assistant answer from ZenConnect
+
+1. Open Contact center > Integrations > API & webhooks and press "Approve an AI tool" under "Outside AI tools".
+2. Name the tool and leave "Figures and colleagues" ticked. Tick "Customer details" or "Changes" only if your company agrees that the maker of the AI tool may receive or do that.
+3. Press "Approve". Copy the address and the key into the AI tool's MCP settings; the key is shown once.
+4. Use "Change" to add or take away a permission, and "End" when the tool is no longer used.
+
+**Done when:** Ask the AI tool how many callers are waiting. The answer matches the wallboard, and the audit log shows "Outside AI tool asked".
+
+<a id="connect-chatgpt"></a>
+## Let ChatGPT or another AI tool sign in
+
+1. Open Contact center > Integrations > API & webhooks. Beside "Sign-in for AI tools" press "Set up".
+2. Keep only the AI tools your company trusts in the list, switch it on and press "Save". Copy the address shown there.
+3. In the AI tool, add a connection to an MCP server with that address. It sends you back to ZenConnect.
+4. Check that the page names the right AI tool, choose what it may see and do, and press "Approve".
+
+**Done when:** The AI tool is in the list as "Connected" and says where it signs in from. If the AI tool cannot find the address, the server is not reachable from the internet.
+
 <a id="add-messaging-channel"></a>
 ## Take web chat, WhatsApp or e-mail
 
@@ -162,6 +202,17 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 4. Reminders (appointments, payments) are set up on the same page once an SMS, WhatsApp or e-mail channel exists.
 
 **Done when:** A test message appears in the Inbox of an agent in that queue.
+
+<a id="allow-live-listening"></a>
+## Decide who may listen to live calls
+
+1. Open Supervise > Live team and press "Settings". Until an administrator switches on "Allow listening to live calls", nobody can listen.
+2. Choose who may listen (supervisors and administrators, or administrators only) and whether they may listen, whisper and barge.
+3. Leave "Tell the agent" on so that agents get a beep and a notice when someone joins. Check your local rules before you switch it off.
+4. "Include direct calls" adds calls that did not come through a queue. Leave it off to keep private calls private.
+5. Under "Mark an agent after this many minutes" set when a call, a break or a wrap-up counts as long on this page.
+
+**Done when:** "Who listened" lists every session, and the audit log each step of it.
 
 <a id="keep-customer-data"></a>
 ## Set how long customer data is kept, and erase a customer on request
@@ -195,6 +246,7 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 - **Email delivery** (Administration > Email delivery): Configure SMTP delivery and the welcome, mobile setup and password reset templates.
 - **Admin assistant** (Administration > Admin assistant): Ask about your company's current settings or prepare one change in English or Arabic. Check the company name, target and proposed values before confirming.
 - **Overview** (Administration > Overview): The state of the system at a glance: lines, extensions, queues, recent calls and anything that needs attention.
+- **Move from another phone system** (Administration > Overview > Continue setup > Coming from 3CX or Genesys?): Brings people, queues, ring groups and phone menus over from 3CX or Genesys export files, with a preview before anything is created and a checklist afterwards.
 - **Getting started** (Administration > Overview > Continue setup): The four steps from a new appliance to live calls (install, connect lines and systems, teach AI agents, go live), worked out from what is already set up.
 - **Extensions** (Administration > Extensions): Every extension (desk phone, softphone or web phone) with its number, who uses it and its SIP password. Most extensions are made for you when you add a user.
 - **Voice & chat** (Routing > Voice & chat): Your carrier connections (SIP trunks), your phone numbers and where each number's calls go, the dialling rules and emergency calling.
@@ -210,11 +262,12 @@ For company admins setting up ZenConnect. These are the ten most common tasks in
 - **AI models and keys** (Services > AI models and keys): The AI providers' keys and which model each AI task uses. Company admins only.
 - **Desk phones** (Administration > Desk phones): Desk phones that set themselves up from the system: add a phone by its MAC address and assign it to an extension.
 - **Team call history** (Contact center > Team call history): Every call with its path, outcome and recording; open a call to hear it and read its transcript and summary.
-- **Recording and AI** (Services > Recording and AI): Which calls are recorded and for how long, and whether calls get transcripts, summaries, scores and trackers.
+- **Recording and AI** (Services > Recording and AI): Which calls and screens are recorded and for how long, whether they are stored encrypted, and whether calls get transcripts, summaries, scores and trackers.
 - **Audit log** (Services > Audit log): Who changed what and when, including every AI action. The log is chained, so a removed or edited row shows up.
-- **System** (Audit log > System): The health of the services, backups, the licence and the history of settings changes.
+- **System** (Audit log > System): The health of the services, how close the server is to its limits, backups and recovery times, the public status page, the licence and the history of settings changes.
 - **Customer data** (Audit log > Customer data): Erase one customer's data on request, and set how long each kind of customer data is kept. Previews show what would go; only a salted fingerprint of an erasure request is kept.
 - **Sign-in and access** (Audit log > Sign-in and access): Require two-step sign-in for administrators, reset it for someone who lost their phone, set password and session rules (length, mix, reuse, lock after wrong passwords, idle and longest session) and unlock people, connect single sign-on (Entra ID, Okta, or any OpenID Connect or SAML 2.0 provider) with groups mapped to roles, let a directory add and disable people (SCIM), choose whether supervisors see the whole company or only the queues they supervise, and see who can do what (download it as CSV).
+- **Live team** (Supervise > Live team): Every agent who is signed in: what they are doing, for how long, why they are away, and which calls are at risk. Join a call to listen, whisper to the agent or barge in.
 - **AI agents** (Contact center > AI agents): The AI agents that answer calls and chats: their instructions, versions, who they hand over to, and their live calls.
 - **Knowledge** (AI agents > Knowledge base): The articles and documents AI agents and the agent copilot answer from, in knowledge sets with their own audience.
 - **Messaging channels** (Services > Messaging channels): Web chat, WhatsApp, SMS and e-mail accounts, the queue each one feeds, and reminders.

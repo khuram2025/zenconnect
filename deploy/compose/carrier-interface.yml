@@ -1,0 +1,23 @@
+# Opt-in overlay: dedicated carrier interface for SIP trunks (docs/carrier-interface.md, migration 050).
+# Not used by `make up`. Only after the host has the provider-facing interface configured (its /30 address,
+# the carrier-only routes, the policy routing table and the firewall rules in the doc):
+#
+#   ZC_CARRIER_IPS=100.64.50.2          # in deploy/compose/.env: this appliance's end of the carrier link
+#   docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/carrier-interface.yml up -d \
+#     kamailio rtpengine pbx-provisioner
+#
+# Without this file (or with ZC_CARRIER_IPS empty) the edge opens no listener on any carrier address, and
+# trunks bound to one (sip_trunks.local_bind) are not used at all: no gateway, no REGISTER, no DNS.
+# Phones keep using SIP_IP; Internet access stays on the default route (NAT). Nothing here activates a trunk.
+services:
+  kamailio:
+    environment:
+      ZC_CARRIER_IPS: ${ZC_CARRIER_IPS:?set ZC_CARRIER_IPS in .env to the carrier interface address}
+      # listeners on the carrier address: udp (default), tcp, tls - open only what the carrier uses
+      ZC_CARRIER_TRANSPORTS: ${ZC_CARRIER_TRANSPORTS:-udp}
+  rtpengine:
+    environment:
+      ZC_CARRIER_IPS: ${ZC_CARRIER_IPS:?set ZC_CARRIER_IPS in .env to the carrier interface address}
+  pbx-provisioner:
+    environment:
+      ZC_CARRIER_IPS: ${ZC_CARRIER_IPS:?set ZC_CARRIER_IPS in .env to the carrier interface address}

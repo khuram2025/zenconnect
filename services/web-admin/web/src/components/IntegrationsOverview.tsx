@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Bot, CheckCircle2, Globe, MonitorSmartphone, PlugZap, ShieldCheck, Workflow } from "lucide-react";
@@ -84,11 +85,11 @@ function countsLine(c: OverviewConnection) {
 }
 
 function hourLabel(iso: string) {
-  return new Date(iso).toLocaleTimeString([], { hour: "2-digit", hour12: false });
+  return new Date(iso).toLocaleTimeString([], { timeZone: displayZone(), hour: "2-digit", hour12: false });
 }
 
 export function IntegrationsOverview({ tid, canConnect, onConnect }: { tid: string; canConnect: boolean; onConnect: () => void }) {
-  const tz = useMemo(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC", []);
+  const tz = displayZone();
   const ov = useQuery({
     queryKey: ["integrations", tid, "overview", tz],
     queryFn: () => svc<Overview>("integrations", `tenants/${tid}/integrations/overview?tz=${encodeURIComponent(tz)}`),
@@ -210,7 +211,7 @@ export function IntegrationsOverview({ tid, canConnect, onConnect }: { tid: stri
                   return (
                     <li key={r.id} className="flex items-center gap-3 py-2.5">
                       <time className="w-11 shrink-0 text-[12px] tabular-nums text-muted-fg" dateTime={r.created_at}>
-                        {new Date(r.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}
+                        {new Date(r.created_at).toLocaleTimeString([], { timeZone: displayZone(), hour: "2-digit", minute: "2-digit", hour12: false })}
                       </time>
                       <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-ai/10 text-ai" aria-hidden><Bot className="h-3.5 w-3.5" /></span>
                       <span className="w-24 shrink-0 truncate text-[13px] font-medium">{actorName(r.source)}</span>
@@ -230,7 +231,7 @@ export function IntegrationsOverview({ tid, canConnect, onConnect }: { tid: stri
             <StackedBars
               height={180}
               labels={hours.map((h) => hourLabel(h.hour))}
-              longLabels={hours.map((h) => new Date(h.hour).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }))}
+              longLabels={hours.map((h) => new Date(h.hour).toLocaleString([], { timeZone: displayZone(), weekday: "short", hour: "2-digit", minute: "2-digit" }))}
               series={[
                 { key: "ai", label: "By AI agents", color: seriesColor(0), values: hours.map((h) => h.ai) },
                 { key: "people", label: "By people, one click", color: seriesColor(1), values: hours.map((h) => h.people) },

@@ -31,13 +31,16 @@ type Event struct {
 }
 
 type State struct {
-	Current   string  `json:"current,omitempty"`
-	Previous  string  `json:"previous,omitempty"`
-	Phase     string  `json:"phase"`
-	Target    string  `json:"target,omitempty"`
-	Backup    string  `json:"backup,omitempty"`
-	LastError string  `json:"last_error,omitempty"`
-	History   []Event `json:"history,omitempty"`
+	Current   string `json:"current,omitempty"`
+	Previous  string `json:"previous,omitempty"`
+	Phase     string `json:"phase"`
+	Target    string `json:"target,omitempty"`
+	Backup    string `json:"backup,omitempty"`
+	LastError string `json:"last_error,omitempty"`
+	// Rolling: the update under way keeps the database and replaces services without stopping
+	// the stack. Undoing it puts the old release's services back and leaves the data alone.
+	Rolling bool    `json:"rolling,omitempty"`
+	History []Event `json:"history,omitempty"`
 }
 
 const maxHistory = 50
@@ -111,4 +114,18 @@ func (m *Manager) lock() (func(), error) {
 		return nil, fmt.Errorf("another zenctl command is running (lock %s)", f.Name())
 	}
 	return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
+}
+
+// Busy tells whether another zenctl command is changing the appliance.
+func Busy(root string) bool {
+	f, err := os.Open(filepath.Join(root, ".lock"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) != nil {
+		return true
+	}
+	syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
 }

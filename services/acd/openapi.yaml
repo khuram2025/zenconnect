@@ -80,6 +80,13 @@ paths:
     delete:
       summary: Delete a queue (refused with 409 queue_busy while callers wait, queue_in_use while another queue overflows to it)
       responses: {"204": {description: deleted}, "404": {$ref: "#/components/responses/Problem"}, "409": {$ref: "#/components/responses/Problem"}}
+  /api/v1/tenants/{tenant_id}/queues/{id}/predictive:
+    parameters: [{$ref: "#/components/parameters/tenant"}, {$ref: "#/components/parameters/id"}]
+    get:
+      summary: Predictive routing of a queue; its model and how its calls compare with normal routing (supervisor, tenant_admin)
+      responses:
+        "200": {description: report, content: {application/json: {schema: {$ref: "#/components/schemas/PredictiveReport"}}}}
+        "404": {$ref: "#/components/responses/Problem"}
 
   /api/v1/tenants/{tenant_id}/agents:
     parameters: [{$ref: "#/components/parameters/tenant"}]
@@ -253,6 +260,13 @@ components:
         intro_prompt: {type: [string, "null"], pattern: "^[a-z0-9][a-z0-9_-]{0,63}$", description: "recording name (ivr_prompts.name) played once when the caller enters; \"\" clears it"}
         comfort_prompt: {type: [string, "null"], pattern: "^[a-z0-9][a-z0-9_-]{0,63}$", description: "recording name played every comfort_interval_seconds while the caller waits; \"\" clears it"}
         comfort_interval_seconds: {type: integer, minimum: 0, maximum: 3600, default: 30, description: "0 = play the comfort prompt once"}
+        comfort_prompts: {type: array, maxItems: 14, items: {type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"}, description: "more recordings, played in turn after comfort_prompt"}
+        # Migration 155, ADR 0005 section 15: built-in phrases in Arabic and English
+        announce_position: {type: boolean, default: false, description: "say the caller's place in line"}
+        announce_wait: {type: boolean, default: false, description: "say the expected wait, when there is enough to base it on"}
+        announce_hold_message: {type: boolean, default: false, description: "say the built-in thank-you message"}
+        announce_interval_seconds: {type: integer, default: 60, description: "0 = once, when the caller joins; else 20 to 600"}
+        announce_languages: {type: string, enum: [caller, both], default: caller}
         prompt_language: {type: string, default: en, description: "recording language used when the caller's language has none"}
         recording: {type: string, enum: [policy, "off", opt_out], default: policy, description: "policy = the recording policy decides; off = never record calls from this queue; opt_out = record by policy unless the caller presses opt_out_digit while waiting"}
         opt_out_digit: {type: string, pattern: "^[0-9]$", default: "3"}
@@ -270,6 +284,43 @@ components:
         callback_max_attempts: {type: integer, minimum: 1, maximum: 10, default: 3}
         callback_retry_seconds: {type: integer, minimum: 30, maximum: 3600, default: 120}
         chat_assignment: {type: string, enum: [acd, first_responder], default: acd, description: "first_responder offers a chat or message to every free agent at once; the first to accept gets it"}
+        predictive_mode: {type: string, enum: ["off", shadow, "on"], default: "off", description: "predictive routing of calls (ADR 0005 section 14); shadow only records what it would do; must be off with ring_all"}
+        predictive_goal: {type: string, enum: [resolution, satisfaction], default: resolution, description: "resolution: the caller did not call again; satisfaction: survey rating"}
+        predictive_control_pct: {type: integer, minimum: 5, maximum: 50, default: 20, description: "mode on: percent of callers, picked at random, who still get normal routing to compare with"}
+    PredictiveArm:
+      type: object
+      properties:
+        calls: {type: integer, description: "calls where the model wanted another agent than normal routing"}
+        scored: {type: integer, description: "of those, calls whose result is known"}
+        score_pct: {type: [number, "null"]}
+        avg_talk_seconds: {type: [number, "null"]}
+    PredictiveReport:
+      type: object
+      properties:
+        mode: {type: string, enum: ["off", shadow, "on"]}
+        goal: {type: string, enum: [resolution, satisfaction]}
+        control_pct: {type: integer}
+        model:
+          type: [object, "null"]
+          description: latest training run for this goal
+          properties:
+            goal: {type: string}
+            trained_at: {type: string, format: date-time}
+            ready: {type: boolean, description: "false: the queue uses normal routing"}
+            reason: {type: string, enum: [ok, not_enough_calls, few_agents, no_gain]}
+            samples: {type: integer}
+            agents: {type: integer}
+            mean: {type: number}
+            gain: {type: number}
+            gain_z: {type: number}
+        days: {type: integer}
+        decisions: {type: integer, description: "calls that had more than one free agent"}
+        predictive: {$ref: "#/components/schemas/PredictiveArm"}
+        control: {$ref: "#/components/schemas/PredictiveArm"}
+        difference_pct: {type: [number, "null"], description: "points; null until both arms have 100 calls with a known result"}
+        low_pct: {type: [number, "null"]}
+        high_pct: {type: [number, "null"]}
+        verdict: {type: string, enum: [collecting, better, worse, no_difference]}
     Queue:
       allOf:
         - $ref: "#/components/schemas/QueueInput"
@@ -342,7 +393,7 @@ components:
       additionalProperties: false
       properties:
         state: {type: string, enum: [available, away, logged_out]}
-        reason: {type: string, enum: [break, lunch, meeting, training, outbound, other], description: "for away; default other"}
+        reason: {type: string, enum: [break, lunch, prayer, meeting, training, outbound, other], description: "for away; default other"}
     StateResult:
       type: object
       properties:
@@ -439,6 +490,8 @@ components:
             intro_prompt: {type: string}
             comfort_prompt: {type: string}
             comfort_interval_seconds: {type: integer}
+            comfort_prompts: {type: array, items: {type: string}}
+            announce: {type: object, description: "ADR 0005 section 15; absent when nothing is announced", properties: {position: {type: boolean}, wait: {type: boolean}, hold_message: {type: boolean}, interval_seconds: {type: integer}, languages: {type: string, enum: [caller, both]}}}
             languages: {type: array, items: {type: string}, description: "recording languages to try, in order"}
             recording: {type: string, enum: [policy, "off", opt_out]}
             opt_out_digit: {type: string, description: "set when recording is opt_out"}

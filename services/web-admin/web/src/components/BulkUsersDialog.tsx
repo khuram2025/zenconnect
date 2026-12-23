@@ -1,4 +1,6 @@
 import { useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { tenantPath } from "@/lib/session";
 import { toast } from "sonner";
 import { AlertTriangle, CheckCircle2, Download, FileUp } from "lucide-react";
 import { ApiError, errorText, post } from "@/lib/api";
@@ -146,6 +148,7 @@ export function BulkUsersDialog({ tid, open, onClose, onApplied }: {
           <p className="text-xs text-muted-fg">
             Columns: {CSV_COLUMNS.join(", ")}. Only <b>email</b> is required. Roles are separated by ";" (admin, supervisor, agent, developer).
             Existing users are matched by e-mail and updated; empty cells leave a value as it is. An extension that does not exist yet is created.
+            A file from 3CX or Genesys goes in <Link className="text-primary underline" to={tenantPath(tid, "overview/move-over")}>Move from another phone system</Link> instead.
           </p>
         )}
         {problem && (

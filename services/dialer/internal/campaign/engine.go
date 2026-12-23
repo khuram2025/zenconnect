@@ -53,6 +53,9 @@ type Engine struct {
 	Go func(func())
 	// StatsEvery is how often campaign stats are published (default 2 s).
 	StatsEvery time.Duration
+	// TrunkReservePct is the share of the trunk's lines campaigns leave free for normal calls
+	// (0 = DefaultTrunkReservePct, negative = none).
+	TrunkReservePct int
 
 	previewClaims sync.Map // one outstanding claim per preview agent
 	mu            sync.Mutex
@@ -64,6 +67,14 @@ type Engine struct {
 	// recentAI maps the call id of a finished AI campaign attempt to it, for a voice.ended that comes
 	// after call.ended (kept 2 hours).
 	recentAI map[string]recentAttempt
+	// The trunk campaign calls leave through, and pbx-control's last usage report per trunk (trunk.go).
+	trunk     *Trunk
+	trunkRead bool
+	trunkAt   time.Time
+	trunkUse  map[string]trunkView
+	trunkTurn int
+	// No automatic dials before this time: pbx-control said it has no capacity.
+	holdUntil time.Time
 }
 
 type recentAttempt struct {
@@ -119,6 +130,7 @@ func (e *Engine) init() {
 		e.byCall = map[string]*Attempt{}
 		e.queues = map[string]*queueView{}
 		e.recentAI = map[string]recentAttempt{}
+		e.trunkUse = map[string]trunkView{}
 	}
 }
 
@@ -304,9 +316,10 @@ type launchJob struct {
 // campaign. Call it every 250 ms to 1 s.
 func (e *Engine) Tick(ctx context.Context) {
 	now := e.now()
+	e.refreshTrunk(ctx, now)
 	e.lock()
 	e.sweep(now)
-	var jobs []launchJob
+	var running, planned []*run
 	ids := make([]string, 0, len(e.runs))
 	for id := range e.runs {
 		ids = append(ids, id)
@@ -317,13 +330,12 @@ func (e *Engine) Tick(ctx context.Context) {
 		if r.c.Status != StatusRunning {
 			continue
 		}
+		running = append(running, r)
 		if r.c.StartAt != nil && now.Before(*r.c.StartAt) {
 			r.lastPlan = pacing.Plan{Mode: r.c.Mode, Why: "scheduled to start at " + r.c.StartAt.UTC().Format(time.RFC3339)}
 		} else if r.c.Mode == compliance.ModeAIAgent {
 			r.lastPlan = e.aiPlan(r, now)
-			if r.lastPlan.Dials > 0 {
-				jobs = append(jobs, launchJob{r.c, r.lastPlan.Dials})
-			}
+			planned = append(planned, r)
 		} else if r.c.Mode != compliance.ModePreview {
 			q := e.queues[r.c.QueueID]
 			var ag pacing.Agents
@@ -333,10 +345,17 @@ func (e *Engine) Tick(ctx context.Context) {
 			}
 			inFlight, waiting := e.counts(id)
 			r.lastPlan = r.pacer.Decide(ag, inFlight, waiting, now)
-			if r.lastPlan.Dials > 0 {
-				jobs = append(jobs, launchJob{r.c, r.lastPlan.Dials})
-			}
+			planned = append(planned, r)
 		}
+	}
+	e.fitTrunk(planned, now)
+	var jobs []launchJob
+	for _, r := range planned {
+		if r.lastPlan.Dials > 0 {
+			jobs = append(jobs, launchJob{r.c, r.lastPlan.Dials})
+		}
+	}
+	for _, r := range running {
 		every := e.StatsEvery
 		if every == 0 {
 			every = 2 * time.Second
@@ -531,6 +550,11 @@ func (e *Engine) launch(ctx context.Context, c Campaign, n int, now time.Time) {
 	}
 }
 
+// neverPlaced reports whether an attempt ended without calling the number (no capacity, or the preview agent
+// did not pick up). After a "timeout" nobody knows, so that one counts as a call. The store's NumberHistory
+// applies the same rule.
+func neverPlaced(a *Attempt) bool { return a.Outcome == OutSkipped && a.HangupCause != "timeout" }
+
 func (e *Engine) onDialReply(ctx context.Context, attemptID string, rep Reply) {
 	if rep.OK {
 		return
@@ -550,6 +574,7 @@ func (e *Engine) onDialReply(ctx context.Context, attemptID string, rep Reply) {
 	case "capacity", "backlog_full", "timeout":
 		// Our side (or pbx-control) is full: not an attempt on the number.
 		outcome = OutSkipped
+		e.holdUntil = now.Add(capacityHold)
 	case "invalid_caller_id":
 		if r := e.runs[a.CampaignID]; r != nil && r.c.Status == StatusRunning {
 			r.c.Status, r.c.StatusReason = StatusPaused, "invalid_caller_id"
@@ -571,7 +596,12 @@ func (e *Engine) OnCall(ctx context.Context, ev CallEvent) {
 	defer e.unlock(ctx)
 	a := e.byCall[ev.CallID]
 	if a == nil && ev.AttemptID != "" {
-		if a = e.attempts[ev.AttemptID]; a != nil && a.CallID == "" && ev.CallID != "" {
+		// Preview: the agent may answer in the phone app, whose own leg then carries the call instead of the one
+		// the originate reply named (pbx-control alert_first). That first leg leaves no events.
+		a = e.attempts[ev.AttemptID]
+		moved := a != nil && ev.Kind == "answered" && a.Mode == compliance.ModePreview && a.AnsweredAt == nil
+		if a != nil && ev.CallID != "" && (a.CallID == "" || moved) {
+			delete(e.byCall, a.CallID)
 			a.CallID = ev.CallID
 			e.byCall[ev.CallID] = a
 		}
@@ -1057,6 +1087,11 @@ func (e *Engine) PreviewDial(ctx context.Context, attemptID, ext string) error {
 		e.unlock(ctx)
 		return ErrNotRunning
 	}
+	if !e.previewLineFree(rec.Phone, now) {
+		a.DialedAt = nil // the agent keeps the card and can try again
+		e.unlock(ctx)
+		return ErrLinesBusy
+	}
 	e.unlock(ctx)
 	if a.PreviewUntil != nil && !e.now().Before(*a.PreviewUntil) {
 		e.lock()
@@ -1268,6 +1303,7 @@ type Stats struct {
 	Previews      int            `json:"previews_open"`
 	Agents        *pacing.Agents `json:"agents"`
 	AI            *AIStats       `json:"ai,omitempty"`
+	Trunk         *TrunkStats    `json:"trunk,omitempty"` // only when the trunk has a call limit
 	AgentsAt      *time.Time     `json:"agents_at"`
 	AnswerRate    float64        `json:"answer_rate"`
 	Aggressive    float64        `json:"aggressiveness"`
@@ -1310,6 +1346,9 @@ func (e *Engine) stats(r *run, now time.Time) Stats {
 	} else if q := e.queues[r.c.QueueID]; q != nil && q.have {
 		ag, at := q.agents, q.at
 		st.Agents, st.AgentsAt = &ag, &at
+	}
+	if e.trunkRead && !labCampaign(r.c) {
+		st.Trunk, _ = e.trunkState(now)
 	}
 	if r.day == now.Format("2006-01-02") {
 		for k, v := range r.today {

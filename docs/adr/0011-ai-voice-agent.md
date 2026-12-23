@@ -113,6 +113,10 @@ Commands, request/reply, queue group `voice-agent`:
 `zc.<tid>.voice.cmd.{session_open,takeover,whisper,approve,end}`. The same actions are on
 REST under `/api/v1/tenants/{tid}/voice/sessions/{sid}/…` for supervisors.
 
+A supervisor limited to their own queues (migration 115, ADR 0035 section 8) sees and steers only the live calls of AI
+agents that hand over to one of those queues; other calls answer 404. web-admin puts the names and numbers of the
+queues in the token (`queues`); a token without the claim is not limited. Administrators see every call.
+
 conv-intel consumes `voice.started`, `voice.utterance`, `voice.tool_failed`, `voice.tool_denied`,
 `voice.provider_failed` and `voice.ended` (durable consumer `conv-intel-voice`, migration 100): each session
 becomes a conversation with call id `ai:<session_id>` (redacted lines, no live copilot or compliance timers),

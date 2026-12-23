@@ -1,0 +1,3 @@
+name,email,phone_work,extension,title,department,email_manager,location_work,roles_divisions,queues,division,skills,hire_date
+Gita Rao,gita@example.com,+15550100130,2003,Agent,Shop,,,"Agent",Orders,Home,Returns:4,2024-01-08
+Hugo Lind,hugo@example.com,+15550100131,2004,Agent,Shop,,,"Agent","Orders,Returns desk",Home,,2024-01-08

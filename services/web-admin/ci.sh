@@ -40,6 +40,7 @@ MAX_DIFF=${DS_MAX_DIFF:-0.05} OUT=${DS_OUT:-e2e/visual/.actual} npx tsx e2e/desi
 # Console menu (P0-03): the admin's menu matches the deck's mock, agents see only their pages and get
 # the access notice on supervisor URLs, search and breadcrumb, axe on the AI agents page. Stubbed API.
 npx tsx e2e/navigation.e2e.ts
+node scripts/test-roles.mjs
 
 # AI agents page on the registry (P2-03): create, publish rules, save, publish, rollback, archive,
 # supervisor read-only, axe on page and agent dialog. In-memory registry stand-in.
@@ -59,6 +60,16 @@ npx tsx e2e/handover-brief.e2e.ts
 # target banner and flags with live clear, the page without its board, approvals, axe. Stubbed stream and board.
 npx tsx e2e/wallboard.e2e.ts
 
+# Predictive routing on the queue dialog: settings, each state in words, hidden for ring-all.
+npx tsx e2e/predictive-routing.e2e.ts
+
+# Live team, listen / whisper / barge, away reasons (ADR 0060): the company's rule, the settings, one-click coaching, who
+# listened, the agent's notice and the reason menu, axe light and dark at three widths.
+npx tsx e2e/live-team.e2e.ts
+
+# The console in Arabic: switching under Account, direction, menu side, kept after a reload, no sideways scroll.
+npx tsx e2e/arabic.e2e.ts
+
 # Audit log (P3-05): chain card, Check now (pass and fail), AI action rows, search/category/date filters
 # and the export link, axe. Stubbed API.
 npx tsx e2e/audit.e2e.ts
@@ -76,16 +87,36 @@ npx tsx e2e/integrations-overview.e2e.ts
 # statistics and signing secret, supervisor view, axe light/dark at 320/768/1440. Stubbed services.
 npx tsx e2e/integrations-platform.e2e.ts
 
+# An AI tool signs in with OAuth (ADR 0175): the real server on the throw-away database, with a stand-in AI tool. From
+# the first refusal over sign-in and approval to the first answer, cancelling, refusals, ending it, axe.
+npx tsx e2e/connect-ai-tool.e2e.ts
+
 # Customer satisfaction (P1-03) in Analytics > Conversations: score tiles, scores given, by channel, agent,
 # AI agent and queue, the batch's dimensions, the empty-period hint, axe. Stubbed reporting.
 npx tsx e2e/analytics-satisfaction.e2e.ts
 npx tsx e2e/customer-card.e2e.ts
 npx tsx e2e/wrap-up.e2e.ts
 
+# The other browser tests that the acceptance journeys name (P7-01; tests/journeys_test.sh --lint checks that they run here).
+npx tsx e2e/live-translation.e2e.ts
+npx tsx e2e/payment.e2e.ts
+npx tsx e2e/reminders.e2e.ts
+
+# Call alerts of the installed phone app: a new call rings although an old notice is still there, a late push does not
+# replace the call that rings now, and the alert goes away when the call ends. A made-up clock and notification tray.
+node --test scripts/test-phone-sw.cjs
+
 # Copilot actions (P2-11): proposals in AI assist, Review and run prefilled, Customer agreed for changes, Run an
 # action with field checks, refusals with their reason, result chips in the transcript, live proposals, axe.
 npx tsx e2e/copilot-actions.e2e.ts
+# Copilot suggested reply (P2-09): shown once at every width, right-to-left, use, rephrase, feedback, axe.
+npx tsx e2e/copilot-reply.e2e.ts
 npx tsx e2e/coaching.e2e.ts
+
+# Workforce management (ADR 0163): week schedule with templates, copy and publish, plan against need, forecast with a
+# changed day, adherence now and by week, requests, rules; the agent's own week, time off and trades; company time
+# zone, axe light/dark at 320/768/1440. In-memory schedule.
+npx tsx e2e/workforce.e2e.ts
 
 # Inbox with AI agents (P4-03/04/05/07): header numbers, tabs and chips, AI pill, tool chips, what the AI used and
 # did with audit links, step-in typing pauses within 1 s, take over, live stream row within 1 s, draft edit and
@@ -132,6 +163,14 @@ npx tsx e2e/two-step.e2e.ts
 # light/dark at 320/768/1440. Stubbed API.
 npx tsx e2e/users-password.e2e.ts
 
+# Move from another phone system (ADR 0173): made-up 3CX files read by the real readers, the preview, a number that
+# clashes, creating, first passwords shown once and the move-over checklist, axe light/dark at 320/768/1440. Stubbed API.
+npx tsx e2e/move-over.e2e.ts
+
+# Voicemail as text (migration 156): a line in the list and the whole text with the message, Arabic right to left,
+# the phone app's Voicemail tab with the recording fetched by the phone's own session, the company switch. Stubbed API.
+npx tsx e2e/voicemail-text.e2e.ts
+
 # Browser end-to-end tests (real app + Chromium with fake cameras); they need the database above.
 if [ -n "${TEST_PG_ADMIN_URL:-}" ]; then
   if [ "${CI:-}" = "true" ] && [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
@@ -139,12 +178,21 @@ if [ -n "${TEST_PG_ADMIN_URL:-}" ]; then
   fi
   # one-to-one calls switching to video, browser to browser through a tiny SIP relay
   npx tsx e2e/video-call.e2e.ts
+  # several calls at once: call waiting, a page refresh during calls, transfer after asking, conference audio, park
+  npx tsx e2e/multi-call.e2e.ts
   # Team page, Teams-style (chats, teams and channels, threaded posts, Activity) against the real collab service,
   # built from services/collab; axe light/dark at 320/768/1440
   if command -v go >/dev/null; then
     npx tsx e2e/team.e2e.ts
   else
     echo "::warning::no Go toolchain; skipping the Team page end-to-end test (needs the collab service)"
+  fi
+  # screen recording: consent, a real capture during a call, nothing kept of a payment, playback with the sound, against
+  # the real recordings service and NATS
+  if command -v go >/dev/null && command -v xvfb-run >/dev/null; then
+    xvfb-run -a -s "-screen 0 1440x900x24" npx tsx e2e/screen-recording.e2e.ts
+  else
+    echo "::warning::no Go toolchain or Xvfb; skipping the screen recording end-to-end test"
   fi
   # meetings against a real LiveKit server (Docker), when Docker is there
   if command -v docker >/dev/null && docker info >/dev/null 2>&1; then

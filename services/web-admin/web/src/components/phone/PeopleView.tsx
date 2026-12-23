@@ -416,7 +416,7 @@ function PersonCard({ p, presence, view, ready, chat, onOpen, onCall, onChat, on
       )}
       {chat && (
         <Tip label="Chat">
-          <button type="button" onClick={onChat} aria-label={`Chat with ${p.name}`} className="flex h-8 w-8 items-center justify-center rounded-full bg-primary/10 text-primary transition hover:bg-primary hover:text-white">
+          <button type="button" onClick={onChat} aria-label={`Chat with ${p.name}`} className="flex h-8 w-8 items-center justify-center rounded-full bg-primary/10 text-primary transition hover:bg-primary hover:text-primary-fg">
             <MessageCircle className="h-4 w-4" />
           </button>
         </Tip>

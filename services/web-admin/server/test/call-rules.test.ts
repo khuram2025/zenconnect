@@ -89,6 +89,8 @@ suite("call rules, permissions, rates and quotas (030-032)", () => {
   it("tests numbers with no rules: today's routing, national profile", async () => {
     const t = async (ext: string | null, number: string) => (await root.post(`${base()}/test`, { extension: ext, number })).body;
     expect(await t("1001", "999")).toMatchObject({ allow: true, reason: "emergency" });
+    const defaults = (await dbi.admin.query("SELECT default_emergency_numbers('966') AS sa, default_emergency_numbers('971') AS ae, default_emergency_numbers(NULL) AS other")).rows[0];
+    expect(defaults).toEqual({ sa: ["999", "998", "997", "112", "911"], ae: ["999", "998", "997", "112"], other: ["112", "911"] });
     expect(await t("1001", "1002")).toMatchObject({ allow: true, reason: "internal" });
     expect(await t("1001", "0501234567")).toMatchObject({ allow: true, class: "mobile", e164: "+971501234567", routes: [{ trunk_id: trunk }] });
     expect(await t("1001", "00447700900000")).toMatchObject({ allow: false, reason: "class_not_allowed", class: "international" });

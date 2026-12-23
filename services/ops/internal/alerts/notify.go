@@ -31,15 +31,34 @@ type Publisher interface {
 	Publish(ctx context.Context, tenantID, typ, subject string, data any) error
 }
 
-// MockNotifier renders each alert for every matching channel and records it in ops_notifications with
-// status 'mocked'. Nothing is sent: this release has no outbound mail, Teams, SNMP or syslog delivery.
-type MockNotifier struct {
-	DB         *store.DB
-	Bus        Publisher
-	Log        *slog.Logger
-	Site       func(ctx context.Context) []string // companies that see site alerts on the bus
-	Hostname   string
-	ConsoleURL string
+// ChannelNotifier writes each alert for every matching channel and keeps it in ops_notifications. E-mail is
+// really sent: it goes to the company's mail queue (zc_mail_outbox, 145), which web-admin delivers through the
+// company's own SMTP account and tries again when that fails. Teams, SNMP and syslog are only written down
+// (status 'mocked').
+type ChannelNotifier struct {
+	DB          *store.DB
+	Bus         Publisher
+	Log         *slog.Logger
+	Site        func(ctx context.Context) []string // companies that see site alerts on the bus
+	MailCompany func(ctx context.Context) string   // whose mail account sends the site's alerts ("" = none)
+	Hostname    string
+	ConsoleURL  string
+}
+
+// Sends reports whether a kind of channel is really delivered.
+func Sends(kind string) bool { return kind == "email" }
+
+// Mail is an alert as an e-mail.
+func Mail(a Alert, transition, host, consoleURL string) (subject, body string) {
+	state := "FIRING"
+	if transition == "resolved" {
+		state = "RESOLVED"
+	}
+	// one line, whatever the summary holds
+	subject = strings.Join(strings.Fields(fmt.Sprintf("[ZenConnect %s] %s %s", strings.ToUpper(a.Severity), state, a.Summary)), " ")
+	body = fmt.Sprintf("%s\n\nRule: %s\nSubject: %s\nStarted: %s\nAppliance: %s\nSystem status: %s/system\n",
+		a.Summary, a.Rule, a.Subject, a.StartedAt.UTC().Format(time.RFC3339), host, consoleURL)
+	return subject, body
 }
 
 // Render is the message as it would be sent on one kind of channel.
@@ -51,8 +70,8 @@ func Render(kind string, a Alert, transition, host, consoleURL string) string {
 	sev := strings.ToUpper(a.Severity)
 	switch kind {
 	case "email":
-		return fmt.Sprintf("Subject: [ZenConnect %s] %s %s\n\n%s\n\nRule: %s\nSubject: %s\nStarted: %s\nAppliance: %s\nSystem status: %s/system\n",
-			sev, state, a.Summary, a.Summary, a.Rule, a.Subject, a.StartedAt.UTC().Format(time.RFC3339), host, consoleURL)
+		subject, body := Mail(a, transition, host, consoleURL)
+		return "Subject: " + subject + "\n\n" + body
 	case "teams":
 		b, _ := json.Marshal(map[string]any{
 			"type": "message",
@@ -105,8 +124,33 @@ func Channels(ctx context.Context, db *store.DB, sc store.Scope) ([]Channel, err
 	return out, err
 }
 
-// Notify records the mocked notifications and publishes the transition on the bus.
-func (n *MockNotifier) Notify(ctx context.Context, a Alert, transition string) {
+// Why an e-mail could not be handed over (shown next to the message in the console).
+const (
+	noMailCompany = "No company's mail account sends the appliance's alerts: set ZC_SITE_COMPANY"
+	mailOff       = "The company's e-mail delivery is off or not set up (SMTP & email)"
+)
+
+// queueMail hands an alert to the company's mail queue. It returns the message's id, or why it cannot be sent.
+func (n *ChannelNotifier) queueMail(ctx context.Context, tx pgx.Tx, company, to string, a Alert, transition string) (id, problem string, err error) {
+	if company == "" {
+		return "", noMailCompany, nil
+	}
+	var on bool
+	err = tx.QueryRow(ctx, "SELECT coalesce((SELECT settings->>'enabled' = 'true' FROM zc_company_mail WHERE tenant_id = $1), false)", company).Scan(&on)
+	if err != nil {
+		return "", "", err
+	}
+	if !on {
+		return "", mailOff, nil
+	}
+	subject, body := Mail(a, transition, n.Hostname, n.ConsoleURL)
+	p, _ := json.Marshal(map[string]string{"to": to, "subject": clip(subject, 180), "body": clip(body, 4000)})
+	err = tx.QueryRow(ctx, "INSERT INTO zc_mail_outbox (tenant_id, kind, payload) VALUES ($1, 'ops_alert', $2) RETURNING id::text", company, p).Scan(&id)
+	return id, "", err
+}
+
+// Notify writes the notifications, hands e-mail to the mail queue and publishes the transition on the bus.
+func (n *ChannelNotifier) Notify(ctx context.Context, a Alert, transition string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	sc := scopeOf(a.TenantID)
@@ -114,21 +158,45 @@ func (n *MockNotifier) Notify(ctx context.Context, a Alert, transition string) {
 	if err != nil && n.Log != nil {
 		n.Log.Warn("alert channels", "err", err)
 	}
+	company := a.TenantID
+	if company == "" {
+		if n.MailCompany != nil {
+			company = n.MailCompany(ctx)
+		}
+		sc.Tenant = company // the mail queue belongs to a company, also for the site's alerts
+	}
 	err = n.DB.Tx(ctx, sc, func(tx pgx.Tx) error {
-		sent := 0
+		sent, statuses := 0, map[string]int{}
 		for _, c := range chans {
 			if !c.Enabled || !c.Configured || c.TenantID != a.TenantID || !atLeast(a.Severity, c.MinSeverity) {
 				continue
 			}
 			msg := Render(c.Kind, a, transition, n.Hostname, n.ConsoleURL)
-			if _, err := tx.Exec(ctx, `INSERT INTO ops_notifications (tenant_id, alert_id, channel_id, kind, transition, status, rendered)
-				VALUES ($1, $2, $3, $4, $5, 'mocked', $6)`, nullable(a.TenantID), a.ID, c.ID, c.Kind, transition, clip(msg, 4000)); err != nil {
+			status, mail, problem := "mocked", "", ""
+			if Sends(c.Kind) {
+				var err error
+				if mail, problem, err = n.queueMail(ctx, tx, company, c.Target, a, transition); err != nil {
+					return err
+				}
+				status = "queued"
+				if problem != "" {
+					status = "failed"
+				}
+			}
+			var mailTenant any
+			if mail != "" {
+				mailTenant = company
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO ops_notifications (tenant_id, alert_id, channel_id, kind, transition, status, error, mail_tenant, mail_id, rendered)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, nullable(a.TenantID), a.ID, c.ID, c.Kind, transition, status,
+				nullable(problem), mailTenant, nullable(mail), clip(msg, 4000)); err != nil {
 				return err
 			}
 			sent++
+			statuses[status]++
 		}
 		if sent > 0 {
-			d, _ := json.Marshal(map[string]any{"channels": sent, "transition": transition, "status": "mocked"})
+			d, _ := json.Marshal(map[string]any{"channels": sent, "transition": transition, "status": statuses})
 			_, err := tx.Exec(ctx, "INSERT INTO ops_alert_events (alert_id, tenant_id, kind, detail) VALUES ($1, $2, 'notified', $3)", a.ID, nullable(a.TenantID), d)
 			return err
 		}

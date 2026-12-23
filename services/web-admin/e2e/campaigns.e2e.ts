@@ -15,7 +15,7 @@
  *   npm run build && npx tsx e2e/campaigns.e2e.ts        (SHOT=path.png also saves a 1440 px screenshot)
  */
 import { createServer, type IncomingMessage } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -154,7 +154,7 @@ function serve(session: () => unknown): Promise<{ url: string; close: () => void
       return json(404, { type: "https://zenconnect.dev/errors/not_found", title: "Not found", status: 404, code: "not_found" });
     }
     let file = join(DIST, path);
-    if (!file.startsWith(DIST) || !existsSync(file) || path.endsWith("/")) file = join(DIST, "index.html");
+    if (!file.startsWith(DIST) || !statSync(file, { throwIfNoEntry: false })?.isFile()) file = join(DIST, "index.html");
     res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" }).end(readFileSync(file));
   });
   return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({ url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, close: () => srv.close() })));
@@ -236,8 +236,9 @@ try {
     await wiz.getByRole("button", { name: /1 · Audience/ }).click();
     await page.locator("input[type=file][aria-label='Customers CSV file']").setInputFiles({ name: "late payers.csv", mimeType: "text/csv",
       buffer: Buffer.from("phone,name,consent_ai_voice\n+99900000101,Customer A,yes\n+99900000102,Customer B,yes\n+99900000103,Customer C,yes\n") });
-    await page.locator("#wz-src").fill("Oracle billing");
+    // Reading the file fills in the source, so wait for it before typing another one.
     await wiz.getByText("3 customers").first().waitFor();
+    await page.locator("#wz-src").fill("Oracle billing");
     // Launch preview (P4-10): count after do-not-call numbers, and a sample.
     const pv = page.getByTestId("audience-preview");
     await pv.getByText("2 customers to call").waitFor();

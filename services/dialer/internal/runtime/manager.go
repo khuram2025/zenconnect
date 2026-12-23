@@ -23,6 +23,8 @@ type Manager struct {
 	Pub    campaign.Publisher
 	Stats  StatsRefresher // nil without NATS
 	Log    *slog.Logger
+	// TrunkReservePct is campaign.Engine's setting of the same name.
+	TrunkReservePct int
 
 	mu      sync.Mutex
 	engines map[string]*campaign.Engine
@@ -46,7 +48,8 @@ func (m *Manager) Engine(ctx context.Context, tid string) (*campaign.Engine, err
 		return e, nil
 	}
 	m.mu.Unlock()
-	e := &campaign.Engine{TID: tid, Store: m.Store, Placer: m.Placer, Pub: m.Pub, Log: m.Log.With("tenant", tid)}
+	e := &campaign.Engine{TID: tid, Store: m.Store, Placer: m.Placer, Pub: m.Pub, Log: m.Log.With("tenant", tid),
+		TrunkReservePct: m.TrunkReservePct}
 	if err := e.Load(ctx); err != nil {
 		return nil, err
 	}

@@ -80,7 +80,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	dayStart := time.Date(y, m, d, 0, 0, 0, 0, loc)
 	var cs []campaign.Campaign
 	for cursor := ""; ; {
-		page, next, err := s.Store.ListCampaigns(ctx, tid, "", 500, cursor)
+		page, next, err := s.Store.ListCampaigns(ctx, tid, scopeQueues(ctx), "", 500, cursor)
 		if err != nil {
 			s.fail(w, err)
 			return
@@ -104,10 +104,12 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	bt, err := s.Store.BestTimeReport(ctx, tid, "", now.Add(-7*24*time.Hour))
-	if err != nil {
-		s.fail(w, err)
-		return
+	var bt []store.BestTimeGroup
+	if scopeFrom(ctx) == nil { // the whole company's figure
+		if bt, err = s.Store.BestTimeReport(ctx, tid, "", now.Add(-7*24*time.Hour)); err != nil {
+			s.fail(w, err)
+			return
+		}
 	}
 	e, _ := s.engine(r)
 	tiles := overviewTiles{}

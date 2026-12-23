@@ -2,7 +2,7 @@ import "./call-panel.css";
 import { publicPilot } from "@/lib/pilot";
 import { useEffect, useRef, useState } from "react";
 import { LinkExtension } from "./LinkExtension";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import { Minus, Maximize2, Grid3x3, History, MicOff, Phone, PhoneIncoming, PhoneMissed, PhoneOff } from "lucide-react";
@@ -15,6 +15,7 @@ import { useNow } from "@/lib/live";
 import { usePhone } from "@/lib/phone";
 import { errorText } from "@/lib/api";
 import type { Softphone } from "@/lib/softphone";
+import { ParkedCalls } from "./Calls";
 import { ConnectionProblem, Dialer, InCall, RecentCalls, StatusDot } from "./parts";
 import { tenantPath } from "@/lib/session";
 
@@ -34,10 +35,10 @@ export function PhonePanel({ tid, sp, now, compact, onDialled }: { tid: string; 
 
   if (sp.call) return null;
 
-  function callBack(n: string) {
+  function callBack(n: string, name?: string) {
     if (sp.enabled && sp.status === "ready") {
       try {
-        sp.dial(n);
+        sp.dial(n, name);
         onDialled?.();
       } catch (e) {
         toast.error(errorText(e));
@@ -76,15 +77,14 @@ export function PhonePanel({ tid, sp, now, compact, onDialled }: { tid: string; 
           </button>
         ))}
       </div>
+      {sp.enabled && <ParkedCalls tid={tid} sp={sp} />}
       {tab === "keypad" && <Dialer key={prefill?.k ?? 0} tid={tid} sp={sp} initial={prefill?.n} compact={compact} onDialled={onDialled} />}
       {tab !== "keypad" && (
         <div className="max-h-[320px] overflow-y-auto scroll-thin">
-          <RecentCalls sp={sp} filter={tab === "missed" ? "missed" : "all"} onCall={callBack} />
+          <RecentCalls tid={tid} sp={sp} filter={tab === "missed" ? "missed" : "all"} onCall={callBack} />
         </div>
       )}
-      {tab !== "keypad" && sp.log.length > 0 && (
-        <button type="button" onClick={sp.clearLog} className="block w-full text-center text-[11.5px] text-muted-fg hover:text-fg">Clear call history</button>
-      )}
+      {tab !== "keypad" && <Link to={tenantPath(tid, "phone?tab=calls")} className="block w-full text-center text-[11.5px] text-muted-fg hover:text-fg">All calls</Link>}
     </div>
   );
 }
@@ -163,16 +163,16 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
         <Popover.Trigger asChild>
           <button
             type="button"
-            // The name starts with what the button shows ("Dial pad · 1001" and the badge's count), so voice control works.
-            aria-label={c ? "Show call controls" : sp?.missed ? `Dial pad${sp.extension ? " · " + sp.extension : ""} ${sp.missed > 9 ? "9+" : sp.missed} missed ${sp.missed === 1 ? "call" : "calls"}` : `Dial pad${sp?.extension ? " · " + sp.extension : ""}`}
+            aria-label={c ? "Show call controls" : "New call"+(sp?.missed?" "+(sp.missed > 9 ? "9+" : sp.missed)+" missed":"")+" · Dial pad"+(sp?.extension?" · "+sp.extension:"")}
+            data-active={!!c}
             data-testid="phone-dock"
             className={cn(
               "relative flex h-9 items-center gap-2 rounded-lg px-2.5 text-[13px] font-medium transition-colors",
-              c ? (ringing ? "animate-pulse bg-success text-white" : "bg-success/10 text-success hover:bg-success/15") : "text-muted-fg hover:bg-muted hover:text-fg",
+              c ? (ringing ? "animate-pulse bg-success text-white dark:bg-emerald-700" : "bg-success/10 text-success hover:bg-success/15") : "text-muted-fg hover:bg-muted hover:text-fg",
             )}
           >
             {ringing ? <PhoneIncoming className="h-[18px] w-[18px]" /> : <Phone className="h-[18px] w-[18px]" />}
-            {!c && <span className="hidden sm:inline">Dial pad{sp?.extension?" · "+sp.extension:""}</span>}
+            {!c && <span className="hidden sm:inline">New call</span>}
             {c && (
               <span className="hidden font-mono tabular sm:inline">
                 {c.state === "talking" ? duration((now - (c.answeredAt ?? now)) / 1000) : ringing ? "Incoming" : c.answering ? "Connecting…" : "Calling…"}
@@ -229,7 +229,7 @@ export function PhoneDock({ tid }: { tid: string | undefined }) {
   );
 }
 
-/** One shared surface follows the call from ringing through hangup. */
+/** One shared surface follows the call from ringing through hangup. Dark in both themes (studio.css), so it takes the dark theme's colours. */
 export function IncomingCallPopup() {
   const { phone: sp } = usePhone();
   if (!sp?.call) return null;
@@ -246,10 +246,13 @@ function CallPanel({sp}:{sp:Softphone}) {
     window.addEventListener("zc:restore-call",restore);
     return ()=>window.removeEventListener("zc:restore-call",restore);
   },[]);
+  // A second caller must not be missed because the call controls are minimized.
+  const waiting=sp.waiting.length;
+  useEffect(()=>{if(waiting)minimize(false);},[waiting]);
   const video=c.state==="talking" && (c.video.local || c.video.remote);
   return <section role={incoming?"alertdialog":"region"} aria-label={incoming?"Incoming call":"Call controls"}
     data-testid={incoming?"incoming-call":"call-panel"}
-    data-minimized={mini} className={cn("zc-call-panel pointer-events-auto fixed z-[65] bottom-2 right-2 sm:bottom-5 sm:right-5 overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card text-fg shadow-2xl",
+    data-minimized={mini} className={cn("dark zc-call-panel pointer-events-auto fixed z-[65] bottom-2 right-2 sm:bottom-5 sm:right-5 overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card text-fg shadow-2xl",
       "max-w-[calc(100vw-16px)] max-h-[calc(100dvh-24px)]",
       mini?"w-[312px]":video?"w-[512px]":"w-[360px]")}>
     {mini && <div className="flex items-center gap-2 p-2">

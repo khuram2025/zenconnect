@@ -24,8 +24,10 @@ import { auditRoutes } from "./routes/audit.js";
 import { extensionRoutes } from "./routes/extensions.js";
 import { extensionSettingsRoutes } from "./routes/extension-settings.js";
 import { bulkUserRoutes } from "./routes/users-bulk.js";
+import { switchoverRoutes } from "./routes/switchover.js";
 import { trunkRoutes } from "./routes/trunks.js";
 import { trunkHealthRoutes } from "./routes/trunk-health.js";
+import { companyRoleRoutes } from "./routes/company-roles.js";
 import { userRoutes } from "./routes/users.js";
 import { phoneAppRoutes, phoneRequest, phoneUser } from "./routes/phone-app.js";
 import { mobileRoutes } from "./routes/mobile.js";
@@ -39,17 +41,21 @@ import { privacyRoutes } from "./routes/privacy.js";
 import { retentionRoutes } from "./routes/retention.js";
 import { gettingStartedRoutes } from "./routes/getting-started.js";
 import { liveRoutes } from "./routes/live.js";
+import { monitoringRoutes } from "./routes/monitoring.js";
 import { aiAgentRoutes } from "./routes/ai-agents.js";
 import { wallboardRoutes } from "./routes/wallboard.js";
+import { workforceRoutes } from "./routes/workforce.js";
 import { aiAgentRegistryRoutes } from "./routes/ai-agent-registry.js";
 import { aiEvalRoutes } from "./routes/ai-evals.js";
 import { phoneRoutes } from "./routes/phone.js";
+import { phoneCallRoutes } from "./routes/phone-calls.js";
 import { callHistoryRoutes } from "./routes/call-history.js";
 import { analyticsCallRoutes } from "./routes/analytics-calls.js";
 import { callIntelligenceRoutes } from "./routes/call-intelligence.js";
 import { departmentRoutes } from "./routes/departments.js";
 import { featureCodeRoutes } from "./routes/feature-codes.js";
 import { conferenceRoomRoutes } from "./routes/conference-rooms.js";
+import { spokenLanguageRoutes } from "./routes/spoken-language.js";
 import { voicemailPolicyRoutes } from "./routes/voicemail-policy.js";
 import { meetingRoutes } from "./routes/meetings.js";
 import { callRuleRoutes } from "./routes/call-rules.js";
@@ -57,8 +63,13 @@ import type { LiveHub } from "./live/hub.js";
 import { Site } from "./lib/site.js";
 import { siteRoutes } from "./routes/site.js";
 import { apiKeyRoutes } from "./routes/api-keys.js";
+import { aiToolRoutes } from "./routes/ai-tools.js";
+import { statusPageRoutes } from "./routes/status-page.js";
 import { publicApiRoutes } from "./public/api.js";
 import { ApiKeyAuth } from "./public/keys.js";
+import type { ClientDocs } from "./public/client-docs.js";
+import { AiToolSignIn, oauthMetadataRoutes } from "./public/oauth.js";
+import { aiToolSignInRoutes } from "./routes/ai-tool-sign-in.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -84,9 +95,10 @@ export interface Ctx {
   site: Site;
 }
 
-export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys?: ApiKeyAuth }): Promise<FastifyInstance> {
+export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys?: ApiKeyAuth; aiClients?: ClientDocs }): Promise<FastifyInstance> {
   const ctx: Ctx = { ...input, site: input.site ?? new Site(input.cfg, input.db) };
   const apiKeys = input.apiKeys ?? new ApiKeyAuth(ctx.db);
+  const signIn = new AiToolSignIn(ctx.cfg.publicUrl, ctx.db, apiKeys, input.aiClients);
   const app = Fastify({
     logger: ctx.cfg.production ? { level: "info" } : { level: process.env.LOG_LEVEL ?? "info" },
     // Only trust X-Forwarded-For behind a known reverse proxy, or login rate limits can be bypassed.
@@ -228,16 +240,21 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     await trunkRoutes(api, ctx);
     await trunkHealthRoutes(api, ctx);
     await userRoutes(api, ctx);
+    await companyRoleRoutes(api, ctx);
     await bulkUserRoutes(api, ctx);
+    await switchoverRoutes(api, ctx);
     await liveRoutes(api, ctx);
+    await monitoringRoutes(api, ctx);
     await aiAgentRoutes(api, ctx);
     await wallboardRoutes(api, ctx);
+    await workforceRoutes(api, ctx);
     await aiAgentRegistryRoutes(api, ctx);
     await aiEvalRoutes(api, ctx);
     await serviceRoutes(api, ctx);
     await recordingRoutes(api, ctx);
     await recordingLibraryRoutes(api, ctx);
     await phoneRoutes(api, ctx);
+    await phoneCallRoutes(api, ctx);
     await callHistoryRoutes(api, ctx);
     await analyticsCallRoutes(api, ctx);
     await callIntelligenceRoutes(api, ctx);
@@ -247,6 +264,7 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     await featureCodeRoutes(api, ctx);
     await conferenceRoomRoutes(api, ctx);
     await voicemailPolicyRoutes(api, ctx);
+    await spokenLanguageRoutes(api, ctx);
     await coachingRoutes(api, ctx);
     await privacyRoutes(api, ctx);
     await retentionRoutes(api, ctx);
@@ -254,12 +272,16 @@ export async function buildApp(input: Omit<Ctx, "site"> & { site?: Site; apiKeys
     await askRoutes(api, ctx);
     await adminAssistant(api, ctx);
     await apiKeyRoutes(api, { ...ctx, apiKeys });
+    await aiToolRoutes(api, { ...ctx, apiKeys });
+    await aiToolSignInRoutes(api, { ...ctx, signIn });
     await mobileRoutes(api, ctx);
     await phoneAppRoutes(api, ctx);
     await mailRoutes(api, ctx);
+    await statusPageRoutes(api, ctx);
   }, { prefix: "/api/v1" });
 
-  await app.register(async (pub) => publicApiRoutes(pub, { ...ctx, apiKeys }), { prefix: "/api/public" });
+  await app.register(async (pub) => publicApiRoutes(pub, { ...ctx, apiKeys, signIn }), { prefix: "/api/public" });
+  await oauthMetadataRoutes(app, signIn);
 
   // Built single-page app, with history-API fallback.
   // dist/server -> dist/web when built; server/src -> dist/web when run with tsx.

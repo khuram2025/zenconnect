@@ -89,6 +89,37 @@ suite("trunk health, quality and event log (028)", () => {
     expect((await root.get(`/tenants/${acme}/trunks/${trunk}/health`)).body.live.total).toBe(5);
   });
 
+  it("isolates live trunk history, returns the last answer and keeps old replies distinct", async () => {
+    await dbi.admin.query("UPDATE sip_trunks SET enabled=true WHERE id=$1",[trunk]);
+    await dbi.admin.query(`INSERT INTO trunk_samples(tenant_id,trunk_id,state,detail,code,rtt_ms)
+      VALUES ($1,$2,'up','answered',200,23)`,[acme,trunk]);
+    await dbi.admin.query(`INSERT INTO trunk_samples(tenant_id,trunk_id,state,detail,link)
+      VALUES ($1,$2,'down','link down',false)`,[acme,trunk]);
+    const result=await root.get(`/tenants/${acme}/trunk-monitor`);
+    expect(result.status).toBe(200);
+    expect(result.body.items[0]).toMatchObject({trunk_id:trunk,code:200,rtt_ms:23,
+      history:[expect.objectContaining({state:"down",link:false,code:null}),expect.objectContaining({state:"up"})]});
+    expect(result.body.items[0].inbound_at).toBeTruthy();
+    expect(result.body.items[0].outbound_at).toBeTruthy();
+    expect((await root.get(`/tenants/${globex}/trunk-monitor`)).body.items).toEqual([]);
+    await dbi.admin.query("UPDATE sip_trunks SET enabled=false WHERE id=$1",[trunk]);
+    expect((await root.get(`/tenants/${acme}/trunk-monitor`)).body.items).toEqual([]);
+    await dbi.admin.query("UPDATE sip_trunks SET enabled=true WHERE id=$1",[trunk]);
+  });
+
+  it("a trunk that carried calls is not down: the feed says when it last did, and when it was last up", async () => {
+    await cdr({ dir: "inbound", answered: false, ago: "2 hours" });
+    const read = async () => (await root.get(`/tenants/${acme}/trunk-monitor`)).body.items[0];
+    const r = await read();
+    expect(Date.now() - Date.parse(r.last_call_at)).toBeLessThan(24 * 3600_000);
+    expect(r.last_up_at).toBeTruthy();
+    // Only refused outgoing calls, or older ones: nothing shows that the trunk works.
+    await dbi.admin.query("DELETE FROM cdrs WHERE trunk_id = $1", [trunk]);
+    await cdr({ dir: "outbound", answered: false, sip: 503 });
+    await cdr({ dir: "inbound", answered: true, billsec: 5, ago: "3 days" });
+    expect((await read()).last_call_at).toBeNull();
+  });
+
   it("check needs the phone system; other tenants can't see the trunk", async () => {
     const r = await root.post(`/tenants/${acme}/trunks/${trunk}/check`, {});
     expect(r.status).toBe(503);

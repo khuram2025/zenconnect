@@ -32,6 +32,8 @@ type Metric struct {
 	Additive bool     `json:"-"`
 	Expr     string   `json:"-"`
 	Needs    []string `json:"-"` // optional joins the expression needs (source-specific)
+	// NotForAI keeps the metric out of the AI planner's tool schema, which the AI gateway's policy file repeats.
+	NotForAI bool `json:"-"`
 }
 
 // DimKind separates time grains from ordinary attributes.
@@ -140,7 +142,12 @@ const callAnswered = `q.answered`
 const callAnsweredAt = `q.answered_at`
 const callTalk = `q.talk_seconds`
 
-const callStatus = `CASE WHEN ` + callAnswered + ` THEN 'answered' WHEN c.answer_stamp IS NOT NULL THEN 'abandoned'
+// callMenuOnly is a caller who reached only the phone menu or a recorded message (migration 148). Those calls
+// are neither answered nor missed, and answer rates leave them out.
+const callMenuOnly = `rpt_call_menu_only(c.destination_number, c.answer_stamp, q.answered, q.queue_id)`
+
+const callStatus = `CASE WHEN ` + callAnswered + ` THEN 'answered' WHEN ` + callMenuOnly + ` THEN 'menu_only'
+  WHEN c.answer_stamp IS NOT NULL AND q.queue_id IS NOT NULL THEN 'abandoned'
   WHEN c.hangup_cause = 'USER_BUSY' THEN 'busy'
   WHEN c.hangup_cause IS NULL OR c.hangup_cause IN ('NO_ANSWER', 'ORIGINATOR_CANCEL', 'NO_USER_RESPONSE', 'ALLOTTED_TIMEOUT',
   'NORMAL_CLEARING', 'LOSE_RACE', 'PICKED_OFF', 'CALL_REJECTED', 'USER_NOT_REGISTERED', 'SUBSCRIBER_ABSENT') THEN 'no_answer'
@@ -190,7 +197,7 @@ func build() *Catalog {
 		{Name: "wait_band", Label: "Wait time band", Kind: DimAttribute, Description: "Wait time bucket", Values: WaitBands},
 		{Name: "agent_state", Label: "Agent state", Kind: DimAttribute, Description: "Agent state",
 			Values: []string{"available", "reserved", "on_call", "wrap_up", "away"}},
-		{Name: "away_reason", Label: "Away reason", Kind: DimAttribute, Description: "Reason given for away (break, lunch, meeting, training, other, no_answer, unregistered, recovering)"},
+		{Name: "away_reason", Label: "Away reason", Kind: DimAttribute, Description: "Reason given for away (break, lunch, prayer, meeting, training, other, no_answer, unregistered, recovering)"},
 		{Name: "offer_result", Label: "Offer result", Kind: DimAttribute, Description: "Result of offering a contact to an agent",
 			Values: []string{"answered", "failed", "cancelled", "pending"}},
 		{Name: "offer_failure_cause", Label: "Offer failure cause", Kind: DimAttribute, Description: "Why an offer failed",
@@ -199,8 +206,8 @@ func build() *Catalog {
 			Values: []string{"inbound", "outbound", "internal", "unknown"}},
 		{Name: "hangup_cause", Label: "Hangup cause", Kind: DimAttribute, Description: "Q.850 hangup cause name, e.g. NORMAL_CLEARING"},
 		{Name: "answered_extension", Label: "Answered by extension", Kind: DimAttribute, Description: "Extension that answered the call"},
-		{Name: "call_status", Label: "Call status", Kind: DimAttribute, Description: "How the call ended: answered, no_answer, busy or failed",
-			Values: []string{"answered", "no_answer", "busy", "failed"}},
+		{Name: "call_status", Label: "Call status", Kind: DimAttribute, Description: "How the call ended: answered, menu_only (reached only the phone menu), abandoned (hung up in a queue), no_answer, busy or failed",
+			Values: []string{"answered", "menu_only", "abandoned", "no_answer", "busy", "failed"}},
 		{Name: "duration_band", Label: "Talk time band", Kind: DimAttribute, Description: "Answered duration bucket (unanswered calls have none)", Values: DurationBands},
 		{Name: "extension", Label: "Extension", Kind: DimAttribute, Entity: "extension",
 			Description: "The company extension on the call: who answered an inbound call, or who placed an outbound or internal one"},
@@ -410,9 +417,13 @@ func build() *Catalog {
 	addSource(c, k, []*Metric{
 		{Name: "calls", Label: "Calls", Unit: UnitCount, Additive: true, Expr: "count(*)", Description: "Calls (CDRs)"},
 		{Name: "calls_answered", Label: "Answered calls", Unit: UnitCount, Additive: true, Needs: []string{"q"},
-			Expr: "count(*) FILTER (WHERE " + callAnswered + ")", Description: "Calls a person (or an AI agent) answered; a caller who hung up in a queue is not answered"},
+			Expr: "count(*) FILTER (WHERE " + callAnswered + ")", Description: "Calls a person (or an AI agent) answered; a caller who hung up in a queue or only reached the phone menu is not answered"},
 		{Name: "calls_unanswered", Label: "Unanswered calls", Unit: UnitCount, Additive: true, Needs: []string{"q"},
-			Expr: "count(*) FILTER (WHERE NOT " + callAnswered + ")", Description: "Calls nobody answered, including callers who hung up in a queue"},
+			Expr:        "count(*) FILTER (WHERE NOT " + callAnswered + " AND NOT " + callMenuOnly + ")",
+			Description: "Calls nobody answered, including callers who hung up in a queue; calls that only reached the phone menu are counted apart"},
+		{Name: "calls_menu_only", Label: "Reached the menu only", Unit: UnitCount, Additive: true, Needs: []string{"q"}, NotForAI: true,
+			Expr:        "count(*) FILTER (WHERE " + callMenuOnly + ")",
+			Description: "Calls that ended in the phone menu or on a recorded message; neither answered nor missed"},
 		{Name: "calls_inbound", Label: "Inbound calls", Unit: UnitCount, Additive: true, Needs: []string{"ev"},
 			Expr: "count(*) FILTER (WHERE " + inbound + ")", Description: "Calls from outside the company"},
 		{Name: "calls_outbound", Label: "Outbound calls", Unit: UnitCount, Additive: true, Needs: []string{"ev"},
@@ -420,8 +431,8 @@ func build() *Catalog {
 		{Name: "calls_internal", Label: "Internal calls", Unit: UnitCount, Additive: true, Needs: []string{"ev"},
 			Expr: "count(*) FILTER (WHERE " + callDirection + " = 'internal')", Description: "Calls between extensions"},
 		{Name: "calls_missed", Label: "Missed inbound calls", Unit: UnitCount, Additive: true, Needs: []string{"ev", "q"},
-			Expr:        "count(*) FILTER (WHERE " + inbound + " AND NOT " + callAnswered + ")",
-			Description: "Inbound calls nobody answered"},
+			Expr:        "count(*) FILTER (WHERE " + inbound + " AND NOT " + callAnswered + " AND NOT " + callMenuOnly + ")",
+			Description: "Inbound calls nobody answered; calls that only reached the phone menu are counted apart"},
 		{Name: "calls_outside_hours", Label: "Inbound calls outside office hours", Unit: UnitCount, Additive: true, Needs: []string{"ev", "oh"},
 			Expr:        "count(*) FILTER (WHERE " + inbound + " AND " + outsideHours + ")",
 			Description: "Inbound calls that came in while the office-hours schedule was closed or on a holiday"},
@@ -430,12 +441,12 @@ func build() *Catalog {
 			Expr:        "count(*) FILTER (WHERE " + inbound + " AND " + outsideHours + " AND " + callAnswered + ")",
 			Description: "Inbound calls that came in outside office hours and were answered (by a person or an AI agent)"},
 		{Name: "call_answer_rate_pct", Label: "Answer rate %", Unit: UnitPercent, Needs: []string{"q"},
-			Expr:        "round((100.0 * count(*) FILTER (WHERE " + callAnswered + ") / NULLIF(count(*), 0))::numeric, 1)",
-			Description: "Answered calls / calls x 100"},
+			Expr:        "round((100.0 * count(*) FILTER (WHERE " + callAnswered + ") / NULLIF(count(*) FILTER (WHERE NOT " + callMenuOnly + "), 0))::numeric, 1)",
+			Description: "Answered calls / calls x 100, leaving out calls that only reached the phone menu"},
 		{Name: "inbound_answer_rate_pct", Label: "Inbound answer rate %", Unit: UnitPercent, Needs: []string{"ev", "q"},
 			Expr: "round((100.0 * count(*) FILTER (WHERE " + inbound + " AND " + callAnswered + ") / NULLIF(count(*) FILTER (WHERE " +
-				inbound + "), 0))::numeric, 1)",
-			Description: "Answered inbound calls / inbound calls x 100"},
+				inbound + " AND NOT " + callMenuOnly + "), 0))::numeric, 1)",
+			Description: "Answered inbound calls / inbound calls x 100, leaving out calls that only reached the phone menu"},
 		{Name: "avg_ring_seconds", Label: "Average time to answer", Unit: UnitSeconds, Needs: []string{"q"},
 			Expr:        "round(avg(extract(epoch FROM (" + callAnsweredAt + " - c.start_stamp))) FILTER (WHERE " + callAnswered + ")::numeric, 1)",
 			Description: "Average time from the start of a call to its answer (ringing, IVR and queue time)"},

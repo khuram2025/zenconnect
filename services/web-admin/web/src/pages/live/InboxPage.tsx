@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { ApiError, api, errorText } from "@/lib/api";
+import { displayZone, ymd } from "@/lib/zone";
 import { rolesIn, tenantPath, useMe, useTenantId } from "@/lib/session";
 import type { Page, WebUser } from "@/lib/types";
 import { svc, ServiceGate } from "@/lib/svc";
@@ -165,7 +166,7 @@ export function InboxPage() {
     queryFn: () => svc<Page<InboxItem>>("channels", `${base(tid)}/inbox?${qs}`),
     refetchInterval: live ? 30_000 : 5000,
   });
-  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const tz = displayZone();
   const stats = useQuery({
     queryKey: ["channels", tid, "inbox", "stats", tz],
     queryFn: () => svc<InboxStats>("channels", `${base(tid)}/inbox/stats?tz=${encodeURIComponent(tz)}`),
@@ -411,7 +412,7 @@ function Thread({ tid, c, meId, isSup, names, live, onBack }: { tid: string; c: 
           : entries.length === 0 ? <p className="py-10 text-center text-[13px] text-muted-fg">No messages yet.</p>
           : entries.map((e, i) => {
               const prev = entries[i - 1];
-              const showDay = i === 0 || new Date(prev!.at).toDateString() !== new Date(e.at).toDateString();
+              const showDay = i === 0 || ymd(prev!.at) !== ymd(e.at);
               return e.m
                 ? <Bubble key={e.m.id} m={e.m} channel={conv.channel} tid={tid} cid={conv.id} showDay={showDay} agentName={agentName} names={names} />
                 : <StepChip key={e.s!.id} s={e.s!} />;
@@ -483,10 +484,10 @@ function DraftCard({ tid, c, d, canSend }: { tid: string; c: Conversation; d: Ai
 
 function Bubble({ m, channel, tid, cid, showDay, agentName, names }: { m: Message; channel: Channel; tid: string; cid: string; showDay: boolean; agentName: string; names: Map<string, string> }) {
   const [formatted, setFormatted] = useState(false);
-  const day = showDay && <div className="py-1 text-center text-[11px] font-medium uppercase tracking-wide text-muted-fg">{new Date(m.created_at).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })}</div>;
+  const day = showDay && <div className="py-1 text-center text-[11px] font-medium uppercase tracking-wide text-muted-fg">{new Date(m.created_at).toLocaleDateString("en-GB", { timeZone: displayZone(), weekday: "short", day: "numeric", month: "short" })}</div>;
   if (m.author === "system") return <>{day}<p className="text-center text-[12px] text-muted-fg">{m.text}</p></>;
   const out = m.direction === "out";
-  const t = new Date(m.created_at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  const t = new Date(m.created_at).toLocaleTimeString("en-GB", { timeZone: displayZone(), hour: "2-digit", minute: "2-digit" });
   const tick = !out ? null : m.status === "failed" ? <AlertCircle className="h-3.5 w-3.5 text-danger" /> : m.status === "read" ? <CheckCheck className="h-3.5 w-3.5 text-info" /> : m.status === "delivered" ? <CheckCheck className="h-3.5 w-3.5" /> : m.status === "sent" ? <Check className="h-3.5 w-3.5" /> : <Clock className="h-3 w-3" />;
   const email = channel === "email";
   return (

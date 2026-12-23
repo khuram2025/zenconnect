@@ -28,6 +28,7 @@ from aiohttp import WSMsgType, web
 
 from .auth import AuthError, JwtVerifier, Principal
 from .manager import OpenError, SessionManager
+from .session import VoiceSession
 from .testcall import TestCallError, TestCalls
 from .ws_transport import WebSocketTransport
 
@@ -47,6 +48,12 @@ def problem(status: int, code: str, title: str, detail: str = "", **ext: Any) ->
 
 
 Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
+
+
+def sees(p: Principal, s: VoiceSession) -> bool:
+    """A supervisor limited to their own queues sees and steers the AI calls that hand over to one of them."""
+    h = s.agent.handoff
+    return p.queues is None or (h.queue_number or h.queue) in p.queues
 
 
 class App:
@@ -180,17 +187,21 @@ class App:
         return web.json_response(reply, status=201)
 
     async def list_sessions(self, req: web.Request, p: Principal) -> web.Response:
-        return web.json_response({"items": self.m.list(req.match_info["tid"]), "next_cursor": None})
+        items = [s.snapshot() for s in self.m.sessions(req.match_info["tid"]) if sees(p, s)]
+        return web.json_response({"items": items, "next_cursor": None})
 
     async def get_session(self, req: web.Request, p: Principal) -> web.Response:
         s = self.m.find(req.match_info["tid"], req.match_info["sid"])
-        if s is None:
+        if s is None or not sees(p, s):
             return problem(404, "unknown_session", "No live AI session with that id")
         return web.json_response({**s.snapshot(), "transcript": s.transcript[-200:]})
 
     def cmd(self, action: str) -> Callable[[web.Request, Principal], Awaitable[web.Response]]:
         async def run(req: web.Request, p: Principal) -> web.Response:
             body = await self.body(req)
+            s = self.m.find(req.match_info["tid"], req.match_info["sid"])
+            if s is not None and not sees(p, s):
+                return problem(404, "unknown_session", "No live AI session with that id")
             body["session_id"] = req.match_info["sid"]
             if action == "approve":
                 body["approval_id"] = req.match_info["aid"]
@@ -207,7 +218,10 @@ class App:
         tid = req.match_info["tid"]
         items = [{"id": a.id, "name": a.name, "profile": a.profile, "languages": a.languages,
                   "outcomes": sorted(a.outcomes), "source": src, "version": version}
-                 for a, src, version in self.m.catalog.agents_for(tid).values()]
+                 for a, src, version in self.m.catalog.agents_for(tid, include_disabled=req.query.get("include_disabled") == "1").values()]
+        if req.query.get("include_disabled") == "1":
+            for item in items:
+                item["enabled"] = self.m.catalog.agent(tid, item["id"]) is not None
         return web.json_response({"items": items, "next_cursor": None})
 
 

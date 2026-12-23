@@ -21,7 +21,8 @@ detector classifies the first seconds after answer as human | machine | unknown 
 result is in GET /streams/<id>/stats ("amd") and pbx-control publishes call.amd.
 
 Control API (127.0.0.1:GW_HTTP_PORT, JSON):
-  POST /streams {stream_id, call_id, tenant_id, mode (listen|bidirectional|amd), legs, sample_rate, url, token, amd?}
+  POST /streams {stream_id, call_id, tenant_id, mode (listen|bidirectional|amd), legs, sample_rate, url, token, amd?, target?, leg?}
+         (target: the leg it hears, when that is not call_id; leg: its own one in FreeSWITCH. /stats says both again)
   POST /streams/<id>/pause {reason}   POST /streams/<id>/resume   DELETE /streams/<id>
   GET  /streams/<id>/stats            GET /healthz   GET /stats
 Standard library + websockets only.
@@ -53,6 +54,12 @@ RTP_MIN, RTP_MAX = int(ENV("GW_RTP_PORT_MIN", "22000")), int(ENV("GW_RTP_PORT_MA
 HTTP_PORT = int(ENV("GW_HTTP_PORT", "8100"))
 PLAYOUT_MAX_MS = int(ENV("PLAYOUT_MAX_MS", "100"))
 L16_ORDER = ENV("L16_RTP_BYTE_ORDER", "be")  # RTP L16 is network byte order (RFC 3551); FreeSWITCH 1.10 complies
+# FreeSWITCH sends a key on only when the caller has let go of it (26 to 67 ms later, measured), with its length, and one key
+# after another: a quick one waits until a long one before it was sent (measured: up to 1.9 s). So a key of a payment can look
+# new after it, see Key. A key held for more than 8.2 s cannot be told: FreeSWITCH passes on the length of its last part only.
+KEY_LAG_S = 0.15
+KEY_GAP_S = 0.3  # a key that waited follows the one before within this time (measured: 40 ms, up to 214 when the machine stalls)
+PACKET_S = 0.02  # FreeSWITCH sends one packet in this time, sound or key: so much longer for each one that was lost in between
 STREAM_TTL_S = 30  # a registered stream must be dialled within this time
 # Liveness of the runtime's WebSocket (build plan P2-07): a runtime that dies closes the socket at once; one that
 # hangs (frozen process, cut network) misses its pongs and the stream ends within interval + timeout seconds, so
@@ -247,7 +254,9 @@ class Stream:
         self.created = time.monotonic()
         self.leg = None
         self.ws = None
+        self.media_epoch = 0  # invalidate pending sends across a pause, even if already resumed
         self.paused = False
+        self.resumed = None          # when the last pause ended
         self.closed = False
         self.end = None              # {"reason","outcome"} once the runtime sent {type:"end"}
         self.amd = Amd(cfg.get("amd")) if self.mode == "amd" else None
@@ -259,6 +268,37 @@ class Stream:
 
     def buffered_frames(self):
         return sum(1 for x in self.playout if not isinstance(x, tuple))
+
+
+class Key:
+    """A key as FreeSWITCH sends it on (one RTP event), without the digit. before: the key sent just before it, if any."""
+
+    def __init__(self, now, epoch, before):
+        self.first = self.heard = now
+        self.lost = 0  # Leg.lost when it was last heard
+        self.epoch, self.earlier, self.length = epoch, 0.0, 0.0
+        self.over = self.done = False
+        self.after = None  # it waited for another key: the caller had let go of that one by then, no more is known
+        if before and before.over:
+            self.after = before.released()
+        elif before:  # the next part of a long one (RFC 4733, 2.5.1.3)
+            self.first, self.epoch, self.after, self.earlier = before.first, before.epoch, before.after, before.length
+
+    def pressed(self):
+        """The earliest time at which the caller can have pressed it."""
+        at = self.first - self.length - KEY_LAG_S
+        return at if self.after is None else min(at, self.after)
+
+    def released(self):
+        """The earliest time at which the caller can have let go of it. The length can be 20 ms too long (measured), or six
+        times with a caller whose keys run at 48000 Hz: no more than a tap is counted."""
+        at = self.first - KEY_LAG_S
+        return at if self.after is None else min(at, self.after + min(self.length - 0.02, 0.06))
+
+    def holds_up(self, now, lost):
+        """Whether a key that starts now may have waited for this one. What was lost since then can be the end of this one, or
+        another key that waited."""
+        return now < max(self.heard, self.first + self.length) + KEY_GAP_S + (lost - self.lost) * PACKET_S
 
 
 class Leg(asyncio.DatagramProtocol):
@@ -275,30 +315,73 @@ class Leg(asyncio.DatagramProtocol):
         n = rate // 50
         self.silence = {"PCMU": b"\xff" * n, "PCMA": b"\xd5" * n}.get(codec, b"\x00\x00" * n)
         self.last_rx = None
-        self.last_dtmf_ts = None
+        self.dtmf_events = {}  # (SSRC, RTP timestamp) -> Key
+        self.last_key = None   # the newest of them
+        self.newest = None     # (SSRC, sequence number) of the newest packet
+        self.lost = 0          # how many packets never came, by the sequence numbers
         self.task = None
 
     def connection_made(self, transport):
         self.transport = transport
 
     def datagram_received(self, data, addr):
-        if len(data) < 12 or addr[0] != self.remote[0]:
+        if self.stream.closed or len(data) < 12 or addr[0] != self.remote[0]:
             return
-        self.remote = addr
+        # CSRCs, header extensions and padding are not audio or keypad data.
+        if data[0] >> 6 != 2:
+            return
+        seq, ssrc = struct.unpack_from("!H", data, 2)[0], struct.unpack_from("!I", data, 8)[0]
+        step = (seq - self.newest[1]) & 0xFFFF if self.newest and self.newest[0] == ssrc else 1
+        if 0 < step < 0x8000:  # not a repeated or a late one
+            self.newest = ssrc, seq
+            self.lost += step - 1
         pt = data[1] & 0x7F
-        cc = data[0] & 0x0F
-        payload = data[12 + 4 * cc:]
+        if pt not in (self.pt, self.dtmf_pt):
+            return
+        start, end = 12 + 4 * (data[0] & 0x0F), len(data)
+        if data[0] & 0x10:
+            if start + 4 > end:
+                return
+            words = struct.unpack_from("!H", data, start + 2)[0]
+            start += 4 + 4 * words
+        if data[0] & 0x20:
+            if not data[-1]:
+                return
+            end -= data[-1]
+        if end <= start:
+            return
+        payload = data[start:end]
+        self.remote = addr
         st = self.stream
         if pt == self.dtmf_pt:
-            ts_ = struct.unpack("!I", data[4:8])[0]
-            if len(payload) >= 4 and payload[1] & 0x80 and ts_ != self.last_dtmf_ts:  # end of event, once
-                self.last_dtmf_ts = ts_
+            if len(payload) < 4:
+                return
+            # An event can begin during a payment but end after it. Remember its
+            # identity, not its digit, through delayed or repeated end packets.
+            event = struct.unpack_from("!II", data, 4)
+            events, now = self.dtmf_events, time.monotonic()
+            key = events.get(event)
+            if key is None:
+                if len(events) >= 128:
+                    events.pop(next(iter(events)))
+                last = self.last_key
+                # A packet comes every 20 ms with the length so far: if the first ones were lost, it began that much earlier.
+                first = now - max(0.0, int.from_bytes(payload[2:4], "big") / 8000 - 0.02)
+                key = Key(first, st.media_epoch, last if last and last.holds_up(first, self.lost) else None)
+                events[event] = self.last_key = key
+            if not key.over:  # the end is sent three times
+                key.heard, key.lost = now, self.lost
+                key.length = key.earlier + int.from_bytes(payload[2:4], "big") / 8000
+                key.over = bool(payload[1] & 0x80)
+            if st.paused or key.epoch != st.media_epoch:
+                key.done = True
+            if key.over and not key.done:
+                key.done = True
+                if st.resumed is not None and key.pressed() < st.resumed:
+                    return
                 digit = "0123456789*#ABCD"[payload[0]] if payload[0] < 16 else str(payload[0])
-                if not st.paused:
-                    st.stats["dtmf"] += 1
-                    self.gw.send_json(st, {"type": "dtmf", "digit": digit})
-            return
-        if pt != self.pt:
+                st.stats["dtmf"] += 1
+                self.gw.send_json(st, {"type": "dtmf", "digit": digit})
             return
         now = time.monotonic()
         if self.last_rx is not None:
@@ -358,26 +441,34 @@ class Gateway:
     def __init__(self):
         self.streams = {}
         self.sip = None
+        self.pending_invites = {}  # sip call-id -> INVITE whose RTP port is being opened: stream, key, hdrs, cancelled
         self.used_ports = set()
         self.dialogs = {}  # sip call-id -> dict(stream, leg, headers for BYE)
 
     # --- WebSocket side
     def send_json(self, st, obj):
         if st.ws is not None:
-            asyncio.ensure_future(self._ws_send(st, json.dumps(obj)))
+            epoch = st.media_epoch if obj.get("type") == "dtmf" else None
+            asyncio.ensure_future(self._ws_send(st, json.dumps(obj), epoch))
 
     def send_audio(self, st, data):
         if st.ws is not None:
-            st.stats["frames_to_ws"] += 1
-            asyncio.ensure_future(self._ws_send(st, data))
+            asyncio.ensure_future(self._ws_send(st, data, st.media_epoch))
 
-    async def _ws_send(self, st, msg):
+    async def _ws_send(self, st, msg, epoch=None):
+        # Audio or keypad data may have been queued before pause/stop. Control messages still go through.
+        if epoch is not None and (st.closed or st.paused or epoch != st.media_epoch):
+            return
         try:
             await st.ws.send(msg)
+            if isinstance(msg, (bytes, bytearray)):
+                st.stats["frames_to_ws"] += 1
         except Exception:  # noqa: BLE001
             pass
 
     async def run_ws(self, st):
+        if st.closed:
+            return
         cfg = st.cfg
         url = cfg["url"]
         headers = {}
@@ -391,6 +482,8 @@ class Gateway:
                                           ping_interval=WS_PING_INTERVAL_S or None, ping_timeout=WS_PING_TIMEOUT_S or None,
                                           close_timeout=WS_CLOSE_TIMEOUT_S,
                                           max_size=2 ** 20, compression=None) as ws:
+                if st.closed:  # the call ended during the handshake
+                    return
                 st.ws = ws
                 st.stats["ws_connect_ms"] = round((time.monotonic() - t0) * 1000, 1)
                 # ADR 0010: listen on both legs is mono mixed with stock FreeSWITCH -> legs "mixed", channels 1
@@ -399,6 +492,8 @@ class Gateway:
                     "type": "start", "stream_id": st.id, "call_id": cfg["call_id"], "tenant_id": cfg["tenant_id"],
                     "mode": st.mode, "legs": legs, "sample_rate": st.rate, "channels": 1,
                     "encoding": "L16LE", "frame_ms": 20}))
+                if st.paused:  # before there was anybody to tell
+                    self.send_json(st, {"type": "pause", "reason": "pci"})
                 async for msg in ws:
                     if isinstance(msg, (bytes, bytearray)):
                         if st.mode == "bidirectional":
@@ -456,12 +551,16 @@ class Gateway:
             return
         st.closed = True
         self.send_json(st, {"type": "stop", "reason": reason})
-        await asyncio.sleep(0.05)
-        if st.ws is not None:
-            await st.ws.close()
-        if st.leg is not None:
-            await self.send_bye(st)
-        self.cleanup(st)
+        try:
+            await asyncio.sleep(0.05)
+            if st.ws is not None:
+                await st.ws.close()
+        except Exception as e:  # noqa: BLE001
+            log.warning("stream %s: websocket not closed: %s", st.id, type(e).__name__)
+        finally:  # the leg and its port go whatever the runtime does
+            if st.leg is not None:
+                await self.send_bye(st)
+            self.cleanup(st)
 
     def cleanup(self, st):
         st.closed = True
@@ -481,7 +580,9 @@ class Gateway:
             xs = sorted(xs)
             return xs[min(len(xs) - 1, int(len(xs) * p))] if xs else None
         rx, tx, dp = s["rx_gaps_ms"], s["tx_gaps_ms"], s["depth_ms"]
-        return {"stream_id": st.id, "mode": st.mode, "sample_rate": st.rate, "closed": st.closed, "end": st.end,
+        return {"stream_id": st.id, "call_id": st.cfg.get("call_id"), "tenant_id": st.cfg.get("tenant_id"), "target": st.cfg.get("target"), "leg": st.cfg.get("leg"),
+                "paused": st.paused,
+                "mode": st.mode, "sample_rate": st.rate, "closed": st.closed, "end": st.end,
                 "codec": st.leg.codec if st.leg else None, "l16_order": st.leg.order if st.leg else None,
                 "ws_connect_ms": s["ws_connect_ms"], "frames_to_ws": s["frames_to_ws"],
                 "frames_played": s["frames_played"], "frames_silence": s["frames_silence"],
@@ -520,31 +621,47 @@ class Gateway:
             if d:
                 st = d["stream"]
                 st.leg_bye = True
-                self.send_json(st, {"type": "stop", "reason": "hangup"})
-                await asyncio.sleep(0.05)
-                if st.ws is not None:
-                    await st.ws.close()
-                st.leg = d["leg"]
-                self.cleanup(st)
+                await self.hangup(st, "hangup")  # dialog removed above, no BYE back to peer
         elif method == "CANCEL":
-            self.reply(addr, hdrs, 200, "OK")
-            d = self.dialogs.pop(cid, None)
-            if d:
-                self.reply(addr, d["hdrs"], 487, "Request Terminated", cseq=d["hdrs"]["cseq"][0])
-                self.cleanup(d["stream"])
+            pending = self.pending_invites.get(cid)
+            if pending and pending["key"] == self.invite_key(h):
+                self.reply(addr, hdrs, 200, "OK")
+                if not pending["cancelled"]:
+                    pending["cancelled"] = True
+                    self.cleanup(pending["stream"])
+                    self.reply(addr, pending["hdrs"], 487, "Request Terminated")
+            elif cid in self.dialogs:
+                self.reply(addr, hdrs, 200, "OK")  # final INVITE response already sent, only BYE ends the call
+            else:
+                self.reply(addr, hdrs, 481, "Call/Transaction Does Not Exist")
         elif method == "OPTIONS":
             self.reply(addr, hdrs, 200, "OK")
         else:
             self.reply(addr, hdrs, 405, "Method Not Allowed")
 
+    @staticmethod
+    def invite_key(h):
+        """A CANCEL and a repeated INVITE belong to the INVITE with the same key (RFC 3261, 9.1 and 17.2.3)."""
+        return h("cseq").partition(" ")[0], h("via"), h("from"), h("to")
+
     async def on_invite(self, start, hdrs, h, body, addr):
         cid = h("call-id")
+        if cid in self.pending_invites:
+            pending = self.pending_invites[cid]
+            if pending["key"] != self.invite_key(h):
+                self.reply(addr, hdrs, 491, "Request Pending")
+            elif pending["cancelled"]:
+                self.reply(addr, hdrs, 487, "Request Terminated")
+            else:
+                self.reply(addr, hdrs, 100, "Trying")
+            return
         if cid in self.dialogs:  # retransmission
             self.reply(addr, hdrs, 200, "OK", body=self.dialogs[cid]["sdp"], to_tag=self.dialogs[cid]["tag"])
             return
         m = re.match(r"INVITE sip:zcgw-([0-9a-f-]{36})@", start)
         st = self.streams.get(m.group(1)) if m else None
-        if not st or st.leg is not None or time.monotonic() - st.created > STREAM_TTL_S:
+        taken = st and (st.leg is not None or any(p["stream"] is st for p in self.pending_invites.values()))
+        if not st or st.closed or taken or time.monotonic() - st.created > STREAM_TTL_S:
             self.reply(addr, hdrs, 404, "Not Found")
             return
         self.reply(addr, hdrs, 100, "Trying")
@@ -554,7 +671,8 @@ class Gateway:
             self.reply(addr, hdrs, 488, "Not Acceptable Here")
             return
         pts = mm.group(2).split()
-        rtpmap = dict(re.findall(r"(?m)^a=rtpmap:(\d+) ([^\s/]+/\d+)", body))
+        audio = re.split(r"(?m)^m=", body[mm.end():], maxsplit=1)[0]
+        rtpmap = dict(re.findall(r"(?m)^a=rtpmap:(\d+) ([^\s/]+/\d+)", audio))
         choice = None
         for want in (f"L16/{st.rate}", "L16/16000", "L16/8000", "PCMU/8000", "PCMA/8000"):
             for pt in pts:
@@ -567,15 +685,34 @@ class Gateway:
         if not choice:
             self.reply(addr, hdrs, 488, "Not Acceptable Here")
             return
-        dtmf_pt = next((int(p) for p, n in rtpmap.items() if n.lower().startswith("telephone-event")), None)
-        port = await self.open_rtp(st, cid, choice, (c.group(1), int(mm.group(1))), dtmf_pt)
+        # Only a payload type that this offer has for keys, with its own clock. Their length is read at 8000 Hz whatever that
+        # clock is: FreeSWITCH offers the stream's rate, but passes on the caller's units (a press of 2 s is 16000, measured).
+        dtmf_pt, dtmf_rate = next(
+            ((int(p), hz) for hz in (8000, choice[2]) for p in pts
+             if 96 <= int(p) <= 127 and rtpmap.get(p, "").lower() == f"telephone-event/{hz}"),
+            (None, 8000))
+        pending = {"stream": st, "key": self.invite_key(h), "hdrs": hdrs, "cancelled": False}
+        self.pending_invites[cid] = pending
+        try:
+            port = await self.open_rtp(st, cid, choice, (c.group(1), int(mm.group(1))), dtmf_pt)
+        finally:
+            self.pending_invites.pop(cid, None)
+        if pending["cancelled"]:
+            if port is not None:
+                self.cleanup(st)
+            return
+        if st.closed:  # DELETE may arrive while waiting for the RTP socket
+            if port is not None:
+                self.cleanup(st)
+            self.reply(addr, hdrs, 404, "Not Found")
+            return
         if port is None:
             self.reply(addr, hdrs, 503, "Service Unavailable")
             return
         codec, pt, rate = choice
         sdp = (f"v=0\r\no=zcgw {random.getrandbits(31)} 1 IN IP4 {RTP_IP}\r\ns=zc media gateway\r\n"
                f"c=IN IP4 {RTP_IP}\r\nt=0 0\r\nm=audio {port} RTP/AVP {pt}" + (f" {dtmf_pt}" if dtmf_pt else "") + "\r\n"
-               f"a=rtpmap:{pt} {codec}/{rate}\r\n" + (f"a=rtpmap:{dtmf_pt} telephone-event/8000\r\na=fmtp:{dtmf_pt} 0-15\r\n" if dtmf_pt else "")
+               f"a=rtpmap:{pt} {codec}/{rate}\r\n" + (f"a=rtpmap:{dtmf_pt} telephone-event/{dtmf_rate}\r\na=fmtp:{dtmf_pt} 0-15\r\n" if dtmf_pt else "")
                + "a=ptime:20\r\na=sendrecv\r\n")
         tag = "%08x" % random.getrandbits(32)
         self.dialogs[cid] = {"stream": st, "leg": st.leg, "hdrs": hdrs, "sdp": sdp, "tag": tag, "addr": addr,
@@ -666,11 +803,13 @@ async def http_handler(gw, reader, writer):
             elif method == "GET" and action == "stats":
                 status, out = 200, gw.summary(st)
             elif method == "POST" and action == "pause":
+                st.media_epoch += 1
                 st.paused = True
                 gw.send_json(st, {"type": "pause", "reason": (json.loads(body or b"{}").get("reason") or "pci")})
                 status, out = 200, {"ok": True}
             elif method == "POST" and action == "resume":
-                st.paused = False
+                if st.paused:
+                    st.paused, st.resumed = False, time.monotonic()
                 gw.send_json(st, {"type": "resume"})
                 status, out = 200, {"ok": True}
             elif method == "DELETE" and not action:

@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import type { ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Activity, AlertTriangle, Cable, Clock, Hash, MessageSquare, PhoneIncoming, PhoneOutgoing, Plus, Radio } from "lucide-react";
@@ -7,7 +8,8 @@ import { svc, useServiceAvailable } from "@/lib/svc";
 import type { Page } from "@/lib/types";
 import { relative } from "@/lib/format";
 import { cn } from "@/lib/cn";
-import { STATE, stateOf, type LinesOverview as Overview, type Trunk } from "@/lib/lines";
+import { useTrunkMonitor } from "./TrunkMonitor";
+import { type LinesOverview as Overview, type Trunk } from "@/lib/lines";
 import { SeriesChart, formatValue } from "@/components/charts/SeriesChart";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -67,28 +69,32 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
 
   const list = trunks ?? [];
   const enabled = list.filter((t) => t.enabled);
-  const up = enabled.filter((t) => stateOf(t)==="up").length;
-  const problems = enabled.filter((t) => ["down", "failed"].includes(stateOf(t)));
+  const feed=useTrunkMonitor(tid);
+  const working = enabled.filter((t) => feed.read(t).working).length;
+  const problems = enabled.filter((t) => ["down", "degraded"].includes(feed.read(t).state));
+  const faults = enabled.filter((t) => feed.read(t).fault);
+  const unknown = enabled.filter((t) => feed.read(t).state === "unknown").length;
   const chs = channels.data?.items ?? [];
   const chProblems = chs.filter((c) => c.enabled && (c.status === "down" || c.status === "degraded"));
   const t = overview.data?.totals;
+  const bad = faults.length > 0 || chProblems.some((c) => c.status === "down");
 
   return (
     <div className="space-y-6">
       {(problems.length > 0 || chProblems.length > 0) && (
-        <div role="alert" className="flex items-start gap-3 rounded-xl border border-danger/30 bg-danger/5 px-4 py-3 text-[13px]">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
+        <div role="alert" className={cn("flex items-start gap-3 rounded-xl border px-4 py-3 text-[13px]", bad ? "border-danger/30 bg-danger/5" : "border-warning/30 bg-warning/5")}>
+          <AlertTriangle className={cn("mt-0.5 h-4 w-4 shrink-0", bad ? "text-danger" : "text-warning")} />
           <div className="min-w-0 flex-1">
-            <span className="font-medium text-danger">{problems.length + chProblems.length === 1 ? "1 connection needs attention" : `${problems.length + chProblems.length} connections need attention`}: </span>
+            <span className={cn("font-medium", bad ? "text-danger" : "text-warning")}>{problems.length + chProblems.length === 1 ? "1 connection needs attention" : `${problems.length + chProblems.length} connections need attention`}: </span>
             {[...problems.map((p) => p.name), ...chProblems.map((c) => c.name)].join(", ")}
           </div>
         </div>
       )}
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-        <Tile icon={<Cable className="h-4 w-4" />} label="Confirmed up" value={trunks ? `${up} of ${enabled.length}` : "–"} tone={problems.length ? "danger" : enabled.length && up === enabled.length ? "success" : undefined} />
+        <Tile icon={<Cable className="h-4 w-4" />} label="Working" value={trunks ? `${working} of ${enabled.length}` : "–"} sub={unknown ? `${unknown} not checked yet` : undefined} tone={faults.length ? "danger" : enabled.length && working === enabled.length && !problems.length ? "success" : undefined} />
         <Tile icon={<Activity className="h-4 w-4" />} label="Outside calls, 24 h" value={t ? formatValue(t.attempted) : "–"} sub={t ? `${t.inbound} in · ${t.outbound} out` : undefined} />
-        <Tile icon={<Radio className="h-4 w-4" />} label="Answered (ASR)" value={t?.asr != null ? `${t.asr}%` : "–"} sub={t ? `${t.answered} of ${t.attempted}` : undefined} tone={t?.asr != null && t.attempted >= 10 && t.asr < 40 ? "danger" : undefined} />
+        <Tile icon={<Radio className="h-4 w-4" />} label="Connected (ASR)" value={t?.asr != null ? `${t.asr}%` : "–"} sub={t ? `${t.answered} of ${t.attempted}, menu calls included` : undefined} tone={t?.asr != null && t.attempted >= 10 && t.asr < 40 ? "danger" : undefined} />
         <Tile icon={<Clock className="h-4 w-4" />} label="Average talk (ACD)" value={t?.acd_sec != null ? formatValue(t.acd_sec, "seconds") : "–"} />
         <Tile icon={<Hash className="h-4 w-4" />} label="Phone numbers" value={numbers != null ? String(numbers) : "–"} />
       </div>
@@ -104,7 +110,7 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
             : (
               <SeriesChart
                 type="bar"
-                labels={overview.data!.hours.map((h) => new Date(h.hour).toLocaleTimeString([], { hour: "2-digit" }))}
+                labels={overview.data!.hours.map((h) => new Date(h.hour).toLocaleTimeString([], { timeZone: displayZone(), hour: "2-digit" }))}
                 series={[
                   { key: "in", label: "Incoming", values: overview.data!.hours.map((h) => h.inbound) },
                   { key: "out", label: "Outgoing", values: overview.data!.hours.map((h) => h.outbound) },
@@ -113,7 +119,7 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
             )}
         </Card>
         <Card className="p-5">
-          <h3 className="mb-3 text-[14px] font-semibold">Why calls weren't answered</h3>
+          <h3 className="mb-3 text-[14px] font-semibold">Why calls did not connect</h3>
           {overview.data?.failure_causes.length ? (
             <ul className="space-y-2.5">
               {overview.data.failure_causes.map((c) => {
@@ -140,7 +146,7 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
         ) : (
           <div className="divide-y divide-border">
             {list.map((tr) => {
-              const s = STATE[stateOf(tr)];
+              const s = feed.read(tr);
               return (
                 <button key={tr.id} type="button" onClick={() => onOpenTrunk(tr)} className="flex w-full items-center gap-3 py-2.5 text-left hover:bg-subtle/60" data-testid={`conn-${tr.name}`}>
                   <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", s.dot)} aria-hidden />
@@ -152,7 +158,7 @@ export function LinesOverview({ tid, trunks, numbers, isAdmin, onAdd, onOpenTrun
                     {liveOf(tr.id) ? `${liveOf(tr.id)!.total}${tr.max_channels ? ` / ${tr.max_channels}` : ""} in use` : tr.max_channels ? `${tr.max_channels} channels` : "No channel limit"}
                     {tr.status?.updated_at && tr.enabled && <span className="block">{relative(tr.status.updated_at)}</span>}
                   </span>
-                  <Badge tone={s.tone}>{stateOf(tr) === "accepting" ? "IP authentication" : s.label}</Badge>
+                  <span className={"text-xs font-semibold "+s.text}>{s.label}</span>
                 </button>
               );
             })}

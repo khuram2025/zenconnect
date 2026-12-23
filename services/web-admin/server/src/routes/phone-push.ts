@@ -26,8 +26,10 @@ export const subscription = z.object({
   })
 });
 const event=z.object({extension:z.string().regex(/^\d{3,6}$/),attempt:z.string().uuid(),
-  ringing:z.boolean(),seconds:z.number().int().positive().max(120)});
-type Offer={attempt:string;until:number};
+  ringing:z.boolean(),seconds:z.number().int().positive().max(120),
+  // What kind of call rings: the only thing about it that a lock screen may show.
+  source:z.enum(["direct","queue","group","campaign","callback"]).catch("direct")});
+type Offer={attempt:string;until:number;source:string};
 type Device={id:string;web_push:PushSubscription};
 const invalid=()=>new Problem(401,"pair_required","Connect this phone first.");
 const unavailable=()=>new Problem(503,"push_unavailable","Call alerts are unavailable. Try again later.");
@@ -41,7 +43,12 @@ export function phonePushRoutes(api:FastifyInstance,ctx:Ctx){
   const publicKey=process.env.PHONE_PUSH_PUBLIC_KEY, privateKey=process.env.PHONE_PUSH_PRIVATE_KEY;
   const subject=process.env.PHONE_PUSH_SUBJECT || ctx.cfg.publicUrl;
   const vapidDetails=publicKey && privateKey && subject ? {publicKey,privateKey,subject} : null;
-  const offers=new Map<string,Offer>();
+  // Calls ringing each extension now, oldest first. The app shows the latest one.
+  const offers=new Map<string,Offer[]>();
+  const drop=(key:string,attempt:string)=>{
+    const left=(offers.get(key)??[]).filter(o=>o.attempt!==attempt);
+    if(left.length) offers.set(key,left); else offers.delete(key);
+  };
   async function device(req:FastifyRequest){
     const token=req.sessionToken;
     if(!token) throw invalid();
@@ -64,7 +71,7 @@ export function phonePushRoutes(api:FastifyInstance,ctx:Ctx){
     if(TTL<1) return false;
     try {
       // No caller identity, tenant, phone credentials or pickup code on the lock screen.
-      await push.sendNotification(d.web_push,JSON.stringify(offer?{kind:"call",until:offer.until}:{kind:"test"}),
+      await push.sendNotification(d.web_push,JSON.stringify(offer?{kind:"call",until:offer.until,source:offer.source}:{kind:"test"}),
         {vapidDetails,TTL,urgency:"high",timeout:5500,topic:offer?"zc-incoming":"zc-test"});
       return true;
     } catch(err){
@@ -89,31 +96,31 @@ export function phonePushRoutes(api:FastifyInstance,ctx:Ctx){
           AND d.push_subscriber=s.id AND d.push_epoch=u.session_epoch AND NOT u.disabled
           AND (u.locked_until IS NULL OR u.locked_until<=now()) AND coalesce(e.apps_allowed,true)
           AND d.session_hash IS NOT NULL AND d.signed_out_at IS NULL`,[tid,ext])).rows);
-    if(offers.get(tid+":"+ext)===offer) await Promise.all(rows.map(d=>send(tid,d,offer)));
+    if(offers.get(tid+":"+ext)?.includes(offer)) await Promise.all(rows.map(d=>send(tid,d,offer)));
   }
   const off=ctx.bus.subscribe("zc.*.phone.offer",(_,env)=>{
     if(!vapidDetails || env.source!=="service/pbx-control" || env.type!=="zc.phone.offer") return;
     const parsed=event.safeParse(env.data);
     if(!parsed.success) return;
-    const {extension,attempt,ringing,seconds}=parsed.data;
+    const {extension,attempt,ringing,seconds,source}=parsed.data;
     const key=env.tenantid+":"+extension;
-    const prior=offers.get(key);
-    if(!ringing){ if(prior?.attempt===attempt) offers.delete(key); return; }
+    const prior=offers.get(key)??[];
+    if(!ringing) return drop(key,attempt);
     const until=Date.parse(env.time)+seconds*1000;
     const ttl=until-Date.now();
-    if(!Number.isFinite(ttl)||ttl<=0||ttl>125000||prior?.attempt===attempt) return;
-    const offer={attempt,until};
-    offers.set(key,offer);
-    setTimeout(()=>{if(offers.get(key)===offer)offers.delete(key);},ttl).unref();
+    if(!Number.isFinite(ttl)||ttl<=0||ttl>125000||prior.some(o=>o.attempt===attempt)) return;
+    const offer={attempt,until,source};
+    offers.set(key,[...prior.slice(-7),offer]);
+    setTimeout(()=>drop(key,attempt),ttl).unref();
     void notify(env.tenantid,extension,offer).catch(()=>api.log.warn("Call alert unavailable"));
   });
   api.addHook("onClose",async()=>{off();offers.clear();});
 
   api.get(path,async req=>{
     const {b,row}=await device(req);
-    const offer=offers.get(b.tid+":"+row.username);
+    const offer=offers.get(b.tid+":"+row.username)?.filter(o=>o.until>Date.now()).at(-1);
     return {publicKey:vapidDetails?.publicKey??null,enabled:!!row.web_push,
-      offer:row.web_push && offer && offer.until>Date.now()?offer:null};
+      offer:row.web_push && offer?offer:null};
   });
   api.post(path,async req=>{
     const {b,args,epoch}=await device(req);

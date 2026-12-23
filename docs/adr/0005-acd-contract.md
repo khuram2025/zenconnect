@@ -53,7 +53,7 @@ gets a call.
 | `reserved` | A contact is ringing at the agent (desktop shows "Ringing") | no |
 | `on_call` | Talking to a contact from a queue | no |
 | `wrap_up` | After-call work; ends after the queue's `wrap_up_seconds` or when the agent says ready | no |
-| `away` | Logged in, not ready. `reason`: `break`, `lunch`, `meeting`, `training`, `outbound` (working a dialer preview or manual outbound record), `other`, or set by the system: `no_answer` (missed an offer), `unregistered` (phone not registered when offered), `recovering` (ACD restarted mid-call) | no |
+| `away` | Logged in, not ready. `reason`: `break`, `lunch`, `prayer`, `meeting`, `training`, `outbound` (working a dialer preview or manual outbound record), `other`, or set by the system: `no_answer` (missed an offer), `unregistered` (phone not registered when offered), `recovering` (ACD restarted while the agent was ringing or in wrap-up, or their call could not be matched) | no |
 
 Allowed changes by people (agent for self, supervisor for anyone):
 `logged_out -> available | away`, `available | away | wrap_up -> available | away | logged_out`.
@@ -93,7 +93,9 @@ or at once if an offer fails); the reply says `pending: true`. Asking for
    answer within `ring_timeout_seconds + 5`, the contact goes back to the
    queue in its old place and the agent goes `away` with reason `no_answer`
    (or stays `available` if the queue's `no_answer_away` is false; for
-   `unregistered` the agent always goes `away`).
+   `unregistered` the agent always goes `away`). For `busy` the agent always
+   stays `available` and gets no voice offer for 10 s: pbx-control does not ring
+   an agent who is on any other call, and that is not a missed offer.
 8. **Overflow**: when a contact has waited `max_wait_seconds` (queue setting,
    or the smaller value sent with the enqueue), or the queue has no
    logged-in member and `overflow_when_no_agents` is set, the ACD sends the
@@ -303,6 +305,10 @@ requester would take as the reply. `ZC_CALL` should therefore capture
 | `GET /tenants/{tid}/wallboard` | supervisor (snapshot: queues with stats, agents with state, waiting contacts with caller number and name) |
 | `POST /tenants/{tid}/contacts` and `POST .../contacts/{id}/end` | service callers and tests: same as the NATS enqueue command / call end |
 
+With the company rule "supervisors see only the queues they supervise" (migration 115, ADR 0035 section 8), a
+supervisor gets only their queues, the agents of those queues and themselves, and the contacts of either. Any other
+queue or agent answers 404, also for `PUT .../agents/{id}/state`.
+
 The full schema is `services/acd/openapi.yaml`.
 
 ### 10. Data
@@ -319,8 +325,18 @@ exists.
 
 Live state (who is waiting, who is reserved) lives in the ACD's memory and is
 written through to `acd_agent_status` and `acd_contacts`. On restart the ACD
-reloads waiting contacts (offers in flight go back to waiting), and agents that
-were `reserved`, `on_call` or `wrap_up` come back as `away` / `recovering`.
+reloads waiting contacts (offers in flight go back to waiting) and connected
+calls. An agent whose saved status names a connected call comes back `on_call`
+on it, with the original time; others that were `reserved`, `on_call` or
+`wrap_up` come back as `away` / `recovering`.
+
+**Lost call events.** At start and every 30 seconds the ACD asks pbx-control
+which of the calls that are with agents still exist: request
+`zc.<tid>.pbx.cmd.calls_alive` `{call_ids}` (at most 200), reply
+`{"ok": true, "alive": [...]}`. A call missing from two answers in a row is
+ended. No answer, or an unclear one, ends nothing. When nobody can tell how long
+such a call lasted, `queue.contact.completed` has `talk_seconds` null.
+
 One ACD instance serves a tenant at a time; active/standby with a lease is
 later work (appliance HA).
 
@@ -398,6 +414,10 @@ after a `cancel_offer`.
 Queue statistics stay per queue across channels; a per-channel breakdown is
 later work.
 
+**Large ring_all queues.** pbx-control rings at most 50 targets per bridge
+command. A `ring_all` queue with more free members rings them 50 at a time,
+each round starting after the last member of the round before.
+
 ### 12. Queue targets (build plan P1-10, migration 073)
 
 - `acd_queues.service_level_goal_pct` (numeric 5,2, nullable, above 0 and at most 100) is the share to answer
@@ -412,6 +432,59 @@ later work.
   `abandon_limit_pct`, `supervisor_extensions`, `at`. The console flags the queue on the wallboard and in
   Analytics and shows supervisors a banner. E-mail for these events is later work (pbx-control's
   `queue_notify` is per contact).
+
+### 14. Predictive routing (improvement plan phase 6, migration 176)
+
+Off for every queue until a company switches it on. When a new caller could go to more than one free agent, the
+ACD may choose the agent with whom calls like this one have gone best, instead of the queue's `strategy`.
+
+- **What it may do.** It only chooses among the agents sections 4 and 11 allow (membership, skills, bullseye,
+  sticky agent). It never changes which caller is next and never holds a caller for a better agent. So it matters
+  when agents wait for calls, and does nothing while callers wait for agents.
+- **Normal routing decides** when the mode is off, there is no ready model or it is older than 48 hours, fewer than
+  two agents are free, the first offer was not answered, for callbacks and digital contacts, and when the model
+  expects less than 0.01 (of 1) to gain. `ring_all` queues cannot use it. An agent who answered more than 1.5 times
+  the average of the queue's logged-in agents plus 3 calls today is not suggested, so the best agents do not get
+  everybody's calls.
+- **What it learns from.** The queue's completed inbound calls of the last 180 days (at most 100,000) joined with
+  `rpt_conversations`: agent, `intent`, `language`, the caller's `contact_key` (a per-company hash) and the result.
+  `predictive_goal` says what a good result is: `resolution` (first-contact resolution, once the repeat window has
+  passed) or `satisfaction` (survey rating). Caller names, recordings and transcripts are not used. No AI
+  provider is involved and nothing leaves the server.
+- **The model** (`internal/predict`) adds up the queue's average, what is usual for the reason and language and for
+  this caller, and what the agent adds overall, for the reason, for the language and with this caller before. Each
+  part is pulled towards zero by how little evidence there is. Before it is used it must predict the newest fifth of
+  the calls better with the agent than without (one-sided 95%). It needs 500 calls and two agents with 30 each.
+  Otherwise the queue stays on normal routing and says why (`not_enough_calls`, `few_agents`, `no_gain`).
+- **Training** runs in the ACD when a queue is switched on, after a restart and every 12 hours. The model lives in
+  memory only. `acd_predictive_models` keeps the latest run's figures, nothing about callers. After a customer's
+  data is erased (ADR 0034) the next training no longer knows them.
+- **Measuring.** `shadow` records what the model would do and changes nothing. With `on`,
+  `predictive_control_pct` of the callers (default 20, picked at random) still get normal routing. Each choice is a row
+  in `acd_routing_decisions`: arm, normal agent, suggested agent, predicted scores. `GET .../queues/{id}/predictive`
+  compares the arms on the calls where the two would choose differently, by what happened afterwards, with a 95%
+  interval. The control share also keeps every agent getting some of every kind of call, which the model needs to
+  keep learning.
+- **People.** Scores are for routing only: no screen or API ranks agents by them. Laws on automated decisions at
+  work differ by country. The EU AI Act, for example, lists systems that allocate tasks based on individual behaviour
+  as high-risk (Annex III, point 4). A company should check its duties, and tell its agents, before switching this on.
+
+### 15. What waiting callers are told (improvement plan phase 3, migration 155)
+
+- Queue fields: `announce_position`, `announce_wait`, `announce_hold_message` (all false by default),
+  `announce_interval_seconds` (0 = once, or 20-600, default 60; counted from the end of the last one),
+  `announce_languages` (`caller` = the caller's language, else `prompt_language`; `both` = that one, then the
+  other) and `comfort_prompts` (at most 14 recording names, played in turn after `comfort_prompt`).
+- The enqueue reply's `media` carries `comfort_prompts` and `announce {position, wait, hold_message,
+  interval_seconds, languages}`; `announce` is left out when all three are off.
+- Just before each announcement pbx-control asks `zc.<tid>.queue.cmd.position {call_id}`. Reply: `{ok, contact_id,
+  queue_id, status: waiting|offered, position, expected_wait_seconds}` or `{ok: false, code: "not_waiting"}`.
+  Nothing is said while an agent's phone rings (`offered`), and a caller is never told a worse place than before.
+- `expected_wait_seconds` = place in line x average handling time (last 50 calls, talk + wrap-up) / agents working
+  in the queue. An agent who also serves other queues with waiting callers counts for a part. It is `null`, and
+  not spoken, with fewer than three finished calls to go by or no working agent.
+- The spoken sentences ship with pbx-provisioner (`sounds/<lang>/queue/<name>.wav`, texts in `sounds/texts/`), one
+  whole sentence per number, English and Arabic. `services/pbx-control/queueannounce.py` lists the names.
 
 ## Consequences
 

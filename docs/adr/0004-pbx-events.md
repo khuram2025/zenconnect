@@ -171,6 +171,11 @@ Request fields: `from_extension`, `to_number`,
   tenant's dial plan.
 - The reply comes once the first leg rings:
   `{ok:true, call_id}`.
+- With several registered phones on `from_extension`, all of them ring and the
+  reply has no `call_id`: the call is the channel of the phone that answers.
+  Match its events by `origin.record_id`. `call.started` then comes when a phone
+  answers. If none answers, one `call.started` / `call.ended` pair is published
+  and no `cdrs` row is written.
 - Errors:
   - `unknown_extension`: `from_extension` is not an extension of this tenant;
   - `no_route`: `to_number` is not one of the tenant's extensions (there are
@@ -259,14 +264,41 @@ common at first; the dialer treats `unknown` as a live answer.
   hangs up and `play` plays `prompt` and then hangs up. On `human` and
   `unknown` the call goes to the queue.
 
-**Agent desktop commands** (added 2026-12-03). web-admin publishes these with no reply:
-`zc.<tid>.pbx.cmd.set_state | answer | hold | resume | hangup | transfer`. Each carries
-`{agent_extension, state?, call_id? (or call_uuid), target?}`. pbx-control handles them as follows:
+**Agent desktop commands** (added 2026-12-03, replies added 2026-12-22). web-admin requests
+`zc.<tid>.pbx.cmd.set_state | answer | hold | resume | hangup | transfer | payment_start | payment_end`. Each carries
+`{agent_extension, state?, call_id? (or call_uuid), target?}` and is answered `{ok: true}` or
+`{ok: false, code, message}`, so the screen reports what happened. pbx-control handles them as follows:
 - `set_state` becomes `zc.<tid>.queue.cmd.agent_state` at the ACD. `available` and `away` pass through
   as they are, and `offline` becomes `logged_out`.
 - `hangup`, `hold`, `resume` and `transfer` (to an extension) act on the call. The call must belong
-  to this tenant.
-- `answer` is ignored, because the phone answers.
+  to this tenant, and `agent_extension` must be on it now: the extension that placed it or the one it is
+  bridged to. Anyone else gets `not_your_call`, also an agent who already transferred it away.
+- `payment_start` and `payment_end` do what `call.cmd.pci_pause` and `pci_resume` do (section 4), for an agent who is on the
+  call, and answer with the same codes. Nothing records who began a payment pause: only the agent's own "payment finished"
+  sends `payment_end`; a resume of the recording never ends it.
+- `answer` is refused (`unsupported`), because the phone answers.
+
+**`zc.<tid>.call.cmd.monitor`** (supervisor listen, whisper, barge; ADR 0060, added 2026-12-22). Only web-admin sends
+it, after it has checked the company's rule and written the record:
+`{monitor_id, call_id, agent_extension, supervisor_extension, mode, notify_agent}`. `mode` is `listen`, `whisper` or `barge`. The
+same `monitor_id` again changes the mode. Answer: `{ok: true, monitor_id, state, mode}`, or `{ok: false, code, message}` with `code`
+`invalid`, `agent_left`, `own_call`, `payment`, `unknown_extension`, `unregistered`, `busy`, `no_answer`, `rejected`, `not_answered`,
+`call_gone` or `failed`, or one of the codes for a call of another company or a finished call (section 4).
+- `zc.<tid>.call.cmd.monitor_stop` `{monitor_id}` takes the supervisor off the call; it is fine to repeat it.
+  `{ok: false, code: "failed"}`: the hangup is not confirmed yet; pbx-control goes on trying.
+- `zc.<tid>.call.cmd.monitor_list` `{}` answers `{ok: true, monitors: [{monitor_id, call_id, state, mode}]}`.
+- `zc.<tid>.monitor.leg` (event, core NATS only) `{monitor_id, call_id, state, mode, reason}`: `state` is `active`, `paused` (a payment) or
+  `ended`. It is not a `call.*` event, because agents' screens follow those and the company decides whether agents are told.
+- The supervisor's leg has no `cdrs` row and no `call.*` events of its own.
+
+**`zc.<tid>.phone.offer`** (published by pbx-control for the phone app's call alerts; no reply)
+
+`{attempt, extension, ringing, seconds, source}`: a call is ringing (`ringing: true`) or has stopped
+ringing (`false`) for this extension. `source` is `direct`, `queue`, `group`, `campaign` or `callback`. There is
+no caller number in it. web-admin turns it into a push message to the paired web phones of that extension, whose
+app then registers and asks for the call by its `attempt`. pbx-control accepts one app per attempt, only for an
+extension the call was offered to and only while it rings; see `services/pbx-control/phonealerts.py` and
+`services/web-admin/docs/phone-web-app.md`.
 
 **`zc.<tid>.pbx.cmd.device_check_sync`** (desk-phone config push)
 
@@ -324,6 +356,11 @@ Request fields: `call_id`, `mode` (`listen` | `bidirectional`), `legs`
 
 Reply: `{ok, stream_id, channels: 1, legs}` (`legs` is `mixed` for listen on both legs).
 
+`legs: agent` hears the agent who is connected at that moment. Without one the reply is
+`invalid`, and the stream ends when that agent is connected to anybody else, also for a
+consultation. FreeSWITCH ends it by itself while pbx-control is down, and pbx-control checks
+the streams that the gateway still has when it starts or its event socket comes back.
+
 - **bidirectional** (only `legs: caller`): the caller is bridged to a gateway
   leg (dial plan `zc_media_gw`, L16 at `sample_rate`, RTP on loopback) and
   talks to the runtime.
@@ -368,17 +405,55 @@ Request fields: `call_id`.
   `uuid_record mask`, or unmasked on resume.
 - Every stream on the call gets `{type: "pause", reason: "pci"}`, or
   `{type: "resume"}`.
-- While paused, no audio frames and no DTMF reach any stream.
-- Reply: `{ok, recording_masked, streams}`.
+- While paused, no audio frames and no DTMF reach any stream. A stream that starts during a pause is paused
+  before it hears anything; when that is not confirmed it does not start (`pci_paused`).
+- A listening supervisor hears silence, or is taken off the call when that is not confirmed (ADR 0060).
+- All of this holds for the call and for every leg it is connected to: its recordings, streams and supervisors, also when
+  FreeSWITCH connects it to another leg during the pause. `zc_pci_owner` on a channel says that the payment is taken there,
+  `zc_pci_legs` which other legs it hides, `zc_pci_by` which payments hold a leg, `zc_pci_joined` that a leg was connected only after the payment began, `zc_pci_tenant` whose call it is (the customer's leg of a
+  call that an agent placed has no `zc_tenant_id`).
+- Two connected legs can each have a payment. The first `pci_resume` then answers `still_paused` with `failed:
+  ["other_payment"]` and shows nothing; the other one ends the pause for both. A leg that takes a payment in another call
+  by now stays hidden there.
+- Reply: `{ok, recording_masked, streams}`. `ok` means that everything above confirmed it. Otherwise
+  `{ok: false, code, message, failed, ...}`, where `failed` names the parts that did not (`marker`,
+  `supervisor`, `recording`, `leg`: the marker or a recording on another leg, `stream`). Whoever asks for a payment shows the failure and does not ask for card details
+  until a repeated `pci_pause` answers `ok`. The call itself goes on.
+  - `not_hidden`: the pause may not hold everywhere. Everything that could be hidden is.
+  - `monitored`: only the hangup of a supervisor's phone is not confirmed yet, so somebody may still hear the call.
+  - `still_paused`: a resume was not confirmed, so everything is hidden again. Repeat the resume.
+  A resume clears the marker first and asks for nothing else until that is confirmed. Supervisors and screen
+  recording go on last. Changes on one call wait for each other, also with a stream or recording that starts.
+- Whoever gives up a payment after a pause that failed sends `pci_resume`: the screen stays off until one is confirmed.
+- A recording that starts during a pause is masked at once, without waiting for another change. When that is refused or not
+  answered it is stopped, and when that fails too both are repeated until one works, the payment ends or the call does.
 
 **`call.recording_ready`**
 
-Data: `{call_id, path, duration_sec, channels}`.
+Data: `{call_id, path, duration_sec, channels, started_at}`. `started_at` is when the sound begins.
 
 - `path` is relative to the named volume `zc_recordings`. FreeSWITCH writes
   it; consumers mount it read-only at `/recordings`.
 - FreeSWITCH files are owned by gid 101 with directory mode 750, so consumers
   must use `group_add: ["101"]`.
+
+**`call.payment_pause`** (event)
+
+Data: `{call_id, paused, confirmed, at}`, for every `pci_pause` and every confirmed `pci_resume`, whether or not the call is recorded. Screen recording
+(ADR 0169) stops on it. It is sent after everything else the command does, because sending waits for NATS; `at` of a
+pause is when the command arrived. A pause that failed on the way is announced too, with `confirmed: false`. A resume that was
+not confirmed is not announced as an end; when the call may be heard after it (`not_hidden`), it is announced as
+`paused: true, confirmed: false`. A recording that begins during a confirmed pause and can be neither masked nor stopped is
+announced in the same way, and with `confirmed: true` once it is, unless pbx-control has restarted since the pause (then only a new pause says so). The agent desktop shows from this event whether card details may be asked for.
+
+When the customer is transferred during the pause, pbx-control makes the pause again for the new leg and sends the event with
+`extension`, the agent who has them now; `confirmed` says whether all of it was confirmed. On a call that an agent placed, the
+customer goes on under the id of their own leg, and `ended: true` comes with the end of that leg, which has no `call.ended`.
+
+**`zc.<tid>.call.cmd.parties`**
+
+Request fields: `call_id`. Reply: `{ok, extensions, pci}`: the company's extensions that are on the call at this
+moment, and whether a payment pause holds. Read-only; `call_gone` when the call is over.
 
 **`call.transfer` target types (new):**
 

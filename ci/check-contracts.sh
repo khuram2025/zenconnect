@@ -7,6 +7,10 @@
 #               docs/migrations-draft/ do not reuse an applied number
 #   identity    ADR 0025: no shared static AI gateway token anywhere; every service that calls the
 #               gateway on its own has a signing key wired in the stack file
+#   limits      every service's database pool fits max_connections and the database's memory limit, and
+#               the session store never evicts a sign-in (ci/check-limits.mjs)
+#   load test   the load tests' own verdicts are right: no pass for failed calls or silent consoles (tests/load/test_*.py)
+#   nightly     every tests/*_test.sh has a place in the nightly run or a reason to stay out (tests/nightly.list)
 # Needs node (npx) and python3 with PyYAML (installed into a throw-away venv when missing).
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -21,12 +25,13 @@ n=0
 for f in services/*/openapi.yaml services/*/openapi-*.json; do
   [ -e "$f" ] || continue
   n=$((n + 1))
-  out=$(npx --yes "$REDOCLY" lint "$f" --extends=minimal --format=stylish 2>&1)
-  errs=$(grep -cE '^\s+[0-9]+:[0-9]+\s+error' <<<"$out" || true)
-  if [ "$errs" != 0 ]; then
-    bad "openapi: $f has $errs error(s)"; grep -E '^\s+[0-9]+:[0-9]+\s+error' <<<"$out" | head -20
+  # its exit code decides: the text has colors, and there is none when the tool itself is missing
+  if ! out=$(npx --yes "$REDOCLY" lint "$f" --extends=minimal --format=stylish 2>&1); then
+    out=$(sed 's/\x1b\[[0-9;]*m//g' <<<"$out")
+    bad "openapi: $f did not pass"; grep -E '^ +[0-9]+:[0-9]+ +error' <<<"$out" | head -20 || tail -n 5 <<<"$out"
   fi
 done
+[ "$n" -gt 0 ] || bad "openapi: no service specs found"
 [ $failed = 0 ] && ok "openapi: $n service specs are valid"
 
 # --- migrations ------------------------------------------------------------------------------
@@ -88,6 +93,16 @@ sys.exit(1 if problems else 0)
 PY
 then bad "identity: stack file breaks ADR 0025 (see above)"; id_failed=1; fi
 [ $id_failed = 0 ] && ok "identity: no static gateway token; signing keys wired for every gateway caller"
+
+# --- limits that only add up across services -------------------------------------------------
+if out=$(node ci/check-limits.mjs); then ok "$out"; else echo "$out"; bad "limits: the stack file's limits do not fit the services (see above)"; fi
+
+# --- load test client ------------------------------------------------------------------------
+if out=$(cd tests/load && python3 -m unittest test_console test_calls_load 2>&1); then ok "load test: the checks of both load tests pass"; else echo "$out"; bad "load test: tests/load measures wrongly (see above)"; fi
+
+# --- nightly run -----------------------------------------------------------------------------
+if out=$(bash ci/nightly.sh check); then ok "$out"; else echo "$out"; bad "nightly: tests/nightly.list is out of step with tests/"; fi
+if out=$(bash ci/safe-output.sh check); then ok "$out"; else echo "$out"; bad "test output: the filter for job logs is broken (see above)"; fi
 
 # P7-01: the acceptance journey map names only checks and browser tests that exist.
 if out=$(bash tests/journeys_test.sh --lint 2>&1); then ok "$out"; else echo "$out"; bad "journeys: tests/journeys/journeys.json is out of step with the tests"; fi

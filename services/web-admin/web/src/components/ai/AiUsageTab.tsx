@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useEffect, useMemo, useState } from "react";
 import { Download, Plus, Save, Trash2, Wallet } from "lucide-react";
 import { ApiError, errorText, isMissing } from "@/lib/api";
@@ -54,7 +55,7 @@ export function AiUsageTab({ tid }: { tid: string }) {
   const maxCost = Math.max(0.0001, ...rows.map((r) => r.cost_usd));
   const company = usage.data?.budgets.find((b) => b.scope === "company");
   const stopped = usage.data?.budgets.filter((b) => b.stopped) ?? [];
-  const resets = usage.data ? new Date(usage.data.today.resets_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+  const resets = usage.data ? new Date(usage.data.today.resets_at).toLocaleTimeString([], { timeZone: displayZone(), hour: "2-digit", minute: "2-digit" }) : "";
   const saveErr = save.error instanceof ApiError ? save.error : null;
   const canEdit = !!budgets.data?.can_edit;
 

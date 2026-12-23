@@ -248,22 +248,28 @@ class AgentCatalog:
     # They come before the file's agents of the same id.
     registry: dict[str, dict[str, tuple[int, Agent]]] = field(default_factory=dict)
 
+    disabled_files: set[tuple[str, str]] = field(default_factory=set)
+    paused: set[tuple[str, str]] = field(default_factory=set)
+
     def agent(self, tenant_id: str, agent_id: str) -> Agent | None:
         hit = self.registry.get(tenant_id, {}).get(agent_id)
         if hit:
             return hit[1]
+        if (tenant_id, agent_id) in self.disabled_files or (tenant_id, agent_id) in self.paused:
+            return None
         for key in (tenant_id, "default"):
             a = self.tenants.get(key, {}).get(agent_id)
             if a:
                 return a
         return None
 
-    def agents_for(self, tenant_id: str) -> dict[str, tuple[Agent, str, int | None]]:
+    def agents_for(self, tenant_id: str, *, include_disabled: bool = False) -> dict[str, tuple[Agent, str, int | None]]:
         """Every agent a company can use: (agent, source "file" or "registry", registry version)."""
         out: dict[str, tuple[Agent, str, int | None]] = {}
         for key in ("default", tenant_id):
             for aid, a in self.tenants.get(key, {}).items():
-                out[aid] = (a, "file", None)
+                if include_disabled or self.agent(tenant_id, aid) is not None:
+                    out[aid] = (a, "file", None)
         for aid, (version, a) in self.registry.get(tenant_id, {}).items():
             out[aid] = (a, "registry", version)
         return out

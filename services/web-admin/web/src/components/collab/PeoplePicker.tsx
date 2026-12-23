@@ -106,7 +106,7 @@ export function PeoplePicker({
                   <span className="block truncate text-[13.5px] font-medium">{p.display_name}{p.extension && <span className="ml-1.5 font-mono text-[11.5px] text-muted-fg">{p.extension}</span>}</span>
                   <PresenceLabel p={p.presence} userId={p.user_id} className="text-[12px]" />
                 </span>
-                <span className={cn("flex h-5 w-5 items-center justify-center rounded-md border", on ? "border-primary bg-primary text-white" : "border-input")}>{on && <Check className="h-3.5 w-3.5" />}</span>
+                <span className={cn("flex h-5 w-5 items-center justify-center rounded-md border", on ? "border-primary bg-primary text-primary-fg" : "border-input")}>{on && <Check className="h-3.5 w-3.5" />}</span>
               </button>
             </li>
           );

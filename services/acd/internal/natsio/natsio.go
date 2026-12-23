@@ -253,6 +253,39 @@ func (b *Bus) request(ctx context.Context, oc outCommand) string {
 	return ""
 }
 
+// callsAliveTimeout is longer than RequestTimeout: pbx-control looks up to 200
+// calls one by one.
+const callsAliveTimeout = 5 * time.Second
+
+// CallsAlive asks pbx-control which of these calls still exist
+// (zc.<tid>.pbx.cmd.calls_alive, at most 200). ok is false when there is no
+// clear answer; nothing may then be concluded about any of them.
+func (b *Bus) CallsAlive(ctx context.Context, tid string, callIDs []string) (alive []string, ok bool) {
+	env, err := NewEnvelope(tid, "pbx.cmd.calls_alive", "", "", map[string]any{"call_ids": callIDs})
+	if err != nil {
+		return nil, false
+	}
+	body, _ := json.Marshal(env)
+	rctx, cancel := context.WithTimeout(ctx, callsAliveTimeout)
+	defer cancel()
+	msg, err := b.NC.RequestWithContext(rctx, "zc."+tid+".pbx.cmd.calls_alive", body)
+	if err != nil {
+		return nil, false
+	}
+	return decodeCallsAlive(msg.Data)
+}
+
+func decodeCallsAlive(b []byte) ([]string, bool) {
+	var r struct {
+		OK    bool      `json:"ok"`
+		Alive *[]string `json:"alive"` // nil when missing or null, which is not "none"
+	}
+	if err := json.Unmarshal(b, &r); err != nil || !r.OK || r.Alive == nil {
+		return nil, false
+	}
+	return *r.Alive, true
+}
+
 // ---------------------------------------------------------------------------
 // Commands served by the ACD
 // ---------------------------------------------------------------------------
@@ -323,6 +356,14 @@ func HandleCommand(ctx context.Context, m Engines, subject string, body []byte) 
 			return CommandReply{Code: "invalid", Message: "call_id or contact_id is required"}
 		}
 		return e.RequestCallback(req.CallID, req.ContactID)
+	case "position":
+		var req struct {
+			CallID string `json:"call_id"`
+		}
+		if err := strictDecode(env.Data, &req); err != nil || req.CallID == "" {
+			return CommandReply{Code: "invalid", Message: "call_id is required"}
+		}
+		return e.CallerPosition(req.CallID)
 	case "stats":
 		var req struct {
 			QueueID string `json:"queue_id"`

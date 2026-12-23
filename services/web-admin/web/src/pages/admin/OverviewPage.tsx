@@ -1,3 +1,7 @@
+import { word } from "@/lib/words";
+import { fromServer } from "@/i18n";
+import { displayZone, zoneName } from "@/lib/zone";
+import { answerRate } from "@server/lib/call-outcome";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import * as Dialog from "@radix-ui/react-dialog";
@@ -10,18 +14,24 @@ import {
 import { api } from "@/lib/api";
 import { useTenantId, useMe, rolesIn, tenantPath } from "@/lib/session";
 import { useLive, useNow, type LiveCall, type QueueStat } from "@/lib/live";
-import { duration, relative, shortDuration } from "@/lib/format";
+import { emergencyAlerts } from "@server/live/projection";
+import { EmergencyBanner } from "@/components/EmergencyBanner";
+import { duration, relative, shortDuration, time as clock } from "@/lib/format";
 import { SERVICE_LABEL, svc } from "@/lib/svc";
-import { type Trunk, stateOf, STATE } from "@/lib/lines";
+import type { Trunk } from "@/lib/lines";
+import { useTrunkMonitor } from "@/components/lines/TrunkMonitor";
 import { useGettingStarted } from "@/lib/getting-started";
 import "./overview.css";
 
 export interface Overview {
   tenant: { id: string; name: string; slug: string; sip_domain: string | null; created_at: string };
   counts: { extensions: number; users: number; agents: number };
-  today: { calls: number; answered: number; avg_talk_seconds: number; talk_seconds: number };
+  /** The zone "today" and the hours below are in: the company's own, else the one the console asked for. */
+  time_zone: string;
+  /** menu_only: calls that only reached the phone menu, neither answered nor missed (server lib/call-outcome.ts). */
+  today: { calls: number; answered: number; menu_only: number; avg_talk_seconds: number; talk_seconds: number };
   hourly: Array<{ hour: number; calls: number }>;
-  recent_calls: Array<{ id: string; caller_id_number: string | null; destination_number: string | null; start_stamp: string; billsec: number; hangup_cause: string | null; answered: boolean }>;
+  recent_calls: Array<{ id: string; caller_id_number: string | null; destination_number: string | null; start_stamp: string; billsec: number; hangup_cause: string | null; answered: boolean; menu_only: boolean }>;
 }
 
 type Service = { name:string; available:boolean };
@@ -74,11 +84,11 @@ function Traffic({data}:{data?:Overview}){
     </Heading>
     {bins.length?<><div className="ov-chart-note">
       <span><b>{fmt(total)}</b> calls in {hours} hours</span>
-      <span aria-live="polite">{picked?time(picked.hour)+" · "+fmt(picked.calls)+" calls":best&&peak?"Peak "+fmt(peak)+" at "+time(best.hour):"No calls"} · UTC</span>
+      <span aria-live="polite">{picked?time(picked.hour)+" · "+fmt(picked.calls)+" calls":best&&peak?"Peak "+fmt(peak)+" at "+time(best.hour):"No calls"} · {zoneName(data?.time_zone)}</span>
     </div>
     <div className="ov-plot" onMouseLeave={()=>select(null)}>
       {[0,1,2,3,4].map(n=><div key={n} className="ov-gridline" style={{bottom:n*25+"%"}}><span>{fmt(n*top/4)}</span></div>)}
-      {bins.map((b,i)=><button key={b.hour} type="button" aria-label={time(b.hour)+" UTC, "+b.calls+" calls"}
+      {bins.map((b,i)=><button key={b.hour} type="button" aria-label={time(b.hour)+", "+b.calls+" calls"}
         onFocus={()=>select(b.hour)} onBlur={()=>select(null)} onMouseEnter={()=>select(b.hour)} onClick={()=>select(b.hour)}
         data-picked={picked===b} data-current={i===bins.length-1}>
         <i style={{height:b.calls?Math.max(2,b.calls/top*100)+"%":"2px"}} data-empty={!b.calls}/>
@@ -102,7 +112,7 @@ function Health({items,checked,tid,admin}:{items?:Service[];checked:number;tid:s
         <span>{issue?<CircleAlert size={24}/>:<CheckCircle2 size={24}/>}</span>
       </div>
       <div><strong>{up} of {services.length} services reachable</strong>
-        <small>{issue?issue+" unavailable · Check details":"Last checked "+new Date(checked).toISOString().slice(11,19)+" UTC"}</small></div>
+        <small>{issue?issue+" unavailable · Check details":"Last checked "+clock(checked)}</small></div>
     </div>
     <Dialog.Root>
       <Dialog.Trigger asChild><button className="ov-services" aria-label="View individual service checks">
@@ -135,7 +145,7 @@ function Active({calls,tid}:{calls:LiveCall[];tid:string}){
     <div className="ov-scroll">
     {calls.map(c=><div key={c.call_uuid} className="ov-live-row">
       <b dir="auto">{c.caller_id_number||c.caller_name||"Unknown caller"}</b>
-      <span>{c.direction}</span>
+      <span>{word(c.direction)}</span>
       <span>{[c.queue&&clean(c.queue),c.agent_extension&&"Ext "+c.agent_extension].filter(Boolean).join(" · ")||"—"}</span>
       <span className={"ov-pill "+(c.state==="talking"?"ov-good":"ov-warn")}>{states[c.state]}</span>
       <time title="Time since call started">{duration((now-c.started_at)/1000)}</time>
@@ -147,24 +157,25 @@ function Active({calls,tid}:{calls:LiveCall[];tid:string}){
 function Trunks({tid,items,usage}:{tid:string;items?:Trunk[];usage?:Usage[]}){
   const list=items??[];
   const enabled=list.filter(t=>t.enabled);
-  const failed=enabled.filter(t=>["down","failed"].includes(stateOf(t)));
+  // The same status as the Lines page: a trunk that carries calls works, and an unchecked one is not a fault.
+  const feed=useTrunkMonitor(tid);
+  const failed=enabled.filter(t=>feed.read(t).fault);
   return <section className="ov-card" data-testid="sip-trunks">
     <Heading icon={Cable} title="SIP trunks"><Go tid={tid} to="lines?tab=trunks">View trunks</Go></Heading>
     {!items?<Hint>Trunk status unavailable</Hint>:!list.length?<Hint>No SIP trunks configured</Hint>:<>
       <div className="ov-caption"><span>{enabled.length} of {list.length} enabled</span><span>{list.reduce((n,t)=>n+Number(t.did_count),0)} DIDs</span></div>
       <div className="ov-scroll">{list.map(t=>{
-        const state=stateOf(t);
+        const {state,label,detail}=feed.read(t);
         const live=usage?.find(l=>l.trunk_id===t.id)?.live;
-        const label=state==="off"?"Disabled":state==="accepting"?"IP auth":state==="pending"?"Pending":STATE[state].label;
-        const tone=state==="up"?"ov-good":state==="down"||state==="failed"?"ov-bad":state==="registering"?"ov-warn":"";
+        const tone=state==="up"?"ov-good":state==="down"?"ov-bad":state==="degraded"?"ov-warn":"";
         return <Link key={t.id} className="ov-trunk" to={tenantPath(tid,"lines?tab=trunks&health="+encodeURIComponent(t.id))}>
           <div><b>{t.name}</b><small>{t.transport.toUpperCase()} · {t.did_count} DID{t.did_count===1?"":"s"}{t.is_default_outbound?" · Default":""}</small>
             <small>{t.enabled?(live?live.total+" channels in use":"Usage unavailable")+(t.max_channels?" · "+t.max_channels+" max":""):t.max_channels?t.max_channels+" channels configured":"No channel limit set"}</small>
           </div>
-          <span className={"ov-pill "+tone} title={state==="accepting"?"IP authentication without a registration check":STATE[state].label}>{label}</span><ChevronRight size={15}/>
+          <span className={"ov-pill "+tone} title={detail}>{label}</span><ChevronRight size={15}/>
         </Link>;
       })}</div>
-      {!!failed.length&&<div className="ov-caption ov-bad">{failed.length} enabled trunk{failed.length===1?" is":"s are"} down or failed</div>}
+      {!!failed.length&&<div className="ov-caption ov-bad">{failed.length} enabled trunk{failed.length===1?" is":"s are"} down</div>}
       {!enabled.length&&<div className="ov-caption">No carrier trunk is enabled for external calls.</div>}
     </>}
   </section>;
@@ -193,11 +204,12 @@ function Recent({data,tid,canMonitor}:{data?:Overview;tid:string;canMonitor:bool
     <Heading icon={Clock3} title="Recent calls">{canMonitor&&<Go tid={tid} to="calls">Call history</Go>}</Heading>
     {!data?<Hint>Call history unavailable</Hint>:!data.recent_calls.length?<Hint>No calls recorded yet</Hint>:
       data.recent_calls.map(c=>{
-        const status=c.answered?"Answered":c.hangup_cause==="USER_BUSY"?"Busy":c.hangup_cause==="CALL_REJECTED"?"Declined":"Unanswered";
-        const row=<><span className={"ov-call-icon "+(c.answered?"ov-good":"ov-bad")}>{c.answered?<PhoneIncoming size={15}/>:<PhoneMissed size={15}/>}</span>
+        const status=c.answered?"Answered":c.menu_only?"Menu only":c.hangup_cause==="USER_BUSY"?"Busy":c.hangup_cause==="CALL_REJECTED"?"Declined":"Unanswered";
+        const tone=c.answered?"ov-good":c.menu_only?"":"ov-bad";
+        const row=<><span className={"ov-call-icon "+tone}>{c.answered||c.menu_only?<PhoneIncoming size={15}/>:<PhoneMissed size={15}/>}</span>
           <span className="ov-numbers"><bdi>{c.caller_id_number||"Unknown"}</bdi><ArrowRight size={13}/><bdi>{c.destination_number||"—"}</bdi></span>
-          <span className="ov-when" title={new Date(c.start_stamp).toLocaleString()}>{relative(c.start_stamp)}</span>
-          <span className={c.answered?"ov-good":"ov-bad"}>{status}</span>
+          <span className="ov-when" title={new Date(c.start_stamp).toLocaleString(undefined, { timeZone: displayZone() })}>{relative(c.start_stamp)}</span>
+          <span className={tone}>{status}</span>
           <time>{c.answered?duration(c.billsec):"—"}</time></>;
         return canMonitor?<Link key={c.id} className="ov-recent" to={tenantPath(tid,"calls")} state={{number:c.caller_id_number||c.destination_number||""}}>{row}</Link>:
           <div key={c.id} className="ov-recent">{row}</div>;
@@ -207,6 +219,10 @@ function Recent({data,tid,canMonitor}:{data?:Overview;tid:string;canMonitor:bool
 
 function Company({data,tid,admin,monitor}:{data?:Overview;tid:string;admin:boolean;monitor:boolean}){
   const setup=useGettingStarted(tid,admin);
+  const mail=useQuery({queryKey:["mail-overview",tid],enabled:admin,retry:false,queryFn:async()=>{
+    const data=await api<{configured:boolean;settings:{enabled:boolean}}>("/tenants/"+tid+"/email");
+    return !data.configured?"Set up SMTP":data.settings.enabled?"Enabled":"Delivery off";
+  }});
   const departments=useQuery({queryKey:["departments",tid],queryFn:()=>api<{items:{id:string}[]}>("/tenants/"+tid+"/departments"),enabled:monitor,staleTime:30000});
   const ring=useQuery({queryKey:["ring-groups",tid,"all"],queryFn:()=>api<{items:{id:string}[]}>("/tenants/"+tid+"/ring-groups"),enabled:monitor,staleTime:30000});
   const paging=useQuery({queryKey:["paging-groups",tid,"all"],queryFn:()=>api<{items:{id:string}[]}>("/tenants/"+tid+"/paging-groups"),enabled:monitor,staleTime:30000});
@@ -228,11 +244,12 @@ function Company({data,tid,admin,monitor}:{data?:Overview;tid:string;admin:boole
       {monitor&&<div className="ov-caption"><Go tid={tid} to="extensions">Extensions</Go>
         {admin?<Link className="ov-link" to={tenantPath(tid,"extensions?new=1")}><Plus size={14}/>Extension</Link>:<Go tid={tid} to="users">Users</Go>}
       </div>}
+      {admin&&<Link className="ov-setup" to={tenantPath(tid,"email")}><span><b>SMTP &amp; email · {mail.data??"Settings"}</b><small>Provisioning, password resets and notifications</small></span><ChevronRight size={16}/></Link>}
       {admin&&next&&<Link className="ov-setup" data-testid="setup-card" to={tenantPath(tid,"overview/getting-started")}>
-        <span><b>Finish setup · {setup.done}/{setup.required}</b><small>Next · {next.title}</small></span><ChevronRight size={16}/>
+        <span><b>Finish setup · {setup.done}/{setup.required}</b><small>Next · {fromServer(next.title)}</small></span><ChevronRight size={16}/>
       </Link>}
       <details className="ov-meta"><summary>Company details</summary>
-        <div>Created {new Date(data.tenant.created_at).toLocaleDateString()}</div>
+        <div>Created {new Date(data.tenant.created_at).toLocaleDateString(undefined, { timeZone: displayZone() })}</div>
         <div>Company ID · {data.tenant.id}</div>
       </details>
     </>}
@@ -256,7 +273,7 @@ function Dashboard({tid,admin,stream}:{tid:string;admin:boolean;stream?:ReturnTy
   const monitor=!!stream;
   const live=stream?.status==="live"?stream.live:null;
   const base="/tenants/"+tid;
-  const overview=useQuery({queryKey:["overview",tid],queryFn:()=>api<Overview>(base+"/overview"),refetchInterval:30000});
+  const overview=useQuery({queryKey:["overview",tid],queryFn:()=>api<Overview>(base+"/overview?time_zone="+encodeURIComponent(displayZone())),refetchInterval:30000});
   const trunks=useQuery({queryKey:["trunks",tid],queryFn:()=>api<{items:Trunk[]}>(base+"/trunks"),enabled:monitor,refetchInterval:30000});
   const usage=useQuery({queryKey:["trunks-usage",tid],queryFn:()=>api<{items:Usage[];reporting:boolean}>(base+"/trunks-usage"),enabled:monitor,refetchInterval:10000});
   const services=useQuery({queryKey:["services"],queryFn:()=>api<{items:Service[]}>("/services"),refetchInterval:30000});
@@ -270,6 +287,7 @@ function Dashboard({tid,admin,stream}:{tid:string;admin:boolean;stream?:ReturnTy
   }
   const data=overview.data;
   const today=data?.today;
+  const rate=today?answerRate(today.calls,today.answered,today.menu_only):null;
   const calls=live?[...live.calls.values()].filter(c=>c.state!=="ended"):[];
   const agents=live?[...live.agents.values()]:[];
   const queues=live?[...live.queues.values()]:undefined;
@@ -290,9 +308,10 @@ function Dashboard({tid,admin,stream}:{tid:string;admin:boolean;stream?:ReturnTy
   },[calls.length,live,refetch]);
   const errors=[overview.isError&&"Call records",services.isError&&"Service checks",monitor&&trunks.isError&&"Trunks",monitor&&usage.isError&&"Channel usage",admin&&ops.isError&&"Alerts"].filter(Boolean);
   return <div className="ov-page" data-testid="company-dashboard">
+    {live&&<EmergencyBanner alerts={emergencyAlerts(live.alerts)}/>}
     <header className="ov-header">
       <div><h1>Company dashboard</h1>
-        <div className="ov-subtitle">{data?.tenant.name} · {new Date().toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric",timeZone:"UTC"})} · UTC</div>
+        <div className="ov-subtitle">{data?.tenant.name} · {new Date().toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric",timeZone:data?.time_zone??displayZone()})} · {zoneName(data?.time_zone)}</div>
       </div>
       <div className="ov-actions">
         {stream&&<span className={"ov-feed "+(live&&!stream.simulated?"ov-good":"ov-warn")} role="status" data-testid="live-status">
@@ -310,8 +329,8 @@ function Dashboard({tid,admin,stream}:{tid:string;admin:boolean;stream?:ReturnTy
       {monitor&&<Metric label="Active calls" icon={AudioLines} tone="navy" value={<span data-testid="active-count">{live?fmt(calls.length):"—"}</span>}
         note={live?fmt(waiting)+" waiting · "+(held?held+" held":ringing+" ringing"):"Awaiting live data"}/>}
       <Metric label="Calls today" icon={Phone} tone="blue" value={fmt(today?.calls)}
-        note={today?fmt(today.answered)+" answered · "+fmt(today.calls-today.answered)+" unanswered":"Completed calls"}/>
-      <Metric label="Answer rate" icon={PhoneCall} tone="teal" value={today?.calls?Math.round(today.answered/today.calls*100)+"%":"—"}
+        note={today?fmt(today.answered)+" answered · "+fmt(today.calls-today.answered-today.menu_only)+" unanswered"+(today.menu_only?" · "+fmt(today.menu_only)+" menu only":""):"Completed calls"}/>
+      <Metric label="Answer rate" icon={PhoneCall} tone="teal" value={rate!==null?rate+"%":"—"}
         note={today?.answered?shortDuration(today.avg_talk_seconds)+" avg · "+shortDuration(today.talk_seconds)+" total talk":today?"No answered calls today":"Today"}/>
       {monitor?<Metric label="Agents ready" icon={Headset} tone="purple" value={live?fmt(available):"—"}
         note={live?busy+" busy · "+agents.filter(a=>a.state==="away").length+" away":"Awaiting live data"}/>:

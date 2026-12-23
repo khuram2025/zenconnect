@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- Carrier registrar (static peer): the REGISTER must come from the carrier interface, name it in Via and
+     Contact, and carry nothing of the inside (SIP_IP, loopback, the edge's z* parameters). -->
+<scenario name="lab carrier registrar">
+  <recv request="REGISTER">
+    <action>
+      <ereg regexp="^ ?SIP/2\.0/UDP 100\.64\.50\.2(:5060)?;" search_in="hdr" header="Via:" check_it="true" assign_to="v"/>
+      <ereg regexp="sip:acme@100\.64\.50\.2:5060;transport=udp;gw=zt_" search_in="hdr" header="Contact:" check_it="true" assign_to="c"/>
+      <ereg regexp="10\.20\.0\.10|127\.0\.0\.1|;z[tbhasvp]=" search_in="msg" check_it_inverse="true" assign_to="leak"/>
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=reg[pid]
+      [last_Call-ID:]
+      [last_CSeq:]
+      [last_Contact:];expires=300
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <Reference variables="v,c,leak"/>
+</scenario>

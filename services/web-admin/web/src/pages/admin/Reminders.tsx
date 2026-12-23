@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -100,8 +101,8 @@ export function RemindersSection({ tid, isAdmin, accounts }: { tid: string; isAd
                     return (
                       <tr key={r.id} className="hover:bg-subtle/60">
                         <Td>
-                          <div>{new Date(r.send_at).toLocaleString()}</div>
-                          {r.status === "scheduled" && r.due_at !== r.send_at && <div className="text-[11.5px] text-muted-fg">After quiet hours: {new Date(r.due_at).toLocaleString()}</div>}
+                          <div>{new Date(r.send_at).toLocaleString(undefined, { timeZone: displayZone() })}</div>
+                          {r.status === "scheduled" && r.due_at !== r.send_at && <div className="text-[11.5px] text-muted-fg">After quiet hours: {new Date(r.due_at).toLocaleString(undefined, { timeZone: displayZone() })}</div>}
                           {r.sent_at && <div className="text-[11.5px] text-muted-fg">Sent {relative(r.sent_at)}</div>}
                         </Td>
                         <Td>{KIND_LABEL[r.channel] ?? r.channel}</Td>

@@ -20,7 +20,8 @@ and copilot (listen). Contract: `docs/adr/0004-pbx-events.md` §7; measurements:
 - Bidirectional return audio: play-out buffer capped at 100 ms, `clear` empties it at
   once, `mark` echoed when reached.
 - Control API (loopback only): `POST /streams`, `POST /streams/<id>/pause|resume`,
-  `DELETE /streams/<id>`, `GET /streams/<id>/stats`, `GET /stats`, `GET /healthz`.
+  `DELETE /streams/<id>`, `GET /streams/<id>/stats`, `GET /stats`, `GET /healthz`. `GET /stats` names the call of
+  each stream: pbx-control asks it for the streams that a payment must pause, also those from before its own restart.
 - Nothing is opened in ufw: SIP 5098 (host address, only FreeSWITCH is accepted),
   RTP 22000-22999 and control 8100 on loopback.
 

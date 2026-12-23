@@ -26,6 +26,19 @@ Live wallboard figures stay with the ACD; this service is the history.
 Prebuilt dashboards: `contact_center`, `agents`, `ai_agents`, `quality`. People
 can also save their own reports and dashboards (private or tenant-wide).
 
+A call is **answered** when a person took it (an extension or agent, or the
+other party of a call placed) or an AI agent did: `rpt_call_outcome()`
+(migration 148), which the console uses too, so the totals agree. The phone
+system also "answers" to play a menu, a message, queue music or voicemail;
+`cdrs.answer_stamp` alone does not count. A caller who only reached the menu or
+a recorded message is `calls_menu_only`: neither answered nor missed, and left
+out of both answer rates (answered / (calls - menu only)).
+
+Days and hours are in the company's zone, `rpt_company_zone()`: the reports
+setting when one was chosen (the default `UTC` counts as not chosen), else the
+zone of the business hours, else UTC. The console passes the viewer's zone when
+the company has none.
+
 Definitions follow the ACD: service level = answered within SLA / (answered +
 abandoned - short abandoned) x 100; AHT = talk + after-call work; occupancy =
 (on call + wrap-up) / (available + reserved + on call + wrap-up).

@@ -545,6 +545,9 @@ type Store interface {
 	RecordDialHour(ctx context.Context, tid, phone string, at time.Time, answered bool) error
 	// SaveAIResult stores what the AI agent did on an attempt's call (P4-08), by attempt id.
 	SaveAIResult(ctx context.Context, tid, attemptID string, r AIResult) error
+	// OutboundTrunk returns the trunk campaign calls leave through (the tenant's default outbound trunk) with
+	// its call limits; nil when there is none.
+	OutboundTrunk(ctx context.Context, tid string) (*Trunk, error)
 }
 
 // HourStat is one hour of a number's dial history.

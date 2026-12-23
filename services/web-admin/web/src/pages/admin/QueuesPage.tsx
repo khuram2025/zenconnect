@@ -1,3 +1,4 @@
+import { announceDefaults, MoreComfort, QueueAnnouncements, type QueueAnnounce } from "@/components/QueueAnnouncements";
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -20,6 +21,7 @@ import { StateChip } from "@/components/live";
 import { agentState } from "@server/live/projection";
 import { cn } from "@/lib/cn";
 import { ConfirmDelete, TableCard, Tabs, fe } from "@/components/admin";
+import { PredictiveRouting, type PredictiveSettings } from "@/components/PredictiveRouting";
 import { ALL_CHANNELS, CHANNEL_LABEL, DEFAULT_CAPACITY, type AnyChannel } from "@/lib/channels";
 
 /** "1 call · 3 chats · 2 SMS" for the agents table. */
@@ -35,7 +37,7 @@ interface SkillLevel { skill_id?: string; name: string; level: number }
 interface Skill { id: string; name: string; description: string | null }
 interface Target { type: string; value: string }
 type Recording = "policy" | "off" | "opt_out";
-interface Queue {
+interface Queue extends Partial<PredictiveSettings>, Partial<QueueAnnounce> {
   id: string; name: string; display_name: string; number: string | null; channels: Channel[]; strategy: string;
   sla_seconds: number; ring_timeout_seconds: number; wrap_up_seconds: number; max_wait_seconds: number; max_waiting: number;
   // Targets (migration 073, P1-10): null = none set.
@@ -43,7 +45,7 @@ interface Queue {
   auto_answer: boolean; no_answer_away: boolean; enabled: boolean; skills: SkillLevel[]; members?: string[];
   overflow?: Target | null; overflow_when_no_agents?: boolean;
   intro_prompt?: string | null; comfort_prompt?: string | null; comfort_interval_seconds?: number; prompt_language?: string;
-  recording?: Recording; opt_out_digit?: string;
+  recording?: Recording; opt_out_digit?: string; comfort_prompts?: string[];
   // Supervisors, notifications and callbacks (migration 052, ADR 0005 section 13).
   supervisor_extensions?: string[]; notify_emails?: string[]; notify_supervisors?: boolean;
   notify_lost_calls?: boolean; notify_sla_breach?: boolean; notify_callbacks?: NotifyCallbacks; notify_voicemail?: NotifyVoicemail;
@@ -277,7 +279,7 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
   const ivrOn = useServiceAvailable("ivr-studio");
   const prompts = useQuery({ queryKey: ["ivr", tid, "prompts"], enabled: ivrOn, queryFn: () => ivr<{ items: PromptMeta[] }>(tid, "prompts") });
   const promptNames = [...new Set([...(prompts.data?.items ?? []).map((p) => p.name),
-    ...[queue?.intro_prompt, queue?.comfort_prompt, queue?.callback_prompt].filter((x): x is string => !!x)])].sort();
+    ...[queue?.intro_prompt, queue?.comfort_prompt, queue?.callback_prompt, ...(queue?.comfort_prompts ?? [])].filter((x): x is string => !!x)])].sort();
   const [f, setF] = useState(() => ({
     display_name: queue?.display_name ?? "",
     name: queue?.name ?? "",
@@ -300,6 +302,8 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
     intro_prompt: queue?.intro_prompt ?? NONE,
     comfort_prompt: queue?.comfort_prompt ?? NONE,
     comfort_interval_seconds: queue?.comfort_interval_seconds ?? 30,
+    comfort_prompts: queue?.comfort_prompts ?? [],
+    ...announceDefaults(queue),
     prompt_language: queue?.prompt_language ?? "en",
     recording: (queue?.recording ?? "policy") as Recording,
     opt_out_digit: queue?.opt_out_digit ?? "3",
@@ -316,8 +320,13 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
     callback_max_attempts: queue?.callback_max_attempts ?? 3,
     callback_retry_seconds: queue?.callback_retry_seconds ?? 120,
     chat_assignment: (queue?.chat_assignment ?? "acd") as ChatAssignment,
+    predictive_mode: queue?.predictive_mode ?? "off",
+    predictive_goal: queue?.predictive_goal ?? "resolution",
+    predictive_control_pct: queue?.predictive_control_pct ?? 20,
   }));
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }));
+  // Predictive routing chooses between free agents: calls only, and not when all of them ring.
+  const canPredict = f.channels.includes("voice") && f.strategy !== "ring_all";
   // Suggest the internal name from the display name for new queues.
   useEffect(() => {
     if (!queue) set("name", f.display_name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^[^a-z]+/, "").replace(/_+$/, "").slice(0, 40));
@@ -335,10 +344,12 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
         notify_emails: splitList(emails),
         callback_prompt: f.callback_prompt === NONE ? "" : f.callback_prompt,
         notify_sla_breach: f.sla_seconds > 0 && f.notify_sla_breach,
+        predictive_mode: canPredict ? f.predictive_mode : "off",
         number: f.channels.includes("voice") ? f.number : "",
         overflow: overflow_type === NONE ? null : { type: overflow_type, value: overflow_type === "hangup" ? "" : overflow_value },
         intro_prompt: f.intro_prompt === NONE ? "" : f.intro_prompt,
         comfort_prompt: f.comfort_prompt === NONE ? "" : f.comfort_prompt,
+        comfort_prompts: f.comfort_prompt === NONE ? [] : f.comfort_prompts,
       };
       if (queue) {
         const { name: _n, ...rest } = body;
@@ -422,9 +433,11 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
         <Field label="Agents in this queue" error={fe(err, "members")}>
           <MemberList value={f.members} onChange={(v) => set("members", v)} agents={agents} ordered={ORDERED.has(f.strategy)} />
         </Field>
+        {canPredict && <PredictiveRouting tid={tid} queueId={queue?.id} value={f} onChange={(v) => setF((p) => ({ ...p, ...v }))} error={err} />}
         {f.channels.includes("voice") && (
           <div className="space-y-4 rounded-lg border border-border p-4">
             <div className="text-[13px] font-medium">What callers hear while they wait</div>
+            <QueueAnnouncements value={f} onChange={(v) => setF((p) => ({ ...p, ...announceDefaults(v) }))} error={fe(err, "announce_interval_seconds")} />
             {ivrOn && promptNames.length === 0 && !prompts.isLoading && <p className="text-[12.5px] text-muted-fg">Upload recordings on the IVR page (Recordings) to use them here. Callers hear hold music meanwhile.</p>}
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="Intro, played once" error={fe(err, "intro_prompt")}>
@@ -434,6 +447,7 @@ function QueueDialog({ tid, queue, queues, agents, onClose }: { tid: string; que
                 <Select value={f.comfort_prompt} onValueChange={(v) => set("comfort_prompt", v)} options={[{ value: NONE, label: "None" }, ...promptNames.map((n) => ({ value: n, label: n }))]} />
               </Field>
             </div>
+            {f.comfort_prompt !== NONE && <MoreComfort value={f.comfort_prompts} onChange={(v) => set("comfort_prompts", v)} names={promptNames.filter((n) => n !== f.comfort_prompt)} error={fe(err, "comfort_prompts")} />}
             <div className="grid gap-4 sm:grid-cols-2">
               <NumberField label="Repeat the comfort message every" value={f.comfort_interval_seconds} onChange={(n) => set("comfort_interval_seconds", n)} min={0} max={3600} suffix="sec" hint="0 = play it once" error={fe(err, "comfort_interval_seconds")} />
               <Field label="Recording language when the caller's has none" hint="For example en or ar." error={fe(err, "prompt_language")}>
@@ -566,7 +580,7 @@ function AgentsTab({ tid, canEdit }: { tid: string; canEdit: boolean }) {
                 <Td className="font-mono">{a.extension ?? <span className="font-sans text-muted-fg">No phone</span>}</Td>
                 <Td className="text-[12.5px]">{a.skills.length ? a.skills.map((s) => `${s.name} ${s.level}`).join(", ") : <span className="text-muted-fg">None</span>}</Td>
                 <Td className="text-[12.5px] text-muted-fg">{capacityText(a.capacity)}</Td>
-                <Td>{a.live ? <StateChip state={agentState(a.live.state)} /> : <span className="text-muted-fg">–</span>}</Td>
+                <Td>{a.live ? <StateChip state={agentState(a.live.state)} reason={a.live.reason} /> : <span className="text-muted-fg">–</span>}</Td>
                 {canEdit && <Td><RowMenu label={a.display_name} onEdit={() => setEditing(a)} onDelete={() => setDeleting(a)} /></Td>}
               </tr>
             ))}

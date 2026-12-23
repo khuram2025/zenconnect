@@ -22,6 +22,13 @@ type Thresholds struct {
 	QueueWaiting        int           // contacts waiting at or above this: warning
 	QueueLongestWait    int           // seconds; longest wait at or above this: warning
 	QueueStatsMaxAge    time.Duration // queue stats older than this are ignored (the queue went quiet)
+	QueueSilentAfter    time.Duration // no stats for this long while contacts wait: the router has stopped
+	TrunkUseMaxAge      time.Duration // calls per trunk older than this are ignored
+	PortsPct            float64       // audio ports in use at or above this share: warning
+	CPUPct              float64       // processor use at or above this: warning
+	MemPct              float64       // memory use at or above this: warning
+	TakeoverShown       time.Duration // an unplanned takeover stays an alert for this long
+	ValkeyPct           float64       // session store memory at or above this share of its limit
 	BackupMaxAge        time.Duration // no successful backup for this long: warning
 	RestoreTestMaxAge   time.Duration // no successful restore drill for this long: warning
 	LicenceWarnDays     int
@@ -31,7 +38,8 @@ type Thresholds struct {
 func DefaultThresholds() Thresholds {
 	return Thresholds{
 		DiskLowPct: 15, DiskCriticalPct: 5, CertWarn: 30 * 24 * time.Hour, PGConnPct: 80, NATSStoragePct: 80,
-		QueueWaiting: 10, QueueLongestWait: 300, QueueStatsMaxAge: 5 * time.Minute,
+		QueueWaiting: 10, QueueLongestWait: 300, QueueStatsMaxAge: 5 * time.Minute, QueueSilentAfter: time.Minute,
+		TrunkUseMaxAge: 35 * time.Second, ValkeyPct: 80, PortsPct: 80, CPUPct: 85, MemPct: 92, TakeoverShown: 24 * time.Hour,
 		BackupMaxAge: 26 * time.Hour, RestoreTestMaxAge: 35 * 24 * time.Hour, LicenceWarnDays: 30, MonitorSourceErrors: true,
 	}
 }
@@ -145,6 +153,23 @@ func Rules() []Rule {
 				}
 				return nil
 			}},
+		{ID: "session_store_full", Severity: "critical", Area: "Data", Title: "The session store is nearly full",
+			When: "The sign-ins in Valkey use 80% of its memory limit, or it has removed some to make room.", For: time.Minute,
+			Action: "When it is full nobody can sign in; people already signed in stay. Raise VALKEY_MAXMEMORY (and VALKEY_MEM_LIMIT to twice that) and restart valkey: sign-ins are kept on disk. If it removed sign-ins, its maxmemory-policy must be noeviction.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				v := s.Valkey
+				if v.MaxBytes <= 0 {
+					return nil
+				}
+				used := pct(float64(v.UsedBytes) * 100 / float64(v.MaxBytes))
+				if v.Evicted > 0 && v.Policy != "noeviction" {
+					return []Condition{site("valkey", fmt.Sprintf("The session store removed %d sign-ins to make room (%s full)", v.Evicted, used), used)}
+				}
+				if float64(v.UsedBytes)*100/float64(v.MaxBytes) >= t.ValkeyPct {
+					return []Condition{site("valkey", "The session store is "+used+" full", used)}
+				}
+				return nil
+			}},
 		{ID: "disk_space_low", Severity: "warning", Area: "Host", Title: "Disk space low",
 			When: "Less than 15% of a disk is free.", For: 5 * time.Minute,
 			Action: "Recordings and backups use most space. Check the recording retention, move old backups to other storage, or add disk.",
@@ -168,6 +193,26 @@ func Rules() []Rule {
 					}
 				}
 				return out
+			}},
+		{ID: "server_busy", Severity: "warning", Area: "Host", Title: "The server is close to its limit",
+			When: "All processor cores together are 85% busy. Audio starts to break up soon after.", For: 5 * time.Minute,
+			Action: "Compare the calls on System > Capacity with the supported size (docs/ops/sizing.md). Move the appliance to a larger server before you add phones, and pause campaigns meanwhile.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				if s.Load != nil && s.Load.CPUPct >= t.CPUPct {
+					v := pct(s.Load.CPUPct)
+					return []Condition{site("cpu", "The processor is "+v+" busy", v)}
+				}
+				return nil
+			}},
+		{ID: "memory_low", Severity: "warning", Area: "Host", Title: "Memory nearly used up",
+			When: "92% of the server's memory is in use (not counting what can be freed).", For: 5 * time.Minute,
+			Action: "When memory runs out the system stops a service, and calls with it. `docker stats` shows which service uses it; make a support bundle and restart that service in a quiet hour, or add memory.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				if s.Load != nil && s.Load.MemPct() >= t.MemPct {
+					v := pct(s.Load.MemPct())
+					return []Condition{site("memory", v+" of the memory is in use", v)}
+				}
+				return nil
 			}},
 		{ID: "certificate_expiring", Severity: "warning", Area: "Host", Title: "A certificate expires soon",
 			When:   "A certificate the appliance serves expires within 30 days.",
@@ -207,7 +252,7 @@ func Rules() []Rule {
 				return out
 			}},
 		{ID: "trunk_down", Severity: "critical", Area: "Telephony", Title: "A SIP trunk is down",
-			When: "A trunk's registration or keep-alive fails (state down or failed).", For: 2 * time.Minute,
+			When: "A trunk's registration fails, its carrier stopped answering the regular check, or its line has no link. A trunk that still carries calls is not down.", For: 2 * time.Minute,
 			Action: "Calls over this trunk fail or move to the next one in the fallback order. Check Lines > Trunk health for the carrier's answer (e.g. 403 = credentials).",
 			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
 				var out []Condition
@@ -218,6 +263,37 @@ func Rules() []Rule {
 					}
 				}
 				return out
+			}},
+		{ID: "trunk_lines_full", Severity: "warning", Area: "Telephony", Title: "All lines of a SIP trunk are in use",
+			When: "The calls on a trunk reach the number the carrier allows (in total, or outgoing).", For: time.Minute,
+			Action: "New calls on this trunk are refused until one ends. If it happens often, order more channels from the carrier and raise the trunk's limit. Campaigns leave a share free for normal calls (DIALER_TRUNK_RESERVE_PCT).",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				var out []Condition
+				for _, tr := range s.Trunks {
+					if tr.UsageAt == nil || s.At.Sub(*tr.UsageAt) > t.TrunkUseMaxAge {
+						continue
+					}
+					v := ""
+					if n := tr.In + tr.Out; tr.MaxChannels > 0 && n >= tr.MaxChannels {
+						v = fmt.Sprintf("%d of %d calls", n, tr.MaxChannels)
+					} else if tr.MaxOutbound > 0 && tr.Out >= tr.MaxOutbound {
+						v = fmt.Sprintf("%d of %d outgoing calls", tr.Out, tr.MaxOutbound)
+					}
+					if v != "" {
+						out = append(out, Condition{TenantID: tr.TenantID, Subject: "trunk/" + tr.ID, Summary: "Trunk " + tr.Name + " is full: " + v, Value: v})
+					}
+				}
+				return out
+			}},
+		{ID: "audio_ports_low", Severity: "warning", Area: "Telephony", Title: "Audio ports nearly used up",
+			When: "80% of the audio ports are in use. A new call without a free port is refused (503).", For: 30 * time.Second,
+			Action: "Choose the next size with deploy/compose/size.py and open its port range in the firewall (docs/ops/sizing.md).",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				if s.Load != nil && s.Load.PortsPct() >= t.PortsPct {
+					v := fmt.Sprintf("%d of %d", s.Load.PortsUsed, s.Load.PortsTotal)
+					return []Condition{site("audio_ports", fmt.Sprintf("%s audio ports in use by %d phones and lines", v, s.Load.Legs), v)}
+				}
+				return nil
 			}},
 		{ID: "queue_below_target", Severity: "warning", Area: "Contact center", Title: "A queue misses its target",
 			When:   "A queue's service level is below its goal, or its abandon rate above its limit (judged by the queue router from 10 contacts a day).",
@@ -254,6 +330,20 @@ func Rules() []Rule {
 					if s.At.Sub(q.At) <= t.QueueStatsMaxAge && q.Waiting > 0 && q.AgentsLoggedIn == 0 {
 						v := fmt.Sprintf("%d waiting", q.Waiting)
 						out = append(out, Condition{TenantID: q.TenantID, Subject: "queue/" + q.ID, Summary: "Queue " + q.Name + " has " + v + " and no agent logged in", Value: v})
+					}
+				}
+				return out
+			}},
+		{ID: "queue_updates_stopped", Severity: "critical", Area: "Contact center", Title: "A queue with contacts waiting has gone silent",
+			When:   "The queue router reported contacts waiting (it does so every 5 seconds) and then nothing for a minute.",
+			Action: "The router may be stuck, and callers may wait without being offered to anyone. Check the acd service and the event bus on System status; `docker compose restart acd` puts waiting calls back in their queues.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				var out []Condition
+				for _, q := range s.Queues {
+					// after half an hour the calls are gone, or the queue was deleted
+					if age := s.At.Sub(q.At); q.Waiting > 0 && age > t.QueueSilentAfter && age < 30*time.Minute {
+						out = append(out, Condition{TenantID: q.TenantID, Subject: "queue/" + q.ID,
+							Summary: fmt.Sprintf("Queue %s had %d waiting and has sent nothing since %s UTC", q.Name, q.Waiting, q.At.UTC().Format("15:04")), Value: "silent"})
 					}
 				}
 				return out
@@ -342,6 +432,72 @@ func Rules() []Rule {
 					return []Condition{site("restore_test", fmt.Sprintf("Last restore drill passed %d days ago", days(age)), fmt.Sprintf("%dd", days(age)))}
 				}
 				return nil
+			}},
+		{ID: "standby_not_ready", Severity: "warning", Area: "Standby server", Title: "The standby server could not take over now",
+			When: "The other server of the pair does not answer, or its copy of the data is not up to date.", For: 5 * time.Minute,
+			Action: "Calls go on, but nothing takes over if this server fails. Run `zenctl ha status` on the standby: it says what it waits for (docs/runbooks/standby-server.md).",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				p := s.Pair
+				switch {
+				case p == nil || p.Peer.Ready && p.Peer.Reachable:
+					return nil
+				case !p.Peer.Reachable:
+					return []Condition{site("standby", "The standby server "+p.Peer.Name+" does not answer", "gone")}
+				}
+				return []Condition{site("standby", "The standby server "+p.Peer.Name+" is not ready"+nzp(": ", p.Peer.Role), nz(p.Peer.Role, "not ready"))}
+			}},
+		{ID: "standby_files_missing", Severity: "warning", Area: "Standby server", Title: "Recordings are on one server only",
+			When:   "One of the two servers has recordings, voicemail or call records that it cannot read, so the other has no copy.",
+			Action: "The standby takes over all the same, without them. `zenctl ha missing` names them and the server that has them: check its disk soon (docs/runbooks/standby-server.md).",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				if s.Pair == nil {
+					return nil
+				}
+				n := max(s.Pair.Missing, s.Pair.Peer.Missing)
+				if n == 0 {
+					return nil
+				}
+				return []Condition{site("files", fmt.Sprintf("Files on one server only: %d", n), fmt.Sprint(n))}
+			}},
+		{ID: "witness_lost", Severity: "warning", Area: "Standby server", Title: "The witness does not answer",
+			When: "The third machine, which decides when the two servers lose sight of each other, cannot be reached.", For: 5 * time.Minute,
+			Action: "Calls go on, but as long as it is missing the loss of either server stops everything. Start it, or check TCP port 8120 to it.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				if s.Pair != nil && !s.Pair.Witness.Reachable {
+					return []Condition{site("witness", "The witness "+s.Pair.Witness.Name+" does not answer", "gone")}
+				}
+				return nil
+			}},
+		{ID: "standby_agent_stopped", Severity: "critical", Area: "Standby server", Title: "The pair's agent does not report",
+			When:   "`zenctl ha agent` on the server at work has written no status for a minute.",
+			Action: "Without the agent nothing takes over, and this server stops when its lease ends. `systemctl status zenconnect-ha` and `journalctl -u zenconnect-ha`.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				if s.Pair != nil && s.At.Sub(s.Pair.At) > probe.PairMaxAge {
+					return []Condition{site("agent", "The pair's agent on "+s.Pair.Node+" has not reported since "+s.Pair.At.UTC().Format("15:04")+" UTC", "silent")}
+				}
+				return nil
+			}},
+		{ID: "working_alone", Severity: "critical", Area: "Standby server", Title: "This server works without the others' agreement",
+			When:   "An operator told it to go on with `zenctl ha takeover --force --alone`.",
+			Action: "If the other server starts to work too, phones reach either of them. Bring the witness or the other server back: this ends by itself then.",
+			Eval: func(s *probe.Snapshot, _ Thresholds) []Condition {
+				if s.Pair != nil && s.Pair.Alone {
+					return []Condition{site("alone", "Server "+s.Pair.Node+" works alone, by order of an operator", "alone")}
+				}
+				return nil
+			}},
+		{ID: "standby_took_over", Severity: "warning", Area: "Standby server", Title: "The standby server took over",
+			When:   "The server at work failed or was ill within the last 24 hours, and the other one took its place.",
+			Action: "Find out why the first server stopped before you need it again. It becomes the standby by itself when it is back.",
+			Eval: func(s *probe.Snapshot, t Thresholds) []Condition {
+				if s.Pair == nil || s.Pair.Last == nil {
+					return nil
+				}
+				l := s.Pair.Last
+				if l.Reason != "failure" && l.Reason != "sick" && l.Reason != "forced" || s.At.Sub(l.At) > t.TakeoverShown {
+					return nil
+				}
+				return []Condition{site("takeover", fmt.Sprintf("%s took over from %s on %s UTC, after %.0f s without service", l.To, nz(l.From, "the other server"), l.At.UTC().Format("2006-01-02 15:04"), l.Seconds), l.Reason)}
 			}},
 		{ID: "licence_expiring", Severity: "warning", Area: "Licence", Title: "The licence expires soon, or a limit is near",
 			When:   "The licence expires within 30 days, or 90% of a licensed limit is in use.",

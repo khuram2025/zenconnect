@@ -254,6 +254,28 @@ try{
     assert(!(await status()).enabled);
     log("Cancel, stale offer protection and opt-out verified");
   }else{
+    {
+        const page=b.mobile;
+        await page.getByRole("button",{name:"Details",exact:true}).click();
+        const button=page.getByText("Sign out of this phone");
+        log("Phone returns to Ready after a failed sign-out");
+        let refused=false;
+        await page.route("**/api/v1/phone-app/session",async r=>{
+          if(!refused && r.request().method()==="DELETE"){
+            refused=true;
+            await r.fulfill({status:503,contentType:"application/json",body:JSON.stringify({error:"Test service unavailable"})});
+          } else await r.continue();
+        });
+        page.once("dialog",d=>void d.accept());
+        const reply=page.waitForResponse(r=>r.url().endsWith("/api/v1/phone-app/session") &&
+          r.request().method()==="DELETE" && r.status()===503,{timeout:5000});
+        await button.click({timeout:2000});
+        await reply;
+        assert(refused);
+        await page.locator(".zp-top [role=status]").filter({hasText:/ready/i}).waitFor({timeout:6000});
+        assert(await button.isEnabled());
+        log("Failed sign-out recovered");
+    }
     const before=await b.mobile.evaluate(()=>(window as any).rings);
     log("Calling two registered devices on the second extension");
     await dial(a.mobile,lines[1].extension);

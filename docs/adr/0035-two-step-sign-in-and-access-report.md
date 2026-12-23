@@ -145,7 +145,9 @@ them; SAML is left for a customer that has only SAML.
   their own calls; the settings card warns about that.
 - Cut down in web-admin: the live snapshot and stream (calls, agents, queues and alerts; events about other calls
   are not forwarded; a stream started before a change keeps its scope until reloaded), call details and listening
-  in (404 outside the scope), team call history and its totals, and recording playback.
+  in (404 outside the scope), team call history and its totals, the call list and the start page's figures and
+  latest calls, and recording playback. Call costs, usage, quotas, blocks and call alerts are cut down to the
+  extensions in the scope: company and department totals are left out.
 - Fail closed where a service cannot cut its answers down yet: conversation
   intelligence (call intelligence and quality reviews), the recordings service and the messaging channels get a
   token without the supervisor role for a limited supervisor, and web-admin refuses coaching and "Ask" for them.

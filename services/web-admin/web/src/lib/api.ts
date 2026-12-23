@@ -1,3 +1,4 @@
+import { fromServer } from "@/i18n";
 import { isPhoneApp } from "./phone-app";
 // Fetch wrapper for the web-admin API: same-origin cookie session, CSRF header,
 // RFC 9457 problem responses turned into ApiError.
@@ -12,6 +13,9 @@ export class ApiError extends Error {
     return this.errors.find((e) => e.field === name)?.message;
   }
 }
+
+/** Something this page refuses or could not do itself, in words for the person (errorText shows them). */
+export class PlainError extends Error {}
 
 /** True when the server has no such endpoint (feature not installed on this system). */
 export const isMissing = (e: unknown) => e instanceof ApiError && (e.status === 404 || e.status === 501);
@@ -40,7 +44,7 @@ export async function readJson(res: Response, path: string) {
   }
 }
 
-export async function api<T = unknown>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+export async function api<T = unknown>(path: string, init: { method?: string; body?: unknown; /** Finish even when the page goes away. */ keepalive?: boolean } = {}): Promise<T> {
   const res = await fetch(`/api/v1${path}`, {
     method: init.method ?? "GET",
     credentials: "same-origin",
@@ -51,21 +55,24 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
       ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
     },
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+    keepalive: init.keepalive,
   });
   if (res.status === 204) return undefined as T;
   if (res.status === 401 && !path.startsWith("/auth/login")) onUnauthorized?.();
   const data = await readJson(res,path);
   if (!res.ok) {
-    throw new ApiError(res.status, data?.code ?? "error", data?.title ?? res.statusText, data?.detail, Array.isArray(data?.errors) ? data.errors : [], data);
+    throw new ApiError(res.status, data?.code ?? "error", fromServer(data?.title ?? res.statusText), fromServer(data?.detail),
+      Array.isArray(data?.errors) ? data.errors.map((e: FieldError) => ({ ...e, message: fromServer(e.message) })) : [], data);
   }
   return data as T;
 }
 
-export const post = <T,>(path: string, body: unknown = {}) => api<T>(path, { method: "POST", body });
+export const post = <T,>(path: string, body: unknown = {}, opts: { keepalive?: boolean } = {}) => api<T>(path, { method: "POST", body, ...opts });
 export const patch = <T,>(path: string, body: unknown) => api<T>(path, { method: "PATCH", body });
 export const del = (path: string) => api<void>(path, { method: "DELETE" });
 
 export const errorText = (e: unknown) => {
+  if (e instanceof PlainError) return e.message;
   if (!(e instanceof ApiError)) return "Something went wrong. Try again.";
   if (e.detail) return e.detail;
   // No detail but field errors (e.g. a 422 on an action, not a form): say what they are.

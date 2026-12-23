@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
 
 const path="/phone-app/push";
-type State={enabled:boolean;publicKey:string|null;offer:{attempt:string;until:number}|null};
+type State={enabled:boolean;publicKey:string|null;offer:{attempt:string;until:number;source?:string}|null};
 const supports=()=> "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 const keyBytes=(key:string)=>Uint8Array.from(atob(key.replace(/-/g,"+").replace(/_/g,"/")),c=>c.charCodeAt(0));
 
@@ -30,6 +30,8 @@ export function useAlerts(line:string,paused:boolean){
   return query;
 }
 
+const KIND:Record<string,string>={queue:"Incoming queue call",group:"Incoming group call",campaign:"Incoming campaign call",
+  callback:"Callback: answer to call the customer back"};
 type Alerts=ReturnType<typeof useAlerts>;
 export function PendingCall({alerts,sp}:{alerts:Alerts;sp:Softphone}){
   const offer=alerts.data?.offer;
@@ -47,7 +49,7 @@ export function PendingCall({alerts,sp}:{alerts:Alerts;sp:Softphone}){
     finally{setBusy(false);}
   }
   return <section role="alertdialog" aria-label="Incoming call" className="mb-4 rounded-2xl bg-slate-900 p-5 text-white">
-    <div className="flex items-center gap-2 font-semibold"><Phone size={18}/> Incoming call</div>
+    <div className="flex items-center gap-2 font-semibold"><Phone size={18}/> {KIND[offer.source??""]??"Incoming call"}</div>
     <p className="my-3 text-sm">{sp.status==="ready"?"Answer this call on your phone.":"Connecting your phone…"}</p>
     <div className="flex gap-3"><button disabled={busy||sp.status!=="ready"} className="rounded-full bg-emerald-600 px-6 py-3 font-semibold disabled:opacity-50"
       onClick={()=>void answer(offer.attempt)}>Answer call</button>
@@ -109,7 +111,7 @@ export function CallAlerts({alerts}:{alerts:Alerts}){
       {on&&<span className="ml-auto rounded-full bg-emerald-100 px-2 py-1 text-xs font-medium text-emerald-900">On</span>}</div>
     <p className="my-2 text-muted-fg">{install?"On iOS 16.4 or later, use Share → Add to Home Screen, then open ZenConnect from its icon to enable alerts.":
       !available?"Web Push is unavailable in this browser. Open the installed app in a supported browser.":
-      "Get a notification for direct calls even when the app is closed. Tap the alert, then Answer call. Sound and lock-screen visibility follow your phone settings."}</p>
+      "Get a notification for direct, group, queue and campaign calls even when the app is closed. Tap the alert, then Answer call. Sound and lock-screen visibility follow your phone settings."}</p>
     {!install&&available&&<div className="flex flex-wrap gap-2">
       {alerts.isError?<Button onClick={()=>void alerts.refetch()}>Retry</Button>:!key?<span>{alerts.isPending?"Checking…":"Call alerts unavailable on this server."}</span>:
         <Button disabled={busy} onClick={()=>void act(on?"test":"enable")}>{busy?"Checking…":on?"Send test alert":enabled?"Repair alerts":"Enable call alerts"}</Button>}

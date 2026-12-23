@@ -74,6 +74,7 @@ paths:
       security: []
       summary: Sign in with e-mail, or company + extension (rate limited, 10/min per IP)
       description: |
+        503 sessions_full: the session store is out of memory, so nobody new can sign in until there is room.
         Either `email` or `extension` + `tenant` (the tenant slug or its SIP domain, any case), never both;
         always the web password. An extension signs in the enabled web user linked to it. Every failure is
         the same 401 invalid_credentials (no hint which part was wrong). `tenant` with `email` must match
@@ -191,7 +192,7 @@ paths:
         "422": { $ref: "#/components/responses/Problem" }
   /auth/token/revoke: { post: { summary: Sign out the bearer token (or cookie) this request carries, responses: { "204": { description: Signed out } } } }
   /auth/logout: { post: { summary: Sign out, responses: { "204": { description: Signed out } } } }
-  /auth/me: { get: { summary: Current user and the tenants they can open, responses: { "200": { description: OK }, "401": { $ref: "#/components/responses/Problem" } } } }
+  /auth/me: { get: { summary: "Current user and the tenants they can open; each tenant has time_zone, the company's own zone or null", responses: { "200": { description: OK }, "401": { $ref: "#/components/responses/Problem" } } } }
   /auth/session: { get: { summary: "Same as /auth/me, but 204 (not 401) when nobody is signed in; the console's start-up check", responses: { "200": { description: OK }, "204": { description: Not signed in } } } }
   /site:
     get:
@@ -229,7 +230,7 @@ paths:
     get: { summary: List platform admins, responses: { "200": { description: OK } } }
     post: { summary: Add a platform admin (temporary password returned once), responses: { "201": { description: Created } } }
   /tenants/{tid}/overview:
-    get: { summary: Tenant overview and today's call stats, parameters: [{ $ref: "#/components/parameters/tid" }], responses: { "200": { description: OK } } }
+    get: { summary: "Tenant overview and today's call stats. today = {calls, answered (a person or an AI agent took the call), menu_only (the caller only reached the phone menu; neither answered nor missed), avg_talk_seconds, talk_seconds}; the day and the 24 hourly buckets are in time_zone: the company's (reports setting, else business hours), else the query's, else UTC", parameters: [{ $ref: "#/components/parameters/tid" }, { name: time_zone, in: query, schema: { type: string }, description: "The viewer's IANA zone, used when the company has none" }], responses: { "200": { description: OK } } }
   /tenants/{tid}/extensions:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get: { summary: List extensions, responses: { "200": { description: OK } } }
@@ -307,7 +308,7 @@ paths:
       responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/cdrs:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/limit" }, { $ref: "#/components/parameters/cursor" }, { name: q, in: query, schema: { type: string } }]
-    get: { summary: "Call detail records, newest first (read-only)", responses: { "200": { description: OK } } }
+    get: { summary: "Call detail records, newest first (read-only). outcome=answered|unanswered|menu_only|recordings; every row has answered, menu_only and talk_seconds, and metrics=1 adds totals, by the same definition as /analytics/calls", responses: { "200": { description: OK } } }
   /tenants/{tid}/cdrs/{id}/recording:
     parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string } }, { name: download, in: query, schema: { type: string, enum: ["1"] } }]
     get:
@@ -328,6 +329,14 @@ paths:
         "206": { description: Part of the recording (Range) }
         "403": { description: Not the caller's call }
         "404": { description: "No such call, not recorded (not_recorded) or file missing (recording_missing)" }
+  /status-page:
+    get:
+      summary: The public status page's content (services/ops, ADR 0170), without signing in. 404 while the page is off
+      security: []
+      responses:
+        "200": { description: "The parts of the product with their state and 90 days of history, and notices" }
+        "404": { description: The page is off }
+        "503": { description: The monitoring service does not answer }
   /services:
     get: { summary: "Which ZenConnect services this console can reach ({items: [{name, available}]})", responses: { "200": { description: OK } } }
   /svc/{service}/{path}:
@@ -468,7 +477,7 @@ paths:
       responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/live/snapshot:
     parameters: [{ $ref: "#/components/parameters/tid" }]
-    get: { summary: "Live calls, agents, queues and AI alerts", responses: { "200": { description: OK } } }
+    get: { summary: "Live calls, agents, queues and alerts. An agent gets only their own calls and alerts, their own queues' figures, and colleagues' names and states", responses: { "200": { description: OK } } }
   /tenants/{tid}/ai-agents/live:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
@@ -548,18 +557,54 @@ paths:
       responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/live/stream:
     parameters: [{ $ref: "#/components/parameters/tid" }]
-    get: { summary: "Server-sent events: `snapshot` event, then every zc.<tid>.(call|agent|ai).* CloudEvent", responses: { "200": { description: text/event-stream } } }
+    get: { summary: "Server-sent events: `snapshot` event, then every zc.<tid>.(call|agent|ai).* CloudEvent. Agents and supervisors limited to their queues get events about their own calls only, and a new snapshot when anything else changes", responses: { "200": { description: text/event-stream } } }
   /tenants/{tid}/live/calls/{id}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
     get: { summary: "One live call: {call, transcript, suggestions, brief}. brief is the AI agent's handover brief (P2-06: agent, brief, summary, sentiment, intent, reason, language, identity {verified, otp_verified?, method?}, actions [{tool, label, outcome}], queue, at) or null. Supervisors and admins, or the agent the call rings or talks on.", responses: { "200": { description: OK } } }
   /tenants/{tid}/live/monitor:
     parameters: [{ $ref: "#/components/parameters/tid" }]
-    post: { summary: "Supervisor listen / whisper / barge (publishes zc.<tid>.pbx.cmd.monitor)", responses: { "202": { description: Accepted } } }
+    post:
+      summary: "A supervisor joins a live call, or changes how (ADR 0060). The supervisor's own phone rings. Recorded before the phone system is asked. 403 monitoring_off, forbidden, mode_off or direct_call; 404 not a call of the caller's queues; 409 the call cannot be joined now; 422 own_call or no extension; 503 phone_system_unavailable"
+      requestBody: { content: { application/json: { schema: { type: object, required: [call_uuid, mode], properties: { call_uuid: { type: string, format: uuid }, mode: { type: string, enum: [listen, whisper, barge] } } } } } }
+      responses: { "202": { description: "The session: {id, call_id, mode, state, supervisor_user_id, supervisor_name, agent_extension, agent_notified, since}" }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/live/monitor/stop:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post: { summary: "Leave the call the caller is listening to", responses: { "200": { description: OK }, "503": { $ref: "#/components/responses/Problem" } } }
+  /tenants/{tid}/live/monitor/settings:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: "The company's rule for listening to live calls and the limits of the live team page, with `me` {allowed, reason, session} and can_change (supervisor, tenant_admin)", responses: { "200": { description: OK } } }
+    put:
+      summary: "Change the rule (tenant_admin). Sessions that are no longer allowed end at once"
+      requestBody: { content: { application/json: { schema: { type: object, required: [enabled, who, modes, notify_agent, include_direct_calls], properties: { enabled: { type: boolean, default: false }, who: { type: string, enum: [supervisors, admins] }, modes: { type: array, items: { type: string, enum: [listen, whisper, barge] } }, notify_agent: { type: boolean, default: true }, include_direct_calls: { type: boolean, default: false }, long_call_seconds: { type: integer }, long_away_seconds: { type: integer }, long_wrap_seconds: { type: integer } } } } } }
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/live/monitor/sessions:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: "Who listened to whose calls, how and for how long (?days=30). Administrators see everyone's sessions, supervisors their own", responses: { "200": { description: OK } } }
+  /tenants/{tid}/coaching/settings:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: "{ai_moments, can_change}: whether the AI looks for coaching moments in finished calls (off by default). Supervisors, quality reviewers, tenant_admin", responses: { "200": { description: OK } } }
+    put:
+      summary: "Switch AI coaching moments on or off (tenant_admin)"
+      requestBody: { content: { application/json: { schema: { type: object, required: [ai_moments], properties: { ai_moments: { type: boolean } } } } } }
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/coaching/feedback:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get: { summary: "Written feedback with the moments it is about: coaches see their team's, agents their own", responses: { "200": { description: OK } } }
+    post:
+      summary: "Send feedback to an agent (coaches). moment_ids: at most ten, all of that agent"
+      requestBody: { content: { application/json: { schema: { type: object, required: [agent_user_id, body], properties: { agent_user_id: { type: string, format: uuid }, body: { type: string, maxLength: 4000 }, moment_ids: { type: array, maxItems: 10, items: { type: string, format: uuid } }, ai_drafted: { type: boolean } } } } } }
+      responses: { "201": { description: Created }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/coaching/feedback/{id}/read:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { $ref: "#/components/parameters/id" }]
+    post:
+      summary: "The agent has read the feedback, and may answer it once"
+      requestBody: { content: { application/json: { schema: { type: object, properties: { reply: { type: string, maxLength: 1000 } } } } } }
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/agent/control:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     post:
-      summary: "Agent actions: set_state, answer, hold, resume, hangup, transfer (publishes zc.<tid>.pbx.cmd.<action>)"
-      requestBody: { content: { application/json: { schema: { type: object, required: [action], properties: { action: { type: string, enum: [set_state, answer, hold, resume, hangup, transfer] }, call_uuid: { type: string }, state: { type: string, enum: [available, away, wrap_up, offline] }, disposition: { type: string }, notes: { type: string }, target: { type: string } } } } } }
+      summary: "Agent actions: set_state, answer, hold, resume, hangup, transfer (requests zc.<tid>.pbx.cmd.<action>; 202 only when the phone system did it). 403 not_your_call: the call is not on the caller's extension now. 409 call_gone, 422 invalid or unsupported, 502, 503 phone_system_unavailable or no_acd."
+      requestBody: { content: { application/json: { schema: { type: object, required: [action], properties: { action: { type: string, enum: [set_state, answer, hold, resume, hangup, transfer] }, call_uuid: { type: string }, state: { type: string, enum: [available, away, wrap_up, offline] }, reason: { type: string, enum: [break, lunch, prayer, meeting, training, outbound, other], description: "with state away: why" }, disposition: { type: string }, notes: { type: string }, target: { type: string } } } } } }
       responses: { "202": { description: Accepted } }
   /tenants/{tid}/agent/profile:
     parameters: [{ $ref: "#/components/parameters/tid" }]
@@ -570,7 +615,7 @@ paths:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     put:
       summary: "Set the caller's own availability in the ACD (agent, supervisor, tenant_admin). available also finishes wrap-up; reason only with away. {ok, pending, state}: pending when the change waits for the current call to end."
-      requestBody: { content: { application/json: { schema: { type: object, required: [state], properties: { state: { type: string, enum: [available, away, logged_out] }, reason: { type: string, enum: [break, lunch, meeting, training, outbound, other] } } } } } }
+      requestBody: { content: { application/json: { schema: { type: object, required: [state], properties: { state: { type: string, enum: [available, away, logged_out] }, reason: { type: string, enum: [break, lunch, prayer, meeting, training, outbound, other] } } } } } }
       responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/directory:
     parameters: [{ $ref: "#/components/parameters/tid" }]
@@ -583,7 +628,7 @@ paths:
   /tenants/{tid}/me/voicemail:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
-      summary: "The caller's OWN mailbox (their extension's): {extension, new, total, items:[{id, folder, created_at, read_at, caller_name, caller_number, duration_seconds, audio}]}. Cache-Control no-store. 409 no_extension, 503 voicemail_unavailable."
+      summary: "The caller's OWN mailbox (their extension's): {extension, new, total, items:[{id, folder, created_at, read_at, caller_name, caller_number, duration_seconds, audio, transcript}]}. transcript is {status: pending|done|no_speech|failed, text, language} when the company turned voicemail to text on (migration 156), else null. Cache-Control no-store. 409 no_extension, 503 voicemail_unavailable."
       responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/me/voicemail/{id}:
     parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
@@ -602,22 +647,22 @@ paths:
   /tenants/{tid}/analytics/calls:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
-      summary: "Every call in the company for the Analytics page (supervisors and tenant admins). Query from, to (ISO), direction=inbound,outbound,internal, status=answered,missed,no_answer,busy,failed, extension, queue (uuid), q (number, name or call id), min_talk (s), recorded=1, call_class (032 classes or none), order=newest|oldest, cursor, limit (max 200), format=csv (up to 50,000 rows, audited as calls.export). Queue calls are answered by the phone system for hold music, so their answered_at, ring_seconds and talk_seconds come from the agent's answer (rpt_queue_legs) and a caller who hung up in the queue is missed. -> {items:[{id, call_id, started_at, answered_at, ended_at, direction, status, hangup_cause, call_class, from, to, via, queue, trunk, answered_by, ring_seconds, talk_seconds, recorded, cost}], next_cursor}"
+      summary: "Every call in the company for the Analytics page (supervisors and tenant admins). Query from, to (ISO), direction=inbound,outbound,internal, status=answered,menu_only,missed,no_answer,busy,failed, extension, queue (uuid), q (number, name or call id), min_talk (s), recorded=1, call_class (032 classes or none), order=newest|oldest, cursor, limit (max 200), format=csv (up to 50,000 rows, audited as calls.export). Queue calls are answered by the phone system for hold music, so their answered_at, ring_seconds and talk_seconds come from the agent's answer (rpt_queue_legs) and a caller who hung up in the queue is missed. answered means a person or an AI agent took the call; menu_only is a caller who only reached the phone menu or a recorded message, which is neither answered nor missed (rpt_call_outcome, migration 148). -> {items:[{id, call_id, started_at, answered_at, ended_at, direction, status, hangup_cause, call_class, from, to, via, queue, trunk, answered_by, ring_seconds, talk_seconds, recorded, cost}], next_cursor}"
       responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/analytics/calls/summary:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
-      summary: "Totals for the same filters: total, answered, missed, no_answer, busy, failed, inbound, outbound, internal, recorded, talk_seconds, avg_talk_seconds, avg_ring_seconds, longest_seconds, unique_callers, cost, currency, by_class (counted without the call_class filter, for the type tabs)."
+      summary: "Totals for the same filters: total, answered, menu_only, missed, no_answer, busy, failed, inbound, outbound, internal, recorded, talk_seconds, avg_talk_seconds, avg_ring_seconds, longest_seconds, unique_callers, cost, currency, by_class (counted without the call_class filter, for the type tabs)."
       responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/call-intelligence/calls:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
-      summary: "Every call with what conversation intelligence knows about it, for the Call intelligence page (tenant admins, supervisors within their queues, quality reviewers). One row per call: an AI agent's part and the person's part of the same call are one row. Query from (ISO, required), to (ISO), q (customer name, number, agent or call id), direction=inbound,outbound,internal, outcome=answered,resolved_by_ai,abandoned,missed,no_answer,busy,failed, handled=person,ai,ai_then_person,none, queue (uuid), extension, ai_agent, mood=positive,neutral,negative, topic, language, quality=passed|below|review|auto_fail|unscored, has=transcript,recording,summary, min_talk (s), cursor, limit (max 200). Newest first. -> {items:[{id, call_id, started_at, answered_at, ended_at, direction, outcome, handled_by, duration_seconds, talk_seconds, wait_seconds, customer:{id, name, number}, from, to, agent, ai_agent:{id, name, outcome}, queue, language, topic, summary, disposition, sentiment, mood, score:{evaluation_id, pct, passed, needs_review, auto_fail}, csat, recorded, has_transcript}], next_cursor}"
+      summary: "Every call with what conversation intelligence knows about it, for the Call intelligence page (tenant admins, supervisors within their queues, quality reviewers). One row per call: an AI agent's part and the person's part of the same call are one row. Query from (ISO, required), to (ISO), q (customer name, number, agent or call id), direction=inbound,outbound,internal, outcome=answered,resolved_by_ai,menu_only (only reached the phone menu),abandoned,missed,no_answer,busy,failed, handled=person,ai,ai_then_person,none, queue (uuid), extension, ai_agent, mood=positive,neutral,negative, topic, language, quality=passed|below|review|auto_fail|unscored, has=transcript,recording,summary, min_talk (s), cursor, limit (max 200). Newest first. -> {items:[{id, call_id, started_at, answered_at, ended_at, direction, outcome, handled_by, duration_seconds, talk_seconds, wait_seconds, customer:{id, name, number}, from, to, agent, ai_agent:{id, name, outcome}, queue, language, topic, summary, disposition, sentiment, mood, score:{evaluation_id, pct, passed, needs_review, auto_fail}, csat, recorded, has_transcript}], next_cursor}"
       responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/call-intelligence/calls/summary:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
-      summary: "Totals for the same filters: total, answered, resolved_by_ai, not_answered, conversations, with_transcript, with_summary, recorded, with_mood, positive, negative, scored, avg_score_pct, below_pass, needs_review, avg_talk_seconds, topics:[{topic, calls}] (top 12)."
+      summary: "Totals for the same filters: total, answered, resolved_by_ai, not_answered (without menu_only), menu_only, conversations, with_transcript, with_summary, recorded, with_mood, positive, negative, scored, avg_score_pct, below_pass, needs_review, avg_talk_seconds, topics:[{topic, calls}] (top 12)."
       responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/call-intelligence/filters:
     parameters: [{ $ref: "#/components/parameters/tid" }]
@@ -629,6 +674,128 @@ paths:
     get:
       summary: "One call's record (callId is the call's uuid, not the CDR id). -> {call (a list row), customer:{id, name, number, language, since, identities, calls, calls_90d, first_call_at, csat:{average, answers}, other_calls (up to 8 list rows)}, ai_session, steps:[{kind start|ai|queue|ring|talk|survey|end, at, seconds, tone, title, detail}], parts:[{kind ai|person, conversation, who, started_at, ended_at, offset_ms, sentiment, summary:{summary, disposition, note}, segments:[{seq, speaker customer|agent|ai|system, text, lang, translation, start_ms, end_ms, at_ms}]}], summary, insights (talk statistics, reason, topics, action items), quality:[{part, scorecard_name, score_pct, pass_pct, passed, auto_fail, needs_review, sections, answers:[{label, section, value, score, reason, evidence:[{seq, at_ms, quote}]}]}], line, recording:{available, cdr_id, offset_ms}}. at_ms and offset_ms count from the start of the call, so the AI part and the person's part share one clock. The audio itself comes from /tenants/{tid}/cdrs/{id}/recording. 404 for a call outside the viewer's queues."
       responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/settings:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Workforce rules (ADR 0163): sla_target_pct, max_occupancy_pct, shrinkage_pct, adherence_grace_minutes, trades_need_approval. Supervisors and tenant admins."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+    put:
+      summary: "Replace the rules (tenant admins only, audited)."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/templates:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Shift templates: {items:[{id, name, start HH:MM, minutes, activities:[{kind break|lunch|meeting|training, offset, minutes}]}]}. offset counts minutes from the start of the shift."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+    post:
+      summary: "Add a template {name, start, minutes, activities}. 409 template_exists."
+      responses: { "201": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/templates/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    put:
+      summary: "Replace a template. Shifts already planned do not change."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+    delete:
+      summary: "Delete a template."
+      responses: { "204": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/forecast-adjustments:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    put:
+      summary: "Change one day's forecast of one queue {queue_id, day, percent -100..500, note}; percent 0 takes the change back. The forecast itself is reporting's GET /tenants/{tenant_id}/reporting/forecast/workload."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/schedule:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The plan for from (YYYY-MM-DD) and days (1..31): {time_zone, week_start, agents, queues, shifts:[... state new|changed|published], removed (still published, no longer planned), time_off, unpublished}. A supervisor limited to queues gets those agents and queues. Days are the company's; time_zone (query) is used only for a company without a zone."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/shifts:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "The same shift for agent_ids on dates {start, minutes, activities, note} -> {created, skipped:[{agent_id, date, reason overlap|time_off}]}. Agents see it after publishing."
+      responses: { "201": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/shifts/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    patch:
+      summary: "Change a planned shift. 409 shift_overlap or time_off."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+    delete:
+      summary: "Remove a shift from the plan."
+      responses: { "204": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/schedule/copy:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Repeat the shifts of {from, days} at {to}, same local times -> {created, skipped}."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/schedule/publish:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Show the plan for {from, days} to the agents -> {published, removed, trades_cancelled}. Audited. 409 shift_overlap when a shift published on a nearby day overlaps."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/adherence:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Each agent against the published schedule now: status on_schedule|grace|off_schedule|time_off|not_scheduled, expected, actual, off_since, next, shift, and today so far."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/adherence/history:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Adherence per agent over from and days (1..31): adherence_pct, conformance_pct, and per shift the deviations longer than the grace period."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/requests:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Time off and shift trades: open ones, and those of the last 30 days; waiting is how many the caller can answer."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/time-off:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Time off entered for an agent {agent_id, kind vacation|sick|personal|other, from, to, start?, end?, note}, approved at once. Audited."
+      responses: { "201": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/time-off/{id}/decision:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "{approve, note}. Declining also takes back an approval. A supervisor cannot approve their own request. Audited."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/trades/{id}/decision:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "{approve, note}. Approving moves the shifts at once; 409 when the shifts changed since or somebody is busy. Audited."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The signed-in agent's own published shifts, time off, trades (theirs and those open to them) and adherence for from and days. agent is null for somebody who answers no queue."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me/time-off:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Ask for time off {kind, from, to, start?, end?, note}."
+      responses: { "201": { description: OK }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me/time-off/{id}/cancel:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Withdraw a request, or approved time off that has not begun."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me/trade-options:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "For shift_id: colleagues who share a queue, whether each is free then, and which of their shifts could be taken in exchange."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me/trades:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Offer a shift {shift_id, to_agent_id?, return_shift_id?, note}. Without to_agent_id any colleague may accept."
+      responses: { "201": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me/trades/{id}/accept:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Accept an offer. The shifts change hands after approval, or at once when trades_need_approval is off."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/workforce/me/trades/{id}/close:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Decline an offer, or take back an own one."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/me/calls:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
@@ -695,10 +862,80 @@ paths:
     post:
       summary: "Revokes a key: refused at once by this server and within 30 seconds by any other. Revoking again answers the same. Audited api_key.revoked."
       responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-tools:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Outside AI tools the company approved (tenant_admin, ADR 0174): {items:[{id, name, key_hint (null when it signs in with OAuth), signs_in_from (its maker's host, or null), allowed[], expires_at, last_used_at, created_at, approved_by, status active|paused|ended|expired}], permissions:[{name, title, kind overview|personal|change, description}], path, ai_off}. The tools themselves connect to /api/public/mcp."
+      responses: { "200": { description: OK } }
+    post:
+      summary: "Approves an AI tool {name, allowed[], expires_in_days?}. The answer carries `key` once; it opens /api/public/mcp and nothing else. Audited ai_tool.approved."
+      responses: { "201": { description: Created }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-tools/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    patch:
+      summary: "Changes what the tool may do {allowed[]}; counts from its next request. 409 when the connection has ended. Audited ai_tool.changed."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-tools/{id}/revoke:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Ends the connection: refused at once by this server and within 30 seconds by any other. Again answers the same. Audited ai_tool.ended."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-tool-sign-in:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Whether AI tools may send administrators here to sign in with OAuth (tenant_admin, ADR 0175): {enabled, client_hosts[], address (the server's public https address, or null when none is set)}. Off by default."
+      responses: { "200": { description: OK } }
+    put:
+      summary: "Switches it on or off and sets the hosts whose AI tools may ask {enabled, client_hosts[]}. Connections of a host that is taken off stop at once. 409 no_public_address without PUBLIC_URL on https. Audited ai_tool.sign_in_changed."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-tool-sign-in/check:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "For the page /connect-ai-tool: checks the authorization request an AI tool put in its address and answers {name, from, returns_to, this_computer, permissions, cancel_url, problem}. A maker that is not listed or a foreign return address is a problem document, never an address to go to."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" }, "502": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/ai-tool-sign-in/approve:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Approves it: the same request with {name, allowed[], expires_in_days (or null)}. Answers {redirect_to}, which carries a code for two minutes. Audited ai_tool.approved, and ai_tool.connected when the tool collects its tokens."
+      responses: { "200": { description: OK }, "403": { $ref: "#/components/responses/Problem" }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/switchover/formats:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Export files that can be read from 3CX and Genesys, how to make each, and how far reading it was checked (tenant_admin, ADR 0173)."
+      responses: { "200": { description: OK } }
+  /tenants/{tid}/switchover:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "Imports of this company, newest first."
+      responses: { "200": { description: OK } }
+    post:
+      summary: "Reads files {files:[{name, content}]} (8 MB in all) and answers with a preview. Creates nothing in the phone system; passwords and PINs in the files are dropped unread. Audited admin.system_import_read."
+      responses: { "201": { description: Created }, "422": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/switchover/{id}:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      summary: "One import: its preview, worked out again now, or what was created and the move-over checklist."
+      responses: { "200": { description: OK }, "404": { $ref: "#/components/responses/Problem" } }
+    patch:
+      summary: "Leaves items out or gives them another number; answers with the new preview."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" }, "422": { $ref: "#/components/responses/Problem" } }
+    delete:
+      summary: "Forgets the import. What it created stays. Audited admin.system_import_removed."
+      responses: { "204": { description: Removed } }
+  /tenants/{tid}/switchover/{id}/apply:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Creates what the preview shows {revision}. 409 when anything changed since that preview. First passwords are in this answer only. Audited admin.system_import_applied."
+      responses: { "200": { description: OK }, "409": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/switchover/{id}/checklist:
+    parameters: [{ $ref: "#/components/parameters/tid" }, { name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    post:
+      summary: "Ticks a step of the move-over checklist {step, done}."
+      responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/agent/sip:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     get:
-      summary: "Softphone login for the caller's own extension: {extension, sip_domain, ha1, display_name, wss_url}. Cache-Control no-store; 422 when the user has no extension."
+      summary: "Softphone login for the caller's own extension: {extension, sip_domain, ha1, display_name, wss_url, ice_servers?}. ice_servers (only with TURN_URLS and TURN_SECRET) is [{urls, username, credential}], a media relay login that works for one hour. Cache-Control no-store; 422 when the user has no extension."
       responses: { "200": { description: OK }, "422": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/agent/phones:
     parameters: [{ $ref: "#/components/parameters/tid" }]
@@ -708,6 +945,23 @@ paths:
         "200": { description: "{online: [extension], checked_at}" }
         "502": { $ref: "#/components/responses/Problem" }
         "503": { $ref: "#/components/responses/Problem" }
+  /tenants/{tid}/agent/phone-calls:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Browser phone: the page leaves these answered calls for the page that replaces it (a refresh), or has them back. The phone system ends a call that nobody takes back within 20 seconds."
+      requestBody: { content: { application/json: { schema: { type: object, required: [action, sip_call_ids, at], properties: { action: { type: string, enum: [leaving, back] }, sip_call_ids: { type: array, minItems: 1, maxItems: 8, items: { type: string } }, at: { type: integer, description: "The browser's clock in milliseconds" } } } } } }
+      responses: { "204": { description: "Noted" }, "422": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/agent/park:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    post:
+      summary: "Parks the other party of the caller's own call in the company's next free park slot; not picked up in 3 minutes, it rings back"
+      requestBody: { content: { application/json: { schema: { type: object, required: [sip_call_id], properties: { sip_call_id: { type: string }, peer: { type: string }, peer_name: { type: [string, "null"], maxLength: 120 } } } } } }
+      responses: { "200": { description: "{slot, code}: dial the code on any phone to pick the call up" }, "409": { $ref: "#/components/responses/Problem" }, "503": { $ref: "#/components/responses/Problem" } }
+  /tenants/{tid}/agent/parked:
+    parameters: [{ $ref: "#/components/parameters/tid" }]
+    get:
+      summary: "The company's parked calls: {enabled, items: [{slot, code, number, name, parked_at, parked_by}]}"
+      responses: { "200": { description: "OK" }, "503": { $ref: "#/components/responses/Problem" } }
   /tenants/{tid}/agent/dial:
     parameters: [{ $ref: "#/components/parameters/tid" }]
     post:

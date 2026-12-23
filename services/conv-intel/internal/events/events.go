@@ -403,6 +403,38 @@ func (b *Bus) Request(ctx context.Context, tid, action, callID string, data any,
 	return json.Unmarshal(msg.Data, reply)
 }
 
+// Serve answers requests zc.<tid>.insight.cmd.<action>. handle gets the envelope's data and returns the reply;
+// at most limit requests run at once, more wait their turn.
+func (b *Bus) Serve(ctx context.Context, action string, limit int, handle func(ctx context.Context, tid string, data json.RawMessage) any) error {
+	slots := make(chan struct{}, limit)
+	sub, err := b.NC.QueueSubscribe("zc.*.insight.cmd."+action, "conv-intel", func(m *nats.Msg) {
+		parts := strings.Split(m.Subject, ".")
+		var env Envelope
+		if len(parts) != 5 || json.Unmarshal(m.Data, &env) != nil || env.TenantID != parts[1] ||
+			env.Type != "zc.insight.cmd."+action || !tidRe.MatchString(env.TenantID) {
+			_ = m.Respond([]byte(`{"ok":false,"code":"invalid"}`))
+			return
+		}
+		go func() {
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-slots }()
+			body, err := json.Marshal(handle(ctx, env.TenantID, env.Data))
+			if err == nil {
+				_ = m.Respond(body)
+			}
+		}()
+	})
+	if err != nil {
+		return err
+	}
+	go func() { <-ctx.Done(); _ = sub.Unsubscribe() }()
+	return nil
+}
+
 // ---------- AI voice sessions (ADR 0011 section 4) ----------
 
 // VoiceEvent is the part of a voice runtime event used to score AI-handled calls.

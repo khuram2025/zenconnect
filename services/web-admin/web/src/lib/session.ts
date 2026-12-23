@@ -3,6 +3,7 @@ import { useParams } from "react-router-dom";
 import { api, ApiError } from "./api";
 import type { Me, Role } from "./types";
 import { getViewMode, userHome } from "./view";
+import { setCompanyZone } from "./zone";
 
 export function useMe() {
   return useQuery({
@@ -45,7 +46,7 @@ export function rolesIn(me: Me | null | undefined): Set<Role> {
  */
 export const RESERVED_SLUGS = new Set([
   "account", "admin", "api", "app", "assets", "auth", "favicon", "healthz", "help", "login", "logout",
-  "platform", "readyz", "settings", "setup", "static", "svc", "t", "design-system",
+  "platform", "readyz", "settings", "setup", "static", "svc", "t", "design-system", "status", "connect-ai-tool",
 ]);
 
 /**
@@ -54,8 +55,9 @@ export const RESERVED_SLUGS = new Set([
  */
 export const COMPANY_SECTIONS = [
   "overview", "assistant", "extensions", "lines", "email", "users", "queues", "ivr", "receptionist", "hours", "integrations", "ai",
+  "workforce", "schedule",
   "phones", "calls", "audit", "wallboard", "reports", "inbox", "campaigns", "channels", "agent", "team", "phone",
-  "call-rules", "departments", "analytics", "quality", "intelligence", "meet", "recording", "dial-codes", "ai-agents", "system",
+  "call-rules", "departments", "analytics", "quality", "intelligence", "meet", "live-team", "recording", "dial-codes", "ai-agents", "system",
 ] as const;
 for (const s of COMPANY_SECTIONS) RESERVED_SLUGS.add(s);
 
@@ -72,6 +74,9 @@ export function rememberTenants(me: Me | null | undefined) {
   byId.clear();
   for (const t of me?.tenants ?? []) byId.set(t.id, t);
   siteCompany = isAppliance(me) ? me!.site!.company_id : null;
+  // One company: its time zone counts everywhere. With several, each company's pages set it (App.tsx CompanyGate).
+  const only = siteCompany ? byId.get(siteCompany) : me?.tenants.length === 1 ? me.tenants[0] : undefined;
+  if (only || !me || !me.tenants.length) setCompanyZone(only?.time_zone);
 }
 
 // Unknown ids keep the old /t/<id>/ form, which redirects once the company is known.

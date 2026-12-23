@@ -19,7 +19,7 @@ type ServiceStatus struct {
 	Name      string  `json:"name"`
 	Group     string  `json:"group"` // data, telephony, contact_center, ai, apps
 	Label     string  `json:"label"`
-	Check     string  `json:"check"` // http, bus, sql, resp
+	Check     string  `json:"check"` // http, bus, sip, resp, host, ng, stun
 	State     string  `json:"state"`
 	Detail    string  `json:"detail,omitempty"`
 	LatencyMS float64 `json:"latency_ms"`
@@ -56,9 +56,21 @@ type Trunk struct {
 	TenantID string    `json:"tenant_id"`
 	ID       string    `json:"id"`
 	Name     string    `json:"name"`
-	State    string    `json:"state"` // up, down, registering, failed, unknown (sip_trunk_status)
+	State    string    `json:"state"` // up, down, degraded, registering, failed, unknown (sip_trunk_status, trunk_samples)
 	Detail   string    `json:"detail,omitempty"`
 	Since    time.Time `json:"since"`
+	// Call limits (0 = none) and the calls in progress, reported by the phone system every 10 s.
+	MaxChannels int        `json:"max_channels,omitempty"`
+	MaxOutbound int        `json:"max_outbound,omitempty"`
+	In          int        `json:"calls_in"`
+	Out         int        `json:"calls_out"`
+	UsageAt     *time.Time `json:"usage_at,omitempty"` // nil: never reported
+}
+
+// TrunkUse is the calls in progress on one trunk (zc.<tid>.pbx.trunk.usage).
+type TrunkUse struct {
+	In, Out int
+	At      time.Time
 }
 
 // Queue is the latest stats event of one queue.
@@ -104,7 +116,7 @@ type AuditCheck struct {
 // BackupRun is a scheduled backup or restore drill (ops_backup_runs, written by zenctl on the host).
 type BackupRun struct {
 	ID         string         `json:"id"`
-	Kind       string         `json:"kind"` // backup, restore_test
+	Kind       string         `json:"kind"` // backup, restore_test, takeover
 	StartedAt  time.Time      `json:"started_at"`
 	FinishedAt *time.Time     `json:"finished_at,omitempty"`
 	OK         bool           `json:"ok"`
@@ -124,6 +136,7 @@ type Backups struct {
 	LastSuccess     *time.Time `json:"last_success,omitempty"`
 	LastRestoreTest *BackupRun `json:"last_restore_test,omitempty"`
 	LastRestoreOK   *time.Time `json:"last_restore_ok,omitempty"`
+	LastRecovery    *BackupRun `json:"last_recovery,omitempty"` // a whole server restored from a backup
 }
 
 // LicenceInfo is the part of the licence status the alerts read.
@@ -141,6 +154,14 @@ type Postgres struct {
 	SizeBytes      int64 `json:"size_bytes"`
 }
 
+// Valkey holds the console's sign-ins. MaxBytes 0 = no limit set, or the figures could not be read.
+type Valkey struct {
+	UsedBytes int64  `json:"used_bytes"`
+	MaxBytes  int64  `json:"max_bytes"`
+	Policy    string `json:"policy"`
+	Evicted   int64  `json:"evicted"` // sign-ins removed to make room since it started
+}
+
 type NATS struct {
 	Up              bool     `json:"up"`
 	JetStream       bool     `json:"jetstream"`
@@ -156,6 +177,7 @@ type Snapshot struct {
 	Services    []ServiceStatus `json:"services"`
 	Postgres    Postgres        `json:"postgres"`
 	NATS        NATS            `json:"nats"`
+	Valkey      Valkey          `json:"valkey"`
 	Disks       []Disk          `json:"disks"`
 	Certs       []Cert          `json:"certificates"`
 	Trunks      []Trunk         `json:"trunks"`
@@ -165,6 +187,15 @@ type Snapshot struct {
 	AuditChecks []AuditCheck    `json:"audit_checks"`
 	Backups     Backups         `json:"backups"`
 	Licence     LicenceInfo     `json:"licence"`
+	// Load: nil when the host-network helper is not used or does not report.
+	Load *Load `json:"load,omitempty"`
+	// Pair: nil without a standby server.
+	Pair *Pair `json:"pair,omitempty"`
 	// Errors while collecting (a source that could not be read is reported, not guessed).
 	CollectErrors []string `json:"collect_errors,omitempty"`
+	// CompaniesUnread: trunks, connectors, AI providers and audit checks could not be read this time. Their
+	// absence says nothing, so their alerts stay as they are.
+	CompaniesUnread bool `json:"-"`
+	// PairUnread: the same for the pair.
+	PairUnread bool `json:"-"`
 }

@@ -191,19 +191,26 @@ type Recording struct {
 	LegalHoldAt     *time.Time `json:"legal_hold_at"`
 	DeletedAt       *time.Time `json:"deleted_at"`
 	DeletedReason   *string    `json:"deleted_reason"`
+	// EncKeyID names the key of an encrypted file (167); nil for plain audio.
+	EncKeyID  *string `json:"-"`
+	Encrypted bool    `json:"encrypted"`
+	// EncryptedAt without EncKeyID: it was encrypted, and then a plain file was found in its place.
+	EncryptedAt *time.Time `json:"-"`
+	AudioStart  *time.Time `json:"audio_started_at"`
 	// DeleteAfter is when retention will delete it (computed, not stored).
 	DeleteAfter *time.Time `json:"delete_after"`
 }
 
 const recCols = `id, call_id, path, status, reason, direction, channel_roles, channels, duration_sec::float8, size_bytes, sha256,
 	queue_id, agent_extension, extensions, started_by, started_at, ready_at, legal_hold, legal_hold_reason, legal_hold_by,
-	legal_hold_at, deleted_at, deleted_reason`
+	legal_hold_at, deleted_at, deleted_reason, enc_key_id, encrypted_at, audio_started_at`
 
 func scanRec(row pgx.Row) (Recording, error) {
 	var r Recording
 	err := row.Scan(&r.ID, &r.CallID, &r.Path, &r.Status, &r.Reason, &r.Direction, &r.ChannelRoles, &r.Channels, &r.DurationSec,
 		&r.SizeBytes, &r.SHA256, &r.QueueID, &r.AgentExtension, &r.Extensions, &r.StartedBy, &r.StartedAt, &r.ReadyAt,
-		&r.LegalHold, &r.LegalHoldReason, &r.LegalHoldBy, &r.LegalHoldAt, &r.DeletedAt, &r.DeletedReason)
+		&r.LegalHold, &r.LegalHoldReason, &r.LegalHoldBy, &r.LegalHoldAt, &r.DeletedAt, &r.DeletedReason, &r.EncKeyID, &r.EncryptedAt, &r.AudioStart)
+	r.Encrypted = r.EncKeyID != nil
 	if r.Extensions == nil {
 		r.Extensions = []string{}
 	}
@@ -221,6 +228,7 @@ type NewRecording struct {
 	AgentExtension string
 	Extensions     []string
 	StartedBy      string // "policy" or the person's subject
+	Running        bool   // it was already being recorded: when it began is known only when the file is ready
 }
 
 // Started records a recording that pbx-control has started (or reports it
@@ -242,9 +250,10 @@ func (s *Store) Started(ctx context.Context, tid string, n NewRecording, actor s
 			exts = []string{}
 		}
 		r, err = scanRec(tx.QueryRow(ctx, `INSERT INTO rec_recordings (tenant_id, call_id, path, reason, direction, channel_roles,
-			queue_id, agent_extension, extensions, started_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING `+recCols,
+			queue_id, agent_extension, extensions, started_by, audio_started_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $11 THEN NULL ELSE now() END) RETURNING `+recCols,
 			tid, n.CallID, n.Path, n.Reason, nullStr(n.Direction), nullRoles(n.ChannelRoles), nullStr(n.QueueID),
-			nullStr(n.AgentExtension), exts, nullStr(trunc(n.StartedBy, 200))))
+			nullStr(n.AgentExtension), exts, nullStr(trunc(n.StartedBy, 200)), n.Running))
 		if err != nil {
 			return err
 		}
@@ -264,7 +273,8 @@ type Ready struct {
 	DurationSec  *float64
 	SizeBytes    int64
 	SHA256       string
-	Missing      bool // the file was not found on the volume
+	Missing      bool       // the file was not found on the volume
+	StartedAt    *time.Time // when the first sample was recorded, if the phone system said so
 }
 
 // MarkReady stores a finished recording. A file nobody started through this
@@ -289,15 +299,16 @@ func (s *Store) MarkReady(ctx context.Context, tid string, rd Ready) (Recording,
 		}
 		var err error
 		r, err = scanRec(tx.QueryRow(ctx, `INSERT INTO rec_recordings (tenant_id, call_id, path, status, reason, direction, channel_roles,
-				channels, duration_sec, size_bytes, sha256, started_by, ready_at)
-			VALUES ($1, $2, $3, $4, 'extension_setting', $5, $6, $7, $8, $9, $10, 'dialplan', now())
+				channels, duration_sec, size_bytes, sha256, started_by, ready_at, audio_started_at)
+			VALUES ($1, $2, $3, $4, 'extension_setting', $5, $6, $7, $8, $9, $10, 'dialplan', now(), $11)
 			ON CONFLICT (tenant_id, path) DO UPDATE SET status = CASE WHEN rec_recordings.status = 'deleted' THEN 'deleted' ELSE EXCLUDED.status END,
 				direction = coalesce(rec_recordings.direction, EXCLUDED.direction),
 				channel_roles = coalesce(EXCLUDED.channel_roles, rec_recordings.channel_roles),
 				channels = EXCLUDED.channels, duration_sec = EXCLUDED.duration_sec, size_bytes = EXCLUDED.size_bytes,
-				sha256 = EXCLUDED.sha256, ready_at = now(), updated_at = now()
+				sha256 = EXCLUDED.sha256, ready_at = now(), updated_at = now(),
+				audio_started_at = coalesce(EXCLUDED.audio_started_at, rec_recordings.audio_started_at)
 			RETURNING `+recCols,
-			tid, rd.CallID, rd.Path, status, nullStr(rd.Direction), nullRoles(rd.ChannelRoles), ch, rd.DurationSec, size, sha))
+			tid, rd.CallID, rd.Path, status, nullStr(rd.Direction), nullRoles(rd.ChannelRoles), ch, rd.DurationSec, size, sha, rd.StartedAt))
 		if err != nil {
 			return err
 		}

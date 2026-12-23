@@ -42,6 +42,8 @@ type Server struct {
 	Now      func() time.Time
 	// CRMEnabled says the CRM writer runs (P4-14); campaigns that save results warn when it does not.
 	CRMEnabled bool
+	// Scopes replaces Store in tests without a database (scope.go).
+	Scopes scoper
 }
 
 func (s *Server) now() time.Time {
@@ -157,7 +159,17 @@ func (s *Server) authed(allow access, h http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 		}
-		h(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, c)))
+		sc, ok, err := s.scopeOf(r, c, tid)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		if !ok {
+			problem(w, 404, "not_found", "Not found", "")
+			return
+		}
+		ctx := context.WithValue(r.Context(), ctxKey{}, c)
+		h(w, r.WithContext(context.WithValue(ctx, scopeKey{}, sc)))
 	}
 }
 
@@ -220,6 +232,8 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 		problem(w, 409, "wrong_mode", "Not possible in this campaign's mode", "")
 	case errors.Is(err, campaign.ErrAlreadyDialed):
 		problem(w, 409, "already_done", "Already done", err.Error())
+	case errors.Is(err, campaign.ErrLinesBusy):
+		problem(w, 409, "lines_busy", "All lines for campaign calls are in use. Try again in a moment", "")
 	case errors.Is(err, campaign.ErrNotYours):
 		problem(w, 403, "forbidden", "This preview belongs to another agent", "")
 	case errors.Is(err, campaign.ErrBadRequest):
@@ -390,7 +404,7 @@ func validateCampaign(c *campaign.Campaign) error {
 }
 
 func (s *Server) listCampaigns(w http.ResponseWriter, r *http.Request) {
-	items, next, err := s.Store.ListCampaigns(r.Context(), r.PathValue("tenant_id"), r.URL.Query().Get("status"), limitParam(r), r.URL.Query().Get("cursor"))
+	items, next, err := s.Store.ListCampaigns(r.Context(), r.PathValue("tenant_id"), scopeQueues(r.Context()), r.URL.Query().Get("status"), limitParam(r), r.URL.Query().Get("cursor"))
 	if err != nil {
 		s.fail(w, fmt.Errorf("%w: %v", campaign.ErrBadRequest, err))
 		return
@@ -1155,13 +1169,14 @@ func (s *Server) dispose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cl := claimsFrom(ctx)
-	if cl.Ext != "" && !cl.HasRole("supervisor") && !cl.HasRole("tenant_admin") {
+	sc := scopeFrom(ctx)
+	if (cl.Ext != "" && !cl.HasRole("supervisor") && !cl.HasRole("tenant_admin")) || (sc != nil && sc.ownWork) {
 		a, err := s.Store.GetAttempt(ctx, tid, r.PathValue("aid"))
 		if err != nil {
 			s.fail(w, err)
 			return
 		}
-		if a.AgentExtension != cl.Ext && a.PreviewAgent != cl.Ext {
+		if cl.Ext == "" || (a.AgentExtension != cl.Ext && a.PreviewAgent != cl.Ext) {
 			s.fail(w, campaign.ErrNotYours)
 			return
 		}

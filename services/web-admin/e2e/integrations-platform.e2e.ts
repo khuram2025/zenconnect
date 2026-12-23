@@ -10,6 +10,8 @@
  *   - API keys: a new key is shown once, then only its hint; revoking asks first and marks it revoked;
  *   - webhooks: delivery statistics for 24 hours, a new subscription shows its signing secret once,
  *     Send test reports the receiver's answer, deliveries can be listed;
+ *   - outside AI tools: approving one starts with figures only, shows the address and key once; what it may
+ *     do can be changed; ending the connection asks first;
  *   - a supervisor sees only the waiting changes, read-only, and no API tab;
  *   - axe (WCAG 2.1 A/AA) light and dark at 320, 768 and 1440 px with no sideways scroll, and on the
  *     action editor and the new-key dialog.
@@ -17,10 +19,12 @@
  *   npm run build && npx tsx e2e/integrations-platform.e2e.ts      (SHOT=dir saves screenshots)
  */
 import { createServer, type IncomingMessage } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
+
+import { AI_TOOLS } from "../server/src/public/ai-tools.js";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE ?? "playwright") as typeof import("playwright");
@@ -75,6 +79,10 @@ const deliveries = [
   { id: 100, subscription_id: subs[0].id, event_id: "e0", event_type: "callback.requested", status: "failed", attempts: 8, next_attempt_at: iso(0), response_status: 500, latency_ms: 31, last_error: "HTTP 500", created_at: iso(90_000_000), updated_at: iso(3_600_000), delivered_at: null },
 ];
 let lastTestBody: any = null;
+const permissions = AI_TOOLS.map(({ name, title, kind, plain }) => ({ name, title, kind, description: plain }));
+const aiTools: any[] = [
+  { id: uid(), name: "Desk assistant", key_hint: "zck_d3x9w2m4p7qa_…", allowed: ["list_queues", "list_calls"], expires_at: null, last_used_at: iso(240_000), created_at: iso(86_400_000), approved_by: "Nadia Admin", status: "active" },
+];
 
 const body = (req: IncomingMessage): Promise<any> => new Promise((ok) => {
   let s = "";
@@ -164,10 +172,21 @@ function serve(session: () => unknown): Promise<{ url: string; close: () => void
       }
       const km = new RegExp(`^/api/v1/tenants/${TID}/api-keys/([0-9a-f-]{36})/revoke$`).exec(path);
       if (km) { const k = keys.find((x) => x.id === km[1]); k.status = "revoked"; k.revoked_at = new Date().toISOString(); return json(200, k); }
+      // outside AI tools (web-admin)
+      const at = `/api/v1/tenants/${TID}/ai-tools`;
+      if (path === at && m === "GET") return json(200, { items: aiTools, permissions, path: "/api/public/mcp", ai_off: false });
+      if (path === at && m === "POST") {
+        const b = await body(req);
+        const t = { id: uid(), name: b.name, key_hint: "zck_a7a2b9c4d1e8_…", allowed: b.allowed, expires_at: iso(-b.expires_in_days * 86_400_000), last_used_at: null, created_at: new Date().toISOString(), approved_by: "Nadia Admin", status: "active" };
+        aiTools.unshift(t);
+        return json(201, { ...t, key: "zck_a7a2b9c4d1e8_SYNTHETICxKEYxFORxTESTSxONLYxNOTxREALxxxxxxx0" });
+      }
+      const tm = new RegExp(`^${at}/([0-9a-f-]{36})(/revoke)?$`).exec(path);
+      if (tm) { const t = aiTools.find((x) => x.id === tm[1]); if (tm[2]) t.status = "ended"; else Object.assign(t, await body(req)); return json(200, t); }
       return json(404, { title: "Not found", status: 404, detail: "No such route" });
     }
     let file = join(DIST, path);
-    if (!file.startsWith(DIST) || !existsSync(file) || path.endsWith("/")) file = join(DIST, "index.html");
+    if (!file.startsWith(DIST) || !statSync(file, { throwIfNoEntry: false })?.isFile()) file = join(DIST, "index.html");
     res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" }).end(readFileSync(file));
   });
   return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({ url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, close: () => srv.close() })));
@@ -308,6 +327,31 @@ try {
     check(await page.getByText(/whsec_|•/).first().isVisible(), "new webhook: signing secret shown once");
     await page.getByRole("button", { name: "I stored it" }).click();
     check(subs.some((s) => s.name === "Ops alerts" && s.events.includes("call.ended") && s.events.includes("callback.requested")), "webhook saved with its events");
+
+    // Outside AI tools.
+    await page.getByRole("button", { name: "Approve an AI tool" }).click();
+    const ad = page.getByRole("dialog");
+    await ad.getByLabel("Name", { exact: true }).fill("Sales assistant");
+    check(await ad.getByLabel(/Count calls/).isChecked() && !(await ad.getByLabel(/Read the call list/).isChecked()) && !(await ad.getByLabel("Ask for a customer to be called back").isChecked()), "approval starts with figures only");
+    const av = await axe(page);
+    check(av.length === 0, "axe: approve dialog has no violations", av);
+    if (shots) await page.screenshot({ path: join(shots, "ai-tools-approve-1440.png") });
+    await ad.getByRole("button", { name: "Approve", exact: true }).click();
+    await page.getByText("Connect Sales assistant").waitFor();
+    check((await page.getByRole("dialog").innerText()).includes(`${url}/api/public/mcp`), "shows the address to connect to");
+    if (shots) await page.screenshot({ path: join(shots, "ai-tools-connect-1440.png") });
+    await page.getByRole("button", { name: "I stored it" }).click();
+    check(JSON.stringify(aiTools[0].allowed) === JSON.stringify(["list_queues", "get_call_totals", "find_people"]), "saved what was ticked", aiTools[0].allowed);
+    check(!(await page.locator("[data-testid=integrations-developers]").innerText()).includes("SYNTHETIC"), "the key is not shown again");
+    await page.getByRole("button", { name: "Change what Desk assistant may do" }).click();
+    await page.getByLabel(/Read the call list/).uncheck();
+    await page.getByRole("dialog").getByRole("button", { name: "Save" }).click();
+    await page.getByRole("dialog").waitFor({ state: "detached" });
+    check(JSON.stringify(aiTools[1].allowed) === JSON.stringify(["list_queues"]), "a permission can be taken away", aiTools[1].allowed);
+    await page.getByRole("button", { name: "End Desk assistant" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "End connection" }).click();
+    await page.locator("[data-testid='ai-tool-Desk assistant'][data-status=ended]").waitFor();
+    check(!(await page.getByRole("button", { name: "End Desk assistant" }).count()), "an ended connection has no buttons left");
     if (shots) await page.screenshot({ path: join(shots, "integrations-developers-1440.png"), fullPage: true });
     check(errors.length === 0, "no page errors (developers)", errors);
     await ctx.close();

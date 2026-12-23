@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { Redis } from "ioredis";
+import { Problem } from "../lib/problem.js";
 
 export interface SessionData {
   user_id: string;
@@ -53,6 +54,15 @@ export const sessionHash = (token: string) => createHash("sha256").update(token)
 const keyOf = (token: string) => `zc:sess:${sessionHash(token)}`;
 const newToken = () => randomBytes(32).toString("base64url");
 
+/** The store refuses new sessions when its memory is full (maxmemory with noeviction); the ones it holds still work. */
+export const SESSIONS_FULL = "sessions_full";
+export function sessionsFull(e: unknown): unknown {
+  return e instanceof Error && /^OOM\b/.test(e.message)
+    ? new Problem(503, SESSIONS_FULL, "Sign-in is not possible right now",
+      "Sign-in is not possible right now because the server is out of session memory. Tell your administrator.")
+    : e;
+}
+
 /** Valkey-backed sessions with sliding expiry. */
 export class ValkeySessions implements SessionStore {
   private r: Redis;
@@ -61,7 +71,11 @@ export class ValkeySessions implements SessionStore {
   }
   async create(data: SessionData) {
     const t = newToken();
-    await this.r.set(keyOf(t), JSON.stringify(data), "EX", data.ttl ?? this.ttl);
+    try {
+      await this.r.set(keyOf(t), JSON.stringify(data), "EX", data.ttl ?? this.ttl);
+    } catch (e) {
+      throw sessionsFull(e);
+    }
     return t;
   }
   async get(token: string) {

@@ -3,6 +3,7 @@ import { isIP } from "node:net";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
 import { audit } from "../lib/audit.js";
+import { SEALED_PREFIX, sealTrunkSecret } from "../lib/at-rest.js";
 import { isUuid, type Tx } from "../lib/db.js";
 import { badRequest, notFound, Problem, type FieldError } from "../lib/problem.js";
 import { parse, z } from "../lib/validate.js";
@@ -283,8 +284,13 @@ const DialingBody = z.object({
 });
 const FailoverBody = z.object({ trunk_ids: z.array(z.string().refine(isUuid, "Unknown trunk")).max(20) });
 
-async function setPassword(c: Tx, trunkId: string, password: string | null, actor: string) {
-  await c.query("SELECT set_trunk_secret($1, $2, $3)", [trunkId, password ?? null, actor]);
+/** Stores a trunk's password, encrypted when that is switched on (docs/adr/0167). Nothing here can read it back. */
+async function setPassword(c: Tx, ctx: Ctx, tid: string, trunkId: string, password: string | null, actor: string) {
+  const { mode, keys } = ctx.cfg.trunkSecrets;
+  // The phone system would take such a password for an encrypted one.
+  if (password?.startsWith(SEALED_PREFIX)) throw badRequest("This password can't be used", [{ field: "password", message: `A password can't begin with "${SEALED_PREFIX}"` }]);
+  const stored = password && mode === "on" ? sealTrunkSecret(password, tid, trunkId, keys) : password || null;
+  await c.query("SELECT set_trunk_secret($1, $2, $3)", [trunkId, stored, actor]);
 }
 
 function assignments(b: Record<string, unknown>, cols: readonly string[], first = 2) {
@@ -325,6 +331,14 @@ export async function trunkRoutes(api: FastifyInstance, ctx: Ctx) {
     )).rows;
   const publishDids = (tid: string, rows: Array<{ id: string; e164: string }>) =>
     Promise.all(rows.map((d) => publish(tid, "did.updated", { did_id: d.id, e164: d.e164 })));
+
+  // Whether stored trunk passwords are encrypted, for the settings page. Never a value.
+  api.get<P>("/tenants/:tid/trunks/password-encryption", async (req) => {
+    const { tid } = req.params;
+    await requireTenant(req, ctx.db, tid, ["tenant_admin"]);
+    const r = await ctx.db.tenant(tid, (c) => c.query<{ total: number; encrypted: number }>("SELECT total, encrypted FROM sip_trunk_secrets_sealed()"));
+    return { mode: ctx.cfg.trunkSecrets.mode, ...r.rows[0] };
+  });
 
   // ---- Templates and overview --------------------------------------------------------------
 
@@ -405,7 +419,7 @@ export async function trunkRoutes(api: FastifyInstance, ctx: Ctx) {
       const id = r.rows[0].id as string;
       await audit(c, tid, principal.id, "pbx.trunk_created", `sip_trunk/${id}`, { name: b.name, host: b.host });
       await c.query("INSERT INTO trunk_events (tenant_id, trunk_id, kind, detail) VALUES ($1, $2, 'config_changed', 'Created')", [tid, id]);
-      if (b.password) await setPassword(c, id, b.password, principal.id);
+      if (b.password) await setPassword(c, ctx, tid, id, b.password, principal.id);
       return oneTrunk(c, id);
     }));
     await publish(tid, "trunk.created", { trunk_id: row.id });
@@ -435,7 +449,7 @@ export async function trunkRoutes(api: FastifyInstance, ctx: Ctx) {
         await c.query("INSERT INTO trunk_events (tenant_id, trunk_id, kind, detail, data) VALUES ($1, $2, 'config_changed', $3, $4)",
           [tid, id, `Settings changed: ${[...changed, ...(b.password !== undefined ? ["password"] : [])].join(", ")}`, { fields: changed }]);
       }
-      if (b.password !== undefined) await setPassword(c, id, b.password, principal.id);
+      if (b.password !== undefined) await setPassword(c, ctx, tid, id, b.password, principal.id);
       return oneTrunk(c, id);
     }));
     await publish(tid, "trunk.updated", { trunk_id: id });

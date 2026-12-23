@@ -15,7 +15,7 @@
  *   npm run build && npx tsx e2e/two-step.e2e.ts
  */
 import { createServer } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -98,6 +98,9 @@ function serve(): Promise<{ url: string; close: () => void }> {
       if (p === "/auth/login/mfa/setup") return json(200, { secret: SECRET, otpauth_uri: URI });
       if (p === "/auth/login/mfa/setup/confirm") { signedIn = true; return json(200, { ok: true, recovery_codes: CODES }); }
       if (p === "/auth/mfa") return json(200, mfa);
+      // Account also shows the person's own phones (routes/mobile.ts).
+      if (p === `/tenants/${TID}/users/${session.user.id}/mobile-setup`) return json(200, { waiting: null, ca_fingerprint: null });
+      if (p === `/tenants/${TID}/users/${session.user.id}/mobile-devices`) return json(200, { devices: [] });
       if (p === "/auth/mfa/setup") return body.password === "right-password" ? json(200, { secret: SECRET, otpauth_uri: URI }) : problem(422, "validation_failed", "Some fields need attention", "Password is not correct", { errors: [{ field: "password", message: "Not correct" }] });
       if (p === "/auth/mfa/confirm") { mfa = { enrolled: true, required: false, setup_started: false, recovery_codes_left: 10 }; return json(200, { recovery_codes: CODES }); }
       if (p === `/tenants/${TID}/security`) {
@@ -145,7 +148,7 @@ function serve(): Promise<{ url: string; close: () => void }> {
       return json(200, { items: [] });
     }
     let file = join(DIST, path);
-    if (!file.startsWith(DIST) || !existsSync(file) || path.endsWith("/")) file = join(DIST, "index.html");
+    if (!file.startsWith(DIST) || !statSync(file, { throwIfNoEntry: false })?.isFile()) file = join(DIST, "index.html");
     res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" }).end(readFileSync(file));
   });
   return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({ url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, close: () => srv.close() })));
@@ -210,7 +213,8 @@ try {
     await passwordStep(page);
     await page.getByLabel("Code").fill("111111");
     await page.getByRole("button", { name: "Verify" }).click();
-    await page.getByRole("heading", { name: "Sign in to Northwind Demo" }).waitFor();
+    await page.getByRole("heading", { name: "Welcome back" }).waitFor();
+    check(norm(await page.locator(".studio-company").innerText()).includes("Northwind Demo") && await page.getByLabel("Password", { exact: true }).isVisible(), "the password step names the company again");
     check((await page.getByRole("alert").innerText()).includes("Sign in again with your password."), "a locked sign-in goes back to the password and says why");
 
     // Required set-up while signing in.

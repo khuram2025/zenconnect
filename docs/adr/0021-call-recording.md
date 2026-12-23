@@ -51,13 +51,34 @@ Request `{call_id, action: start|pause|resume|stop, reason?: policy|on_demand}`.
   `<recordings>/<sip_domain>/<YYYYMMDD UTC>/<call_id>.wav`. Left channel = the A-leg's party,
   right = the other side. Idempotent: an existing recording (also one the dialplan started)
   answers `already: true`. A stopped recording is not restarted (`stopped`).
+- A call is not recorded when the caller pressed the queue's opt-out key (`caller_opted_out`) or its queue is set not to
+  record (`queue_no_record`). The dial plan follows both too (`zc_rec_optout`, `zc_queue_recording`), and a recording that
+  runs when the rule comes, on the call or on the leg it is connected to, is stopped; what was recorded before that stays.
+  When such a caller is connected to a leg that is recorded, FreeSWITCH stops that recording itself
+  (`execute_on_pre_bridge_no_recording` on the caller's leg), also while pbx-control is down.
+  That command reads the rule at that moment, so it needs no removal when the caller moves on to a queue that records.
+  The rule is kept on disk until the call is over, so it holds when FreeSWITCH refuses to store it and pbx-control restarts.
+  The dial plan needs a permission, not a refusal: it sets `zc_queue_recording` to `undecided` itself when a caller enters a
+  queue. While they wait it is `policy_waiting` or `opt_out_waiting`, and only when they leave the queue without an opt-out
+  does pbx-control write `policy` or `opt_out`. If FreeSWITCH refuses every write, or pbx-control is down, the dial plan
+  therefore records nothing. A caller who waited in a queue with an opt-out key while pbx-control restarted is not recorded
+  after it either, as a key they pressed meanwhile is not known. When the rule, the file or the leg it is connected to is not known, `start` answers `failed`.
 - `pause` / `resume` are `uuid_record mask` / `unmask` (silence in the file, length kept).
+  A recording that begins during a payment pause starts muted. The dial plan does this by `zc_pci_paused` alone, also while
+  pbx-control is down; `pci_pause` sets it on both legs of the call, so a call that a phone transfers is covered too. The
+  leg that goes on keeps it: its recording stays silent until `pci_resume` on that call, and the next agent is told. A leg that
+  is already being recorded when the customer is connected to it is muted by FreeSWITCH itself (`execute_on_pre_bridge`, set by
+  `pci_pause`), at most about 0.2 s after the connection. A supervisor on that leg then hears silence, and a stream that listens
+  to it ends (`execute_on_pre_bridge_<leg>` on the leg they listen to, see `monitor.guard`). While pbx-control is down this
+  covers the file named by `zen_recording`, and a leg has only that one: neither the dial plan nor pbx-control starts another
+  on a leg that has a file, also after midnight. A caller
+  whom a payment holds cannot leave a voicemail message.
   A payment pause (`call.cmd.pci_pause`) masks the recording on its own and is tracked apart from
   the agent's pause (`zc_pci_paused` and `zc_rec_state`). While it holds, `pause` is noted and
   answers `{state: "paused", pci: true}`, and `resume` is refused with `pci_paused`
   (`{state: "paused", pci: true}`; the recordings API answers 409 `payment_pause`).
-  `pci_resume` unmasks only when `zc_rec_state` is `recording`, so an agent's pause or stop
-  outlasts the payment step.
+  `pci_resume` leaves the file masked that an agent paused or stopped (`zc_rec_state`, `zc_rec_held`), so that outlasts the
+  payment step. Another file on the same call goes on.
 - `stop` on a call that is not recording answers `not_recording`.
 - Reply `{ok, path (relative to the volume), state (recording|paused|stopped), already, channel_roles}`.
 
@@ -113,5 +134,5 @@ recording state from these.
   set the mode to `on_demand` or `off`. A recording announcement is an IVR prompt (ivr-studio),
   not part of this service.
 - Stereo files give conv-intel customer/agent labels for every recorded call.
-- Not done: encryption of files at rest (use disk encryption on the appliance), compressed
-  storage (WAV only), screen recording, recording of calls answered only by the AI agent.
+- Added later: encryption of files at rest (ADR 0167) and screen recording (ADR 0169).
+- Not done: compressed storage (WAV only), recording of calls answered only by the AI agent.

@@ -32,6 +32,7 @@ interface Row {
   languages: string[];
   live: number;
   registry: RegistryAgent | null;
+  builtin_enabled?:boolean; profile?:string; outcomes?:string[];
 }
 
 interface QueueOption { name: string; display_name: string; number: string | null }
@@ -66,6 +67,8 @@ export function AiAgentsPage() {
   const [open, setOpen] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [testing, setTesting] = useState<{ aid: string; name: string } | null>(null);
+  const {availability,builtin}=useRegistryActions(tid);
+  const [info,setInfo]=useState<Row|null>(null);
   const noRegistry = reg.isError && isMissing(reg.error);
 
   const rows = useMemo<Row[]>(() => {
@@ -74,7 +77,7 @@ export function AiAgentsPage() {
       id: r.agent_id, name: r.name, languages: r.languages ?? [], live: liveById.get(r.agent_id)?.live ?? 0, registry: r,
     }));
     const known = new Set(out.map((r) => r.id));
-    for (const a of live.data?.agents ?? []) if (!known.has(a.id)) out.push({ id: a.id, name: a.name, languages: a.languages, live: a.live, registry: null });
+    for (const a of live.data?.agents ?? []) if (!known.has(a.id)) out.push({ ...a, registry: null });
     return out;
   }, [live.data, reg.data]);
 
@@ -103,7 +106,7 @@ export function AiAgentsPage() {
     {
       key: "status", header: "Status", sort: (a) => a.registry?.status ?? "config",
       cell: (a) => {
-        if (!a.registry) return <StatusPill tone="info">Built in</StatusPill>;
+        if (!a.registry) return <StatusPill tone={a.builtin_enabled===false?"neutral":"info"}>{a.builtin_enabled===false?"Disabled":a.builtin_enabled?"Enabled":"Built in"}</StatusPill>;
         const s = statusOf(a.registry);
         return (
           <span className="flex flex-wrap items-center gap-1.5">
@@ -115,13 +118,36 @@ export function AiAgentsPage() {
     },
     { key: "languages", header: "Languages", cell: (a) => a.languages.map(language).join(", ") || "Not set", priority: 2 },
     { key: "queue", header: "Hands over to", cell: (a) => a.registry?.handoff_queue ?? <span className="text-muted-fg">Not set</span>, priority: 3 },
-    { key: "tools", header: "Actions", align: "right", cell: (a) => a.registry?.tools ?? "", priority: 3 },
+    { key: "tools", header: "Tools", align: "right", cell: (a) => a.registry?.tools ?? "", priority: 3 },
     { key: "updated", header: "Changed", cell: (a) => (a.registry ? relative(a.registry.updated_at) : ""), sort: (a) => a.registry?.updated_at ?? "", priority: 2 },
     {
       key: "live", header: "Live now", align: "right", sort: (a) => a.live,
       cell: (a) => (a.live > 0 ? <StatusPill tone="ai" pulse>{a.live} live</StatusPill> : <span className="text-muted-fg">Idle</span>),
     },
   ];
+  if (canEdit) columns.push({
+    key:"availability", header:"New calls", align:"right", cell:a=>{
+      const item=a.registry;
+      if (!item && typeof a.builtin_enabled==="boolean") {
+        const enabled=!a.builtin_enabled;
+        return <Button size="sm" variant={enabled?"secondary":"outlineDanger"} disabled={builtin.isPending}
+          aria-label={(enabled?"Enable ":"Disable ")+a.name}
+          onClick={e=>{e.stopPropagation(); if(window.confirm((enabled?"Enable ":"Disable ")+a.name+" for new calls in this company? Other companies are unaffected."))builtin.mutate({aid:a.id,enabled})}}>
+          {enabled?"Enable":"Disable"}</Button>;
+      }
+      if (!item) return <span className="text-muted-fg">Built in</span>;
+      const version=item.paused_version??item.published_version;
+      if (!version) return <Button variant="secondary" size="sm" onClick={e=>{e.stopPropagation();setOpen(a.id)}}>Review</Button>;
+      const enabled=!!item.paused_version;
+      return <Button variant={enabled?"secondary":"outlineDanger"} size="sm" disabled={availability.isPending}
+        aria-label={(enabled?"Enable ":"Disable ")+a.name} onClick={e=>{
+          e.stopPropagation();
+          const message=enabled?"Enable "+a.name+" for new calls using version "+version+"? Unpublished changes stay in draft."
+            :"Disable "+a.name+" for new calls? Check any IVR or queue that routes to this agent. You can restore version "+version+" later.";
+          if(window.confirm(message)) availability.mutate({aid:a.id,version,enabled});
+        }}>{enabled?"Enable":"Disable"}</Button>;
+    }
+  });
 
   return (
     <div className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6">
@@ -136,7 +162,7 @@ export function AiAgentsPage() {
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <KpiTile label="Live AI calls" value={live.data?.live ?? null} icon={<Radio />} loading={live.isLoading}
           hint={live.data?.source === "unavailable" ? "The voice agent is not answering" : live.data?.source === "demo" ? "Demo company" : undefined} />
-        <KpiTile label="Taking calls" value={reg.data ? published : null} icon={<Bot />} loading={reg.isLoading}
+        <KpiTile label="Enabled for calls" value={reg.data ? published+rows.filter(r=>!r.registry&&r.builtin_enabled).length : null} icon={<Bot />} loading={reg.isLoading}
           hint={noRegistry ? "Agent versions are not installed on this system" : undefined} />
         <KpiTile label="Drafts and changes" value={reg.data ? drafts : null} icon={<FileClock />} loading={reg.isLoading} />
         <KpiTile label="Built in" value={live.data ? rows.filter((r) => !r.registry).length : null} icon={<Bot />} loading={live.isLoading}
@@ -149,11 +175,19 @@ export function AiAgentsPage() {
           rows={rows}
           rowKey={(a) => a.id}
           initialSort={{ key: "live", dir: "desc" }}
-          onRowClick={(a) => a.registry && setOpen(a.id)}
+          onRowClick={(a) => a.registry ? setOpen(a.id) : setInfo(a)}
           empty={reg.isError && !noRegistry ? "AI agents could not be loaded. Try again in a moment."
             : reg.isLoading || live.isLoading ? "Loading AI agents" : canEdit ? "No AI agents yet. Create one to start." : "No AI agents yet"}
         />
       </div>
+      {info && <Dialog title={info.name} open onOpenChange={v=>{if(!v)setInfo(null)}}>
+        <div className="space-y-4 text-sm">
+          <p>This built-in agent uses a shared configuration. Its availability is managed separately for each company.</p>
+          <p>Profile · {info.profile??"Default"}</p>
+          <p>Languages · {info.languages.map(language).join(", ")}</p>
+          <p>Outcomes · {info.outcomes?.join(", ")||"None configured"}</p>
+        </div>
+      </Dialog>}
       {open && <AgentDialog tid={tid} aid={open} canEdit={canEdit} onClose={() => setOpen(null)} onTest={(aid, name) => { setOpen(null); setTesting({ aid, name }); }} />}
       {testing && <TestCallDialog tid={tid} aid={testing.aid} name={testing.name} onClose={() => setTesting(null)} />}
       {creating && <AgentBuilder tid={tid} onClose={() => setCreating(false)} onOpen={(aid) => { setCreating(false); setOpen(aid); }}
@@ -168,7 +202,7 @@ function AgentDialog({ tid, aid, canEdit, onClose, onTest }: { tid: string; aid:
   const queues = useQueues(tid);
   const { saveDraft, publish, archive } = useRegistryActions(tid);
   const a = detail.data;
-  const source = a?.draft ?? a?.published ?? null;
+  const source = a?.draft ?? a?.published ?? a?.paused ?? null;
   const [def, setDef] = useState<AgentDefinition | null>(null);
   const [json, setJson] = useState<string | null>(null);
   const [jsonError, setJsonError] = useState<string | null>(null);
@@ -221,7 +255,7 @@ function AgentDialog({ tid, aid, canEdit, onClose, onTest }: { tid: string; aid:
           <section aria-labelledby="ag-def" className="space-y-4">
             <div className="flex items-center justify-between gap-2">
               <h3 id="ag-def" className="text-[14px] font-semibold">
-                {a.draft ? `Draft, version ${a.draft.version}` : `Version ${a.published?.version} (live)`}
+                {a.draft ? `Draft, version ${a.draft.version}` : a.paused ? `Version ${a.paused.version} (disabled)` : `Version ${a.published?.version} (live)`}
               </h3>
               <span className="flex-1" />
               {a.status !== "archived" && (

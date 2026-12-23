@@ -111,6 +111,8 @@ func (s *Server) Handler() http.Handler {
 
 	// Intraday forecast (P1-05): the wallboard's grey bars.
 	h("GET "+t+"/forecast/intraday", read, s.intradayForecast)
+	// Workload per half hour and the agents it needs (ADR 0163): the shift plan's demand.
+	h("GET "+t+"/forecast/workload", read, s.workloadForecast)
 
 	h("GET "+t+"/settings", read, s.getSettings)
 	h("PUT "+t+"/settings", admin, s.putSettings)
@@ -269,7 +271,7 @@ func (s *Server) catalog(w http.ResponseWriter, r *http.Request) {
 		"limits": map[string]int{"max_metrics": semantic.MaxMetrics, "max_dimensions": semantic.MaxDimensions,
 			"max_filters": semantic.MaxFilters, "max_limit": semantic.MaxLimit, "max_export_rows": semantic.MaxExportRows,
 			"max_range_days": semantic.MaxRangeDays},
-		"settings":           map[string]any{"time_zone": st.TimeZone, "week_start": st.WeekStart},
+		"settings":           map[string]any{"time_zone": st.Zone, "week_start": st.WeekStart},
 		"analytics_enabled":  s.Asker != nil,
 		"schedule_periods":   schedule.SchedulePresets,
 		"export_formats":     []string{"csv", "xlsx"},
@@ -1033,7 +1035,7 @@ func (s *Server) scheduleFromInput(w http.ResponseWriter, r *http.Request, user 
 			s.fail(w, r, err)
 			return store.Schedule{}, false
 		}
-		in.TimeZone = st.TimeZone
+		in.TimeZone = st.Zone
 	}
 	if in.Frequency != "weekly" {
 		in.Weekday = nil

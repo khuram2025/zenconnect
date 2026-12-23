@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 	_ "time/tzdata" // calling hours need time zones even in a distroless image
 
 	"github.com/khuram2025/zenconnect/services/dialer/internal/auth"
+	"github.com/khuram2025/zenconnect/services/dialer/internal/campaign"
 	"github.com/khuram2025/zenconnect/services/dialer/internal/compliance"
 	"github.com/khuram2025/zenconnect/services/dialer/internal/crm"
 	"github.com/khuram2025/zenconnect/services/dialer/internal/natsio"
@@ -29,6 +31,21 @@ func env(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// trunkReserve reads DIALER_TRUNK_RESERVE_PCT: the share of a trunk's lines campaigns leave free (0 = none).
+func trunkReserve(v string) (int, error) {
+	if v == "" {
+		return campaign.DefaultTrunkReservePct, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 || n > 90 {
+		return 0, errors.New("DIALER_TRUNK_RESERVE_PCT must be 0 to 90")
+	}
+	if n == 0 {
+		return -1, nil
+	}
+	return n, nil
 }
 
 func main() {
@@ -74,7 +91,11 @@ func run(log *slog.Logger) error {
 		keys = &auth.RemoteJWKS{URL: env("AUTH_JWKS_URL", "http://127.0.0.1:8090/api/v1/auth/jwks.json")}
 	}
 
-	m := &runtime.Manager{Store: st, Log: log}
+	reserve, err := trunkReserve(os.Getenv("DIALER_TRUNK_RESERVE_PCT"))
+	if err != nil {
+		return err
+	}
+	m := &runtime.Manager{Store: st, Log: log, TrunkReservePct: reserve}
 	var bus *natsio.Bus
 	if url := os.Getenv("NATS_URL"); url != "" {
 		bus, err = natsio.Connect(ctx, url, os.Getenv("NATS_APP_USER"), os.Getenv("NATS_APP_PASSWORD"), log)

@@ -64,12 +64,24 @@ class Registry:
 
     def apply(self, key: str, value: bytes | None) -> bool:
         """One bucket entry: a value publishes, None (delete or purge) removes. False when refused."""
+        # Company-specific switches on shared, file-defined agents survive service restarts.
+        file_key = re.fullmatch(r"([0-9a-f-]{36})\.builtin\.([a-z][a-z0-9_-]{1,39})", key)
+        if file_key:
+            pair = (file_key[1], file_key[2])
+            if value == b"disabled":
+                self.catalog.disabled_files.add(pair)
+            elif value in (None, b"enabled"):
+                self.catalog.disabled_files.discard(pair)
+            else:
+                return False
+            return True
         m = _KEY.match(key)
         if not m:
             log.warning("registry: ignoring key %r", key)
             return False
         tid, aid = m.group(1), m.group(2)
         if value is None:
+            self.catalog.paused.discard((tid, aid))
             self.catalog.registry.get(tid, {}).pop(aid, None)
             self.errors.pop(key, None)
             log.info("registry: agent %s of %s archived", aid, tid)
@@ -78,12 +90,18 @@ class Registry:
             doc = json.loads(value)
             if doc.get("tenant_id") != tid or doc.get("agent_id") != aid:
                 raise ConfigError("tenant or agent id does not match the key")
+            if doc.get("paused") is True:
+                self.catalog.registry.get(tid, {}).pop(aid, None)
+                self.catalog.paused.add((tid, aid))
+                self.errors.pop(key, None)
+                return True
             version = int(doc["version"])
             agent = build_agent(aid, self._definition(aid, doc["definition"]), self.catalog.profiles)
         except (ValueError, KeyError, TypeError, ConfigError) as e:
             self.errors[key] = str(e)[:300]
             log.warning("registry: refused %s version of agent %s for %s: %s", key, aid, tid, e)
             return False
+        self.catalog.paused.discard((tid, aid))
         self.catalog.registry.setdefault(tid, {})[aid] = (version, agent)
         self.errors.pop(key, None)
         log.info("registry: agent %s of %s now at version %d", aid, tid, version)

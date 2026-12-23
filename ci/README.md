@@ -9,7 +9,7 @@ by hand.
 |----------|------|------|
 | `.github/workflows/ci.yml` | every pull request, pushes to `main`, `integration/**`, `claude/**` | `discover, secrets scan, lint` (one job, which also runs the contract check below), `service <name>` for each service the change touches, `phase 0 data plane` when the data plane, its tests or CI files change, and `ci-ok` (passes only when all of them pass or were skipped) |
 | `.github/workflows/telephony.yml` | PRs touching `deploy/compose/` (not migrations), `services/pbx-provisioner`, `services/pbx-control`, the phase 1 tests or SIPp tools; weekly; by hand | Phase 1 telephony checks on a full compose stack (about 8 minutes); the WebRTC check runs weekly or on request |
-| `.github/workflows/nightly.yml` | every night at 01:41 UTC and by hand (both only once the file is on the default branch); on any push that changes the file | the whole stack with mock AI models, then phase 0, 1, 1g, 1l (AI voice agent), 1m (AI actions), 1n (AI off switches), 1o (service identity); a results table on the run's summary page and logs as an artifact |
+| `.github/workflows/nightly.yml` | every night at 01:41 UTC and by hand (both only once the file is on the default branch); on any push that changes the file | the core suites (one runner) every night and on a push; on Fridays and by hand nearly every script in `tests/` on seven runners side by side, each with the whole stack and mock AI models (see Nightly tests below); one results table on the run's summary page and the results of each check as artifacts |
 | `.github/workflows/appliance.yml` | PRs touching `deploy/appliance/`, the compose file or its setup scripts; weekly; by hand | packages the real stack, installs it, runs the phase checks, backs up, wipes, restores (about 15 minutes) |
 | `.github/workflows/zenctl.yml` | PRs touching zenctl, its tests or `build-bundle.sh`; by hand | zenctl unit tests and the end-to-end test on a small test stack |
 
@@ -64,8 +64,31 @@ breaks an agreement between services:
 - service identity (ADR 0025): no code or compose file may use the removed shared
   `AI_GATEWAY_TOKEN`; every service that calls the AI gateway must get its own signing key and
   gateway URL, and the gateway must keep `AUTH_BOUND_KEYS`.
+- limits that only add up across services (`ci/check-limits.mjs`, also runs alone with just Node): the
+  database pools of all services plus tools must fit `max_connections` with 10% to spare, and that many
+  connections must fit the database's memory limit; the session store must refuse writes when full
+  (`noeviction`), never remove a sign-in. A new service with a database login must cap its pool.
 
 Run it locally with `ci/check-contracts.sh` (needs Node and PyYAML).
+
+## Nightly tests
+
+`tests/nightly.list` gives every `tests/*_test.sh` a runner (shard), a time limit and the checks to run, or a
+reason to stay out. The contract check fails when a script is missing from it, so a new script cannot be
+forgotten. `ci/nightly.sh` reads the list for the workflow; `ci/nightly.sh check` needs only Bash.
+
+Suites marked `proven` have passed on a GitHub runner; when one fails or does not run, the night is red.
+Suites marked `trial` were written for the development server and have not passed on a runner yet: their
+failures are in the summary with their FAIL lines but do not turn the night red. Change a suite to `proven`
+after its first green night, and give one that can never pass there a reason instead of a shard.
+
+To run some by hand: Actions, "nightly", Run workflow, suites `phase1d phase2o`. Only the runners those suites
+need are started.
+
+The telephony and nightly runs show the names of the checks, their results and which containers are not well, in the job
+log and in the artifacts. `ci/safe-output.sh` drops everything else: SIP messages, service logs, addresses, long numbers,
+ids and secrets. So write what a check found as words and `key=value` (`rc=1 frames=120/250`). For the full output, run
+the script on a test server, with `SIPP_DEBUG=1` for the SIP traces of phase 1 and 1g.
 
 ## Screen checks (web-admin)
 

@@ -268,6 +268,14 @@ func (t *Tx) CustomerByIdentity(ctx context.Context, id model.Identity) (string,
 	return cid, mapErr(err)
 }
 
+// HasCallsFrom says whether the call history holds an incoming call from one of these numbers. A call is
+// written there when it ends, so the call that is ringing now does not count.
+func (t *Tx) HasCallsFrom(ctx context.Context, numbers []string) (bool, error) {
+	var ok bool
+	err := t.tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM cdrs WHERE caller_id_number = ANY ($1::text[]))`, numbers).Scan(&ok)
+	return ok, mapErr(err)
+}
+
 // FindOrCreateCustomer returns the customer for an identity, creating one if needed.
 // A name is filled in when the customer has none yet.
 func (t *Tx) FindOrCreateCustomer(ctx context.Context, newID string, id model.Identity, name, lang string) (string, bool, error) {

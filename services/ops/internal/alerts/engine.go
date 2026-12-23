@@ -163,6 +163,9 @@ func (e *Engine) Evaluate(ctx context.Context, s *probe.Snapshot) ([]Transition,
 		if _, ok := now[k]; ok {
 			continue
 		}
+		if unread(s, k) {
+			continue
+		}
 		at := s.At
 		a.State, a.ResolvedAt = "resolved", &at
 		if err := e.Store.Resolve(ctx, a); err != nil {
@@ -178,6 +181,26 @@ func (e *Engine) Evaluate(ctx context.Context, s *probe.Snapshot) ([]Transition,
 		}
 	}
 	return out, firstErr
+}
+
+// unread reports whether the source an alert came from could not be read this time: then nothing says that the
+// condition has cleared, and the alert stays open.
+func unread(s *probe.Snapshot, k key) bool {
+	switch k.rule {
+	case "trunk_down", "trunk_lines_full", "connector_down", "ai_provider_failing", "audit_chain_broken":
+		return s.CompaniesUnread
+	case "audio_ports_low", "server_busy", "memory_low":
+		return s.Load == nil
+	case "standby_not_ready", "standby_files_missing", "witness_lost", "standby_agent_stopped", "working_alone", "standby_took_over":
+		return s.PairUnread
+	case "service_down", "service_degraded":
+		for _, x := range s.Services {
+			if x.Name == k.subject {
+				return x.State == probe.Unknown
+			}
+		}
+	}
+	return false
 }
 
 // Acknowledged marks an open alert as acknowledged in memory (the store records it).

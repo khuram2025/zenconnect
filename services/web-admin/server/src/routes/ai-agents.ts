@@ -1,4 +1,8 @@
 import type { FastifyInstance } from "fastify";
+import { KV_BUCKET } from "./ai-agent-registry.js";
+import { parse, z } from "../lib/validate.js";
+import { audit } from "../lib/audit.js";
+import { notFound, Problem } from "../lib/problem.js";
 import type { Ctx } from "../app.js";
 import { requireTenant, requireUser } from "../auth/principal.js";
 import { serviceUrl } from "./services.js";
@@ -20,7 +24,7 @@ import { WEEK_MS, boardContext, replayWeeks } from "../live/board.js";
  * which moves with the time of day like the rest of the demo's live screens.
  * When the voice agent does not answer, live is null and the menu shows no count (never an error).
  */
-export interface AiAgentRow { id: string; name: string; languages: string[]; live: number }
+export interface AiAgentRow { builtin_enabled?:boolean; profile?:string; outcomes?:string[]; id: string; name: string; languages: string[]; live: number }
 export interface AiAgentsLive { live: number | null; source: "voice-agent" | "demo" | "unavailable"; agents: AiAgentRow[] }
 
 /** GET on the voice agent as service:web-admin, acting for the signed-in user; null when it does not answer. */
@@ -42,6 +46,34 @@ export async function voiceAgentGet<T>(ctx: Ctx, tid: string, userId: string, pa
 export async function aiAgentRoutes(api: FastifyInstance, ctx: Ctx) {
   const cache = new Map<string, { at: number; body: AiAgentsLive }>();
   const voiceAgent = <T>(tid: string, userId: string, path: string) => voiceAgentGet<T>(ctx, tid, userId, path);
+
+  type Entry = {id:string; name:string; languages?:string[]; source?:string; enabled?:boolean; profile?:string; outcomes?:string[]};
+  const catalogueFor = (tid:string, uid:string) => voiceAgent<{items?:Entry[]}>(tid,uid,"agents?include_disabled=1");
+  api.post<{Params:{tid:string;aid:string}}>("/tenants/:tid/ai-agents/:aid/builtin-availability",async req=>{
+    const {tid,aid}=req.params;
+    const {principal}=await requireTenant(req,ctx.db,tid,["tenant_admin"]);
+    const {enabled}=parse(z.object({enabled:z.boolean()}).strict(),req.body);
+    if(!/^[a-z][a-z0-9_-]{1,39}$/.test(aid))throw notFound("Built-in agent");
+    const list=await catalogueFor(tid,principal.id);
+    const target=list?.items?.find(a=>a.id===aid&&a.source==="file");
+    if(!target || typeof target.enabled!=="boolean")throw notFound("Built-in agent");
+    await ctx.db.tenant(tid,async c=>{
+      const managed=await c.query("SELECT 1 FROM ai_agents WHERE tenant_id=$1 AND agent_id=$2",[tid,aid]);
+      if(managed.rowCount) throw new Problem(409,"managed_agent","Managed agent","Use the published agent's controls.");
+      await audit(c,tid,principal.id,enabled?"ai_agent.enable_builtin":"ai_agent.disable_builtin",aid,{enabled});
+      await ctx.bus.kvPut(KV_BUCKET,tid+".builtin."+aid,enabled?"enabled":"disabled");
+    });
+    cache.delete(tid);
+    for(let n=0;n<6;n++){
+      await new Promise(resolve=>setTimeout(resolve,150));
+      const next=await catalogueFor(tid,principal.id);
+      if(next?.items?.some(a=>a.id===aid&&a.source==="file"&&a.enabled===enabled)){
+        cache.delete(tid);
+        return {enabled,synced:true};
+      }
+    }
+    throw new Problem(503,"pending","Waiting for the voice service","Toggle sent. Refresh to check whether the new state was applied.");
+  });
 
   async function demoCounts(tid: string, now: Date): Promise<Map<string, number>> {
     const r = await ctx.db.tenant(tid, async (c) => {
@@ -67,10 +99,10 @@ export async function aiAgentRoutes(api: FastifyInstance, ctx: Ctx) {
     const hit = cache.get(tid);
     if (hit && Date.now() - hit.at < 5000) return hit.body;
 
-    type Agents = { items?: Array<{ id: string; name: string; languages?: string[] }> };
+
     type Sessions = { items?: Array<{ agent_id?: string; agent_name?: string }> };
-    const catalogue = await voiceAgent<Agents>(tid, user.id, "agents");
-    const agents: AiAgentRow[] = (catalogue?.items ?? []).map((a) => ({ id: a.id, name: a.name, languages: a.languages ?? [], live: 0 }));
+    const catalogue = await catalogueFor(tid,user.id);
+    const agents: AiAgentRow[] = (catalogue?.items ?? []).map((a) => ({ id: a.id, name: a.name, languages: a.languages ?? [], live: 0, ...(a.source==="file" && typeof a.enabled==="boolean"?{builtin_enabled:a.enabled,profile:a.profile,outcomes:a.outcomes}:{}) }));
 
     let body: AiAgentsLive;
     if (ctx.live.simulatedFor(tid)) {

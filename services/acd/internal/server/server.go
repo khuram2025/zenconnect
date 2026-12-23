@@ -30,6 +30,8 @@ type Server struct {
 	Verifier *auth.Verifier
 	Log      *slog.Logger
 	Ready    func(context.Context) error
+	// Scope replaces Store.SupervisorScope in tests without a database.
+	Scope func(ctx context.Context, tid, user string) (*store.Scope, error)
 
 	requests atomic.Int64
 }
@@ -52,6 +54,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET "+t+"/queues", s.authed(read, s.listQueues))
 	mux.HandleFunc("POST "+t+"/queues", s.authed(write, s.createQueue))
 	mux.HandleFunc("GET "+t+"/queues/{id}", s.authed(read, s.getQueue))
+	mux.HandleFunc("GET "+t+"/queues/{id}/predictive", s.authed(read, s.getPredictive))
 	mux.HandleFunc("PATCH "+t+"/queues/{id}", s.authed(write, s.updateQueue))
 	mux.HandleFunc("DELETE "+t+"/queues/{id}", s.authed(write, s.deleteQueue))
 
@@ -125,7 +128,17 @@ func (s *Server) authed(allow access, h http.HandlerFunc) http.HandlerFunc {
 			problem(w, 404, "not_found", "Not found", "")
 			return
 		}
-		h(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, c)))
+		sc, err := s.scopeOf(r.Context(), c, tid)
+		if err != nil {
+			s.respond(w, 0, nil, err)
+			return
+		}
+		if !pathInScope(sc, r) {
+			problem(w, 404, "not_found", "Not found", "")
+			return
+		}
+		ctx := context.WithValue(r.Context(), ctxKey{}, c)
+		h(w, r.WithContext(context.WithValue(ctx, scopeKey{}, sc)))
 	}
 }
 
@@ -173,11 +186,16 @@ func (s *Server) deleteSkill(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listQueues(w http.ResponseWriter, r *http.Request) {
 	out, err := s.Store.ListQueues(r.Context(), r.PathValue("tenant_id"))
-	s.list(w, r, out, err)
+	s.list(w, r, scopedQueues(scopeFrom(r.Context()), out), err)
 }
 
 func (s *Server) getQueue(w http.ResponseWriter, r *http.Request) {
 	out, err := s.Store.GetQueue(r.Context(), r.PathValue("tenant_id"), r.PathValue("id"))
+	s.respond(w, 200, out, err)
+}
+
+func (s *Server) getPredictive(w http.ResponseWriter, r *http.Request) {
+	out, err := s.Store.Predictive(r.Context(), r.PathValue("tenant_id"), r.PathValue("id"))
 	s.respond(w, 200, out, err)
 }
 
@@ -226,6 +244,7 @@ func (s *Server) withLive(ctx context.Context, tid string, as ...store.Agent) []
 		o := agentOut{Agent: a}
 		if e != nil {
 			if v, ok := e.Agent(a.ID); ok {
+				v = scopedView(scopeFrom(ctx), v)
 				o.Live = &v
 			}
 		}
@@ -241,7 +260,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		s.respond(w, 0, nil, err)
 		return
 	}
-	s.list(w, r, s.withLive(r.Context(), tid, as...), nil)
+	s.list(w, r, s.withLive(r.Context(), tid, scopedAgents(scopeFrom(r.Context()), as)...), nil)
 }
 
 func (s *Server) getAgent(w http.ResponseWriter, r *http.Request) {
@@ -353,7 +372,7 @@ func (s *Server) applyState(w http.ResponseWriter, r *http.Request, e *engine.En
 	switch res.Code {
 	case "":
 		v, _ := e.Agent(id)
-		writeJSON(w, 200, map[string]any{"ok": true, "pending": res.Pending, "agent": v})
+		writeJSON(w, 200, map[string]any{"ok": true, "pending": res.Pending, "agent": scopedView(scopeFrom(r.Context()), v)})
 	case "not_found":
 		problem(w, 404, "not_found", "No such agent", "")
 	case "agent_disabled":
@@ -370,7 +389,7 @@ func (s *Server) wallboard(w http.ResponseWriter, r *http.Request) {
 		s.respond(w, 0, nil, err)
 		return
 	}
-	writeJSON(w, 200, e.Snapshot())
+	writeJSON(w, 200, scopedSnapshot(scopeFrom(r.Context()), e.Snapshot()))
 }
 
 func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {

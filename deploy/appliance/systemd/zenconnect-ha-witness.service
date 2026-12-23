@@ -1,0 +1,18 @@
+# The third vote of a pair, on a small machine that is neither of the two servers. It holds no customer data.
+[Unit]
+Description=ZenConnect pair witness
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=ZC_ROOT=/opt/zenconnect
+ExecStart=/usr/local/sbin/zenctl ha witness
+Restart=always
+RestartSec=1
+MemoryMax=64M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/zenconnect/ha
+
+[Install]
+WantedBy=multi-user.target

@@ -1,10 +1,14 @@
 import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../app.js";
 import { requireTenant } from "../auth/principal.js";
-import { callInScope, scopeSnapshot, supervisorScope } from "../auth/scope.js";
+import type { Principal } from "../auth/principal.js";
+import { agentScope, agentSnapshot, callInScope, monitorForAgent, monitorInScope, ownCall, scopeSnapshot, supervisorScope } from "../auth/scope.js";
+import { callIdOf, type LiveMonitor } from "../live/projection.js";
 import { CONTROL_ACTIONS } from "../live/hub.js";
+import { AWAY_REASONS } from "../lib/away.js";
 import { Problem, badRequest, forbidden, notFound } from "../lib/problem.js";
 import { isUuid } from "../lib/db.js";
+import { iceServers } from "../lib/turn.js";
 import { parse, z } from "../lib/validate.js";
 import { makeEvent } from "../events/envelope.js";
 
@@ -14,35 +18,48 @@ const Control = z.object({
   action: z.enum(CONTROL_ACTIONS),
   call_uuid: z.string().uuid().optional(),
   state: z.enum(["available", "away", "wrap_up", "offline"]).optional(),
+  reason: z.enum(AWAY_REASONS).optional(),
   disposition: z.string().max(60).optional(),
   notes: z.string().max(2000).optional(),
   target: z.string().regex(/^[0-9]{3,6}$/).optional(),
   extension: z.string().regex(/^[0-9]{3,6}$/).optional(),
 });
 const Dial = z.object({ to: z.string().trim().regex(/^\+?[0-9*#]{2,20}$/, "Enter a number or extension (digits, * and # only)") });
-const Monitor = z.object({ call_uuid: z.string().uuid(), mode: z.enum(["listen", "whisper", "barge"]) });
 
 export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
   const viewers = ["tenant_admin", "supervisor", "agent"] as const;
 
-  // A supervisor limited to their own queues (migration 115) gets only those queues, their agents and calls.
+  // What this person may see of the live view. null: everything (administrators, supervisors of the whole company).
+  // A supervisor limited to their own queues (migration 115) gets those queues, their agents and calls.
+  // An agent gets their own calls, their queues' figures and colleagues' states.
+  type Snapshot = Awaited<ReturnType<Ctx["live"]["snapshot"]>>;
+  interface View { cut: (s: Snapshot) => Snapshot; sees: (c: { queue_id?: string | null; agent_extension: string | null }) => boolean; extension: string | null;
+    monitor: (m: LiveMonitor, call?: { queue_id?: string | null }) => boolean }
+  async function viewOf(tid: string, principal: Principal, roles: string[]): Promise<View | null> {
+    const agent = await agentScope(ctx.db, tid, principal, roles);
+    if (agent) return { cut: (s) => agentSnapshot(s, agent), sees: (c) => ownCall(agent, c), extension: agent.extension, monitor: (m) => monitorForAgent(agent.extension, m) };
+    const scope = await supervisorScope(ctx.db, tid, principal);
+    return scope ? { cut: (s) => scopeSnapshot(s, scope), sees: (c) => callInScope(scope, c), extension: null, monitor: (m, call) => monitorInScope(scope, m, call) } : null;
+  }
+
   api.get<P>("/tenants/:tid/live/snapshot", async (req) => {
     const { tid } = req.params;
-    const { principal } = await requireTenant(req, ctx.db, tid, [...viewers]);
-    const scope = await supervisorScope(ctx.db, tid, principal);
+    const { principal, roles } = await requireTenant(req, ctx.db, tid, [...viewers]);
+    const view = await viewOf(tid, principal, roles);
     const snap = await ctx.live.snapshot(tid);
-    return scope ? scopeSnapshot(snap, scope) : snap;
+    return view ? view.cut(snap) : snap;
   });
 
-  // Server-sent events: a snapshot first, then every live event for the tenant. For a supervisor limited to
-  // their own queues: events about their calls only, and a fresh cut-down snapshot (at most one a second)
-  // whenever anything changes, so agent and queue figures stay current without showing other queues.
+  // Server-sent events: a snapshot first, then every live event for the tenant. For an agent, and for a
+  // supervisor limited to their own queues: events about their calls only, and a fresh cut-down snapshot (at
+  // most one a second) whenever anything changes, so agent and queue figures stay current without showing
+  // anyone else's calls. An agent gets it at once when the event is about their own extension (it rings).
   api.get<P>("/tenants/:tid/live/stream", async (req, reply) => {
     const { tid } = req.params;
-    const { principal } = await requireTenant(req, ctx.db, tid, [...viewers]);
-    const scope = await supervisorScope(ctx.db, tid, principal);
+    const { principal, roles } = await requireTenant(req, ctx.db, tid, [...viewers]);
+    const view = await viewOf(tid, principal, roles);
     const full = await ctx.live.snapshot(tid);
-    const snap = scope ? scopeSnapshot(full, scope) : full;
+    const snap = view ? view.cut(full) : full;
     reply.hijack();
     const res = reply.raw;
     res.writeHead(200, {
@@ -55,15 +72,26 @@ export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
     let pending: NodeJS.Timeout | null = null;
     let closed = false;
     const off = ctx.live.listen(tid, (env) => {
-      if (!scope) return void res.write(`data: ${JSON.stringify(env)}\n\n`);
-      const uuid = (env.data as { call_uuid?: unknown } | undefined)?.call_uuid;
-      const call = typeof uuid === "string" ? ctx.live.callDetail(tid, uuid)?.call : null;
-      if (call && callInScope(scope, call)) res.write(`data: ${JSON.stringify(env)}\n\n`);
-      pending ??= setTimeout(async () => {
+      if (!view) return void res.write(`data: ${JSON.stringify(env)}\n\n`);
+      const uuid = callIdOf(env);
+      const call = uuid ? ctx.live.callDetail(tid, uuid)?.call : null;
+      if (env.type === "zc.monitor.updated") {
+        // Someone who may not know about it must not notice either: no event and no refresh that gives it away.
+        if (view.monitor(env.data as unknown as LiveMonitor, call ?? undefined)) res.write(`data: ${JSON.stringify(env)}\n\n`);
+        return;
+      }
+      if (call && view.sees(call)) res.write(`data: ${JSON.stringify(env)}\n\n`);
+      const d = (env.data ?? {}) as { extension?: unknown; agent_extension?: unknown };
+      if (view.extension && (d.extension === view.extension || d.agent_extension === view.extension)) {
+        if (pending) clearTimeout(pending);
         pending = null;
-        if (!closed) res.write(`event: snapshot\ndata: ${JSON.stringify(scopeSnapshot(await ctx.live.snapshot(tid), scope))}\n\n`);
-      }, 1000);
+        void refresh();
+      } else pending ??= setTimeout(() => { pending = null; void refresh(); }, 1000);
     });
+    async function refresh() {
+      const s = view!.cut(await ctx.live.snapshot(tid));
+      if (!closed) res.write(`event: snapshot\ndata: ${JSON.stringify(s)}\n\n`);
+    }
     const ping = setInterval(() => res.write(`: ping\n\n`), 15_000);
     req.raw.on("close", () => {
       closed = true;
@@ -103,8 +131,7 @@ export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
     if (b.action === "set_state" && !b.state) throw badRequest("state is required");
     if (b.action !== "set_state" && !b.call_uuid) throw badRequest("call_uuid is required");
     await ctx.live.ensure(tid);
-    const ok = await ctx.live.control(tid, ext, principal.display_name, principal.id, b.action, b);
-    if (!ok) throw badRequest("That action is not possible right now");
+    await ctx.live.control(tid, ext, principal.display_name, principal.id, b.action, b);
     reply.status(202);
     return { accepted: true, extension: ext };
   });
@@ -129,6 +156,7 @@ export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
       ha1: String(row.ha1).trim(),
       display_name: row.display_name ?? principal.display_name,
       wss_url: ctx.cfg.sipWssUrl,
+      ...(ctx.cfg.turn ? { ice_servers: iceServers(ctx.cfg.turn, principal.id) } : {}),
     };
   });
 
@@ -161,34 +189,9 @@ export async function liveRoutes(api: FastifyInstance, ctx: Ctx) {
     reply.status(202);
     return { accepted: true, call_id: res.call_id ?? null, extension: ext };
   });
-
-  // Supervisor: listen, whisper or barge.
-  api.post<P>("/tenants/:tid/live/monitor", async (req, reply) => {
-    const { tid } = req.params;
-    const { principal } = await requireTenant(req, ctx.db, tid, ["supervisor", "tenant_admin"]);
-    const b = parse(Monitor, req.body);
-    const call = ctx.live.callDetail(tid, b.call_uuid)?.call;
-    if (!call || call.state === "ended") throw notFound("Call");
-    // Supervisors limited to their own queues listen only to those calls (migration 115).
-    const scope = await supervisorScope(ctx.db, tid, principal);
-    if (scope && !callInScope(scope, call)) throw notFound("Call");
-    const ev = makeEvent({
-      tenantId: tid,
-      domain: ctx.live.simulatedFor(tid) ? "ai" : "pbx",
-      event: ctx.live.simulatedFor(tid) ? "alert_raised" : `cmd.monitor`,
-      correlationId: b.call_uuid,
-      data: ctx.live.simulatedFor(tid)
-        ? { severity: "info", call_uuid: b.call_uuid, agent_extension: call.agent_extension, message: `${principal.display_name} started ${b.mode === "listen" ? "listening to" : b.mode === "whisper" ? "whispering on" : "barging into"} the call with ${call.caller_name ?? call.caller_id_number}` }
-        : { call_uuid: b.call_uuid, mode: b.mode, supervisor_user_id: principal.id },
-    });
-    if (ctx.live.simulatedFor(tid)) ctx.bus.publishLocal(ev.subject, ev.envelope);
-    else await ctx.bus.publish(ev.subject, ev.envelope);
-    reply.status(202);
-    return { accepted: true, mode: b.mode, simulated: ctx.live.simulatedFor(tid) };
-  });
 }
 
-async function ownExtension(ctx: Ctx, tid: string, subscriberId: string | null): Promise<string | null> {
+export async function ownExtension(ctx: Ctx, tid: string, subscriberId: string | null): Promise<string | null> {
   if (!subscriberId) return null;
   const r = await ctx.db.tenant(tid, (c) => c.query("SELECT username FROM sip_subscribers WHERE id = $1", [subscriberId]));
   return r.rows[0]?.username ?? null;

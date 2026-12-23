@@ -11,7 +11,7 @@
  *   npm run build && npx tsx e2e/test-call.e2e.ts
  */
 import { createServer, type IncomingMessage } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -57,7 +57,7 @@ function serve(session: () => unknown): Promise<{ url: string; close: () => void
     const json = (status: number, b: unknown) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(b));
     if (!path.startsWith("/api/")) {
       let file = join(DIST, path);
-      if (!file.startsWith(DIST) || !existsSync(file) || path.endsWith("/")) file = join(DIST, "index.html");
+      if (!file.startsWith(DIST) || !statSync(file, { throwIfNoEntry: false })?.isFile()) file = join(DIST, "index.html");
       return res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" }).end(readFileSync(file));
     }
     const reg = `/api/v1/tenants/${TID}/ai-agents`;

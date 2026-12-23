@@ -1,3 +1,4 @@
+import { fromServer } from "@/i18n";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { FlaskConical, Plus, Trash2 } from "lucide-react";
@@ -136,7 +137,7 @@ export function TestRulesCard({ tid, extId, draft }: { tid: string; extId: strin
         {res && (
           <div className="rounded-xl border border-border bg-subtle/50 p-4">
             <ol className="space-y-1.5 text-[13px]">
-              {res.steps.map((x, i) => <li key={i} className="flex gap-2"><span className="tabular text-muted-fg">{i + 1}.</span>{x}</li>)}
+              {res.steps.map((x, i) => <li key={i} className="flex gap-2"><span className="tabular text-muted-fg">{i + 1}.</span>{fromServer(x)}</li>)}
             </ol>
             <div className="mt-3 flex items-center gap-2 text-[13.5px] font-medium">Ends at <Badge tone="primary">{DEST[res.destination.type] ?? res.destination.type}{res.destination.value ? ` ${res.destination.value}` : ""}</Badge></div>
           </div>

@@ -22,6 +22,12 @@ def a(s):
     return quoteattr(str(s))
 
 
+def direct_call_lines():
+    """ZC_DIRECT_CALL_LINES: direct calls one extension may have at a time (1 to 9, 4 unless set)."""
+    v = os.getenv("ZC_DIRECT_CALL_LINES", "").strip()
+    return int(v) if re.fullmatch(r"[1-9]", v) else 4
+
+
 def directory_xml(t, pins):
     dom = t["sip_domain"]
     users = []
@@ -37,7 +43,7 @@ def directory_xml(t, pins):
           <variables>
             <variable name="effective_caller_id_name" value={a(e.get('name') or u)}/>
             <variable name="effective_caller_id_number" value={a(u)}/>
-            <variable name="user_context" value={a(dom)}/>
+            <variable name="user_context" value={a(dom)}/>{features.language_variables(t, e)}
           </variables>
         </user>""")
     return f"""<include>
@@ -83,6 +89,36 @@ def shared_voicemail(t, xml):
     return result
 
 
+def no_voicemail_in_payment(t, xml):
+    """A caller whom a payment holds (zc_pci_paused, see record_xml) cannot leave a message: mod_voicemail would record card
+    details, and nothing can mute it. Asked at the moment of the deposit, in a context of its own, where no other rule
+    matches. The caller hears that nobody is available. Any other value than false counts as a payment."""
+    xml = shared_voicemail(t, xml)
+    ctx = f"{t['sip_domain']}_payment"
+    deposit = r'<action application="(?:voicemail" data="default |lua" data="/etc/freeswitch/zen/vm_deposit\.lua )'
+    guard = f'<action application="execute_extension" data="zc_vm_${{zc_pci_paused}} XML {ctx}"/>\n        '
+    xml, n = re.subn(deposit, lambda m: guard + m[0], xml)
+    if not n:
+        return xml
+    return xml.replace("\n</include>", f"""
+  <context name={a(ctx)}>
+    <extension name="zc_vm_open">
+      <condition field="destination_number" expression="^zc_vm_(|false)$">
+        <action application="log" data="DEBUG no payment holds this caller"/>
+      </condition>
+    </extension>
+    <extension name="zc_vm_held">
+      <condition>
+        <action application="set" data="zen_route=voicemail_payment"/>
+        <action application="answer"/>
+        <action application="playback" data="voicemail/vm-not_available.wav"/>
+        <action application="hangup" data="NORMAL_CLEARING"/>
+      </condition>
+    </extension>
+  </context>
+</include>""", 1)
+
+
 def phone_offer(enabled, ext, dom):
     """A pickup endpoint alone is dropped when the last contact is offline.
     Park an unanswered companion leg only for subscribed phones. The bridge
@@ -92,6 +128,7 @@ def phone_offer(enabled, ext, dom):
     return (f"""
         <action application="set" data="ignore_early_media=true"/>
         <action application="set" data="zc_phone_ext={ext}"/>
+        <action application="set" data="zc_phone_source=direct"/>
         <action application="set" data="zc_phone_attempt=${{create_uuid()}}"/>
         <action application="ring_ready"/>""",
             f",pickup/zcphone_{ext}_${{zc_phone_attempt}}@{dom},[process_cdr=false]loopback/app=park")
@@ -119,6 +156,10 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
                if "queue" in tenant_audio else '<action application="playback" data="silence_stream://-1"/>')
     exts = [e["ext"] for e in t["extensions"]]
     present = set(exts)
+    # *4 reads as many digits as this company's extensions have; with mixed lengths a short pause ends the number
+    lens = sorted({len(x) for x in exts}) or [4]
+    xfer_read = (f"{lens[0]} {lens[-1]} tone_stream://%(100,0,440) zen_xfer_to 15000 #"
+                 + (" 3000" if lens[0] != lens[-1] else ""))
     # extensions with call-handling settings (023) are rendered by ext_handling_xml; the rest keep
     # the classic rule: ring 30 s, then voicemail
     handled = {e["ext"]: e for e in t["extensions"] if e.get("settings") is not None and e.get("sid") is not None}
@@ -151,7 +192,9 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
     </extension>
 {caller_xml(t)}
     <!-- The pickup target belongs to this caller's own extension and a single
-         bridge attempt. An old alert can never pick up the next waiting call. -->
+         bridge attempt. An old alert can never pick up the next waiting call.
+         Without a pickup leg the alert may be for a call pbx-control placed itself (queue,
+         campaign, callback): it checks the attempt, then connects or refuses this parked leg. -->
     <extension name="phone_app_resume">
       <condition field="destination_number" expression="^[*]981[*]([0-9a-f-]{{36}})$">
         <action application="set" data="zc_resume_id=$1" inline="true"/>
@@ -159,6 +202,9 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
       <condition field="${{zc_dir}}:${{zc_caller_ext}}" expression="^internal:[0-9]{{3,6}}$" break="on-true">
         <action application="set" data="zen_route=phone_resume"/>
         <action application="pickup" data="zcphone_${{zc_caller_ext}}_${{zc_resume_id}}@{dom}"/>
+        <action application="set" data="park_timeout=6:CALL_REJECTED"/>
+        <action application="event" data="Event-Subclass=zc::phone,Event-Name=CUSTOM,zc_action=resume"/>
+        <action application="park"/>
       </condition>
       <condition>
         <action application="hangup" data="CALL_REJECTED"/>
@@ -189,9 +235,11 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
 
 {csat_aliases_xml(t, ivr_ready)}{ivr_numbers_xml(t, ivr_ready)}
     <!-- ACD queues (ADR 0005): answer, hold on music, pbx-control asks the ACD to enqueue (CUSTOM zc::queue).
-         The ACD later bridges an agent (call.cmd.bridge) or moves the call (call.cmd.transfer). -->
+         The ACD later bridges an agent (call.cmd.bridge) or moves the call (call.cmd.transfer).
+         Whoever enters a queue is not recorded (undecided) until pbx-control allows it, see record_xml. -->
     <extension name="acd_queue">
       <condition field="destination_number" expression="^{skip_groups}(80[0-9]{{2}})$">
+        <action application="set" data="zc_queue_recording=undecided"/>
         <action application="answer"/>
         <action application="set" data="zc_queue=$1"/>
         <action application="set" data="zen_route=queue_$1"/>
@@ -227,6 +275,7 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
     <!-- queue by name (transfer {{type:queue, enqueue:{{queue_name}}}}): same as 80xx, the ACD resolves the name -->
     <extension name="zc_queue_named">
       <condition field="destination_number" expression="^zc_queue_named$">
+        <action application="set" data="zc_queue_recording=undecided"/>
         <action application="answer"/>
         <action application="set" data="zen_route=queue_named"/>
         <action application="bind_meta_app" data="4 b s execute_extension::zen_att_xfer XML {dom}"/>
@@ -258,7 +307,12 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
 
     <!-- an IVR route node queued the call (pbx-control already has the ACD's answer): hold music -->
     <extension name="zc_ivr_queued">
-      <condition field="destination_number" expression="^zc_ivr_queued$">
+      <condition field="destination_number" expression="^zc_ivr_queued$"/>
+      <!-- pbx-control may have written the rule of this queue already -->
+      <condition field="${{zc_queue_recording}}" expression="^(off|policy_waiting|opt_out_waiting)$" break="never">
+        <anti-action application="set" data="zc_queue_recording=undecided" inline="true"/>
+      </condition>
+      <condition>
         <action application="answer"/>
         <action application="set" data="zen_route=queue_ivr"/>
         <action application="bind_meta_app" data="4 b s execute_extension::zen_att_xfer XML {dom}"/>
@@ -286,10 +340,10 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
       </condition>
     </extension>
 
-    <!-- attended transfer: the called party presses *4, then the 4-digit target -->
+    <!-- attended transfer: the called party presses *4, then the target extension -->
     <extension name="zen_att_xfer">
       <condition field="destination_number" expression="^zen_att_xfer$">
-        <action application="read" data="4 4 tone_stream://%(100,0,440) zen_xfer_to 15000 #"/>
+        <action application="read" data="{xfer_read}"/>
         <action application="att_xfer" data="user/${{zen_xfer_to}}@{dom}"/>
       </condition>
     </extension>""")
@@ -347,16 +401,18 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
     parts.append(groups.pickup_legs_xml(t))
     pk = features.extra_legs(t, groups.has_pickup(t))
 
-    # Single-line browser phones. Only direct calls between classic
+    # Browser phones: how many direct calls one extension has at a time (call waiting and consult calls
+    # need more than one; 1 gives the second caller a busy tone). Only direct calls between classic
     # extensions enter this rule. Preserve custom forwarding and inbound routes.
     simple = sorted(present - handled.keys())
     if tid and tid in os.getenv("ZC_DIRECT_CALL_TENANTS", "").split(",") and simple:
         lines = "|".join(simple)
+        most = direct_call_lines()
         parts.append(f"""
     <extension name="zc_direct_guard" continue="true">
       <condition field="${{zc_dir}}:${{zc_caller_ext}}:${{destination_number}}" expression="^internal:({lines}):({lines})$">
-        <action application="limit" data="hash zc_direct {dom}_$1 1 !USER_BUSY"/>
-        <action application="limit" data="hash zc_direct {dom}_$2 1 !USER_BUSY"/>
+        <action application="limit" data="hash zc_direct {dom}_$1 {most} !USER_BUSY"/>
+        <action application="limit" data="hash zc_direct {dom}_$2 {most} !USER_BUSY"/>
         <action application="export" data="media_timeout_audio=20000"/>
         <action application="export" data="media_hold_timeout=1800000"/>
         <action application="set" data="continue_on_fail=NO_ANSWER,NO_USER_RESPONSE,ALLOTTED_TIMEOUT"/>
@@ -367,12 +423,11 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
 
     def local_ext(name, numbers, record, push=False):
         alert, wait = phone_offer(push, "$1", dom)
-        rec = (f"""
-        <action application="set" data="zen_recording={rec_path}"/>
-        <action application="record_session" data="${{zen_recording}}"/>""" if record else "")
+        number = f"""
+      <condition field="destination_number" expression="^({'|'.join(numbers)})$">"""
+        rec = record_xml(rec_path, number) if record else ""
         return f"""
-    <extension name={a(name)}>
-      <condition field="destination_number" expression="^({'|'.join(numbers)})$">
+    <extension name={a(name)}>{number}
         <action application="set" data="dialed_extension=$1"/>
         <action application="export" data="dialed_extension=$1"/>
         <action application="bind_meta_app" data="4 b s execute_extension::zen_att_xfer XML {dom}"/>
@@ -410,13 +465,13 @@ def dialplan_xml(t, ivr_ready=frozenset(), tenant_audio=()):
         <action application="respond" data="404"/>
       </condition>
     </extension>""")
-    return shared_voicemail(t, f"""<include>
+    return features.spoken_language(t, no_voicemail_in_payment(t, f"""<include>
   <!-- generated by pbx-provisioner for tenant {escape(t['slug'])} ({tid}) -->
   <context name={a(dom)}>
 {''.join(parts)}
   </context>{ring_group_defaults(t)}
 </include>
-""")
+"""))
 
 
 # ----------------------------------------------------------------------------- IVR numbers (044)
@@ -568,7 +623,8 @@ def public_xml(t):
 NUMBER = r"\+?[1-9][0-9]{6,14}"
 E164_DIGITS = r"[1-9][0-9]{6,14}"
 # emergency numbers when tenant_dialing.emergency_numbers is NULL, by country code
-EMERGENCY_DEFAULTS = {"971": ["999", "998", "997", "112"]}
+# (keep in step with web-admin's dialing.ts and the database's default_emergency_numbers, migration 146)
+EMERGENCY_DEFAULTS = {"971": ["999", "998", "997", "112"], "966": ["999", "998", "997", "112", "911"]}
 EMERGENCY_FALLBACK = ["112", "911"]
 # a call that is refused by the far end for one of these reasons is not tried on a failover trunk
 # (486 busy, 404, 403/603, 484, 410); 5xx, 408, 480, a down gateway or a timeout are
@@ -1348,15 +1404,34 @@ def ext_cause_xml(dom):
     </extension>"""
 
 
+def record_xml(rec_path, then):
+    """Actions that record the call, unless the caller opted out (zc_rec_optout) or the queue is set not to record
+    (zc_queue_recording), or the call is recorded already
+    (zen_recording): the file is named after the day, so one that goes on after midnight would get a second file, and one that
+    was stopped by hand would be written over. A queue's own dial plan sets zc_queue_recording to undecided, and pbx-control
+    writes policy or opt_out when the caller leaves it and may be recorded: any other value counts as no, so nothing that
+    pbx-control fails to write leads to a recording. During a payment pause (zc_pci_paused, set by pbx-control on both legs) the recording
+    starts muted, without help from pbx-control, which may be down: nothing is read from the call between the two actions.
+    Any other value than false counts as a pause. pci_resume unmutes it. `then` opens the condition that goes on."""
+    return f"""
+      </condition>
+      <condition field="${{zc_rec_optout}}:${{zc_queue_recording}}:${{zen_recording}}" expression="^(false)?:(policy|opt_out)?:$" break="never">
+        <action application="set" data="zen_recording={rec_path}"/>
+        <action application="record_session" data="${{zen_recording}}"/>
+      </condition>
+      <condition field="${{zc_pci_paused}}" expression="^(|false)$" break="never">
+        <anti-action application="record_session_mask" data="${{zen_recording}}"/>
+      </condition>{then}"""
+
+
 def ext_handling_xml(t, e, present, rec_path, sts=None):
     dom, ext, sid, s = t["sip_domain"], e["ext"], e["sid"], e["settings"]
     fwd = merge_forwarding(s.get("forwarding"))
     ring_s = int(s.get("ring_seconds") or 30)
     sts = sts or tenant_statuses(t)
     no_ring = [st for st in sts if not fwd[st].get("ring")]
-    rec = (f"""
-        <action application="set" data="zen_recording={rec_path}"/>
-        <action application="record_session" data="${{zen_recording}}"/>""" if e.get("record_calls") else "")
+    rec = record_xml(rec_path, """
+      <condition>""") if e.get("record_calls") else ""
     busy_key = f"{dom}_{ext}"
     out = [f"""
     <!-- {ext}: call handling from its settings (version {s.get('version', 1)}); status read at call time -->

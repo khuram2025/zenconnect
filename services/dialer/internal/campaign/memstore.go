@@ -18,6 +18,8 @@ type MemStore struct {
 	Attempts  map[string]*Attempt
 	DNC       map[string]DNCEntry // list|phone
 	Packs     map[string]compliance.Pack
+	Trunk     *Trunk // OutboundTrunk's answer
+	TrunkErr  error
 
 	pending map[string]*recQueue // campaign -> pending records
 	byPhone map[string][]*Attempt
@@ -215,7 +217,7 @@ func (m *MemStore) NumberHistory(_ context.Context, _, phone string, now time.Ti
 	var h compliance.History
 	since := now.Add(-8 * 24 * time.Hour)
 	for _, a := range m.byPhone[phone] {
-		if a.DialedAt == nil || a.DialedAt.Before(since) {
+		if a.DialedAt == nil || a.DialedAt.Before(since) || neverPlaced(a) {
 			continue
 		}
 		h.Attempts = append(h.Attempts, *a.DialedAt)
@@ -315,6 +317,13 @@ func (m *MemStore) RecordDialHour(_ context.Context, _, phone string, at time.Ti
 		h[hr].Answers++
 	}
 	return nil
+}
+
+// OutboundTrunk implements Store.
+func (m *MemStore) OutboundTrunk(_ context.Context, _ string) (*Trunk, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.Trunk, m.TrunkErr
 }
 
 // SaveAIResult implements Store.

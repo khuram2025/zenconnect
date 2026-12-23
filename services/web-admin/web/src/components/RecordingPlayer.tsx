@@ -29,6 +29,8 @@ type PlayerProps = {
   src: string; fallbackSeconds?: number; autoPlay?: boolean;
   /** Called as playback moves (seconds), e.g. to highlight the transcript line being heard. */
   onTime?: (seconds: number) => void;
+  /** Called when playback starts, stops or changes speed, and with the length once known. */
+  onState?: (s: { playing: boolean; rate: number; seconds: number }) => void;
   /** Lets a transcript line jump the player to its time. */
   handle?: MutableRefObject<PlayerHandle | null>;
   /** Who spoke when, drawn as a timeline under the waveform. */
@@ -58,7 +60,7 @@ const MARK_TONE: Record<NonNullable<Marker["tone"]>, string> = {
   info: "bg-info", success: "bg-success", warning: "bg-warning", danger: "bg-danger", ai: "bg-ai", neutral: "bg-muted-fg",
 };
 
-function AuthorizedPlayer({ src, fallbackSeconds, autoPlay, onTime, handle, lanes, markers, peaksSrc, noDownload }: PlayerProps) {
+function AuthorizedPlayer({ src, fallbackSeconds, autoPlay, onTime, onState, handle, lanes, markers, peaksSrc, noDownload }: PlayerProps) {
   const el = useRef<HTMLAudioElement>(null);
   const onTimeRef = useRef(onTime);
   onTimeRef.current = onTime;
@@ -84,6 +86,10 @@ function AuthorizedPlayer({ src, fallbackSeconds, autoPlay, onTime, handle, lane
   // Length: the file's, else the CDR's, else the end of the last thing said.
   const laneEnd = useMemo(() => Math.max(0, ...(lanes ?? []).map((l) => l.end_ms / 1000)), [lanes]);
   const total = len > 0 ? len : peaks.data?.duration_sec || laneEnd;
+
+  const onStateRef = useRef(onState);
+  onStateRef.current = onState;
+  useEffect(() => { onStateRef.current?.({ playing, rate: speed, seconds: total }); }, [playing, speed, total]);
 
   const report = (s: number) => {
     setPos(s);

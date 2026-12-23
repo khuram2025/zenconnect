@@ -15,10 +15,14 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 <a id="take-calls"></a>
 ## Take calls on the agent desktop
 
-1. Open Workspace > Agent desktop and press "Go available".
-2. When a call rings press A (or the answer button). H holds and resumes, T transfers, E ends the call.
-3. The "Customer" card shows who is calling and their history; "AI assist" suggests what to say next.
-4. After the call, finish the "Wrap-up" (outcome and notes, already drafted for you) and press Ctrl+Enter (⌘+Enter on a Mac) to become available again.
+1. Open Workspace > Agent desktop and press "Go available". After a missed queue call you are set to Away: press "Go available" there, or in your status menu at the top of any page, to get queue calls again.
+2. Before a break press "Away" and pick why (Break, Lunch, Prayer, Meeting, Training and so on). Your supervisor sees the reason, and reports show the time per reason.
+3. When a call rings press A (or the answer button). H holds and resumes, T transfers, E ends the call.
+4. The "Customer" card shows who is calling and their history; "AI assist" suggests what to say next.
+5. Before the customer gives card details press "Take a payment". Ask for them only when the green bar says you can, and press "Payment finished" afterwards. A red bar means the call may still be recorded or heard: press "Try again" first.
+6. A beep and a blue bar tell you when a supervisor is on your call, unless your company chose not to show it.
+7. After the call, finish the "Wrap-up" (outcome and notes, already drafted for you) and press Ctrl+Enter (⌘+Enter on a Mac) to become available again.
+8. If your company records screens, a button at the top asks for your answer; you can take calls either way. After "I agree" press "Share my screen" and choose your entire screen, again after each reload. Payments and pauses are not kept. "Turn off screen recording" on the same button stops it.
 
 <a id="use-ai-assist"></a>
 ## Use AI assist during a call
@@ -40,8 +44,13 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 ## Make calls, use voicemail and find colleagues
 
 1. Open Workspace > Phone & people to call a number or a colleague, see who is free, and start a video call.
-2. "My calls" lists your calls; "Voicemail" plays your messages.
-3. Team chat (Collaborate > Team chat) is for quick questions to colleagues during a call.
+2. "My calls" lists your calls from every phone and browser you use; "Voicemail" plays your messages and, when your company has switched it on, shows them as text.
+3. When someone calls while you talk, they show as waiting: "Hold and answer" takes the call and puts the first one on hold, "Resume" goes back. Phone settings has a switch to turn call waiting off.
+4. To pass a call on, press "Transfer" and type a colleague's name. "Ask first" lets you talk to them while the caller waits, then "Complete transfer" connects the two.
+5. "Add call" and then "Merge" puts everyone in one conversation. It lasts while this page is open.
+6. "Park" puts the caller on hold for the whole company and shows a code. Anyone can dial that code, or press "Pick up" under "Parked calls" in the phone. After three minutes the call rings you again.
+7. You can refresh the page during a call: the call goes on. A call that is still ringing ends, and closing the page ends your calls.
+8. Team chat (Collaborate > Team chat) is for quick questions to colleagues during a call.
 
 <a id="team-chat"></a>
 ## Chat with colleagues, teams and channels
@@ -56,6 +65,7 @@ For agents taking calls and messages: the agent desktop, AI assist, the Inbox an
 
 ## Pages
 
+- **My schedule** (Contact center > My schedule): Your published shifts and breaks, your time off, and trading shifts with colleagues.
 - **Quality** (Contact center > Quality): Scores for every analysed call, topics and reasons for calling, transcript search and coaching. Agents see their own calls and coaching.
 - **Inbox** (Collaborate > Inbox): Chats, WhatsApp, SMS and e-mails from your queues, with AI summaries and drafts.
 - **Agent desktop** (Workspace > Agent desktop): Where agents take queue calls: the caller, the live transcript, AI assist and the wrap-up.

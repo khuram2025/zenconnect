@@ -1,6 +1,7 @@
 // Package events connects services/ops to the event bus: it follows the queue router's stats
-// (zc.<tid>.queue.stats_updated, core NATS) for the queue alerts and publishes alert transitions as
-// zc.<tid>.ops.alert_fired / alert_resolved in the CloudEvents envelope (ADR 0003).
+// (zc.<tid>.queue.stats_updated, core NATS) for the queue alerts, the phone system's calls per trunk
+// (zc.<tid>.pbx.trunk.usage) and the host-network helper's checks (probe.HostSubject), and publishes alert
+// transitions as zc.<tid>.ops.alert_fired / alert_resolved in the CloudEvents envelope (ADR 0003).
 package events
 
 import (
@@ -8,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -94,14 +96,57 @@ func (q *Queues) Apply(subject string, body []byte) {
 	q.mu.Unlock()
 }
 
+// Trunks keeps the calls in progress on every trunk.
+type Trunks struct {
+	mu sync.Mutex
+	m  map[string]probe.TrunkUse
+}
+
+// TrunkUse returns a copy by trunk id (implements probe.TrunkSource).
+func (t *Trunks) TrunkUse() map[string]probe.TrunkUse {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return maps.Clone(t.m)
+}
+
+// Apply takes one usage event.
+func (t *Trunks) Apply(body []byte) {
+	var env Envelope
+	if json.Unmarshal(body, &env) != nil {
+		return
+	}
+	var d struct {
+		Trunks []struct {
+			ID  string `json:"trunk_id"`
+			In  int    `json:"in"`
+			Out int    `json:"out"`
+		} `json:"trunks"`
+	}
+	if json.Unmarshal(env.Data, &d) != nil {
+		return
+	}
+	at := env.Time
+	if at.IsZero() {
+		at = time.Now()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.m == nil {
+		t.m = map[string]probe.TrunkUse{}
+	}
+	for _, x := range d.Trunks {
+		t.m[x.ID] = probe.TrunkUse{In: x.In, Out: x.Out, At: at.UTC()}
+	}
+}
+
 // Bus is the NATS connection.
 type Bus struct {
 	NC *nats.Conn
 }
 
-// Connect connects with the app credentials, retrying in the background.
-func Connect(url, user, pass string) (*Bus, error) {
-	opts := []nats.Option{nats.Name("ops"), nats.MaxReconnects(-1), nats.ReconnectWait(time.Second), nats.RetryOnFailedConnect(true)}
+// Connect connects with the app credentials under the given client name, retrying in the background.
+func Connect(url, name, user, pass string) (*Bus, error) {
+	opts := []nats.Option{nats.Name(name), nats.MaxReconnects(-1), nats.ReconnectWait(time.Second), nats.RetryOnFailedConnect(true)}
 	if user != "" {
 		opts = append(opts, nats.UserInfo(user, pass))
 	}
@@ -115,6 +160,18 @@ func Connect(url, user, pass string) (*Bus, error) {
 // FollowQueues subscribes to queue stats.
 func (b *Bus) FollowQueues(q *Queues) error {
 	_, err := b.NC.Subscribe("zc.*.queue.stats_updated", func(m *nats.Msg) { q.Apply(m.Subject, m.Data) })
+	return err
+}
+
+// FollowTrunks subscribes to the calls per trunk.
+func (b *Bus) FollowTrunks(t *Trunks) error {
+	_, err := b.NC.Subscribe("zc.*.pbx.trunk.usage", func(m *nats.Msg) { t.Apply(m.Data) })
+	return err
+}
+
+// FollowHost subscribes to the host-network helper's reports.
+func (b *Bus) FollowHost(h *probe.HostChecks) error {
+	_, err := b.NC.Subscribe(probe.HostSubject, func(m *nats.Msg) { h.Apply(m.Data) })
 	return err
 }
 

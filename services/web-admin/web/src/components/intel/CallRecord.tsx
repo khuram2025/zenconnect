@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, Clock, Hourglass, Languages, Link2, ListTree, MessagesSquare, PhoneOff, Star, Tag, Timer } from "lucide-react";
 import { toast } from "sonner";
 import { api, ApiError, errorText } from "@/lib/api";
+import { displayZone } from "@/lib/zone";
 import { useMe } from "@/lib/session";
 import { phone, shortDuration } from "@/lib/format";
 import { cn } from "@/lib/cn";
@@ -15,6 +16,7 @@ import { DirectionMark, HandledBy, MoodPill, OutcomePill, ScorePill } from "./bi
 import { usePlayback } from "./usePlayback";
 import { ReviewTools } from "./ReviewTools";
 import { CallPlayer } from "./CallPlayer";
+import { ScreenPlayback } from "@/components/ScreenPlayback";
 import { CallTranscript, lineKey } from "./CallTranscript";
 import { CustomerPanel, JourneyPanel, Panel, QualityPanel, SummaryPanel } from "./CallPanels";
 
@@ -57,10 +59,11 @@ export function CallRecord({ tid, callId, embedded = false, back, previous, next
   }
   if (q.error || !q.data) {
     const missing = q.error instanceof ApiError && q.error.status === 404;
+    const locked = q.error instanceof ApiError && q.error.code === "playback_required";
     return wrap(<>{backLink}<Card><EmptyState icon={missing ? <PhoneOff /> : <AlertTriangle />}
-      title={missing ? "This call is not here" : "The call could not be loaded"}
+      title={locked ? "Playback permission required" : missing ? "This call is not here" : "The call could not be loaded"}
       description={missing ? "It may be outside the queues you supervise, or it was removed under the company's retention rules." : errorText(q.error)}
-      action={missing ? undefined : <Button variant="secondary" onClick={() => void q.refetch()}>Try again</Button>} /></Card></>);
+      action={missing || locked ? undefined : <Button variant="secondary" onClick={() => void q.refetch()}>Try again</Button>} /></Card></>);
   }
   return wrap(<>{backLink}<Loaded d={q.data} tid={tid} embedded={embedded} previous={previous} next={next} onOpen={onOpen} /></>);
 }
@@ -112,7 +115,7 @@ function Loaded({ d, tid, embedded, previous, next, onOpen }: { d: CallRecordDat
             </div>
             <p className="mt-1 text-[12.5px] text-muted-fg">
               {[call.direction!=="internal" && call.customer.name && call.customer.number ? phone(call.customer.number) : null, `${DIRECTION[call.direction]} call`,
-                started.toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })].filter(Boolean).join(" · ")}
+                started.toLocaleString("en-GB", { timeZone: displayZone(), weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })].filter(Boolean).join(" · ")}
             </p>
           </div>
           <div className="flex items-center gap-1.5">
@@ -147,6 +150,12 @@ function Loaded({ d, tid, embedded, previous, next, onOpen }: { d: CallRecordDat
           <Panel testId="ci-conversation" icon={<Clock />} title="Recording and transcript"
             aside={lines > 0 && <span className="text-[11.5px] text-muted-fg">{lines} lines</span>}>
             <CallPlayer d={d} pb={pb} expectAudio={!!src && pb.mode === "replay" && !pb.audioError} />
+            {d.recording.available && (
+              <div className="mt-4">
+                <ScreenPlayback tid={tid} callId={call.call_id} audioMs={pb.posMs - d.recording.offset_ms} totalMs={pb.totalMs - d.recording.offset_ms}
+                  playing={pb.playing} rate={pb.rate} onSeek={(ms) => pb.seek(ms + d.recording.offset_ms)} />
+              </div>
+            )}
             <div className="mt-4 border-t border-border pt-4">
               <CallTranscript d={d} pb={pb} evidence={evidence} focus={focus} embedded={embedded} />
             </div>

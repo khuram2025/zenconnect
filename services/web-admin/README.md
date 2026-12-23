@@ -9,6 +9,8 @@ The ZenConnect web app and the platform's sign-in service:
   conversation in progress with its mood, today by the hour with a forecast, everyone on shift, AI
   alerts, and listen / whisper / barge. All queues, Voice, Messaging or AI agents; full screen for a
   wall display.
+- **Workforce** (ADR 0163): supervisors plan a week of shifts against forecast calls, publish it, follow
+  adherence and answer time off and shift trades; agents have My schedule. The forecast needs reporting.
 - **Identity** for the other services (ADR 0003 §5): Argon2id passwords, server-side sessions in
   Valkey, and short-lived Ed25519 JWTs with a public JWKS.
 
@@ -51,11 +53,16 @@ One process serves the API under `/api/v1` and the built app (about 100 MB RSS).
   from the ACD (ADR 0005) and `insight.*` from conv-intel (ADR 0010). When a live screen first
   opens, the queues, agents and waiting callers are loaded from the ACD's `GET /wallboard`
   (`ACD_URL`, `http://acd:8093` in compose).
+- With `TURN_URLS` (comma separated) and `TURN_SECRET` set, `GET /tenants/{tid}/agent/sip` also gives the
+  browser phone `ice_servers`: a media relay login of its own, valid for one hour (`server/src/lib/turn.ts`).
 - The wallboard's counts for today come from `GET /tenants/{tid}/wallboard/board?view=all|voice|messaging|ai`
   (`server/src/live/board.ts`): reporting's conversation facts and the channels tables read in the
-  company's reporting time zone, the hourly forecast (same weekday, last 8 weeks), and the AI and
+  company's time zone (reports setting, else business hours, else the viewer's), the hourly forecast (same weekday, last 8 weeks), and the AI and
   messaging conversations in progress. A demo company whose sample history has ended replays the
   same weekday of that history and says so on the page.
+- Workforce (migrations 163, 164): `/api/v1/tenants/{tid}/workforce/...` in `server/src/routes/workforce.ts`, its rules
+  in `server/src/lib/workforce.ts`. Adherence is worked out on request from the published shifts and
+  `acd_agent_state_log`; nothing about it is stored.
 - **Softphone:** the agent desktop has a WebRTC phone (JsSIP) and dial pad. It registers the
   signed-in user's own extension over `wss://<console host>/sip/ws` (or `SIP_WSS_URL`), using
   the extension's HA1 from `GET /tenants/{tid}/agent/sip` (own extension only, `no-store`), so the

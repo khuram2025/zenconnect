@@ -17,7 +17,7 @@
  *   npm run build && npx tsx e2e/wallboard.e2e.ts
  */
 import { createServer, type ServerResponse } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -84,7 +84,7 @@ const boardFor = (view: View) => {
       bq(QS, "Support", { goal_pct: 80, limit_pct: 5, offered: 120, answered: 112, ai: 57, people: 55, abandoned: 6, ai_share_pct: 50.9, first_reply_seconds: 80, msg_waiting: messaging || view === "all" ? 1 : 0,
         msg_waiting_since: messaging || view === "all" ? new Date(Date.now() - 20_000).toISOString() : null, msg_in_progress: voice || ai ? 0 : 1,
         sl_answered: 90, sl_within: 63, sl_abandoned: 10 }),
-      bq(QB, "Billing", { offered: 60, answered: 58, ai: 14, people: 44, abandoned: 2, ai_share_pct: 24.1, first_reply_seconds: 130, languages: ["en"] }),
+      bq(QB, "Billing", { offered: 60, answered: 58, ai: 14, people: 44, abandoned: 2, ai_share_pct: 24.1, first_reply_seconds: 130, languages: ["en"], display_name: "Billing_Team" }),
       bq(QO, "Order tracking", { goal_pct: 80, limit_pct: 8, offered: 23, answered: 22, ai: 0, people: 22, abandoned: 0, ai_share_pct: 0, languages: ["ar"] }),
     ],
     hours,
@@ -144,6 +144,8 @@ function serve(): Promise<{ url: string; close: () => void }> {
         boardRequests.push(view);
         return boardDown ? json(503, { type: "about:blank", title: "Service unavailable", status: 503 }) : json(200, boardFor(view));
       }
+      if (path === `/api/v1/tenants/${TID}/live/monitor/settings`) return json(200, { enabled: false, who: "supervisors", modes: ["listen", "whisper", "barge"], notify_agent: true, include_direct_calls: false,
+        long_call_seconds: 600, long_away_seconds: 900, long_wrap_seconds: 180, defaults: true, simulated: false, can_change: true, me: { allowed: false, reason: "off", session: null } });
       if (path === `/api/v1/tenants/${TID}/live/stream`) {
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
         res.write(`event: snapshot\ndata: ${JSON.stringify(snapshot())}\n\n`);
@@ -154,7 +156,7 @@ function serve(): Promise<{ url: string; close: () => void }> {
       return json(404, { type: "about:blank", title: "Not found", status: 404 });
     }
     let file = join(DIST, path);
-    if (!file.startsWith(DIST) || !existsSync(file) || path.endsWith("/")) file = join(DIST, "index.html");
+    if (!file.startsWith(DIST) || !statSync(file, { throwIfNoEntry: false })?.isFile()) file = join(DIST, "index.html");
     res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" }).end(readFileSync(file));
   });
   return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({
@@ -190,6 +192,7 @@ try {
     check(support.includes("Below target") && support.includes("Service level 72.2%, goal 80% · 10% hung up, limit 5%") && support.includes("Goal 80%"), "Support row flagged, with its goal and abandon limit for screen readers", support);
     check(/Support EN · AR .*\b3 0:4\d\b.*72%.*\b2 51%/.test(support), "Support row: languages, callers and a chat waiting with the longest wait, service level, in progress (call and chat), AI share", support);
     const billing = await rowText(page, "Billing");
+    check(billing.includes("Billing Team") && !(await page.locator("body").innerText()).includes("Billing_Team"), "a queue name is shown without underscores", billing);
     check(!billing.includes("Below target") && billing.includes("No goal set") && billing.includes("50%") && billing.includes("24%"), "a queue with no goal is not flagged at 50% (80% is a reference only)", billing);
     const orders = await rowText(page, "Order tracking");
     check(orders.includes("Order tracking AR") && orders.includes("0%"), "a queue the ACD has not reported on yet still shows its day", orders);
@@ -222,11 +225,13 @@ try {
     check(shift.includes("On a call 1") && shift.includes("Available 1") && shift.includes("Wrap-up 1") && shift.includes("Away 1") && ["AR", "OK", "PM", "DR"].every((x) => shift.includes(x)), "agents on shift by state, as initials", shift);
     check(!(await page.getByTestId("replay-note").count()), "a real company's board carries no demo note");
 
-    // A person's call opens the live transcript with listen / whisper / barge.
+    // A person's call opens the live transcript. This company has not switched listening on: said there, without
+    // buttons that do nothing (e2e/live-team.e2e.ts joins calls).
     await page.getByRole("button", { name: /Aisha Rahman/ }).first().click();
     const monitor = page.getByRole("dialog");
-    await monitor.waitFor({ timeout: 4000 }).catch(() => {});
-    check(/Listen|Whisper|Barge/.test(await monitor.innerText().catch(() => "")), "a live call opens with listen, whisper and barge", (await monitor.innerText().catch(() => "")).slice(0, 120));
+    await monitor.getByText(/switched off/).waitFor({ timeout: 4000 }).catch(() => {});
+    const words = await monitor.innerText().catch(() => "");
+    check(/Live transcript/.test(words) && /switched off/.test(words) && !(await monitor.getByRole("button", { name: /Listen|Whisper|Barge/ }).count()), "a live call opens its transcript, and says that joining it is switched off", words);
     await page.keyboard.press("Escape");
 
     // AI alerts: no button on a quiet floor; one alert brings it, and the alert opens its call.
@@ -239,8 +244,8 @@ try {
     const alerts = page.getByRole("dialog", { name: "AI alerts" });
     await alerts.waitFor({ timeout: 4000 }).catch(() => {});
     await alerts.getByRole("button", { name: /Customer threatens to cancel/ }).click();
-    await page.getByRole("dialog").filter({ hasText: /Listen|Whisper|Barge/ }).waitFor({ timeout: 4000 }).catch(() => {});
-    check(/Listen|Whisper|Barge/.test(await page.getByRole("dialog").innerText({ timeout: 1000 }).catch(() => "")), "and the alert opens its call");
+    await page.getByRole("dialog").filter({ hasText: /Live transcript/ }).waitFor({ timeout: 4000 }).catch(() => {});
+    check(/Live transcript/.test(await page.getByRole("dialog").innerText({ timeout: 1000 }).catch(() => "")), "and the alert opens its call");
     await page.keyboard.press("Escape");
 
     // The filter: each view asks for its own board and keeps the choice in the address.

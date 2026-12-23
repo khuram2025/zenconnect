@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -8,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardHeader } from "@/components/ui/card";
 import { Field, Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
+import { SpokenLanguageCard } from "@/components/SpokenLanguageCard";
 import { Switch } from "@/components/ui/switch";
 import { PageHeader, Skeleton, Table, Td, Th } from "@/components/ui/misc";
 
@@ -24,12 +26,12 @@ interface Rooms { access_code: string | null; items: Room[] }
 interface Run { id: string; started_at: string; mode: "report" | "purge"; retention_days: number; mailboxes: number; messages: number; messages_due: number; deleted: number; errors: number }
 interface VmPolicy {
   configured: boolean; version: number; operator_transfer: boolean; mailbox_limit_mb: number; retention_days: number;
-  purge_enabled: boolean; purge_enabled_at: string | null; min_message_seconds: number; operator_extension: string | null;
+  purge_enabled: boolean; transcribe: boolean; purge_enabled_at: string | null; min_message_seconds: number; operator_extension: string | null;
   operator_active: boolean; purge_confirmation: string; recent_runs: Run[];
 }
 
 const fieldErrors = (e: unknown): FieldError[] => (e instanceof ApiError ? e.errors : []);
-const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : "");
+const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString(undefined, { timeZone: displayZone() }) : "");
 
 /** Dial codes, conference rooms and voicemail rules for the company. */
 export function DialCodesPage() {
@@ -46,6 +48,7 @@ export function DialCodesPage() {
         <CodesCard tid={tid} admin={admin} />
         <RoomsCard tid={tid} admin={admin} />
         <VoicemailCard tid={tid} admin={admin} />
+        <SpokenLanguageCard tid={tid} admin={admin} />
       </div>
     </div>
   );
@@ -217,7 +220,7 @@ function VoicemailCard({ tid, admin }: { tid: string; admin: boolean }) {
     mutationFn: () => api<VmPolicy>(`/tenants/${tid}/voicemail-policy`, {
       method: "PUT",
       body: { operator_transfer: p!.operator_transfer, mailbox_limit_mb: p!.mailbox_limit_mb, retention_days: p!.retention_days,
-        purge_enabled: p!.purge_enabled, confirm_purge: confirm || undefined, version: q.data!.version },
+        purge_enabled: p!.purge_enabled, transcribe: p!.transcribe, confirm_purge: confirm || undefined, version: q.data!.version },
     }),
     onSuccess: () => { toast.success("Voicemail policy saved."); qc.invalidateQueries({ queryKey: ["voicemail-policy", tid] }); },
     onError: (e) => { setErrors(fieldErrors(e)); toast.error(errorText(e)); },
@@ -242,12 +245,21 @@ function VoicemailCard({ tid, admin }: { tid: string; admin: boolean }) {
           </span>
           <Switch checked={p.operator_transfer} onCheckedChange={(v) => setP({ ...p, operator_transfer: v })} />
         </label>
+        <label className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2 text-[13px]">
+          <span>
+            Turn new voicemail into text
+            <span className="block text-[12px] text-muted-fg">
+              People see the text with the message on their phone page and phone app, and in the voicemail e-mail. The recording is sent to the speech provider set in AI models and keys. Card numbers are left out, and the text is deleted with the message.
+            </span>
+          </span>
+          <Switch checked={p.transcribe} onCheckedChange={(v) => setP({ ...p, transcribe: v })} />
+        </label>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Mailbox size limit (GB)" hint="A full mailbox takes no new messages. Counted as 8 kHz audio, about 93 hours for 5 GB." error={errors.find((e) => e.field === "mailbox_limit_mb")?.message}>
-            <div><Input type="number" min={0.1} max={100} step={0.5} value={gb} onChange={(e) => setP({ ...p, mailbox_limit_mb: Math.round(Math.max(0.01, Number(e.target.value) || 0) * 1024) })} className="w-32" /></div>
+            <div><Input type="number" aria-label="Mailbox size limit (GB)" min={0.1} max={100} step={0.5} value={gb} onChange={(e) => setP({ ...p, mailbox_limit_mb: Math.round(Math.max(0.01, Number(e.target.value) || 0) * 1024) })} className="w-32" /></div>
           </Field>
           <Field label="Keep messages for (days)" error={errors.find((e) => e.field === "retention_days")?.message}>
-            <div><Input type="number" min={1} max={3650} value={p.retention_days} onChange={(e) => setP({ ...p, retention_days: Math.max(1, Math.min(3650, Number(e.target.value) || 1)) })} className="w-32" /></div>
+            <div><Input type="number" aria-label="Keep messages for (days)" min={1} max={3650} value={p.retention_days} onChange={(e) => setP({ ...p, retention_days: Math.max(1, Math.min(3650, Number(e.target.value) || 1)) })} className="w-32" /></div>
           </Field>
         </div>
         <div className="space-y-3 rounded-lg border border-border p-3">

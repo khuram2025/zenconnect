@@ -21,6 +21,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/actions"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/events"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/gateway"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/recfile"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/redact"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/sentiment"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/speech"
@@ -47,10 +48,15 @@ type Engine struct {
 	MediaURL string // where the media gateway connects, e.g. ws://127.0.0.1:8102/media/v1/streams
 	TokenKey []byte // HMAC key for media stream tokens
 	// RecordingsDir is where call.recording_ready paths are resolved (read-only mount).
-	RecordingsDir   string
+	RecordingsDir string
+	// RecordingKeys opens encrypted recordings; nil reads plain ones only.
+	RecordingKeys   *recfile.Keys
 	RecordingTenant string
 	RecordingFrom   time.Time
 	RecordingSpeech speech.Recognizer
+	// VoicemailDir is the read-only voicemail mount; VoicemailSpeech reads messages out as text (voicemail.go).
+	VoicemailDir    string
+	VoicemailSpeech speech.Recognizer
 	// ModelInterval is the minimum time between model suggestion calls per call.
 	ModelInterval time.Duration
 	// TopicCheckEvery is how often topic surges are checked (P2-14); 0 turns the check off.

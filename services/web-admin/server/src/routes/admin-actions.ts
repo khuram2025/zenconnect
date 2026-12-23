@@ -1246,8 +1246,8 @@ function same(a: any, b: any): boolean {
 
 export function reportPeriod(message: string) {
   const periods: Array<[RegExp, string]> = [
-    [/\btoday\b|اليوم/i, "Today (Riyadh)"],
-    [/\byesterday\b|أمس|امس/i, "Yesterday (Riyadh)"],
+    [/\btoday\b|اليوم/i, "Today"],
+    [/\byesterday\b|أمس|امس/i, "Yesterday"],
     [/\b(?:last|past) 7 days?\b|آخر 7 أيام/i, "Last 7 days"],
     [/\b(?:last|past) 30 days?\b|آخر 30 يوم/i, "Last 30 days"],
   ];

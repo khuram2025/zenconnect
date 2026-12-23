@@ -493,3 +493,84 @@ def features_xml(t, emergency=()):
       </condition>
     </extension>""")
     return "".join(out)
+
+
+# ----------------------------------------------------------------- spoken language (158)
+# FreeSWITCH's own voicemail phrases and the two short system messages in Arabic. Order of choice:
+#   a caller:         the language they picked in an IVR, the department's (033), the company's (158)
+#   a mailbox owner:  the person's own (web_users.language, 023), the company's
+# A company where nobody uses Arabic keeps its dial plan and directory exactly as they were.
+SOUNDS_DIR = "/etc/freeswitch/zen/sounds"
+SYSTEM_SOUNDS = {"voicemail/vm-not_available.wav": "not-available",
+                 "ivr/ivr-call_cannot_be_completed_as_dialed.wav": "cannot-complete"}
+
+
+def spoken(value):
+    """'ar-SA' -> 'ar'; None for a language without recordings."""
+    v = str(value or "").split("-")[0].lower()
+    return v if v in ("en", "ar") else None
+
+
+def callers_language(t, e):
+    """What callers of extension e hear: its department's language when its departments agree on one."""
+    have = {spoken(d.get("language")) for d in t.get("departments") or [] if e["ext"] in (d.get("members") or [])}
+    return (have.pop() if len(have) == 1 else None) or spoken(t.get("language")) or "en"
+
+
+def owner_language(t, e):
+    return spoken(e.get("language")) or spoken(t.get("language")) or "en"
+
+
+def uses_arabic(t):
+    return "ar" in {spoken(x) for x in [t.get("language"), *(e.get("language") for e in t["extensions"]),
+                                        *(d.get("language") for d in t.get("departments") or []),
+                                        *(n.get("language") for n in t.get("ivr_numbers") or [])]}
+
+
+def language_variables(t, e):
+    """Directory variables of extension e, read back with ${user_data(...)} where a mailbox is known only at call time."""
+    if not uses_arabic(t):
+        return ""
+    v = {"zc_lang_callers": callers_language(t, e), "zc_lang_owner": owner_language(t, e), "zc_timezone": e.get("time_zone") or ""}
+    return "".join(f"""
+            <variable name="{k}" value={a(x)}/>""" for k, x in v.items() if x)
+
+
+def _first(*choices, guard=False):
+    """An expression for the first of the values that is a language we have recordings for, else nothing (English).
+    guard: only when the FreeSWITCH image reads zen/lang/*.xml, else its phrases would be silent."""
+    head = "1/" if guard else ""
+    data = ("${zen_languages}/" if guard else "") + "/".join(choices)
+    pattern = "|".join("^" + head + "[^/]*/" * i + "(ar|en)" for i in range(len(choices)))
+    return "${regex(m:~" + data + "~" + pattern + "~" + "".join(f"%{i + 1}" for i in range(len(choices))) + "~n)}"
+
+
+def spoken_language(t, xml):
+    """Sets the language before every voicemail and picks the recording of the system messages (render.dialplan_xml)."""
+    if not uses_arabic(t):
+        return xml
+    dom, company = t["sip_domain"], spoken(t.get("language")) or "en"
+    chosen = "${zc_ivr_language}"
+
+    def of_box(box, what):
+        return f"${{user_data({box}@{dom} var {what})}}"
+
+    def put(k, v):
+        return f"""<action application="set" data={a(f"{k}={v}")}/>
+        """
+
+    def deposit(m):
+        return put("default_language", _first(chosen, of_box(m[2], "zc_lang_callers"), company, guard=True)) + m[0]
+
+    def check(m):
+        return put("default_language", _first(of_box(m[1], "zc_lang_owner"), company, guard=True)) \
+            + put("timezone", of_box(m[1], "zc_timezone")) + m[0]
+
+    box = r'(\$1|\$\{caller_id_number\}|[0-9]{3,6})'
+    d = re.escape(dom)
+    xml = re.sub(rf'<action application="(voicemail" data="default |lua" data="/etc/freeswitch/zen/vm_deposit\.lua ){d} {box}[ "][^>]*/>', deposit, xml)
+    xml = re.sub(rf'<action application="voicemail" data="check default {d} {box}"/>', check, xml)
+    for old, name in SYSTEM_SOUNDS.items():
+        xml = xml.replace(f'application="playback" data="{old}"',
+                          "application=\"playback\" data=" + a(f"{SOUNDS_DIR}/{_first(chosen, company)}/system/{name}.wav"))
+    return xml

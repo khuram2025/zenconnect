@@ -46,6 +46,11 @@ func Open(ctx context.Context, url string, log *slog.Logger) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("database url: %w", err)
 	}
+	// pgx opens one connection per CPU by default: on a big server that is a large share of
+	// max_connections (ci/check-limits.mjs adds up every service's pool).
+	if cfg.MaxConns > 8 {
+		cfg.MaxConns = 8
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -74,6 +79,23 @@ func (s *Store) Tx(ctx context.Context, tid string, fn func(pgx.Tx) error) error
 		}
 		return fn(tx)
 	})
+}
+
+// OutboundTrunk implements campaign.Store: pbx-control dials campaign numbers (always +E.164) through the
+// tenant's default outbound trunk (migrations 014 and 027).
+func (s *Store) OutboundTrunk(ctx context.Context, tid string) (*campaign.Trunk, error) {
+	var t campaign.Trunk
+	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT id::text, coalesce(max_channels, 0), coalesce(max_outbound, 0) FROM sip_trunks
+		  WHERE is_default_outbound AND enabled AND allow_outbound`).Scan(&t.ID, &t.MaxChannels, &t.MaxOutbound)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
 }
 
 // ActiveTenants returns tenants with running or paused campaigns.
@@ -238,8 +260,8 @@ func (s *Store) GetCampaign(ctx context.Context, tid, id string) (*campaign.Camp
 	return c, err
 }
 
-// ListCampaigns lists campaigns by name.
-func (s *Store) ListCampaigns(ctx context.Context, tid, status string, limit int, cursor string) ([]campaign.Campaign, string, error) {
+// ListCampaigns lists campaigns by name. queues limits them to campaigns that use one of those queues; nil lists all.
+func (s *Store) ListCampaigns(ctx context.Context, tid string, queues []string, status string, limit int, cursor string) ([]campaign.Campaign, string, error) {
 	after, err := DecodeCursor(cursor)
 	if err != nil {
 		return nil, "", err
@@ -247,7 +269,8 @@ func (s *Store) ListCampaigns(ctx context.Context, tid, status string, limit int
 	var out []campaign.Campaign
 	err = s.Tx(ctx, tid, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT `+campaignCols+` FROM dialer_campaigns
-		  WHERE ($1 = '' OR status = $1) AND name > $2 ORDER BY name LIMIT $3`, status, after, limit+1)
+		  WHERE ($1 = '' OR status = $1) AND name > $2 AND ($4::text[] IS NULL OR queue_id::text = ANY ($4))
+		  ORDER BY name LIMIT $3`, status, after, limit+1, queues)
 		if err != nil {
 			return err
 		}
@@ -716,12 +739,14 @@ func (s *Store) ListAttempts(ctx context.Context, tid, campaignID, recordID stri
 	return out, next, err
 }
 
-// NumberHistory implements campaign.Store.
+// NumberHistory implements campaign.Store. Attempts that never called the number (campaign.neverPlaced) are
+// left out: a full trunk must not use up a number's calls per day.
 func (s *Store) NumberHistory(ctx context.Context, tid, phone string, now time.Time) (compliance.History, error) {
 	var h compliance.History
 	err := s.Tx(ctx, tid, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT dialed_at, abandoned, coalesce(outcome, '') = 'machine' FROM dialer_attempts
-		  WHERE tenant_id=$1 AND phone_e164=$2 AND dialed_at > $3`, tid, phone, now.Add(-8*24*time.Hour))
+		  WHERE tenant_id=$1 AND phone_e164=$2 AND dialed_at > $3
+		    AND NOT (coalesce(outcome, '') = 'skipped' AND coalesce(hangup_cause, '') <> 'timeout')`, tid, phone, now.Add(-8*24*time.Hour))
 		if err != nil {
 			return err
 		}

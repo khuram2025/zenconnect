@@ -1,20 +1,24 @@
+import { word } from "@/lib/words";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { toast } from "sonner";
-import { AlertTriangle, Bell, BookOpen, Bot, Ear, Hourglass, Megaphone, MessagesSquare, Minimize2, Monitor, PhoneForwarded, PhoneIncoming, PhoneMissed, Sparkles, Timer, Users, Volume2 } from "lucide-react";
-import { tenantPath, useTenantId } from "@/lib/session";
+import { AlertTriangle, Bell, BookOpen, Bot, Hourglass, MessagesSquare, Minimize2, Monitor, PhoneForwarded, PhoneIncoming, PhoneMissed, Sparkles, Timer, Users } from "lucide-react";
+import { tenantPath, useMe, useTenantId } from "@/lib/session";
 import { useLive, useNow, type LiveAgent, type LiveCall, type Segment, type Suggestion } from "@/lib/live";
-import { segmentFrom, suggestionFrom } from "@server/live/projection";
+import { emergencyAlerts, segmentFrom, suggestionFrom, type LiveMonitor } from "@server/live/projection";
+import { JoinButtons, useJoinCall, useMonitorRule } from "@/components/JoinCall";
+import { whyNot } from "@/lib/liveTeam";
+import { EmergencyBanner } from "@/components/EmergencyBanner";
 import { BOARD_VIEWS } from "@server/live/board";
-import { api, errorText, post } from "@/lib/api";
+import { api, errorText } from "@/lib/api";
 import { Skeleton, EmptyState, Avatar } from "@/components/ui/misc";
 import { Button } from "@/components/ui/button";
 import { SegmentedControl, StatusPill } from "@/components/ds";
 import { Dialog } from "@/components/ui/dialog";
-import { Tip } from "@/components/ui/tooltip";
 import { SentimentBar } from "@/components/live";
 import { cn } from "@/lib/cn";
 import { duration, phone, time } from "@/lib/format";
+import { zoneName } from "@/lib/zone";
+import { displayQueue } from "@/lib/pilot";
 import { ApprovalsPanel } from "@/components/ApprovalsPanel";
 import {
   axisFor, CHANNEL_LABEL, hourColumn, initialsOf, MOOD_LABEL, SHIFT_LABEL, useBoard, VIEW_LABEL, wallModel,
@@ -71,6 +75,7 @@ const isView = (v: string | null): v is BoardView => !!v && (BOARD_VIEWS as read
 export function WallboardPage() {
   const tid = useTenantId();
   const { live, status, simulated, lag, onEvent } = useLive(tid);
+  const { data: me } = useMe();
   const now = useNow();
   const [params, setParams] = useSearchParams();
   const view: BoardView = isView(params.get("view")) ? (params.get("view") as BoardView) : "all";
@@ -98,14 +103,15 @@ export function WallboardPage() {
   }
 
   const callOpen = (uuid: string | null | undefined) => !!uuid && live.calls.has(uuid) && live.calls.get(uuid)?.state !== "ended";
-  const openAlerts = live.alerts.filter((a) => callOpen(a.call_uuid));
+  const openAlerts = live.alerts.filter((a) => a.kind !== "emergency" && callOpen(a.call_uuid));
+  const aiAlerts = live.alerts.filter((a) => a.kind !== "emergency");
   const nouns = m.noun;
   const noBoard = boardQ.isError && !board;
   return (
-    <div className={cn("flex flex-col gap-3 px-5 pb-5 pt-4", full.on && "fixed inset-0 z-40 overflow-y-auto bg-bg px-6 pt-5")} data-testid="wallboard" data-view={view}>
+    <div className={cn("studio-floor flex flex-col gap-3 px-5 pb-5 pt-4", full.on && "fixed inset-0 z-40 overflow-y-auto bg-bg px-6 pt-5")} data-testid="wallboard" data-view={view}>
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2">
-        <h1 className="text-[20px] font-semibold tracking-[-0.2px]">Live wallboard</h1>
-        <p className="text-[12.5px] text-muted-fg">Queues, agents and AI alerts in real time. Today since midnight.</p>
+        <h1 className="text-[20px] font-semibold tracking-[-0.2px]">Live floor</h1>
+        <p className="text-[12.5px] text-muted-fg">Queues and agents today</p>
         <LivePill status={status} lag={lag} simulated={simulated} />
         <div className="ml-auto flex flex-wrap items-center gap-2">
           {full.on && <span className="font-mono text-[13px] tabular text-muted-fg" aria-label="Time now">{time(now)}</span>}
@@ -124,8 +130,9 @@ export function WallboardPage() {
         </div>
       </div>
 
+      <EmergencyBanner alerts={emergencyAlerts(live.alerts, now)} />
       <ApprovalsPanel tid={tid} className="!mb-0" />
-      {m.below.length > 0 && <TargetBanner items={m.below} />}
+
       {noBoard && (
         <p role="status" className="rounded-[12px] border border-warning/30 bg-warning/5 px-3.5 py-2 text-[12.5px] text-muted-fg">
           Today's counts are not available right now ({errorText(boardQ.error)}). What is live on this page keeps updating.
@@ -134,14 +141,15 @@ export function WallboardPage() {
 
       <Tiles m={m} board={board} now={now} loading={boardQ.isLoading && !board} cols={tileCols} />
 
+      {m.below.length > 0 && <TargetBanner items={m.below} />}
       <div ref={bodyRef} className="grid min-h-0 gap-3" style={{ gridTemplateColumns: wide ? "minmax(0,1.25fr) minmax(0,1fr)" : "minmax(0,1fr)" }}>
         <div className="flex min-w-0 flex-col gap-3">
           <QueuesCard m={m} now={now} loading={boardQ.isLoading && !board} />
           <HourlyCard m={m} board={board} loading={boardQ.isLoading && !board} unavailable={noBoard} />
         </div>
         <div className="flex min-w-0 flex-col gap-3">
-          <ConversationsCard tid={tid} m={m} now={now} onOpen={setOpenCall} fill={wide} />
           <ShiftCard m={m} now={now} onOpen={setOpenCall} />
+          <ConversationsCard tid={tid} m={m} now={now} onOpen={setOpenCall} fill={wide} />
         </div>
       </div>
 
@@ -151,10 +159,10 @@ export function WallboardPage() {
         </p>
       )}
 
-      <Dialog open={alertsOpen} onOpenChange={setAlertsOpen} title="AI alerts" description="Raised by the supervisor AI while calls are in progress. Open one to read the call and listen, whisper or barge.">
+      <Dialog open={alertsOpen} onOpenChange={setAlertsOpen} title="AI alerts" description="Raised by the supervisor AI while calls are in progress. Open one to read the call.">
         <div className="max-h-[60vh] space-y-2 overflow-y-auto scroll-thin">
-          {live.alerts.length === 0 && <p className="py-6 text-center text-[13px] text-muted-fg">No alerts. All calls look healthy.</p>}
-          {live.alerts.slice(0, 20).map((al) => {
+          {aiAlerts.length === 0 && <p className="py-6 text-center text-[13px] text-muted-fg">No alerts. All calls look healthy.</p>}
+          {aiAlerts.slice(0, 20).map((al) => {
             const open = callOpen(al.call_uuid);
             return (
               <button
@@ -176,7 +184,7 @@ export function WallboardPage() {
         </div>
       </Dialog>
       <DefinitionsDialog open={defsOpen} onClose={() => setDefsOpen(false)} view={view} noun={nouns} board={board} />
-      <MonitorDialog tid={tid} uuid={openCall} onClose={() => setOpenCall(null)} call={openCall ? live.calls.get(openCall) : undefined} agent={openCall ? live.agents.get(live.calls.get(openCall)?.agent_extension ?? "") : undefined} onEvent={onEvent} />
+      <MonitorDialog tid={tid} mine={me ? [...live.monitors.values()].find((x) => x.supervisor_user_id === me.user.id) ?? null : null} uuid={openCall} onClose={() => setOpenCall(null)} call={openCall ? live.calls.get(openCall) : undefined} agent={openCall ? live.agents.get(live.calls.get(openCall)?.agent_extension ?? "") : undefined} onEvent={onEvent} />
     </div>
   );
 }
@@ -243,12 +251,12 @@ function Tiles({ m, board, now, loading, cols }: { m: WallModel; board: Board | 
   );
   const aiTile = (
     <Tile label="Resolved by AI agents" tone="violet" icon={<Bot />} loading={loading} value={t ? fmt(t.ai) : "–"}
-      sub={t ? (t.ai_share_pct !== null ? <><b className="font-semibold text-success dark:text-emerald-300">{pctText(Math.round(t.ai_share_pct))}</b> of answered{m.noun === "calls" ? " calls" : ""}</> : `No answered ${m.noun} yet`) : "–"} />
+      sub={t ? (t.ai_share_pct !== null ? <><b className="font-semibold text-success dark:text-emerald-300">{pctText(Math.round(t.ai_share_pct))}</b> of answered{m.noun === "calls" ? " calls" : ""}</> : `No answered ${word(m.noun)} yet`) : "–"} />
   );
   const overLimit = m.queuesOverLimit > 0;
   const abandonedTile = (
     <Tile label="Abandoned" tone={overLimit ? "red" : "blue"} icon={<PhoneMissed />} loading={loading} value={t ? fmt(t.abandoned) : "–"}
-      sub={t ? `${t.abandon_pct === null ? "–" : `${t.abandon_pct.toFixed(1)}%`} of offered${m.abandonLimit !== null && m.view !== "messaging" ? ` · limit ${m.abandonLimit}%` : ""}` : "–"} />
+      sub={t ? `${t.abandon_pct === null ? "–" : `${t.abandon_pct.toFixed(1)}%`} of offered${m.abandonLimit !== null && m.view !== "messaging" ? ` · limit ${m.abandonLimit}%` : ""}${t.menu ? ` · ${fmt(t.menu)} menu only` : ""}` : "–"} />
   );
 
   if (m.view === "ai") {
@@ -333,7 +341,7 @@ function QueuesCard({ m, now, loading }: { m: WallModel; now: number; loading: b
       right={<StatusPill>{n} {n === 1 ? "queue" : "queues"}</StatusPill>}
       sub={ai
         ? "Counts since midnight. What AI agents took for each queue, and how it ended."
-        : `Counts since midnight. AI share is the part of answered ${m.noun} finished without a person.`}
+        : `Counts since midnight. AI share is the part of answered ${word(m.noun)} finished without a person.`}
     >
       <div className="overflow-x-auto scroll-thin" tabIndex={0} role="region" aria-label="Queues table">
         <table className="w-full border-collapse">
@@ -366,7 +374,7 @@ function QueueName({ q }: { q: QueueRow }) {
   return (
     <td className={cn(TD, "max-w-[260px]")}>
       <span className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-        <b className="font-semibold">{q.name}</b>
+        <b className="font-semibold">{displayQueue(q.name)}</b>
         {q.languages.length > 0 && <span className="text-[10.5px] uppercase text-muted-fg" title="Languages customers use on this queue (last 30 days)">{q.languages.join(" · ")}</span>}
         {q.below.length > 0 && <span title={missed}><StatusPill tone="danger" className="below-target px-2 py-px">Below target</StatusPill><span className="sr-only">{missed}</span></span>}
       </span>
@@ -387,7 +395,7 @@ function QueueLine({ q, now, messaging }: { q: QueueRow; now: number; messaging:
       ) : (
         <td className={cn(TD, "pl-3.5")} title={q.goal !== null ? `Goal ${q.goal}%${q.slaSeconds ? ` answered within ${q.slaSeconds} s` : ""}` : `No goal set${q.slaSeconds ? `; answer time ${q.slaSeconds} s` : ""}`}>
           <span className="flex items-center gap-2">
-            <Bar value={sl} target={q.goal ?? undefined} className="w-[74px] shrink-0" label={`Service level, ${q.name}`} />
+            <Bar value={sl} target={q.goal ?? undefined} className="w-[74px] shrink-0" label={`Service level, ${displayQueue(q.name)}`} />
             <span className={cn("tabular", low && "font-semibold text-danger dark:text-red-300")}>{sl === null ? "–" : `${sl}%`}</span>
             <span className="sr-only">{q.goal !== null ? `Goal ${q.goal}%` : "No goal set"}</span>
           </span>
@@ -396,7 +404,7 @@ function QueueLine({ q, now, messaging }: { q: QueueRow; now: number; messaging:
       <td className={cn(TD, NUM)}>{q.inProgress}</td>
       <td className={cn(TD, "pl-3.5")}>
         <span className="flex items-center gap-2">
-          <Bar value={q.aiShare} color={C_AI} className="w-[60px] shrink-0" label={`AI share, ${q.name}`} />
+          <Bar value={q.aiShare} color={C_AI} className="w-[60px] shrink-0" label={`AI share, ${displayQueue(q.name)}`} />
           <span className="tabular">{q.aiShare === null ? "–" : `${Math.round(q.aiShare)}%`}</span>
         </span>
       </td>
@@ -414,7 +422,7 @@ function AiQueueRow({ q }: { q: QueueRow }) {
       <td className={cn(TD, NUM)}>{fmt(q.people)}</td>
       <td className={cn(TD, "pl-3.5")}>
         <span className="flex items-center gap-2">
-          <Bar value={rate} color={C_AI} className="w-[74px] shrink-0" label={`AI resolution, ${q.name}`} />
+          <Bar value={rate} color={C_AI} className="w-[74px] shrink-0" label={`AI resolution, ${displayQueue(q.name)}`} />
           <span className="tabular">{rate === null ? "–" : `${rate}%`}</span>
         </span>
       </td>
@@ -586,7 +594,7 @@ function ConversationLine({ tid, c, now, onOpen }: { tid: string; c: Conversatio
   return (
     <tr className="hover:bg-subtle/70">
       <td className={cn(TD, "!py-[5px]")} title={`${c.handler} · ${role}`}>
-        {c.callId ? <button type="button" className={cls} onClick={() => onOpen(c.callId!)} title="Open the live transcript. Listen, whisper or barge.">{who}</button>
+        {c.callId ? <button type="button" className={cls} onClick={() => onOpen(c.callId!)} title="Open the live transcript.">{who}</button>
           : ai ? <Link className={cls} to={tenantPath(tid, "ai-agents")} title="Open AI agents">{who}</Link>
           : <Link className={cls} to={tenantPath(tid, "inbox")} title="Open the Inbox">{who}</Link>}
       </td>
@@ -622,23 +630,18 @@ function ShiftCard({ m, now, onOpen }: { m: WallModel; now: number; onOpen: (uui
       }
     >
       {m.agents.length === 0 ? <p className="py-5 text-center text-[12.5px] text-muted-fg">No agents signed in.</p> : (
-        <ul className="mt-2.5 grid gap-1" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(31px, 1fr))" }}>
-          {m.agents.map((a) => <li key={a.extension}><ShiftChip a={a} now={now} onOpen={onOpen} /></li>)}
-        </ul>
+        <div className="studio-roster scroll-thin">
+          <table aria-label="Agents on shift"><thead><tr><th>Agent</th><th>Status</th><th>Time</th><th><span className="sr-only">Actions</span></th></tr></thead>
+            <tbody>{m.agents.map(a=><tr key={a.extension}>
+              <td><div className="flex items-center gap-2"><Avatar name={a.name} size={30}/><div><b dir="auto">{a.name}</b><small>Ext {a.extension}</small></div></div></td>
+              <td><span className={cn("inline-flex items-center rounded-md border px-2 py-1 text-xs font-medium",SHIFT_STYLE[a.group].chip)}>{a.state==="ringing"?"Ringing":SHIFT_LABEL[a.group]}</span></td>
+              <td className="tabular">{duration(Math.max(0,now-a.since)/1000)}</td>
+              <td>{a.callId&&<button type="button" className="zc-link" aria-label={"Monitor call with "+a.name} onClick={()=>onOpen(a.callId!)}>Monitor</button>}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
       )}
     </Panel>
-  );
-}
-
-function ShiftChip({ a, now, onOpen }: { a: ShiftAgent; now: number; onOpen: (uuid: string) => void }) {
-  const label = `${a.name} · Ext ${a.extension} · ${a.state === "ringing" ? "Ringing" : SHIFT_LABEL[a.group]} ${duration((now - a.since) / 1000)}`;
-  const cls = cn("grid h-[26px] w-full place-items-center rounded-md border text-[10px] font-semibold", SHIFT_STYLE[a.group].chip, a.state === "ringing" && "animate-pulse");
-  return (
-    <Tip label={label}>
-      {a.callId
-        ? <button type="button" className={cn(cls, "hover:brightness-95")} aria-label={`${label}. Open the call.`} onClick={() => onOpen(a.callId!)}>{initialsOf(a.name)}</button>
-        : <span className={cls} tabIndex={0} aria-label={label}>{initialsOf(a.name)}</span>}
-    </Tip>
   );
 }
 
@@ -647,18 +650,18 @@ function ShiftChip({ a, now, onOpen }: { a: ShiftAgent; now: number; onOpen: (uu
 function definitions(view: BoardView, noun: string, board: Board | undefined): Array<[string, string]> {
   const what = view === "voice" ? "calls" : view === "messaging" ? "messaging conversations (chat, WhatsApp, e-mail)" : view === "ai" ? "calls and messages an AI agent answered" : "calls and messaging conversations";
   const d: Array<[string, string]> = [
-    ["What this view counts", `${VIEW_LABEL[view]}: ${what} that came in since midnight${board ? ` (${board.time_zone} time)` : ""}. Calls your people place are not counted.`],
+    ["What this view counts", `${VIEW_LABEL[view]}: ${what} that came in since midnight${board ? ` (${zoneName(board.time_zone)})` : ""}. Calls your people place are not counted.`],
     ["Waiting now", "Callers in a queue who have not reached a person yet, with messaging customers waiting for one (chat and WhatsApp; e-mail is not a live channel), and the longest current wait."],
     ["Service level", "Share of today's queue calls a person answered within the queue's answer time (short abandons left out). Each queue's own goal marks its bar; the figure for the company is shown against the queues' goals weighted by their calls, or against 80% as a reference when no queue has a goal."],
     ["First reply", "Messaging view: the average time from a customer's first message to a person's first answer today (e-mail left out)."],
-    ["Answered today", `${noun === "calls" ? "Calls" : "Conversations"} that an AI agent finished or a person answered, of everything offered. Offered also counts those still in progress.`],
+    ["Answered today", `${noun === "calls" ? "Calls" : "Conversations"} that an AI agent finished or a person answered, of everything offered. Offered also counts those still in progress. A caller who only reached the phone menu counts as neither: "menu only" on the Abandoned tile.`],
     ["Resolved by AI agents", `${noun === "calls" ? "Calls" : "Conversations"} an AI agent finished without a person, and their share of everything answered.`],
     ["Abandoned", "Customers who gave up: hung up in a queue or with an AI agent before anything was resolved, or a message nobody answered before it closed. The limit is the queues' own abandon limits weighted by their calls; the tile turns red when a queue is over its own limit."],
-    ["AI share", `Per queue: of the ${noun} answered for it, the part an AI agent finished without a person. A conversation an AI agent finished counts for the queue that AI agent hands over to (for callers of that language, from the last 30 days).`],
+    ["AI share", `Per queue: of the ${word(noun)} answered for it, the part an AI agent finished without a person. A conversation an AI agent finished counts for the queue that AI agent hands over to (for callers of that language, from the last 30 days).`],
     ["On calls / In progress", "Calls of the queue a person is talking on now (held calls included), with messaging conversations a person answered in the last 30 minutes."],
     ["Below target", "From 10 contacts today, a queue under its service level goal or over its abandon limit. Supervisors see the banner at once."],
     ["Live conversations", "Every conversation in progress: with an AI agent, or with a person. Mood is the customer's: on calls the live sentiment reading of the transcript, in messaging a reading of the customer's latest messages. Conversations at risk come first. Click a person's call to read it and listen, whisper or barge."],
-    ["By hour and forecast", `Each hour so far by how its ${noun} ended. Grey: what the coming hours usually bring, the average of the same weekday in the past ${board?.forecast.weeks_used || 8} weeks (at least 4 weeks of history).`],
+    ["By hour and forecast", `Each hour so far by how its ${word(noun)} ended. Grey: what the coming hours usually bring, the average of the same weekday in the past ${board?.forecast.weeks_used || 8} weeks (at least 4 weeks of history).`],
     ["AI alerts", "Calls the supervisor AI flags while they are in progress (an angry customer, a risk of cancelling, a missed compliance line). The AI alerts button appears next to Definitions while such a call is in progress."],
     ["Agents on shift", "Everyone signed in: on a call (ringing included), available, in wrap-up or away. Agents available is those free for the next call, of everyone on shift."],
   ];
@@ -688,7 +691,7 @@ function TargetBanner({ items }: { items: QueueRow[] }) {
         <ul className="mt-0.5 space-y-0.5">
           {items.map((q) => (
             <li key={q.key}>
-              <b className="font-medium">{q.name}</b>:{" "}
+              <b className="font-medium">{displayQueue(q.name)}</b>:{" "}
               {[
                 q.below.includes("service_level") && q.serviceLevel !== null ? `service level ${q.serviceLevel}% (goal ${q.goal}%)` : null,
                 q.below.includes("abandon") && q.abandonRate !== null ? `${q.abandonRate}% hung up waiting (limit ${q.limit}%)` : null,
@@ -701,8 +704,9 @@ function TargetBanner({ items }: { items: QueueRow[] }) {
   );
 }
 
-function MonitorDialog({ tid, uuid, call, agent, onClose, onEvent }: {
+function MonitorDialog({ tid, mine, uuid, call, agent, onClose, onEvent }: {
   tid: string;
+  mine: LiveMonitor | null;
   uuid: string | null;
   call?: LiveCall;
   agent?: LiveAgent;
@@ -711,14 +715,15 @@ function MonitorDialog({ tid, uuid, call, agent, onClose, onEvent }: {
 }) {
   const [segs, setSegs] = useState<Segment[]>([]);
   const [sugs, setSugs] = useState<Suggestion[]>([]);
-  const [mode, setMode] = useState<string | null>(null);
+  const rule = useMonitorRule(tid).data;
+  const join = useJoinCall(tid);
+  const { data: me } = useMe();
   const now = useNow();
 
   useEffect(() => {
     if (!uuid) return;
     setSegs([]);
     setSugs([]);
-    setMode(null);
     api<{ transcript: Segment[]; suggestions: Suggestion[] }>(`/tenants/${tid}/live/calls/${uuid}`).then((d) => { setSegs(d.transcript); setSugs(d.suggestions); }).catch(() => {});
     return onEvent((e) => {
       const seg = segmentFrom(e);
@@ -730,16 +735,6 @@ function MonitorDialog({ tid, uuid, call, agent, onClose, onEvent }: {
 
   const transcript = useMemo(() => segs.slice(-14), [segs]);
 
-  async function monitor(m: "listen" | "whisper" | "barge") {
-    try {
-      await post(`/tenants/${tid}/live/monitor`, { call_uuid: uuid, mode: m });
-      setMode(m);
-      toast.success(m === "listen" ? "Listening in. The agent and caller cannot hear you." : m === "whisper" ? "Whispering. Only the agent can hear you." : "Barged in. Everyone can hear you.");
-    } catch (e) {
-      toast.error(errorText(e));
-    }
-  }
-
   return (
     <Dialog
       open={!!uuid}
@@ -748,12 +743,11 @@ function MonitorDialog({ tid, uuid, call, agent, onClose, onEvent }: {
       title={call ? `${call.caller_name ?? phone(call.caller_id_number)} with ${agent?.name ?? call.agent_extension ?? "queue"}` : "Call"}
       description={call ? `${call.queue ?? ""} · ${call.topic ?? ""} · ${call.state === "ended" ? "Call ended" : duration((now - (call.answered_at ?? call.started_at)) / 1000)}` : undefined}
       footer={
-        call && call.state !== "ended" ? (
+        rule && call && (call.state === "talking" || call.state === "held") ? (
           <div className="flex w-full flex-wrap items-center gap-2">
-            <span className="mr-auto text-[12px] text-muted-fg">{mode ? `Mode: ${mode}` : "Join the call"}</span>
-            <Tip label="Hear the call without being heard"><Button variant={mode === "listen" ? "primary" : "secondary"} onClick={() => monitor("listen")}><Ear className="h-4 w-4" />Listen</Button></Tip>
-            <Tip label="Speak to the agent only"><Button variant={mode === "whisper" ? "primary" : "secondary"} onClick={() => monitor("whisper")}><Volume2 className="h-4 w-4" />Whisper</Button></Tip>
-            <Tip label="Join so everyone hears you"><Button variant={mode === "barge" ? "danger" : "outlineDanger"} onClick={() => monitor("barge")}><Megaphone className="h-4 w-4" />Barge</Button></Tip>
+            <span className="mr-auto text-[12px] text-muted-fg">{whyNot(rule) ?? (mine?.call_id === uuid ? mine.agent_notified ? "The agent is told that you are on the call." : "The agent is not told." : "Join the call")}</span>
+            {!whyNot(rule) && <JoinButtons rule={rule} call={call} agentName={agent?.name ?? "the agent"} mine={mine} join={join} ownExtension={me?.user.extension} />}
+            {mine?.call_id === uuid && <Button size="sm" variant="outlineDanger" loading={join.busy === "leave"} onClick={() => void join.leave()}>Leave call</Button>}
           </div>
         ) : undefined
       }

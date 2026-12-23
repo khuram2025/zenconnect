@@ -18,7 +18,7 @@
   "health": [],
   "wait_timeout_seconds": 300,
   "database": {"service": "postgres", "user_env": "POSTGRES_USER", "db_env": "POSTGRES_DB", "volume": "pgdata"},
-  "volumes": ["fsdata", "natsdata", "valkeydata", "zc_recordings", "zc_voicemail"],
+  "volumes": ["fsdata", "natsdata", "valkeydata", "zc_recordings", "zc_voicemail", "zc_cdr_spool"],
   "address_keys": ["SIP_IP"],
   "tool_service": "postgres"
 }

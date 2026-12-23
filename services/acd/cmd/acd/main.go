@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/khuram2025/zenconnect/services/acd/internal/auth"
+	"github.com/khuram2025/zenconnect/services/acd/internal/engine"
 	"github.com/khuram2025/zenconnect/services/acd/internal/natsio"
 	"github.com/khuram2025/zenconnect/services/acd/internal/runtime"
 	"github.com/khuram2025/zenconnect/services/acd/internal/server"
@@ -60,7 +61,7 @@ func run(log *slog.Logger) error {
 		keys = &auth.RemoteJWKS{URL: env("AUTH_JWKS_URL", "http://127.0.0.1:8090/api/v1/auth/jwks.json")}
 	}
 
-	m := &runtime.Manager{Configs: st, Persister: writer, Log: log}
+	m := &runtime.Manager{Configs: st, Persister: writer, Log: log, OnDecision: writer.SaveDecision}
 	var bus *natsio.Bus
 	if url := os.Getenv("NATS_URL"); url != "" {
 		bus, err = natsio.Connect(ctx, url, os.Getenv("NATS_APP_USER"), os.Getenv("NATS_APP_PASSWORD"), log)
@@ -69,7 +70,7 @@ func run(log *slog.Logger) error {
 		}
 		defer bus.Close()
 		bus.Start(ctx)
-		m.Publisher, m.Commander = bus, bus
+		m.Publisher, m.Commander, m.Calls = bus, bus, bus
 	} else {
 		log.Warn("NATS_URL not set: events go to the log and calls cannot be bridged")
 		m.Publisher, m.Commander = natsio.LogPublisher{Log: log}, natsio.NoCommander{}
@@ -79,12 +80,14 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	go m.Run(ctx, 250*time.Millisecond)
+	go (&runtime.Trainer{Manager: m, Data: st}).Run(ctx, time.Minute)
 	if bus != nil {
 		if _, err := bus.ServeCommands(ctx, m); err != nil {
 			return err
 		}
 		bus.ConsumeCallEvents(ctx, m)
 		bus.ConsumeConversationEvents(ctx, m)
+		go m.RunCallChecks(ctx, engine.CallCheckInterval)
 	}
 
 	srv := &server.Server{

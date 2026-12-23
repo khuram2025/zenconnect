@@ -4,7 +4,7 @@ import { TENANT_ROLES, requireTenant, requireUser, isPlatformAdmin } from "../au
 import type { Audience } from "../auth/jwt.js";
 import { Problem, forbidden, notFound } from "../lib/problem.js";
 import { isUuid } from "../lib/db.js";
-import { rolesForService, supervisorScope } from "../auth/scope.js";
+import { queueKeys, rolesForService, supervisorScope } from "../auth/scope.js";
 
 /**
  * Backend-for-frontend proxy (ADR 0003 §5): the browser calls
@@ -186,6 +186,7 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
       const user = requireUser(req);
       let tid: string | null = null;
       let roles: string[];
+      let queues: string[] | undefined;
       const m = /^tenants\/([^/]+)(\/|$)/.exec(path);
       if (m) {
         tid = m[1]!;
@@ -193,7 +194,11 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
         roles = (await requireTenant(req, ctx.db, tid, TENANT_ROLES)).roles;
         // A supervisor limited to their own queues (migration 115): no supervisor role for services that cannot
         // filter by queue yet, so they refuse instead of showing other queues.
-        if (roles.includes("supervisor")) roles = rolesForService(roles, await supervisorScope(ctx.db, tid, user), def.aud);
+        if (roles.includes("supervisor")) {
+          const scope = await supervisorScope(ctx.db, tid, user);
+          roles = rolesForService(roles, scope, def.aud);
+          if (scope && def.aud === "voice-agent") queues = await queueKeys(ctx.db, tid, scope);
+        }
         if (def.platformRole && isPlatformAdmin(user)) roles = ["platform_admin", ...roles];
       } else {
         const platformOk = isPlatformAdmin(user) && (def.platformPaths ?? []).some((p) => path.startsWith(p));
@@ -210,7 +215,7 @@ export async function serviceRoutes(api: FastifyInstance, ctx: Ctx) {
         const r = await ctx.db.tenant(tid, (c) => c.query("SELECT username FROM sip_subscribers WHERE id = $1", [user.sip_subscriber_id]));
         ext = r.rows[0]?.username ?? null;
       }
-      const token = await ctx.issuer.mint({ sub: user.id, aud: def.aud, tid, roles, ext });
+      const token = await ctx.issuer.mint({ sub: user.id, aud: def.aud, tid, roles, ext, queues });
 
       const headers: Record<string, string> = { authorization: `Bearer ${token}` };
       // Plain-language report questions: reporting calls the AI gateway, which takes service tokens

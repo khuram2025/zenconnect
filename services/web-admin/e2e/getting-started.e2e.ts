@@ -2,7 +2,7 @@
  * Getting started (build plan P6-10): the first-run checklist at /overview/getting-started and the card on the
  * Overview. Serves dist/web with a stubbed API (server/src/routes/getting-started.ts shapes, plus the ops
  * service's system/status for the appliance items) and checks:
- *   - the Overview shows "Getting started: n of m done" with the next thing to do, and leads to the page;
+ *   - the Overview shows "Finish setup · n/m" with the next thing to do, and leads to the page;
  *   - the page shows the four steps in order, done and open lines, Optional marks, the appliance's certificate,
  *     backups and licence lines, and each line links to its page;
  *   - without the ops service the company's lines still show; once everything required is done the page says
@@ -12,7 +12,7 @@
  *   npm run build && npx tsx e2e/getting-started.e2e.ts
  */
 import { createServer } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -70,7 +70,7 @@ function serve(): Promise<{ url: string; close: () => void }> {
       return json(200, { items: [] });
     }
     let file = join(DIST, path);
-    if (!file.startsWith(DIST) || !existsSync(file) || path.endsWith("/")) file = join(DIST, "index.html");
+    if (!file.startsWith(DIST) || !statSync(file, { throwIfNoEntry: false })?.isFile()) file = join(DIST, "index.html");
     res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" }).end(readFileSync(file));
   });
   return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({ url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, close: () => srv.close() })));
@@ -102,13 +102,13 @@ try {
     page.on("pageerror", (e) => errors.push(e.message));
     await page.goto(url + "/overview");
     const card = page.getByTestId("setup-card");
-    await card.getByText("Getting started:").waitFor();
+    await card.getByText("Finish setup").waitFor();
     const ct = norm(await card.innerText());
-    check(ct.includes("Getting started: 4 of 11 done") && ct.includes("Next: Scheduled backups"),
+    check(ct.includes("Finish setup · 4/11") && ct.includes("Next · Scheduled backups"),
       "Overview card: progress including the appliance's lines, and the next thing to do", ct);
-    await card.getByRole("link", { name: /Continue setup/ }).click();
+    await card.click();
     await page.getByRole("heading", { name: "Getting started" }).waitFor();
-    check(page.url().endsWith("/overview/getting-started"), "Continue setup opens the page", page.url());
+    check(page.url().endsWith("/overview/getting-started"), "the card opens the page", page.url());
     await page.getByTestId("setup-item-licence").waitFor();
     const titles = await page.locator("[data-testid^=setup-step-] h2, [data-testid^=setup-step-] h3").allInnerTexts();
     const steps = await page.locator("[data-testid^=setup-step-]").evaluateAll((els) => els.map((e) => e.getAttribute("data-testid")));
@@ -139,7 +139,7 @@ try {
     await page.getByText("Ready to go live").waitFor();
     check(await page.getByTestId("setup-step-live").getByText("Done", { exact: true }).count() === 1, "a finished step says Done");
     await page.goto(url + "/overview");
-    await page.getByRole("heading", { name: "System overview" }).waitFor();
+    await page.getByRole("heading", { name: "Company dashboard" }).waitFor();
     await page.waitForTimeout(400);
     check(await page.getByTestId("setup-card").count() === 0, "the Overview card is gone once setup is complete");
     check(errors.length === 0, "no page errors", errors);

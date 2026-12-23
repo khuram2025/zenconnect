@@ -10,7 +10,7 @@
  *   npm run build && npx tsx e2e/copilot-reply.e2e.ts
  */
 import { createServer, type ServerResponse } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -99,7 +99,7 @@ function serve(): Promise<{ url: string; close: () => void }> {
       return json(404, { type: "about:blank", title: "Not found", status: 404 });
     }
     let file = join(DIST, path);
-    if (!file.startsWith(DIST) || !existsSync(file) || path.endsWith("/")) file = join(DIST, "index.html");
+    if (!file.startsWith(DIST) || !statSync(file, { throwIfNoEntry: false })?.isFile()) file = join(DIST, "index.html");
     res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" }).end(readFileSync(file));
   });
   return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({ url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, close: () => srv.close() })));
@@ -201,6 +201,8 @@ try {
       await page.locator("[data-testid=detected-chips]:visible").waitFor({ timeout: 6000 });
       await page.waitForTimeout(300);
       if (width < 1280) check(await page.getByTestId("reply-narrow").isVisible(), `reply strip on a ${width}px screen`);
+      const shown = await page.locator("[data-testid=copilot-reply]:visible").count();
+      check(shown === 1, `one suggested reply on a ${width}px screen`, shown);
       const v = await axe(page);
       const wide = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
       check(v.length === 0 && !wide, `axe ${theme} ${width}px (no sideways scroll)`, { v, wide });

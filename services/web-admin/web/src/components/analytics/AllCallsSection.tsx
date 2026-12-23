@@ -8,6 +8,7 @@ import { api } from "@/lib/api";
 import { rolesIn, useMe } from "@/lib/session";
 import { useServiceAvailable } from "@/lib/svc";
 import { dateTime, phone } from "@/lib/format";
+import { answerRate } from "@server/lib/call-outcome";
 import { periodRange, rangeText, useBatch, type PeriodSel } from "@/lib/analytics";
 import { formatValue } from "@/components/charts/SeriesChart";
 import { KpiTile } from "@/components/charts/analytics";
@@ -22,7 +23,7 @@ import { CallDetail } from "@/components/CallDetail";
 import { Segmented } from "./common";
 
 type Direction = "inbound" | "outbound" | "internal";
-type Status = "answered" | "missed" | "no_answer" | "busy" | "failed";
+type Status = "answered" | "menu_only" | "missed" | "no_answer" | "busy" | "failed";
 interface Party { number: string | null; name: string | null; extension: string | null }
 export interface CallItem {
   id: string; call_id: string; started_at: string; answered_at: string | null; ended_at: string; direction: Direction; status: Status;
@@ -32,7 +33,7 @@ export interface CallItem {
   cost: { amount: number; currency: string } | null;
 }
 interface Summary {
-  total: number; answered: number; missed: number; no_answer: number; busy: number; failed: number; inbound: number; outbound: number;
+  total: number; answered: number; menu_only: number; missed: number; no_answer: number; busy: number; failed: number; inbound: number; outbound: number;
   internal: number; recorded: number; talk_seconds: number; avg_talk_seconds: number | null; avg_ring_seconds: number | null;
   longest_seconds: number | null; unique_callers: number; cost: number; currency: string | null; by_class: Record<string, number>;
 }
@@ -44,6 +45,7 @@ const money = (v: number, cur: string | null) => `${v.toLocaleString(undefined, 
 
 const STATUS: Record<Status, { label: string; tone: "success" | "danger" | "warning" | "neutral" }> = {
   answered: { label: "Answered", tone: "success" },
+  menu_only: { label: "Menu only", tone: "neutral" },
   missed: { label: "Missed", tone: "danger" },
   no_answer: { label: "No answer", tone: "warning" },
   busy: { label: "Busy", tone: "warning" },
@@ -120,7 +122,7 @@ export function AllCallsSection({ tid, sel, params, nav }: { tid: string; sel: P
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
         <KpiTile label="Calls" icon={<Phone />} value={s?.total ?? null} loading={summary.isLoading} hint={s ? `${formatValue(s.inbound, "count")} in · ${formatValue(s.outbound, "count")} out · ${formatValue(s.internal, "count")} internal` : undefined} />
-        <KpiTile label="Answered" icon={<PhoneIncoming />} value={s?.answered ?? null} loading={summary.isLoading} hint={s && s.total ? `${Math.round((s.answered / s.total) * 100)}% of calls` : undefined} />
+        <KpiTile label="Answered" icon={<PhoneIncoming />} value={s?.answered ?? null} loading={summary.isLoading} hint={s && s.total ? [answerRate(s.total, s.answered, s.menu_only) !== null && `${answerRate(s.total, s.answered, s.menu_only)}% answered`, s.menu_only > 0 && `${formatValue(s.menu_only, "count")} menu only, not counted`].filter(Boolean).join(" · ") : undefined} />
         <KpiTile label="Missed inbound" icon={<PhoneMissed />} value={s?.missed ?? null} loading={summary.isLoading} hint={s && s.inbound ? `${Math.round((s.missed / s.inbound) * 100)}% of inbound` : undefined} />
         <KpiTile label="Average talk time" icon={<Clock />} unit="seconds" value={s?.avg_talk_seconds ?? null} loading={summary.isLoading} hint={s ? `${formatValue(s.talk_seconds, "seconds")} in total` : undefined} />
         <KpiTile label="Time to answer" icon={<Timer />} unit="seconds" value={s?.avg_ring_seconds ?? null} loading={summary.isLoading} hint={s?.longest_seconds ? `longest call ${formatValue(s.longest_seconds, "seconds")}` : undefined} />

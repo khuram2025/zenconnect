@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,6 +32,9 @@ import (
 //	      cannot reach directly: pbx-control, pbx-provisioner)
 //	sip   a SIP OPTIONS over UDP to URL (host:port) gets any answer (Kamailio, FreeSWITCH)
 //	resp  Valkey PING (with AUTH)
+//	host  the result of the same name in the host-network helper's last report (host.go)
+//	ng    rtpengine's control port answers a ping
+//	stun  a STUN/TURN server answers a binding request
 type Target struct {
 	Name     string `json:"name"`
 	Label    string `json:"label"`
@@ -44,6 +48,9 @@ type Target struct {
 // QueueSource returns the latest queue stats (from the bus).
 type QueueSource interface{ Queues() []Queue }
 
+// TrunkSource returns the calls in progress per trunk id (from the bus).
+type TrunkSource interface{ TrunkUse() map[string]TrunkUse }
+
 // Collector gathers a Snapshot.
 type Collector struct {
 	Targets        []Target
@@ -55,6 +62,9 @@ type Collector struct {
 	Disks          []Disk // Name + Path
 	CertsDir       string
 	Queues         QueueSource
+	Trunks         TrunkSource
+	Host           *HostChecks // nil: the host-network helper is not used
+	PairDir        string      // where the pair's agent writes its status ("" = no standby server)
 	Backups        func(ctx context.Context) (Backups, error)
 	Licence        func(ctx context.Context) (LicenceInfo, error)
 	Now            func() time.Time
@@ -100,12 +110,33 @@ func (c *Collector) Collect(ctx context.Context) *Snapshot {
 	}
 	go1(func() { s.Disks = c.disks() })
 	go1(func() { s.Certs = c.certs() })
+	for _, t := range c.Targets {
+		if t.Check == "resp" {
+			go1(func() { s.Valkey = valkeyInfo(ctx, t.URL, c.ValkeyPassword) })
+			break
+		}
+	}
 	if c.DB != nil && s.Postgres.Up {
 		go1(func() {
 			if err := c.companyFacts(ctx, s, &mu); err != nil {
 				addErr("database", err)
+				s.CompaniesUnread = true
 			}
 		})
+	} else {
+		s.CompaniesUnread = true
+	}
+	if c.Host != nil && !c.Host.Fresh(c.now()) {
+		addErr("host checks", fmt.Errorf("the ops-host helper has sent no report for %s", HostReportMaxAge))
+	}
+	s.Load = c.Host.Load(c.now())
+	if c.PairDir != "" {
+		p, err := ReadPair(c.PairDir)
+		if err != nil {
+			addErr("standby server", err)
+			s.PairUnread = true
+		}
+		s.Pair = p
 	}
 	if c.Backups != nil {
 		go1(func() {
@@ -129,6 +160,15 @@ func (c *Collector) Collect(ctx context.Context) *Snapshot {
 	wg.Wait()
 	if c.Queues != nil {
 		s.Queues = c.Queues.Queues()
+	}
+	if c.Trunks != nil {
+		use := c.Trunks.TrunkUse()
+		for i := range s.Trunks {
+			if u, ok := use[s.Trunks[i].ID]; ok {
+				at := u.At
+				s.Trunks[i].In, s.Trunks[i].Out, s.Trunks[i].UsageAt = u.In, u.Out, &at
+			}
+		}
 	}
 	c.mu.Lock()
 	if c.seenUp == nil {
@@ -201,6 +241,27 @@ func (c *Collector) check(ctx context.Context, t Target, n NATS) ServiceStatus {
 		}
 		if st.State != Up {
 			st.State, st.Detail = Down, "not connected to the event bus"
+		} else if h, ok := c.Host.Get(t.Name, c.now()); ok && h.State != Up {
+			// connected, but its own health or readiness check fails (seen by the host-network helper)
+			st.State, st.Detail = Degraded, h.Detail
+		}
+	case "host":
+		if h, ok := c.Host.Get(t.Name, c.now()); ok {
+			st.State, st.Detail = h.State, h.Detail
+		} else {
+			st.Detail = "not checked: the ops-host helper is not reporting"
+		}
+	case "ng":
+		if err := ngPing(ctx, t.URL); err != nil {
+			st.State, st.Detail = Down, shortErr(err)
+		} else {
+			st.State = Up
+		}
+	case "stun":
+		if err := stunBinding(ctx, t.URL); err != nil {
+			st.State, st.Detail = Down, shortErr(err)
+		} else {
+			st.State = Up
 		}
 	case "sip":
 		if err := sipOptions(ctx, t.URL); err != nil {
@@ -395,16 +456,29 @@ func (c *Collector) companyFacts(ctx context.Context, s *Snapshot, mu *sync.Mute
 	var audits []AuditCheck
 	for _, co := range cs {
 		err := c.DB.Tx(ctx, store.Scope{Tenant: co.ID}, func(tx pgx.Tx) error {
-			rows, err := tx.Query(ctx, `SELECT t.id::text, t.name, coalesce(s.state, 'unknown'), coalesce(s.last_error, ''), coalesce(s.updated_at, t.created_at)
-				FROM sip_trunks t LEFT JOIN sip_trunk_status s ON s.trunk_id = t.id WHERE t.enabled ORDER BY t.name`)
+			rows, err := tx.Query(ctx, `SELECT t.id::text, t.name,
+				coalesce(s.state, 'unknown'), coalesce(s.last_error, ''), coalesce(m.state, 'unknown'), coalesce(m.detail, ''), m.link,
+				(SELECT max(c.start_stamp) FROM cdrs c WHERE c.tenant_id = t.tenant_id AND c.trunk_id = t.id
+					AND c.start_stamp > now() - interval '24 hours' AND (c.direction = 'inbound' OR c.answer_stamp IS NOT NULL)),
+				(SELECT max(u.at) FROM trunk_samples u WHERE u.tenant_id = t.tenant_id AND u.trunk_id = t.id
+					AND u.state = 'up' AND u.at > now() - interval '7 days'),
+				coalesce(s.updated_at, t.created_at), coalesce(t.max_channels, 0), coalesce(t.max_outbound, 0)
+				FROM sip_trunks t LEFT JOIN sip_trunk_status s ON s.trunk_id = t.id
+				LEFT JOIN LATERAL (SELECT x.state, x.detail, x.link FROM trunk_samples x
+					WHERE x.tenant_id = t.tenant_id AND x.trunk_id = t.id AND x.at > now() - interval '3 minutes'
+					ORDER BY x.at DESC LIMIT 1) m ON true
+				WHERE t.enabled ORDER BY t.name`)
 			if err != nil {
 				return fmt.Errorf("trunks: %w", err)
 			}
 			for rows.Next() {
 				t := Trunk{TenantID: co.ID}
-				if err := rows.Scan(&t.ID, &t.Name, &t.State, &t.Detail, &t.Since); err != nil {
+				var f trunkFacts
+				if err := rows.Scan(&t.ID, &t.Name, &f.gateway, &f.gatewayError, &f.check, &f.checkDetail, &f.link, &f.lastCall, &f.lastUp,
+					&t.Since, &t.MaxChannels, &t.MaxOutbound); err != nil {
 					return err
 				}
+				t.State, t.Detail = f.judge()
 				trunks = append(trunks, t)
 			}
 			rows.Close()
@@ -505,10 +579,23 @@ func sipOptions(ctx context.Context, addr string) error {
 
 // respPing sends AUTH (when a password is set) and PING to a Redis-protocol server.
 func respPing(ctx context.Context, addr, password string) error {
+	line, err := respAsk(ctx, addr, password, "PING")
+	if err != nil {
+		return err
+	}
+	if line != "+PONG" {
+		return fmt.Errorf("unexpected answer to PING")
+	}
+	return nil
+}
+
+// respAsk signs in (when a password is set), sends one command and returns its answer: the line itself, or the
+// text of a bulk string.
+func respAsk(ctx context.Context, addr, password string, args ...string) (string, error) {
 	d := net.Dialer{Timeout: 2 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
@@ -523,22 +610,57 @@ func respPing(ctx context.Context, addr, password string) error {
 			return "", err
 		}
 		line, err := r.ReadString('\n')
-		return strings.TrimSpace(line), err
+		if err != nil {
+			return "", err
+		}
+		line = strings.TrimSpace(line)
+		size, bulk := strings.CutPrefix(line, "$")
+		if !bulk {
+			return line, nil
+		}
+		n, err := strconv.Atoi(size)
+		if err != nil || n < 0 || n > 1<<20 {
+			return "", fmt.Errorf("unexpected answer")
+		}
+		b := make([]byte, n)
+		_, err = io.ReadFull(r, b)
+		return string(b), err
 	}
 	if password != "" {
 		if line, err := cmd("AUTH", password); err != nil || !strings.HasPrefix(line, "+OK") {
 			if err == nil {
 				err = fmt.Errorf("authentication refused")
 			}
-			return err
+			return "", err
 		}
 	}
-	line, err := cmd("PING")
+	return cmd(args...)
+}
+
+// valkeyInfo reads the session store's memory figures (zero values when it does not answer: valkey_down says so).
+func valkeyInfo(ctx context.Context, addr, password string) Valkey {
+	var v Valkey
+	// INFO without a section has the memory and the eviction figures
+	info, err := respAsk(ctx, addr, password, "INFO")
 	if err != nil {
-		return err
+		return v
 	}
-	if line != "+PONG" {
-		return fmt.Errorf("unexpected answer to PING")
+	for _, line := range strings.Split(info, "\n") {
+		k, val, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok {
+			continue
+		}
+		n, _ := strconv.ParseInt(val, 10, 64)
+		switch k {
+		case "used_memory":
+			v.UsedBytes = n
+		case "maxmemory":
+			v.MaxBytes = n
+		case "maxmemory_policy":
+			v.Policy = val
+		case "evicted_keys":
+			v.Evicted = n
+		}
 	}
-	return nil
+	return v
 }

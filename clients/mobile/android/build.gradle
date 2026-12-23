@@ -16,18 +16,3 @@ subprojects {
 tasks.register("clean", Delete) {
     delete rootProject.buildDir
 }
-
-// Flutter 3.27 uses the older texture cleanup callback. Compile a local copy
-// with both spellings so the shared pub cache stays untouched.
-def rtc = project(':flutter_webrtc')
-rtc.plugins.withId('com.android.library') {
-    def compat = new File(rtc.buildDir, 'zccCompat')
-    rtc.copy {
-        from new File(rtc.projectDir,'src/main/java')
-        into compat
-        filesMatching('**/SurfaceTextureRenderer.java') {
-            filter { String line -> line.replace('void onSurfaceCleanup()', 'void onSurfaceDestroyed()') }
-        }
-    }
-    rtc.android.sourceSets.main.java.setSrcDirs([compat])
-}

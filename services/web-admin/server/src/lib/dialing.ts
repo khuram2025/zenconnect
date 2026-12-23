@@ -70,6 +70,7 @@ export function toE164(input: string, d: Dialing = DEFAULT_DIALING): NumberResul
  */
 export function defaultEmergencyNumbers(countryCode: string | null): string[] {
   if (countryCode === "971") return ["999", "998", "997", "112"];
+  if (countryCode === "966") return ["999", "998", "997", "112", "911"];
   return ["112", "911"];
 }
 

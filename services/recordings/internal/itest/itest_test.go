@@ -63,6 +63,26 @@ type fakePBX struct {
 	roles   map[string][]string // call -> channel roles
 	gone    map[string]bool     // calls that have hung up
 	pci     map[string]bool     // calls in a payment pause (pbx-control call.cmd.pci_pause)
+	parties map[string][]string // call -> extensions on it now (call.cmd.parties)
+}
+
+func (p *fakePBX) handleParties(msg *nats.Msg) {
+	var env struct {
+		Data struct {
+			CallID string `json:"call_id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(msg.Data, &env)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b, _ := json.Marshal(map[string]any{"ok": true, "extensions": p.parties[env.Data.CallID], "pci": p.pci[env.Data.CallID]})
+	_ = msg.Respond(b)
+}
+
+func (p *fakePBX) setParties(call string, ext ...string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.parties[call] = ext
 }
 
 func (p *fakePBX) handle(msg *nats.Msg) {
@@ -171,8 +191,11 @@ func setup(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e.pbx = &fakePBX{domains: map[string]string{e.a.id: e.a.domain, e.b.id: e.b.domain}, state: map[string]string{},
-		cmds: map[string][]string{}, roles: map[string][]string{}, gone: map[string]bool{}, pci: map[string]bool{}}
+		cmds: map[string][]string{}, roles: map[string][]string{}, gone: map[string]bool{}, pci: map[string]bool{}, parties: map[string][]string{}}
 	if _, err := e.nc.Subscribe("zc.*.call.cmd.recording", e.pbx.handle); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.nc.Subscribe("zc.*.call.cmd.parties", e.pbx.handleParties); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.nc.ChanSubscribe("zc.*.recording.*", e.events); err != nil {
@@ -252,7 +275,7 @@ func (e *env) do(method, path, tok string, body any) (int, map[string]any) {
 
 func (e *env) callEvent(tid, name string, data map[string]any) {
 	e.t.Helper()
-	id := fmt.Sprintf("ev-%d", time.Now().UnixNano())
+	id := "ev-" + uuid()
 	env := map[string]any{"specversion": "1.0", "id": id, "type": "zc.call." + name, "source": "service/pbx-control",
 		"time": time.Now().UTC().Format(time.RFC3339Nano), "tenantid": tid, "correlationid": data["call_id"],
 		"datacontenttype": "application/json", "dataschema": "zc.call." + name + "/v1", "data": data}

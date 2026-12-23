@@ -1,0 +1,7 @@
+Number,FirstName,LastName,EmailAddress,MobileNumber,OutboundCallerID,DID,Role,Department,Enabled,RecordCalls,VMEnabled,VMPIN,VMEmailOptions,AuthPassword
+101,Amal,Haddad,amal@example.com,+15550100101,,+15550100199,"<Role name=""system_owner"" />",Front desk,True,False,True,0000,Attachment,not-read
+102,Bruno,Costa,bruno@example.com,,,,users,Sales,True,True,True,0000,None,not-read
+103,Chen,Wei,chen@example.com,0555 0103,,,users,Sales,True,False,True,0000,Notification,not-read
+104,Lobby,Phone,,,,,users,Front desk,True,False,False,,None,not-read
+105,Dana,Levi,chen@example.com,,,,users,Support,False,False,True,0000,None,not-read
+12,Old,Fax,,,,,users,Front desk,True,False,False,,None,not-read

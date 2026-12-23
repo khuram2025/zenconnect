@@ -23,7 +23,7 @@ import { relative } from "@/lib/format";
 
 const ROLE_INFO: Array<{ role: Role; text: string }> = [
   { role: "agent", text: "Takes calls in the agent desktop" },
-  { role: "supervisor", text: "Wallboard, listen, whisper and barge" },
+  { role: "supervisor", text: "Live wallboard, call transcripts and reports" },
   { role: "tenant_admin", text: "Manages extensions, users and settings" },
   { role: "developer", text: "API keys, webhooks and flow drafts" },
   { role: "quality", text: "Scores calls, scorecards, coaching and recordings; nothing live" },
@@ -118,6 +118,7 @@ export function UsersPage() {
         description="People who sign in to ZenConnect, their roles, and the extension they answer calls on."
         actions={canEdit && (
           <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" onClick={() => navigate(tenantPath(tid, "users/roles"))}><ShieldCheck className="h-4 w-4" />Roles &amp; permissions</Button>
             <Button variant="secondary" onClick={() => window.location.assign(`/api/v1/tenants/${tid}/users/export.csv`)}><Download className="h-4 w-4" />Export</Button>
             <Button variant="secondary" onClick={() => setImporting(true)}><Upload className="h-4 w-4" />Import</Button>
             <Button variant="secondary" onClick={() => setSheets(true)}><Smartphone className="h-4 w-4" />Phone app sheets</Button>
@@ -170,7 +171,7 @@ export function UsersPage() {
                       </div>
                     </div>
                   </Td>
-                  <Td><div className="flex flex-wrap gap-1">{u.roles.map((r) => <Badge key={r} tone={ROLE_TONE[r]} className={ROLE_TONE[r] === "success" ? "dark:text-emerald-300" : undefined}>{ROLE_LABEL[r]}</Badge>)}</div></Td>
+                  <Td><div className="flex flex-wrap gap-1">{u.access_role_name && <Badge tone="primary">{u.access_role_name}</Badge>}{u.roles.map((r) => <Badge key={r} tone={ROLE_TONE[r]} className={ROLE_TONE[r] === "success" ? "dark:text-emerald-300" : undefined}>{ROLE_LABEL[r]}</Badge>)}</div></Td>
                   <Td>{u.extension ? <span className="font-mono font-medium">{u.extension}</span> : <span className="text-muted-fg">None</span>}</Td>
                   <Td>
                     {u.disabled ? <Badge tone="neutral">Disabled</Badge> : u.locked_until ? <Badge tone="warning">Locked</Badge> : <span className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-success"><span className="h-1.5 w-1.5 rounded-full bg-success" />Active</span>}
@@ -365,7 +366,7 @@ function UserDialog({ open, user, tid, selfId, extensions, onClose, onSaved }: {
                   aria-pressed={on}
                   className={cn("flex items-start gap-3 rounded-xl border p-3 text-left transition-colors disabled:cursor-not-allowed", on ? "border-primary bg-primary/[0.06] ring-1 ring-primary/30" : "border-border hover:bg-subtle")}
                 >
-                  <span className={cn("mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border", on ? "border-primary bg-primary text-white" : "border-input")}>{on && <Check className="h-3 w-3" />}</span>
+                  <span className={cn("mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border", on ? "border-primary bg-primary text-primary-fg" : "border-input")}>{on && <Check className="h-3 w-3" />}</span>
                   <span>
                     <span className="block text-[13px] font-medium">{ROLE_LABEL[role]}</span>
                     <span className="block text-[12px] text-muted-fg">{locked ? "You cannot remove your own admin role" : text}</span>
@@ -384,7 +385,7 @@ function UserDialog({ open, user, tid, selfId, extensions, onClose, onSaved }: {
             label="Password (optional)"
             htmlFor="u-pw"
             error={err?.fieldError("password")}
-            hint={`Leave empty to generate one. At least ${MIN_PASSWORD} characters. They sign in with their e-mail or extension and this password.`}
+            hint={`Leave empty to generate one. At least ${MIN_PASSWORD} characters, or what your company's sign-in rules ask. They sign in with their e-mail or extension and this password.`}
           >
             <PasswordInput id="u-pw" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} className="font-mono" aria-invalid={!!err?.fieldError("password")} />
           </Field>

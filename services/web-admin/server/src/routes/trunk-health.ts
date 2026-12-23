@@ -94,6 +94,41 @@ export async function trunkHealthRoutes(api: FastifyInstance, ctx: Ctx) {
     return r.rows[0] as { id: string; name: string; enabled:boolean; max_channels: number | null; max_inbound: number | null; max_outbound: number | null };
   };
 
+  // One tenant-scoped read for all cards. An old reply cannot make a fresh sample look healthy.
+  api.get<P>("/tenants/:tid/trunk-monitor", async (req, reply) => {
+    const { tid } = req.params;
+    await requireTenant(req, ctx.db, tid, ["tenant_admin", "supervisor"]);
+    reply.header("Cache-Control", "private, no-store");
+    const rows = await ctx.db.tenant(tid, c => c.query<{trunk_id:string}>(`
+      SELECT t.id AS trunk_id, now() AS server_time,
+        h.history, last_reply.code, last_reply.rtt_ms, last_reply.at AS reply_at,
+        (SELECT answer_stamp FROM cdrs WHERE tenant_id=t.tenant_id AND trunk_id=t.id AND direction='inbound'
+          AND answer_stamp IS NOT NULL ORDER BY start_stamp DESC LIMIT 1) AS inbound_at,
+        (SELECT answer_stamp FROM cdrs WHERE tenant_id=t.tenant_id AND trunk_id=t.id AND direction='outbound'
+          AND answer_stamp IS NOT NULL ORDER BY start_stamp DESC LIMIT 1) AS outbound_at,
+        -- What tells a working trunk from a faulty one when the checks do not (lib/trunk-status.ts): a call it
+        -- carried (any that came in, or one we placed that was answered) and the last check that found it up.
+        (SELECT max(start_stamp) FROM cdrs WHERE tenant_id=t.tenant_id AND trunk_id=t.id
+          AND start_stamp > now()-interval '24 hours' AND (direction='inbound' OR answer_stamp IS NOT NULL)) AS last_call_at,
+        (SELECT max(at) FROM trunk_samples WHERE tenant_id=t.tenant_id AND trunk_id=t.id AND state='up'
+          AND at>=now()-interval '7 days') AS last_up_at
+      FROM sip_trunks t
+      LEFT JOIN LATERAL (
+        SELECT json_agg(a ORDER BY a.at DESC) AS history FROM (
+          SELECT at,state,detail,interface,link,code,rtt_ms,registration FROM trunk_samples
+          WHERE tenant_id=t.tenant_id AND trunk_id=t.id AND at >= t.updated_at
+            AND at >= now()-interval '7 days' ORDER BY at DESC LIMIT 60
+        ) a
+      ) h ON true
+      LEFT JOIN LATERAL (
+        SELECT at,code,rtt_ms FROM trunk_samples WHERE tenant_id=t.tenant_id AND trunk_id=t.id
+          AND code IS NOT NULL AND at>=t.updated_at AND at>=now()-interval '7 days'
+          ORDER BY at DESC LIMIT 1
+      ) last_reply ON true
+      WHERE t.tenant_id=$1 AND t.enabled`, [tid]));
+    return {items:rows.rows.map(r=>({...r,live:live(r.trunk_id)}))};
+  });
+
   // Live channels for every trunk, for the cards and the overview.
   api.get<P>("/tenants/:tid/trunks-usage", async (req) => {
     const { tid } = req.params;
@@ -214,7 +249,7 @@ export async function trunkHealthRoutes(api: FastifyInstance, ctx: Ctx) {
     }
     const reg = res.register as { ok?: boolean; code?: number; reason?: string } | null | undefined;
     const optionsCode=typeof res.options_status==="string"?Number(res.options_status.split(" ")[0]):null;
-    const ok = (!optionsCode || optionsCode<400) && res.ok !== false && (res.dns as { ok?: boolean } | undefined)?.ok !== false && res.options_rtt_ms != null && (!reg || reg.ok !== false);
+    const ok = (!!optionsCode && optionsCode>=200 && optionsCode<300) && res.ok !== false && (res.dns as { ok?: boolean } | undefined)?.ok !== false && res.options_rtt_ms != null && (!reg || reg.ok !== false);
     await ctx.db.tenant(tid, (c) => c.query(
       "INSERT INTO trunk_events (tenant_id, trunk_id, kind, severity, detail, data) VALUES ($1, $2, 'check_run', $3, $4, $5)",
       [tid, id, ok ? "info" : "warning", `Check run by ${principal.display_name ?? principal.email ?? "an admin"}: ${ok ? "passed" : "problems found"}`, res],

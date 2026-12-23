@@ -100,6 +100,8 @@ class Principal:
     subject: str
     tenant_id: str | None
     roles: list[str] = field(default_factory=list)
+    # The queues (name and number) of a supervisor limited to their own; None: not limited.
+    queues: frozenset[str] | None = None
 
     @property
     def is_service(self) -> bool:
@@ -182,7 +184,11 @@ class JwtVerifier:
             raise AuthError("expired")
         if isinstance(iat, int | float) and exp - iat > 300 + self.leeway_s:
             raise AuthError("lifetime over 5 minutes")
-        return Principal(str(claims.get("sub", "")), claims.get("tid"), list(claims.get("roles") or []))
+        queues = claims.get("queues")  # web-admin sets it for a limited supervisor (migration 115)
+        if queues is not None and not isinstance(queues, list):
+            raise AuthError("bad queues")
+        return Principal(str(claims.get("sub", "")), claims.get("tid"), list(claims.get("roles") or []),
+                         None if queues is None else frozenset(str(q) for q in queues))
 
 
 # --- media stream tokens --------------------------------------------------------------------

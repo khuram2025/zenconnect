@@ -10,7 +10,7 @@ export type LogRow=Cdr & {
   raw_destination:string|null;read_codec:string|null;write_codec:string|null;
   pdd_ms:number|null;mos:number|null;jitter_ms:number|null;loss_pct:number|null;
 };
-export type CallStats={total:number;answered:number;recorded:number;average:number|null;seconds:number;
+export type CallStats={total:number;answered:number;menu_only:number;recorded:number;average:number|null;seconds:number;
   observed?:{code:number;n:number}[];routes?:string[];codes?:{code:number|null;n:number}[];causes?:{cause:string;n:number}[]};
 export type Signal={at:string;leg:string;method:string;sip_status:number|null;phrase:string|null;source:string;disposition:string|null;q850:number|null;trunk:string|null};
 const hints:Record<number,string>={
@@ -46,8 +46,8 @@ export function SignalDetails({tid,c}:{tid:string;c:LogRow}){
     </div>
     <div className="rounded-xl border border-border bg-subtle p-3">
       <div className="flex flex-wrap gap-x-4 gap-y-1"><span>Started {dateTime(c.start_stamp)}</span>
-      <span>{c.answer_stamp?"Answered "+dateTime(c.answer_stamp):"Unanswered"}</span><span>Ended {dateTime(c.end_stamp)}</span>
-      <span>Talk {duration(c.billsec)}</span></div>
+      <span>{c.answered&&c.answer_stamp?"Answered "+dateTime(c.answer_stamp):c.menu_only?"Reached the menu only":"Unanswered"}</span><span>Ended {dateTime(c.end_stamp)}</span>
+      <span>Talk {duration(c.talk_seconds)}</span></div>
       <dl className="mt-3 grid gap-2 sm:grid-cols-2">{Object.entries(fields).map(([k,v])=><div key={k} className="min-w-0"><dt className="text-xs text-muted-fg">{k}</dt><dd className="break-all font-mono text-xs">{v??"—"}</dd></div>)}</dl>
     </div>
     <p className="text-xs text-muted-fg">A call record can contain an inferred SIP code. Only reported signaling fields appear below. {sipHint(c.sip_code)}</p>

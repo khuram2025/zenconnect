@@ -63,7 +63,7 @@ var StandardReports = []Standard{
 	{Key: "calls_summary", Title: "Calls by direction", Category: "Calls", Chart: "table",
 		Description: "All calls the phone system handled, by day and direction.",
 		Grains:      []string{"day", "week", "month"},
-		Spec: semantic.Spec{Metrics: []string{"calls", "calls_answered", "calls_unanswered", "avg_call_duration_seconds", "total_call_minutes"},
+		Spec: semantic.Spec{Metrics: []string{"calls", "calls_answered", "calls_menu_only", "calls_unanswered", "avg_call_duration_seconds", "total_call_minutes"},
 			Dimensions: []string{"day", "direction"}, Period: period("last_7_days")}},
 	{Key: "ai_containment", Title: "AI agent containment", Category: "AI", Chart: "table",
 		Description: "Sessions each AI agent finished on its own, handed to a person, or lost.",

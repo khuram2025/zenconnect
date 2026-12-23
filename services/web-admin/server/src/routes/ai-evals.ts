@@ -618,12 +618,14 @@ export async function aiEvalRoutes(api: FastifyInstance, ctx: Ctx) {
   api.post<P>(`${base}/eval-cases/starter`, async (req, reply) => {
     const { tid, aid } = req.params;
     const { principal } = await requireTenant(req, ctx.db, tid, [...ADMIN]);
-    const rows = await ctx.db.tenant(tid, async (c) => {
+    const { rows, created } = await ctx.db.tenant(tid, async (c) => {
+      // Serialize starter creation per agent so concurrent retries see the same suite.
+      await c.query("SELECT agent_id FROM ai_agents WHERE tenant_id = $1 AND agent_id = $2 FOR UPDATE", [tid, aid]);
       const v = await agentVersion(c, tid, aid);
       const have = await loadCases(c, tid, aid);
-      if (have.length) return have; // only for an agent with none
+      if (have.length) return { rows: have, created: false }; // only for an agent with none
       const def = (v.definition ?? {}) as Parameters<typeof starterCases>[0];
-      if (!Array.isArray(def.languages)) return [];
+      if (!Array.isArray(def.languages)) return { rows: [], created: false };
       for (const s of starterCases(def)) {
         await c.query(
           `INSERT INTO ai_eval_cases (tenant_id, agent_id, name, language, turns, expect, caller_verified, enabled, created_by)
@@ -631,9 +633,9 @@ export async function aiEvalRoutes(api: FastifyInstance, ctx: Ctx) {
           [tid, aid, s.name, s.language, JSON.stringify(s.turns), JSON.stringify(s.expect), s.caller_verified, principal.id]);
       }
       await audit(c, tid, principal.id, "ai_agent.eval_case.starter", aid, {});
-      return loadCases(c, tid, aid);
+      return { rows: await loadCases(c, tid, aid), created: true };
     });
-    await rerun(tid, aid, principal.id);
+    if (created) await rerun(tid, aid, principal.id);
     reply.code(201);
     return { items: rows, suite_hash: suiteHash(rows) };
   });

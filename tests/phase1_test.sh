@@ -18,7 +18,7 @@ SIPP_IMAGE=zenconnect/sipp:test
 WEBRTC_IMAGE=zenconnect/webrtc-test:dev
 WORK=$(mktemp -d /tmp/zen_p1.XXXXXX); chmod 700 "$WORK"
 # SIPP_DEBUG=1: keep SIPp stderr, error traces and screens, plus the message logs, in
-# tests/output/phase1-sipp (git-ignored; CI uploads it as an artifact).
+# tests/output/phase1-sipp (git-ignored). For a test server only, not for CI.
 SIPP_DEBUG=${SIPP_DEBUG:-0}
 DBG="$ROOT/tests/output/phase1-sipp"
 [ "$SIPP_DEBUG" = 1 ] && mkdir -p "$DBG"
@@ -37,14 +37,16 @@ IP=$SIP_IP
 A=acme.local
 G=globex.local
 
-ALL=(edge tls tenant xtenant register echo rtpengine topo srtp webrtc webrtc_console console_phone ext blindxfer attxfer park pickup
-     ringgroup hunt timecond recording conf voicemail mwi cdr load flood)
+ALL=(edge tls tenant xtenant register echo rtpengine topo srtp webrtc webrtc_console console_phone multi_call ext blindxfer attxfer park pickup
+     ringgroup hunt timecond recording pay_record pay_voicemail conf voicemail mwi cdr two_phones queue_phones cdr_recovery load flood)
 CHECKS=("$@"); [ ${#CHECKS[@]} -eq 0 ] && CHECKS=("${ALL[@]}")
 
 declare -a SUMMARY=(); FAILED=0
 pass() { SUMMARY+=("PASS ($1) $2"); echo "PASS ($1) $2"; }
 fail() { SUMMARY+=("FAIL ($1) $2"); echo "FAIL ($1) $2"; FAILED=1; }
 info() { echo "     $*"; }
+# What fail says is kept where the messages and logs are not: say it with key=value results (numbers, short words),
+# never with a line of a SIP message. deploy/appliance/test/real-stack.sh prints only these.
 
 pw()    { jq -r --arg d "$1" --arg e "$2" '.[$d][$e].password' "$CREDS"; }
 fs()    { "${DC[@]}" exec -T freeswitch fs_cli -x "$1"; }
@@ -109,17 +111,17 @@ check_edge() {
   local bad=() svc cid st listen
   for svc in freeswitch kamailio rtpengine webphone; do
     cid=$("${DC[@]}" ps -q "$svc"); st=$([ -n "$cid" ] && docker inspect -f '{{.State.Health.Status}}' "$cid")
-    [ "$st" = healthy ] || bad+=("$svc=$st")
+    [ "$st" = healthy ] || bad+=("$svc=${st:-missing}")
   done
   listen=$(ss -Hlntu)
-  for p in "udp .* $IP:5060 " "tcp .* $IP:5060 " "tcp .* $IP:5061 " "tcp .* $IP:8443 " "tcp .* $IP:8080 "; do
-    grep -qE "$p" <<<"$listen" || bad+=("missing listener: $p")
+  for p in udp:5060 tcp:5060 tcp:5061 tcp:8443 tcp:8080; do
+    grep -qE "${p%:*} .* $IP:${p#*:} " <<<"$listen" || bad+=("listener_${p/:/_}=missing")
   done
-  grep -qE ":8021 " <<<"$listen" && ! grep -qE "127\.0\.0\.1:8021 " <<<"$listen" && bad+=("ESL 8021 not loopback-only")
-  grep -qE ":2223 " <<<"$listen" && ! grep -qE "127\.0\.0\.1:2223 " <<<"$listen" && bad+=("rtpengine control not loopback-only")
-  sudo -n ufw status | grep -qE '^(5070|2223|8021)' && bad+=("ufw opens an internal port")
+  grep -qE ":8021 " <<<"$listen" && ! grep -qE "127\.0\.0\.1:8021 " <<<"$listen" && bad+=("esl_8021=exposed")
+  grep -qE ":2223 " <<<"$listen" && ! grep -qE "127\.0\.0\.1:2223 " <<<"$listen" && bad+=("rtpengine_control=exposed")
+  sudo -n ufw status | grep -qE '^(5070|2223|8021)' && bad+=("ufw_internal_port=open")
   local prof; prof=$(fs "sofia status profile internal")
-  grep -qE '^RTP-IP\s+127\.0\.0\.1' <<<"$prof" || bad+=("FreeSWITCH RTP not on loopback")
+  grep -qE '^RTP-IP\s+127\.0\.0\.1' <<<"$prof" || bad+=("freeswitch_rtp_on_loopback=no")
   if [ ${#bad[@]} -eq 0 ]; then
     pass edge "freeswitch/kamailio/rtpengine/webphone healthy; edge udp/tcp 5060, tls 5061, wss 8443; web 8080; FS media + control ports on loopback"
   else fail edge "${bad[*]}"; fi
@@ -140,20 +142,25 @@ check_tls() {
   v8443=$(echo | timeout 5 openssl s_client -connect "$IP:8443" -CAfile "$ca" -verify_ip "$IP" -verify_return_error 2>/dev/null \
           | grep -m1 -oE 'Verify return code: [0-9]+ \([^)]*\)')
   info "5061: $v5061; 8443: $v8443 (CA $(openssl x509 -in "$ca" -noout -subject 2>/dev/null | sed 's/^subject=//'))"
-  if grep -q 'TLSv1.3' <<<"$out" && echo | timeout 5 openssl s_client -connect "$IP:8443" -tls1_3 2>/dev/null | grep -q TLSv1.3 \
-     && [ "$v5061" = "Verify return code: 0 (ok)" ] && [ "$v8443" = "Verify return code: 0 (ok)" ]; then
+  local t5061=no t8443=no
+  grep -q 'TLSv1.3' <<<"$out" && t5061=yes
+  echo | timeout 5 openssl s_client -connect "$IP:8443" -tls1_3 2>/dev/null | grep -q TLSv1.3 && t8443=yes
+  if [ $t5061 = yes ] && [ $t8443 = yes ] && [ "$v5061" = "Verify return code: 0 (ok)" ] && [ "$v8443" = "Verify return code: 0 (ok)" ]; then
     pass tls "SIP-TLS 5061 and WSS 8443 negotiate TLSv1.3 ($(grep -oE 'Cipher is [A-Z0-9_]+' <<<"$out" | head -1 | cut -d' ' -f3)); certificate verifies against the install CA (certs/ca.crt)"
-  else fail tls "TLS 1.3 / CA verification failed: 5061 '$v5061' 8443 '$v8443'"; fi
+  else
+    v5061=$(grep -oE '[0-9]+' <<<"$v5061" | head -1); v8443=$(grep -oE '[0-9]+' <<<"$v8443" | head -1)
+    fail tls "TLS 1.3 / CA verification failed: tls13_5061=$t5061 tls13_8443=$t8443 verify_5061=${v5061:-none} verify_8443=${v8443:-none}"
+  fi
 }
 
 check_tenant() {
   local ok=1 note=()
-  register 1000 25060 "$A" || { ok=0; note+=("acme 1000 own password rejected"); }
-  register 1000 25061 "$G" || { ok=0; note+=("globex 1000 own password rejected"); }
-  if register 1000 25061 "$G" "$(pw $A 1000)"; then ok=0; note+=("globex 1000 accepted ACME's password"); fi
+  register 1000 25060 "$A" || { ok=0; note+=("acme_own_password=rejected"); }
+  register 1000 25061 "$G" || { ok=0; note+=("globex_own_password=rejected"); }
+  if register 1000 25061 "$G" "$(pw $A 1000)"; then ok=0; note+=("other_tenant_password=accepted"); fi
   if [ -n "${FS_DEFAULT_PASSWORD:-}" ]; then
-    if register 1000 25061 "$A" "$FS_DEFAULT_PASSWORD"; then ok=0; note+=("old shared lab password accepted for 1000@acme"); fi
-    if register 1000 25061 "$IP" "$FS_DEFAULT_PASSWORD"; then ok=0; note+=("old shared lab password accepted for 1000@$IP"); fi
+    if register 1000 25061 "$A" "$FS_DEFAULT_PASSWORD"; then ok=0; note+=("old_lab_password_acme=accepted"); fi
+    if register 1000 25061 "$IP" "$FS_DEFAULT_PASSWORD"; then ok=0; note+=("old_lab_password_address=accepted"); fi
   else note+=("(no FS_DEFAULT_PASSWORD in .env to try)"); fi
   local n; n=$(admin_sql "SELECT count(*) FROM sip_subscribers WHERE length(ha1) = 32")
   info "subscribers with HA1 only: $n; plaintext password column: $(admin_sql "SELECT count(*) FROM information_schema.columns WHERE table_name='sip_subscribers' AND column_name='password'")"
@@ -162,33 +169,49 @@ check_tenant() {
 }
 
 check_xtenant() {
-  if sipp_ -sf "$SC/uac_expect_reject.xml" -s 1001 -au 1000 -ap "$(pw $A 1000)" -key from_user 1000 -key domain "$A" \
-       -key to_domain "$G" -m 1 -p 25063 -mp 26100; then
+  local rc
+  sipp_ -sf "$SC/uac_expect_reject.xml" -s 1001 -au 1000 -ap "$(pw $A 1000)" -key from_user 1000 -key domain "$A" \
+       -key to_domain "$G" -m 1 -p 25063 -mp 26100; rc=$?
+  if [ $rc -eq 0 ]; then
     pass xtenant "acme 1000 -> 1001@globex.local refused with 403 by the edge"
-  else fail xtenant "cross-tenant INVITE was not refused with 403"; fi
+  else fail xtenant "cross-tenant INVITE was not refused with 403: sipp_rc=$rc"; fi
 }
 
 check_register() {
-  local ok=1 reg
-  register 1000 25060 || { ok=0; info "1000@acme with correct password: not registered"; }
-  if register 1004 25069 "$A" "wrong-password-$RANDOM"; then ok=0; info "1004 with WRONG password was accepted"; fi
-  reg=$(fs "sofia status profile internal reg 1000" | grep -A1 "^User:.*1000@$A")
-  grep -q 'fs_path=' <<<"$reg" || { ok=0; info "registration has no fs_path (Path via edge missing)"; }
-  if [ $ok -eq 1 ]; then pass register "1000@acme registers via edge (Path stored); wrong password rejected"
-  else fail register "registration checks failed"; fi
+  local reg valid_rc=0 invalid_rc=0 path_status=stored later=not-checked all
+  register 1000 25060 || { valid_rc=$?; info "1000@acme with correct password: not registered"; }
+  if register 1004 25069 "$A" "wrong-password-$RANDOM"; then info "1004 with WRONG password was accepted"; else invalid_rc=$?; fi
+  lookup() { local rc; fs "sofia status profile internal reg 1000" 2>&1; rc=$?; [ $rc -eq 0 ] || echo "(exit $rc)"; }
+  all=$(lookup)
+  reg=$(grep -A1 "^User:.*1000@$A" <<<"$all")
+  if ! grep -q 'fs_path=' <<<"$reg"; then
+    # One lookup decides. The second only tells a list that is late from a phone that is not there.
+    path_status=missing
+    sleep 1
+    later=missing
+    if lookup | grep -A1 "^User:.*1000@$A" | grep -q 'fs_path='; then later=stored; fi
+  fi
+  if [ -z "$reg" ]; then path_status=no-entry; fi
+  # The restore job retains only the summary. Report numeric outcomes, never SIP messages.
+  local result="initial_rc=$initial_register_rc valid_rc=$valid_rc invalid_rc=$invalid_rc edge_path=$path_status later=$later"
+  echo "Registration: $result"
+  # The script registers 1000 before its first check: that is the first phone after a restore, so it counts too.
+  if [ "$initial_register_rc" -eq 0 ] && [ "$valid_rc" -eq 0 ] && [ "$invalid_rc" -ne 0 ] && [ "$path_status" = stored ]; then pass register "1000@acme registers via edge (Path stored); wrong password rejected ($result)"
+  else fail register "registration checks failed ($result)"; fi
 }
 
 check_echo() {
-  local cdr in out mos
+  local cdr in out mos rc
   cdr_mark
-  if ! uac 1000 9196 25062 26000 5000; then fail echo "call to 9196 failed"; return; fi
+  uac 1000 9196 25062 26000 5000; rc=$?
+  if [ $rc -ne 0 ]; then fail echo "call to 9196 failed: sipp_rc=$rc"; return; fi
   sleep 1
   cdr=$(cdr_since_mark | grep '^9196|' | head -1)
   IFS='|' read -r _ cause in out mos <<<"$cdr"
   info "9196 CDR: cause=$cause rtp_in=$in rtp_out=$out in_MOS=$mos"
   if [ "$cause" = NORMAL_CLEARING ] && [ "${in:-0}" -gt 50 ] && [ "${out:-0}" -gt 50 ]; then
     pass echo "echo call 9196: answered, ${in} RTP pkts in / ${out} out at the PBX, MOS ${mos:-n/a}"
-  else fail echo "echo call 9196: cdr='$cdr'"; fi
+  else fail echo "echo call 9196: cause=${cause:-none} rtp_in=${in:-none} rtp_out=${out:-none} mos=${mos:-none}"; fi
 }
 
 check_rtpengine() {
@@ -204,22 +227,27 @@ check_rtpengine() {
   info "rtpengine call $cid: phone->relay $pub_in pkts, PBX(127.0.0.1)->relay $priv_in pkts, sipp rc=$rc"
   if [ "$rc" -eq 0 ] && [ "$pub_in" -gt 50 ] && [ "$priv_in" -gt 50 ]; then
     pass rtpengine "RTPEngine relays both directions: $pub_in pkts from phone, $priv_in from PBX (PBX media only on loopback)"
-  else fail rtpengine "relay counters phone=$pub_in pbx=$priv_in rc=$rc"; fi
+  else fail rtpengine "relay counters phone=${pub_in:-none} pbx=${priv_in:-none} rc=$rc"; fi
 }
 
 check_topo() {
-  local log="$WORK/topo.msg" leaks vias
+  local log="$WORK/topo.msg" leaks="" vias
   sudo "$TOOLS/sipp-ordered" "$IP:5060" -nostdin -sf "$SC/uac_auth.xml" -s 9196 -au 1000 -ap "$(pw $A 1000)" -key from_user 1000 \
     -key domain "$A" -key pcap "$PCAP" -d 1500 -m 1 -p 25062 -mp 26000 -timeout 30s -timeout_error \
     -trace_msg -message_file "$log" >/dev/null 2>&1
   # Only what the phone RECEIVED (responses), not what it sent.
-  leaks=$(sudo awk '/message received/ {r=1; next} /message sent/ {r=0} r' "$log" \
-          | grep -E 'FreeSWITCH|mod_sofia|127\.0\.0\.1|:5070|fs_path' | sort -u | head -5)
+  # The result names what was seen, not the lines it was in.
+  seen() { sudo awk '/message received/ {r=1; next} /message sent/ {r=0} r' "$log" | grep -cE "$1"; }
+  local what n masked=no
+  for what in 'product:FreeSWITCH|mod_sofia' 'loopback_address:127\.0\.0\.1' 'inside_port::5070' 'inside_path:fs_path'; do
+    n=$(seen "${what#*:}"); [ "$n" -eq 0 ] || leaks+="${leaks:+ }${what%%:*}=$n"
+  done
+  sudo grep -q '^Contact: <sip:'"$IP"';line=sr-' "$log" && masked=yes
   vias=$(sudo awk '/message received/ {r=1; next} /message sent/ {r=0} r' "$log" | grep -c '^Via:.*:5070')
-  info "phone saw $(sudo grep -c 'message received' "$log") messages; inside details visible: ${leaks:-none}"
-  if [ -z "$leaks" ] && [ "$vias" -eq 0 ] && sudo grep -q '^Contact: <sip:'"$IP"';line=sr-' "$log"; then
+  info "phone saw $(sudo grep -c 'message received' "$log") messages; lines with inside details: ${leaks:-none}"
+  if [ -z "$leaks" ] && [ "$vias" -eq 0 ] && [ $masked = yes ]; then
     pass topo "topology hiding: no PBX address/port/product in headers or SDP; PBX Contact masked by the edge"
-  else fail topo "leaks: ${leaks:-none}; inner Via count $vias"; fi
+  else fail topo "lines with inside details: ${leaks:-leaks=0} inner_vias=$vias contact_masked=$masked"; fi
 }
 
 check_srtp() {
@@ -232,7 +260,10 @@ check_srtp() {
   if jq -e '.tls == "TLSv1.3" and .final_response == 200 and .answer_protocol == "RTP/SAVP"
             and .srtp_received_decrypted > 100 and .srtp_received_bad == 0 and .bye_response == 200' <<<"$out" >/dev/null 2>&1; then
     pass srtp "SIP over TLS 1.3 + SDES-SRTP ($(jq -r .answer_crypto <<<"$out")): $(jq -r .srtp_sent <<<"$out") sent, $(jq -r .srtp_received_decrypted <<<"$out") echoed back and decrypted"
-  else fail srtp "SRTP call: $out"; fi
+  else
+    out=$(jq -r '"tls13=\(if .tls == "TLSv1.3" then "yes" else "no" end) response=\(.final_response) savp=\(if .answer_protocol == "RTP/SAVP" then "yes" else "no" end) crypto=\(if .answer_crypto then "yes" else "no" end) sent=\(.srtp_sent) decrypted=\(.srtp_received_decrypted) bad=\(.srtp_received_bad) bye=\(.bye_response)"' <<<"$out" 2>/dev/null)
+    fail srtp "SRTP call: ${out:-tool_result=none}"
+  fi
 }
 
 check_webrtc() {
@@ -286,9 +317,26 @@ check_console_phone() {
   else fail console_phone "console softphone: $out"; fi
 }
 
+# Several calls at once on the console's phone (1001) with 1002 and 1003 as plain web phones: call waiting, a page
+# refresh during calls, conference, transfer after asking and without, park and pick-up, and a closed page.
+check_multi_call() {
+  local logins="$COMPOSE_DIR/secrets/web-admin-logins.txt" out
+  [ -s "$logins" ] || { fail multi_call "no web console logins (web-admin-seed.sh)"; return; }
+  docker build -q -t "$WEBRTC_IMAGE" "$ROOT/tests/webrtc" >/dev/null
+  local apw; apw=$(awk '$0 ~ " alice@acme.local " {for (i=1;i<=NF;i++) if ($i=="alice@acme.local") print $(i+1)}' "$logins")
+  docker run --rm --network host --shm-size=512m --entrypoint node -e BASE="https://$IP:9443" -e PHONE="https://$IP:8080/" \
+    -e WSS="wss://$IP:9443/sip/ws" -e TID="$(tenant_id "$A")" -e DOMAIN="$A" -e EMAIL=alice@acme.local -e PASSWORD="$apw" \
+    -e PW2="$(pw $A 1002)" -e PW3="$(pw $A 1003)" "$WEBRTC_IMAGE" multi_call.mjs > "$WORK/multi_call.out" 2>&1
+  sed 's/^/     /' "$WORK/multi_call.out"
+  out=$(tail -1 "$WORK/multi_call.out")
+  if jq -e '.passed > 0 and (.failed | length) == 0' <<<"$out" >/dev/null 2>&1; then
+    pass multi_call "several calls on the console phone: waiting, refresh, conference, both transfers, park, closed page ($(jq -r .passed <<<"$out") checks)"
+  else fail multi_call "console phone: $out"; fi
+}
+
 check_ext() {
   local n=5 ok=0 i u cdrs
-  reg_ready 1001 25071 || { fail ext "1001 could not register"; return; }
+  reg_ready 1001 25071 || { fail ext "1001 could not register: registered=no"; return; }
   cdr_mark
   for ((i = 1; i <= n; i++)); do
     uas uas_answer.xml 25071 27010 "ext$i"; u=$!
@@ -299,7 +347,7 @@ check_ext() {
   cdrs=$(cdr_since_mark | grep -c '^1001|NORMAL_CLEARING|')
   info "1000->1001: $ok/$n calls completed on both ends, $cdrs NORMAL_CLEARING CDRs"
   if [ $ok -eq $n ] && [ "$cdrs" -eq $n ]; then pass ext "$n/$n extension calls 1000->1001 via edge + RTPEngine (PBX reaches callee through Path)"
-  else fail ext "$ok/$n extension calls completed, $cdrs clean CDRs"; fi
+  else fail ext "extension calls: completed=$ok/$n clean_cdrs=$cdrs"; fi
 }
 
 check_blindxfer() {
@@ -435,7 +483,7 @@ check_conf() {
   local members
   uac 1000 3000 25064 28000 8000 -m 5 -l 5 -r 5 & local p=$!
   sleep 5
-  members=$(fs "conference 3000-$A list count" | tr -dc '0-9')
+  members=$(fs "conference 3000-$A list count" | grep -v 'not found' | tr -dc '0-9')
   wait $p; local rc=$?
   info "conference 3000 members during call: ${members:-0}; sipp rc=$rc"
   if [ "${members:-0}" -eq 5 ] && [ $rc -eq 0 ]; then pass conf "5 callers joined conference 3000 (tenant-scoped room 3000-$A) and hung up cleanly"
@@ -461,7 +509,7 @@ check_voicemail() {
   after=$(fs "vm_boxcount 1005@$A" | cut -d: -f1 | tr -dc '0-9'); after=${after:-0}
   info "voicemail box 1005@acme: new messages before=$before after=$after (sipp rc=$rc)"
   if [ $rc -eq 0 ] && [ "$after" -gt "$before" ]; then pass voicemail "call to unregistered 1005 answered by voicemail; message stored"
-  else fail voicemail "voicemail: sipp rc=$rc, new messages $before -> $after"; fi
+  else fail voicemail "voicemail: sipp_rc=$rc new_before=$before new_after=$after"; fi
 }
 
 check_mwi() {
@@ -492,6 +540,142 @@ check_cdr() {
   if [ "$ok" -eq 3 ] && [ "$a_count" -eq 3 ] && [ "$g_view" -eq 0 ] && [ "$g_total" -eq 0 ] && [ "$cdr_sel" -eq 1 ]; then
     pass cdr "CDRs in PostgreSQL: 3 completed calls = 3 rows for acme; globex (RLS) sees 0 acme rows; writer role is insert-only"
   else fail cdr "calls=$ok acme_rows=$a_count globex_sees=$g_view/$g_total writer_select_denied=$cdr_sel"; fi
+}
+
+# A recording that begins during a payment while pbx-control is stopped: the dial plan mutes it by the marker alone. Also
+# what pbx-control relies on in the FreeSWITCH we ship: uuid_buglist names the file, and one eval starts and mutes.
+check_pay_record() {
+  local marker u i path b c reply oneshot_ms="" clear_ms="" bad="" listed="" clear_peak="" muted_peak="" muted_ms="" oneshot_ok="" oneshot_peak="" got
+  local wav=/tmp/zen_pay_oneshot.wav
+  peak() {  # file in the freeswitch container -> "<ms of sound, both channels> <highest sample>"
+    "${DC[@]}" exec -T freeswitch cat "$1" 2>/dev/null | python3 -c '
+import array, struct, sys
+b = sys.stdin.buffer.read(); f = b.find(b"fmt "); d = b.find(b"data")
+if f < 0 or d < 0: sys.exit("no wav")
+ch, rate = struct.unpack("<HI", b[f + 10:f + 16]); x = b[d + 8:]
+a = array.array("h", x[:len(x) // 2 * 2])
+print(len(a) * 1000 // (ch * rate), max(map(abs, a), default=0))' 2>/dev/null
+  }
+  reg_ready 1003 25073 || { fail pay_record "1003 could not register"; return; }
+  if ! "${DC[@]}" stop pbx-control >/dev/null 2>&1 || [ -n "$("${DC[@]}" ps -q --status running pbx-control 2>/dev/null || echo unknown)" ]; then
+    "${DC[@]}" up -d --no-deps --wait pbx-control >/dev/null 2>&1
+    fail pay_record "controller_stopped=no"
+    return
+  fi
+  for marker in true false; do
+    uas uas_answer.xml 25073 27030 "pr_$marker"; b=$!
+    sleep 0.5
+    uac 1000 9196 25062 26000 9000 & c=$!
+    u=""
+    for i in $(seq 20); do
+      u=$(fs "show channels as json" | jq -r '[.rows[]? | select(.dest == "9196") | .uuid][0] // empty' 2>/dev/null)
+      [ -n "$u" ] && break; sleep 0.25
+    done
+    [ -n "$u" ] || { bad=no_call; sudo kill "$b" 2>/dev/null; wait $b $c; break; }
+    fs "uuid_setvar $u zc_pci_paused $marker" >/dev/null
+    if [ $marker = true ]; then
+      reply=$(fs "eval \${uuid_record($u start $wav)}\${uuid_record($u mask $wav)}")
+      oneshot_ok=$(grep -o '+OK' <<<"$reply" | wc -l)
+      sleep 1; fs "uuid_record $u stop $wav" >/dev/null
+      got=$(peak $wav); oneshot_ms=${got% *}; oneshot_peak=${got#* }
+    fi
+    fs "uuid_transfer $u 1003 XML $A" >/dev/null
+    sleep 3
+    path=$(fs "uuid_getvar $u zen_recording")
+    [ $marker = true ] && listed=$(fs "uuid_buglist $u" | grep -cF "<target>$path</target>")
+    wait $b $c
+    sleep 1; got=$(peak "$path")
+    if [ $marker = true ]; then muted_ms=${got% *}; muted_peak=${got#* }; else clear_ms=${got% *}; clear_peak=${got#* }; fi
+  done
+  "${DC[@]}" exec -T freeswitch rm -f $wav
+  "${DC[@]}" up -d --no-deps --wait pbx-control >/dev/null 2>&1 || bad=controller_restart
+  if [ -z "$bad" ] && [ "$listed" = 1 ] && [ "$muted_peak" = 0 ] && [ "${muted_ms:-0}" -gt 1000 ] && [ "${clear_peak:-0}" -gt 500 ] \
+     && [ "${clear_ms:-0}" -gt 1000 ] && [ "${oneshot_ms:-0}" -ge 500 ] && [ "$oneshot_ok" = 2 ] && [ "$oneshot_peak" = 0 ]; then
+    pass pay_record "with pbx-control stopped, a call transferred during a payment is recorded as silence, and with sound without one (muted_ms=$muted_ms muted_peak=$muted_peak clear_ms=$clear_ms clear_peak=$clear_peak oneshot_ms=$oneshot_ms oneshot_peak=$oneshot_peak)"
+  else fail pay_record "call=${bad:-ok} listed=${listed:-none} muted_ms=${muted_ms:-none} muted_peak=${muted_peak:-none} clear_ms=${clear_ms:-none} clear_peak=${clear_peak:-none} oneshot_ok=${oneshot_ok:-none} oneshot_ms=${oneshot_ms:-none} oneshot_peak=${oneshot_peak:-none}"; fi
+}
+
+# A caller whom a payment holds and who is sent to a mailbox leaves no message; the same caller without a payment does.
+check_pay_voicemail() {
+  local marker u i c before after held_new="" clear_new="" bad="" vm_xml="$WORK/uac_payvm.xml"
+  sed 's|<nop>|<pause milliseconds="11500"/>\n  <nop>|' "$SC/uac_auth.xml" > "$vm_xml"
+  for marker in true false; do
+    before=$(fs "vm_boxcount 1005@$A" | tr -d '\r' | awk -F: '$1 ~ /^[0-9]+$/ {print $1}')
+    [[ $before =~ ^[0-9]+$ ]] || { bad=mailbox; break; }
+    sipp_ -sf "$vm_xml" -s 9196 -au 1000 -ap "$(pw $A 1000)" -key from_user 1000 -key domain "$A" \
+      -key pcap "$PCAP" -d 13000 -m 1 -p 25066 -mp 29000 & c=$!
+    u=""
+    for i in $(seq 20); do
+      u=$(fs "show channels as json" | jq -r '[.rows[]? | select(.dest == "9196") | .uuid][0] // empty' 2>/dev/null)
+      [ -n "$u" ] && break; sleep 0.25
+    done
+    [ -n "$u" ] || { bad=no_call; wait $c; break; }
+    if ! fs "uuid_setvar $u zc_pci_paused $marker" | grep -q '^+OK' ||
+       [ "$(fs "uuid_getvar $u zc_pci_paused" | tr -d '\r')" != "$marker" ]; then
+      bad=marker
+      wait "$c"
+      break
+    fi
+    if ! fs "uuid_transfer $u *991005 XML $A" | grep -q '^+OK'; then
+      bad=transfer
+      wait "$c"
+      break
+    fi
+    wait $c; sleep 2     # with a payment FreeSWITCH hangs up first, so the exit code says nothing
+    after=$(fs "vm_boxcount 1005@$A" | tr -d '\r' | awk -F: '$1 ~ /^[0-9]+$/ {print $1}')
+    [[ $after =~ ^[0-9]+$ ]] || { bad=mailbox; break; }
+    i=$((10#$after - 10#$before))
+    if [ $marker = true ]; then held_new=$i; else clear_new=$i; fi
+  done
+  if [ -z "$bad" ] && [ "$held_new" = 0 ] && [ "$clear_new" = 1 ]; then
+    pass pay_voicemail "a caller sent to a mailbox during a payment leaves no message, and one without a payment does"
+  else fail pay_voicemail "call=${bad:-ok} held_new=${held_new:-none} clear_new=${clear_new:-none}"; fi
+}
+
+# Call records in PostgreSQL when a callback or click-to-call rings two phones of one extension: one row for the phone
+# that answered, also when both answer together, the call is cancelled, or pbx-control is gone (about 6 minutes).
+phones_test() {  # check part text
+  local out
+  [ -x "$VENV/bin/python" ] || python3 -m venv "$VENV"
+  "$VENV/bin/python" -c "import nats" 2>/dev/null || "$VENV/bin/pip" install -q nats-py==2.10.0 >/dev/null
+  IP=$IP DOMAIN=$A TID=$(tenant_id "$A") CREDS=$CREDS COMPOSE="$COMPOSE_DIR/docker-compose.yml" \
+    timeout 1200 "$VENV/bin/python" "$TOOLS/two_phones.py" "$2" 2>&1 | tee "$WORK/$1.out" | sed 's/^/     /'
+  out=$(tail -1 "$WORK/$1.out")
+  if jq -e '.passed > 0 and (.failed | length) == 0' <<<"$out" >/dev/null 2>&1; then pass "$1" "$3 ($(jq -r .passed <<<"$out") checks)"
+  else fail "$1" "$out"; fi
+}
+check_two_phones() {
+  phones_test two_phones agent-first "callback and click-to-call to two phones: one cdrs row per answered call, for the phone that got it"
+}
+# The same for a queue call offered to an agent with three phones. Stops the ACD while it runs.
+check_queue_phones() {
+  phones_test queue_phones queue "queue call to an agent with three phones: one cdrs row, on the caller's leg"
+}
+# A call whose record PostgreSQL refuses is loaded later, once, also when the FreeSWITCH container is created again.
+check_cdr_recovery() {
+  local ta mark spool rc held kept rows i
+  ta=$(tenant_id "$A"); mark=$(admin_sql "SELECT now()"); spool=/var/log/freeswitch/cdr-pg-csv
+  # this company's rows only: the queue checks before may have left rows without one
+  held="cat $spool/cdr-spool.sql* 2>/dev/null | grep -c \"VALUES (.$ta.,\""
+  "${DC[@]}" stop cdr-recovery >/dev/null 2>&1
+  admin_sql "REVOKE INSERT ON cdrs FROM zen_cdr"
+  uac 1000 9196 25062 26000 1500; rc=$?
+  sleep 2
+  admin_sql "GRANT INSERT ON cdrs TO zen_cdr"
+  kept=$("${DC[@]}" exec -T freeswitch sh -c "$held")
+  "${DC[@]}" up -d --no-deps --force-recreate --wait freeswitch >/dev/null 2>&1
+  "${DC[@]}" up -d --no-deps --wait cdr-recovery >/dev/null 2>&1
+  for i in $(seq 45); do
+    rows=$(app_sql "$ta" "SELECT count(*) FROM cdrs WHERE inserted_at >= '$mark' AND destination_number = '9196'")
+    [ "$rows" -gt 0 ] && break; sleep 2
+  done
+  "${DC[@]}" restart cdr-recovery >/dev/null 2>&1; sleep 65    # reads the folder again from the start
+  rows=$(app_sql "$ta" "SELECT count(*) FROM cdrs WHERE inserted_at >= '$mark' AND destination_number = '9196'")
+  local left; left=$("${DC[@]}" exec -T freeswitch sh -c "$held")
+  info "call rc=$rc; rows in the file while refused=$kept, afterwards=$left; rows in cdrs=$rows"
+  if [ $rc -eq 0 ] && [ "$kept" = 1 ] && [ "$left" = 0 ] && [ "$rows" = 1 ]; then
+    pass cdr_recovery "a refused call record outlives the FreeSWITCH container, is loaded once and leaves the file"
+  else fail cdr_recovery "rc=$rc kept=$kept left=$left rows=$rows"; fi
 }
 
 check_load() {
@@ -553,7 +737,8 @@ check_flood() {
 echo "ZenConnect Phase 1 tests - $(date -u '+%Y-%m-%dT%H:%M:%SZ') - checks: ${CHECKS[*]}"
 [ -f "$PCAP" ] || { echo "missing $PCAP (apt install sip-tester)"; exit 2; }
 sudo -n true || { echo "passwordless sudo required for SIPp RTP"; exit 2; }
-register 1000 25060 >/dev/null 2>&1   # caller identity used by most checks
+initial_register_rc=0
+register 1000 25060 >/dev/null 2>&1 || initial_register_rc=$?   # caller identity used by most checks
 for c in "${CHECKS[@]}"; do
   if declare -F "check_$c" >/dev/null; then "check_$c"; else echo "unknown check '$c'" >&2; FAILED=1; fi
 done

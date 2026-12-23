@@ -1,3 +1,4 @@
+import { displayZone, partsOf } from "@/lib/zone";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -52,11 +53,11 @@ const MODES: Record<string, { label: string; tone: PillTone }> = {
 const title = (name: string) => { const t = name.replace(/_/g, " "); return t.charAt(0).toUpperCase() + t.slice(1); };
 const slug = (v: string) => v.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^[^a-z]+/, "").replace(/_{2,}/g, "_").slice(0, 40);
 const pct = (v: number | null | undefined, digits = 0) => (v == null ? "–" : `${v.toFixed(digits)}%`);
-const hhmm = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-const zone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; } };
+const hhmm = (iso: string) => new Date(iso).toLocaleTimeString([], { timeZone: displayZone(), hour: "2-digit", minute: "2-digit", hour12: false });
+const zone = displayZone;
 
 function statusOf(c: OverviewCampaign): { label: string; tone: PillTone; dot?: boolean } {
-  if (c.scheduled && c.start_at) return { label: `Scheduled ${new Date(c.start_at).toLocaleDateString()} ${hhmm(c.start_at)}`, tone: "neutral" };
+  if (c.scheduled && c.start_at) return { label: `Scheduled ${new Date(c.start_at).toLocaleDateString(undefined, { timeZone: displayZone() })} ${hhmm(c.start_at)}`, tone: "neutral" };
   switch (c.status) {
     case "running": return { label: "Running", tone: "success", dot: true };
     case "paused": return { label: "Paused", tone: "warning" };
@@ -202,7 +203,7 @@ function SelectedFunnel({ c, agentName }: { c: OverviewCampaign; agentName?: str
 
 function HourlyCard({ c }: { c: OverviewCampaign }) {
   const hourly = c.figures?.hourly ?? [];
-  const now = new Date().getHours();
+  const now = partsOf(new Date()).hour;
   const w = c.calling_window;
   const from = Math.min(w ? Number(w.start.slice(0, 2)) : 9, ...hourly.filter((h) => h.dials > 0).map((h) => h.hour));
   const to = Math.max(w ? Math.max(Number(w.end.slice(0, 2)) - (w.end.endsWith(":00") ? 1 : 0), from) : 20, ...hourly.filter((h) => h.dials > 0).map((h) => h.hour));
@@ -424,7 +425,7 @@ function LaunchWizard({ tid, onLaunched, prefill, onOpen }: { tid: string; onOpe
       <div className="mt-0.5 line-clamp-2 text-[12px] text-muted-fg">{sub}</div>
     </button>
   );
-  const startText = d.when === "at" && d.at ? new Date(d.at).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false }) : "Now";
+  const startText = d.when === "at" && d.at ? new Date(d.at).toLocaleString([], { timeZone: displayZone(), weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false }) : "Now";
 
   return (
     <section className="border-t border-border pt-3" aria-label="New campaign" data-testid="launch-wizard">

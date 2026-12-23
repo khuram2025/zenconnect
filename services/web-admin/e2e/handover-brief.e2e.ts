@@ -12,7 +12,7 @@
  *   npm run build && npx tsx e2e/handover-brief.e2e.ts
  */
 import { createServer, type ServerResponse } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -38,7 +38,7 @@ const session = {
 
 const T0 = Date.now() - 95_000; // the call started 95 s ago
 const HANDOVER = T0 + 80_000; // the AI handed over 15 s ago, and the ACD enqueued it then
-let scenario: "ringing" | "late" = "ringing";
+let scenario: "ringing" | "late" | "plain" = "ringing";
 let briefReady = true;
 
 const call = (id: string, extra: Record<string, unknown> = {}) => ({
@@ -61,9 +61,10 @@ const brief = {
 };
 const snapshot = () => ({
   simulated: false, server_time: Date.now(), alerts: [],
-  calls: scenario === "ringing" ? [call(C1, { ai_handoff_at: HANDOVER })] : [call(C2, { ai_handoff_at: null, topic: null })],
+  calls: scenario === "ringing" ? [call(C1, { ai_handoff_at: HANDOVER })]
+    : [call(C2, { ai_handoff_at: null, ...(scenario === "plain" ? { topic: "customer_service", queue: "Billing_Help" } : { topic: null }) })],
   agents: [{ extension: EXT, name: "Hana Yousef", state: "ringing", since: Date.now() - 2000, call_uuid: scenario === "ringing" ? C1 : C2, handled: 3, talk_seconds: 600, simulated_human: false }],
-  queues: [{ id: Q, name: "Billing", waiting: 0, longest_wait_since: null, offered: 10, answered: 9, abandoned: 1, answered_in_sla: 8, sla_seconds: 20, handle_seconds: 2000, external: true }],
+  queues: [{ id: Q, name: scenario === "plain" ? "Billing_Help" : "Billing", waiting: scenario === "plain" ? 1 : 0, longest_wait_since: null, offered: 10, answered: 9, abandoned: 1, answered_in_sla: 8, sla_seconds: 20, handle_seconds: 2000, external: true }],
 });
 const streams = new Set<ServerResponse>();
 const streamed: string[] = [];
@@ -98,7 +99,7 @@ function serve(): Promise<{ url: string; close: () => void }> {
       return json(404, { type: "about:blank", title: "Not found", status: 404 });
     }
     let file = join(DIST, path);
-    if (!file.startsWith(DIST) || !existsSync(file) || path.endsWith("/")) file = join(DIST, "index.html");
+    if (!file.startsWith(DIST) || !statSync(file, { throwIfNoEntry: false })?.isFile()) file = join(DIST, "index.html");
     res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" }).end(readFileSync(file));
   });
   return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({
@@ -143,7 +144,7 @@ try {
     const main = flat(await page.locator("main").innerText());
     check(main.includes("Incoming call from the Billing queue") && !main.includes("AI intent:"), "brief replaces the bare intent line while ringing", main.slice(0, 300));
     // The ringing timer counts from the enqueue at the handover (~15 s), not from the call start (~95 s).
-    const header = flat(await page.locator("main").locator("text=Incoming").first().locator("xpath=..").innerText());
+    const header = flat(await page.locator("main").getByText("Caller waiting", { exact: true }).locator("xpath=..").innerText());
     const waited = secs(header);
     check(waited >= 10 && waited <= 40, "waiting time counts from the handover", header);
 
@@ -188,6 +189,28 @@ try {
       await p2.context().close();
     }
     await ctx.close();
+  }
+
+  {
+    // The browser phone is on but does not get the call (here it cannot connect): the page says so, in plain names.
+    scenario = "plain";
+    briefReady = false;
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, reducedMotion: "reduce", bypassCSP: true });
+    const page = await ctx.newPage();
+    await page.goto(url + "/agent");
+    await page.getByText("Incoming call from the Billing Help queue").waitFor({ timeout: 8000 }).catch(() => {});
+    const missed = page.getByTestId("browser-phone-missed");
+    check(!(await missed.count()), "no warning while the browser phone may still ring");
+    await missed.waitFor({ timeout: 8000 }).catch(() => {});
+    check(await missed.isVisible() && await page.getByRole("button", { name: "Reconnect browser phone" }).isVisible(), "a call that does not ring in the browser is explained, with a way to reconnect");
+    const t = flat(await page.locator("main").innerText());
+    check(t.includes("Reason for calling: Customer service") && !t.includes("AI intent") && !t.includes("Billing_Help"), "menu choice and queue in plain words", t.slice(0, 500));
+    check(t.includes("Nobody is waiting.") && t.includes("Billing Help 0 waiting"), "the call that rings here is not counted as waiting", t.slice(0, 500));
+    check(!t.includes("Listening for something"), "AI assist does not claim to listen before the answer");
+    check(!t.includes("No distinct caller number") && t.includes("Previous calls on your extension"), "call history is looked up for a normal caller number");
+    if (process.env.SHOT_PLAIN) await page.screenshot({ path: process.env.SHOT_PLAIN });
+    await ctx.close();
+    briefReady = true;
   }
 
   scenario = "ringing";

@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { dateTime, phone } from "@/lib/format";
+import { dateTime, phone, time } from "@/lib/format";
+import { zoneName } from "@/lib/zone";
 import { periodRange } from "@/lib/analytics";
 import { Badge } from "@/components/ui/badge";
 import { Table, Td, Th } from "@/components/ui/misc";
@@ -22,7 +23,7 @@ const CALL_KPIS: KpiDef[] = [
   { key: "calls_outbound", label: "Outbound", icon: <PhoneOutgoing /> },
   { key: "calls_internal", label: "Internal", icon: <Repeat /> },
   { key: "inbound_answer_rate_pct", label: "Inbound answer rate", unit: "percent",
-    hint: (t) => `${formatValue(num(t, "calls_answered"), "count")} answered in all` },
+    hint: (t) => `${formatValue(num(t, "calls_answered"), "count")} answered in all${num(t, "calls_menu_only") ? ` · ${formatValue(num(t, "calls_menu_only"), "count")} reached the menu only, not counted` : ""}` },
   { key: "calls_missed", label: "Missed inbound", icon: <PhoneMissed /> },
   { key: "avg_call_talk_seconds", label: "Average talk time", unit: "seconds", icon: <Clock />,
     hint: (t) => `${formatValue(num(t, "total_call_talk_seconds"), "seconds")} in total` },
@@ -39,6 +40,7 @@ const CC_KPIS: KpiDef[] = [
 
 export const STATUS_PARTS = [
   { key: "answered", label: "Answered", color: color(0) },
+  { key: "menu_only", label: "Reached the menu only", color: color(2) },
   { key: "abandoned", label: "Hung up in queue", color: color(5) },
   { key: "no_answer", label: "Not answered", color: color(1) },
   { key: "busy", label: "Busy", color: color(4) },
@@ -61,9 +63,9 @@ export function OverviewSection({ tid, sel, go }: { tid: string; sel: PeriodSel;
   const [volumeBy, setVolumeBy] = useState<"result" | "direction">("result");
   const [heatBy, setHeatBy] = useState<"volume" | "answer">("volume");
   const queries = useMemo<Record<string, Spec>>(() => ({
-    kpi: { metrics: ["calls", "calls_inbound", "calls_outbound", "calls_internal", "calls_answered", "calls_missed", "inbound_answer_rate_pct",
+    kpi: { metrics: ["calls", "calls_inbound", "calls_outbound", "calls_internal", "calls_answered", "calls_menu_only", "calls_missed", "inbound_answer_rate_pct",
       "avg_call_talk_seconds", "avg_ring_seconds", "total_call_talk_seconds", "max_call_talk_seconds"], compare: "previous_period" },
-    trend: { metrics: ["calls", "calls_inbound", "calls_outbound", "calls_internal", "calls_answered", "calls_missed",
+    trend: { metrics: ["calls", "calls_inbound", "calls_outbound", "calls_internal", "calls_answered", "calls_menu_only", "calls_missed",
       "inbound_answer_rate_pct", "avg_call_talk_seconds", "avg_ring_seconds"], dimensions: [g] },
     status: { metrics: ["calls"], dimensions: ["call_status"] },
     heat: { metrics: ["calls", "calls_inbound", "inbound_answer_rate_pct"], dimensions: ["day_of_week", "hour_of_day"] },
@@ -84,10 +86,11 @@ export function OverviewSection({ tid, sel, go }: { tid: string; sel: PeriodSel;
 
   const trend = r("trend");
   const ax = timeAxis(trend, g);
-  const other = (trend?.rows ?? []).map((row) => Math.max(0, (num(row, "calls") ?? 0) - (num(row, "calls_answered") ?? 0) - (num(row, "calls_missed") ?? 0)));
+  const other = (trend?.rows ?? []).map((row) => Math.max(0, (num(row, "calls") ?? 0) - (num(row, "calls_answered") ?? 0) - (num(row, "calls_menu_only") ?? 0) - (num(row, "calls_missed") ?? 0)));
   const volumeSeries = volumeBy === "result"
     ? [
       { key: "answered", label: "Answered", values: seriesOf(trend, "calls_answered"), color: color(0) },
+      { key: "menu_only", label: "Reached the menu only", values: seriesOf(trend, "calls_menu_only"), color: color(2) },
       { key: "missed", label: "Missed inbound", values: seriesOf(trend, "calls_missed"), color: color(1) },
       { key: "other", label: "Outbound or internal not answered", values: other, color: color(3) },
     ]
@@ -135,7 +138,7 @@ export function OverviewSection({ tid, sel, go }: { tid: string; sel: PeriodSel;
           </Guard>
         </Panel>
         <div className="flex flex-col gap-4 lg:col-span-4">
-          <Panel title="How calls ended" description="Answered, not picked up, busy or failed">
+          <Panel title="How calls ended" description="Answered by a person or an AI agent, reached the menu only, not picked up, busy or failed">
             <Guard loading={loading} error={err("status")} height={90}><SegmentedBar parts={statusParts} /></Guard>
           </Panel>
           <Panel title="Direction" description="Calls from outside, to outside and between colleagues">
@@ -146,7 +149,7 @@ export function OverviewSection({ tid, sel, go }: { tid: string; sel: PeriodSel;
 
       <div className="grid gap-4 lg:grid-cols-12">
         <Panel className="lg:col-span-7" title={heatBy === "volume" ? "Busiest times" : "Inbound answer rate by hour"}
-          description={heatBy === "volume" ? "Calls by day of the week and hour (your local time)" : "Share of inbound calls answered; darker is better, empty means no inbound calls"}
+          description={heatBy === "volume" ? `Calls by day of the week and hour (${zoneName()})` : "Share of inbound calls answered, without calls that only reached the menu; darker is better, empty means no such calls"}
           action={<Segmented value={heatBy} onChange={setHeatBy} options={[{ id: "volume", label: "Volume" }, { id: "answer", label: "Answer rate" }]} />}>
           <Guard loading={loading} error={err("heat")} height={220}>
             <Heatmap rows={WEEKDAYS} cols={HOURS} value={heat} unit={heatBy === "answer" ? "percent" : undefined} rowLabel={(d) => d.slice(0, 3)} colLabel={(h) => h.slice(0, 2)} />
@@ -239,7 +242,7 @@ export function OverviewSection({ tid, sel, go }: { tid: string; sel: PeriodSel;
                   <Td className="max-w-[14rem] truncate">{c.from.name ?? (c.from.extension ? `Ext. ${c.from.extension}` : phone(c.from.number))}</Td>
                   <Td className="max-w-[14rem] truncate">{c.answered_by?.name ?? c.to.name ?? (c.to.extension ? `Ext. ${c.to.extension}` : phone(c.to.number))}</Td>
                   <Td>{c.queue ? <Badge tone="primary">{c.queue.name}</Badge> : <span className="text-muted-fg">–</span>}</Td>
-                  <Td><Badge tone={c.status === "answered" ? "success" : c.status === "missed" ? "danger" : c.status === "failed" ? "neutral" : "warning"}>{STATUS_WORD[c.status]}</Badge></Td>
+                  <Td><Badge tone={c.status === "answered" ? "success" : c.status === "missed" ? "danger" : c.status === "failed" || c.status === "menu_only" ? "neutral" : "warning"}>{STATUS_WORD[c.status]}</Badge></Td>
                   <Td className="text-right tabular">{c.status === "answered" ? formatValue(c.talk_seconds, "seconds") : "–"}</Td>
                 </tr>
               ))}
@@ -252,13 +255,13 @@ export function OverviewSection({ tid, sel, go }: { tid: string; sel: PeriodSel;
   );
 }
 
-const STATUS_WORD: Record<string, string> = { answered: "Answered", abandoned: "Hung up in queue", missed: "Missed", no_answer: "No answer", busy: "Busy", failed: "Failed" };
+const STATUS_WORD: Record<string, string> = { answered: "Answered", menu_only: "Menu only", abandoned: "Hung up in queue", missed: "Missed", no_answer: "No answer", busy: "Busy", failed: "Failed" };
 
 export function Freshness({ at }: { at: number }) {
   if (!at) return null;
   return (
     <p className="text-center text-[11.5px] text-muted-fg">
-      Figures as of {new Date(at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}; periods that include today refresh every minute. Times are in your time zone ({Intl.DateTimeFormat().resolvedOptions().timeZone}).
+      Figures as of {time(at)}; periods that include today refresh every minute. Times are {zoneName()}.
     </p>
   );
 }

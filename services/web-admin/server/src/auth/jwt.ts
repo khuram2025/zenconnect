@@ -33,10 +33,10 @@ export class TokenIssuer {
 
   /** `ext` is the user's own extension number, if any; services use it to refuse actions on other extensions. */
   /** `act` names the user a service token acts for (RFC 8693), e.g. reporting asking the AI gateway for a supervisor. */
-  async mint(opts: { sub: string; aud: Audience; tid?: string | null; roles: string[]; ext?: string | null; act?: { sub: string }; ttlSeconds?: number }) {
+  async mint(opts: { sub: string; aud: Audience; tid?: string | null; roles: string[]; ext?: string | null; act?: { sub: string }; queues?: string[]; ttlSeconds?: number }) {
     if (!AUDIENCES.includes(opts.aud)) throw new Error(`unknown audience ${opts.aud}`);
     const ttl = Math.min(opts.ttlSeconds ?? 300, 300);
-    return new SignJWT({ roles: opts.roles, ...(opts.tid ? { tid: opts.tid } : {}), ...(opts.ext ? { ext: opts.ext } : {}), ...(opts.act ? { act: opts.act } : {}) })
+    return new SignJWT({ roles: opts.roles, ...(opts.tid ? { tid: opts.tid } : {}), ...(opts.ext ? { ext: opts.ext } : {}), ...(opts.act ? { act: opts.act } : {}), ...(opts.queues ? { queues: opts.queues } : {}) })
       .setProtectedHeader({ alg: "EdDSA", kid: this.jwk.kid! })
       .setIssuer("zenconnect")
       .setSubject(opts.sub)

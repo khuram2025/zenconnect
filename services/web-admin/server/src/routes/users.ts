@@ -55,7 +55,9 @@ async function checkExtension(c: Tx, id: string | null | undefined) {
   if (!r.rowCount) throw badRequest("Extension not found", [{ field: "sip_subscriber_id", message: "Extension not found" }]);
 }
 
-const COLS = `u.id, u.email, u.display_name, u.roles, u.disabled, u.last_login_at, u.created_at,
+const COLS = `u.id, u.email, u.display_name, u.roles, u.disabled,
+              u.recording_playback_allowed, u.recording_delete_allowed, u.recording_controls_allowed,
+              (SELECT ar.name FROM company_access_roles ar WHERE ar.tenant_id=u.tenant_id AND ar.id=u.access_role_id) AS access_role_name, u.last_login_at, u.created_at,
               u.sip_subscriber_id::text, s.username AS extension,
               u.first_name, u.last_name, u.mobile, u.language, u.time_zone,
               EXISTS (SELECT 1 FROM auth_mfa m WHERE m.user_id = u.id AND m.confirmed_at IS NOT NULL) AS mfa_enabled,
@@ -120,6 +122,11 @@ export async function userRoutes(api: FastifyInstance, ctx: Ctx) {
     }
     return ctx.db.tenant(tid, async (c) => {
       await checkExtension(c, b.sip_subscriber_id);
+      if (b.roles) {
+        const current = (await c.query("SELECT access_role_id, roles FROM web_users WHERE id=$1 FOR UPDATE",[id])).rows[0];
+        if (current?.access_role_id && current.roles.join() !== b.roles.join())
+          throw badRequest("Use Roles & permissions to switch this user to individual access first.");
+      }
       const r = await c.query(
         `UPDATE web_users SET
             display_name = coalesce($2, display_name),

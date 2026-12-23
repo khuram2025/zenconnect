@@ -1,3 +1,5 @@
+import { fromServer } from "@/i18n";
+import { displayZone } from "@/lib/zone";
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
@@ -35,8 +37,9 @@ export function Panel({ icon, title, aside, children, tone, testId }: {
 
 // A div with a heading role: the shared card style sizes every h3 inside a card for card titles.
 const Sub = ({ children }: { children: ReactNode }) => <div role="heading" aria-level={3} className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-fg">{children}</div>;
-const Fact = ({ label, children }: { label: string; children: ReactNode }) => (
-  <div className="min-w-0 rounded-lg bg-muted/60 px-2.5 py-2">
+// One level of <div> only: a <dl> allows no deeper grouping around dt and dd.
+const Fact = ({ label, wide, children }: { label: string; wide?: boolean; children: ReactNode }) => (
+  <div className={cn("min-w-0 rounded-lg bg-muted/60 px-2.5 py-2", wide && "col-span-2")}>
     <dt className="text-[11px] text-muted-fg">{label}</dt>
     <dd className="mt-0.5 min-w-0 break-words text-[12.5px] font-medium">{children}</dd>
   </div>
@@ -71,23 +74,21 @@ export function SummaryPanel({ d }: { d: CallRecordData }) {
     <Panel testId="ci-summary" tone="ai" icon={<Sparkles />} title="Call summary"
       aside={status && <StatusPill tone={summary?.status === "confirmed" ? "success" : "ai"}>{status}</StatusPill>}>
       {bilingual ? <div className="space-y-3 break-words text-sm leading-relaxed" data-testid="ci-summary-text"><p lang="en">{bilingual[1]}</p><p lang="ar" dir="rtl" className="border-t border-border pt-3 text-right text-[15px] leading-7">{bilingual[2]}</p></div>:text ? <p dir="auto" className="whitespace-pre-line break-words text-sm leading-relaxed" data-testid="ci-summary-text">{text}</p>
-        : <p className="text-[12.5px] text-muted-fg">{call.handled_by === "none" ? "Nobody spoke to the customer, so there is nothing to summarise." : call.processing==="failed"?"Summary processing failed.":call.processing==="pending"?"Preparing the summary…":call.placeholder?"Speech markers are excluded from analysis.":"No summary is available."}</p>}
+        : <p className="text-[12.5px] text-muted-fg">{call.handled_by === "none" ? "Nobody spoke to the customer, so there is nothing to summarise." : call.processing==="failed"?"Summary processing failed.":call.processing==="pending"?"Preparing the summary…":call.placeholder?"There is no summary because this call has no real transcript.":"No summary is available."}</p>}
 
       <dl className="mt-4 grid grid-cols-2 gap-2">
-        <div className="col-span-2">
-          <Fact label="Conversation tone">
-            <span className="mt-1 flex flex-wrap items-center gap-2" data-testid="ci-tone">
-              {startTone && endTone && startTone !== endTone && <>
-                <span className="sr-only">Start</span><MoodPill mood={startTone} />
-                <span aria-hidden className="text-muted-fg">→</span><span className="sr-only">End</span>
-              </>}
-              <MoodPill mood={call.mood ?? endTone} estimated={call.tone_estimated} />
-              {!endTone && call.sentiment != null && <span className="tabular text-xs font-normal text-muted-fg" title="Sentiment ranges from −1 to +1">
-                {call.sentiment > 0 ? "+" : ""}{call.sentiment.toFixed(2)}
-              </span>}
-            </span>
-          </Fact>
-        </div>
+        <Fact label="Conversation tone" wide>
+          <span className="mt-1 flex flex-wrap items-center gap-2" data-testid="ci-tone">
+            {startTone && endTone && startTone !== endTone && <>
+              <span className="sr-only">Start</span><MoodPill mood={startTone} />
+              <span aria-hidden className="text-muted-fg">→</span><span className="sr-only">End</span>
+            </>}
+            <MoodPill mood={call.mood ?? endTone} estimated={call.tone_estimated} />
+            {!endTone && call.sentiment != null && <span className="tabular text-xs font-normal text-muted-fg" title="Sentiment ranges from −1 to +1">
+              {call.sentiment > 0 ? "+" : ""}{call.sentiment.toFixed(2)}
+            </span>}
+          </span>
+        </Fact>
         {call.topic && !local && <Fact label="Subject">{call.topic}</Fact>}
         {(!local && call.disposition) && <Fact label="Result">{dispositionLabel(summary?.disposition ?? call.disposition)}</Fact>}
         <Fact label="Language">{languages.length ? languages.map(l => languageName(l!)).join(" · ") : languageName(call.language) ?? "–"}</Fact>
@@ -176,7 +177,7 @@ export function QualityPanel({ d, onEvidence }: { d: CallRecordData; onEvidence:
       </Panel>
     );
   }
-  if(d.call.placeholder||e.incomplete)return <Panel title="Quality score" testId="ci-quality" icon={<ClipboardCheck/>}><p className="text-sm">Incomplete evaluation · excluded from averages</p><p className="mt-2 text-xs text-muted-fg">{d.call.placeholder?"Legacy speech markers cannot support a review.":"Some criteria could not be evaluated. No reliable overall score is available."}</p></Panel>;
+  if(d.call.placeholder||e.incomplete)return <Panel title="Quality score" testId="ci-quality" icon={<ClipboardCheck/>}><p className="text-sm">Incomplete evaluation · excluded from averages</p><p className="mt-2 text-xs text-muted-fg">{d.call.placeholder?"This call has no real transcript to review.":"Some criteria could not be evaluated. No reliable overall score is available."}</p></Panel>;
   const tone = scoreTone({ pct: e.score_pct, passed: e.passed, auto_fail: e.auto_fail });
   const ringColor = { success: "hsl(var(--success))", info: "hsl(var(--info))", warning: "hsl(var(--warning))", danger: "hsl(var(--danger))" }[tone as "success" | "info" | "warning" | "danger"] ?? "var(--series-1)";
   const bySection = new Map<string, Answer[]>();
@@ -296,7 +297,7 @@ export function CustomerPanel({ d, tid, embedded }: { d: CallRecordData; tid: st
           <div className="truncate text-[14px] font-semibold" data-testid="ci-customer-name">{name}</div>
           <div className="truncate text-[12px] text-muted-fg">
             {[languageName(c.language) ? `Speaks ${languageName(c.language)}` : null,
-              c.since ? `customer since ${new Date(c.since).toLocaleDateString("en-GB", { month: "short", year: "numeric" })}` : null].filter(Boolean).join(" · ") || "Not in the customer list yet"}
+              c.since ? `customer since ${new Date(c.since).toLocaleDateString("en-GB", { timeZone: displayZone(), month: "short", year: "numeric" })}` : null].filter(Boolean).join(" · ") || "Not in the customer list yet"}
           </div>
         </div>
       </div>
@@ -382,12 +383,12 @@ export function JourneyPanel({ d, onSeek }: { d: CallRecordData; onSeek: (ms: nu
               <span className={cn("relative z-[1] inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full ring-4 ring-card", STEP_TONE[s.tone])}><I className="h-3 w-3" aria-hidden /></span>
               <span className="min-w-0 flex-1 text-[12.5px]">
                 <span className="flex items-baseline gap-2">
-                  <span className="min-w-0 flex-1 font-medium leading-snug">{s.title}</span>
+                  <span className="min-w-0 flex-1 font-medium leading-snug">{fromServer(s.title)}</span>
                   <button type="button" onClick={() => onSeek(off)} className="shrink-0 tabular text-[11px] text-muted-fg underline-offset-2 hover:text-primary hover:underline"
-                    aria-label={`Go to ${clock(off)} in the call`} title={new Date(s.at).toLocaleTimeString("en-GB")}>{clock(off)}</button>
+                    aria-label={`Go to ${clock(off)} in the call`} title={new Date(s.at).toLocaleTimeString("en-GB", { timeZone: displayZone() })}>{clock(off)}</button>
                 </span>
                 {(s.detail || s.seconds !== null) && (
-                  <span className="block leading-snug text-muted-fg">{[s.detail, s.seconds !== null && s.kind !== "start" && s.kind !== "end" ? shortDuration(s.seconds) : null].filter(Boolean).join(" · ")}</span>
+                  <span className="block leading-snug text-muted-fg">{[fromServer(s.detail), s.seconds !== null && s.kind !== "start" && s.kind !== "end" ? shortDuration(s.seconds) : null].filter(Boolean).join(" · ")}</span>
                 )}
               </span>
             </li>

@@ -1,0 +1,28 @@
+# Optional overlay for an existing installation with a private reverse proxy template.
+# Keep the certificate paths, addresses and trusted proxies in private/nginx.conf.
+# Combine with docker-compose.yml and set POSTGRES_MEM_LIMIT for the host size.
+# Use carrier-interface.yml for a dedicated SIP link and docker-compose.cloud.yml
+# for the separately supplied phone installer and audio assets.
+services:
+  postgres:
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-384MB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-1200MB}
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-200}
+    mem_limit: ${POSTGRES_MEM_LIMIT:-2g}
+  webphone:
+    volumes:
+      - type: bind
+        source: ./private/nginx.conf
+        target: /etc/nginx/templates/default.conf.template
+        read_only: true
+        bind:
+          create_host_path: false

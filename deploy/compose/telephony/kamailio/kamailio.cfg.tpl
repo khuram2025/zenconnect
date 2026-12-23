@@ -11,20 +11,37 @@
 #    on loopback. WebRTC (DTLS-SRTP) and TLS phones (SDES-SRTP) are bridged to plain RTP inside.
 #  - Topology hiding (topoh) on everything sent towards endpoints.
 #  - REGISTERs get a Path header, so FreeSWITCH reaches phones back through this edge.
+#  - Optional dedicated carrier interface (docs/carrier-interface.md, migration 050): only when the
+#    entrypoint defines WITH_CARRIER_IF (ZC_CARRIER_IPS set and the address present on the host). Then
+#    carrier-listen.cfg adds listeners on those addresses; trunks bound to one (Contact parameter zb) send
+#    signalling and RTP only from it, and the edge accepts traffic there only from the configured peers of
+#    an enabled bound trunk (anything else is dropped without an answer). Without it nothing changes.
 # __PLACEHOLDERS__ are filled in by the container entrypoint.
 
 ####### Global parameters #########
 debug=2
 log_stderror=yes
 log_facility=LOG_LOCAL0
-children=4
-tcp_children=4
+children=__CHILDREN__
+# 16 waits at the gate, the way to FreeSWITCH and 3 more tries there
+max_branches=20
+tcp_children=__TCP_CHILDREN__
 auto_aliases=no
+#!ifdef WITH_CARRIER_IF
+# named sockets: topoh masks with the address of the socket a message leaves on (mask_ip "")
+listen=udp:__SIP_IP__:5060 name "pub_udp"
+listen=tcp:__SIP_IP__:5060 name "pub_tcp"
+listen=tls:__SIP_IP__:5061 name "pub_tls"
+listen=tls:__SIP_IP__:8443 name "pub_wss"
+listen=tcp:127.0.0.1:8088 name "lo_ws"
+include_file "/etc/kamailio/carrier-listen.cfg"
+#!else
 listen=udp:__SIP_IP__:5060
 listen=tcp:__SIP_IP__:5060
 listen=tls:__SIP_IP__:5061
 listen=tls:__SIP_IP__:8443
 listen=tcp:127.0.0.1:8088
+#!endif
 enable_tls=yes
 tcp_accept_no_cl=yes
 tcp_connection_lifetime=3605
@@ -64,6 +81,7 @@ loadmodule "topoh.so"
 loadmodule "permissions.so"
 loadmodule "jsonrpcs.so"
 loadmodule "sipdump.so"
+loadmodule "async.so"
 modparam("sipdump", "enable", 1)
 modparam("sipdump", "mode", 2)
 event_route[sipdump:msg] {
@@ -92,6 +110,18 @@ modparam("pike", "remove_latency", 4)
 modparam("htable", "htable", "ipban=>size=8;autoexpire=300;")
 modparam("htable", "htable", "authfail=>size=8;autoexpire=600;")
 modparam("htable", "htable", "acctban=>size=8;autoexpire=600;")
+#!ifdef WITH_CARRIER_IF
+# carrier interface: one log line per dropped source per minute
+modparam("htable", "htable", "cdrop=>size=8;autoexpire=60;")
+#!endif
+
+# Gate for new calls while the phone system is updated (zenctl rollout, docs/adr/0045-updates-without-dropped-calls.md):
+# mode=hold: new calls wait here, with "100 Trying", for the seconds a part restarts; mode=refuse: new calls get
+# 503 so that the calls in progress can end. Emergency numbers (zcemerg, number@domain) pass "refuse".
+# Both expire by themselves, so an update that dies cannot leave the gate shut; the updater renews them.
+modparam("htable", "htable", "zcgate=>size=2;autoexpire=45;")
+modparam("htable", "htable", "zcemerg=>size=6;autoexpire=300;")
+modparam("async", "workers", 2)
 
 # Digest auth against PostgreSQL (role zen_kamailio, read-only, RLS policy edge_auth_read).
 modparam("auth", "secret", "__AUTH_SECRET__")
@@ -123,7 +153,12 @@ modparam("websocket", "keepalive_timeout", 30)
 
 # Topology hiding: Via/Record-Route/Contact of the inside are encoded towards endpoints.
 modparam("topoh", "mask_key", "__TOPOH_KEY__")
+#!ifdef WITH_CARRIER_IF
+# the carrier must see the carrier address, phones SIP_IP: mask with the outgoing socket's address
+modparam("topoh", "mask_ip", "")
+#!else
 modparam("topoh", "mask_ip", "__SIP_IP__")
+#!endif
 modparam("topoh", "mask_callid", 0)
 modparam("topoh", "event_mode", 1)
 
@@ -208,10 +243,73 @@ request_route {
 		exit;
 	}
 
-	if (is_method("INVITE")) route(RTP_TO_PBX);
 	if ((proto == WS || proto == WSS) && is_method("INVITE|SUBSCRIBE|REFER")) add_contact_alias();
+	route(TO_PBX);
+}
+
+# A new request for FreeSWITCH, from a phone or a carrier.
+route[TO_PBX] {
+	if (is_method("INVITE")) {
+		route(GATE);
+		if (!route(RTP_TO_PBX)) {
+			# RTPEngine is out of ports or down: say so now instead of connecting a call without audio
+			xlog("L_ERR", "ZEN-NOMEDIA no audio relay for $fu -> $ru ($ci)\n");
+			append_to_reply("Retry-After: 30\r\n");
+			send_reply("503", "No audio channel available");
+			exit;
+		}
+		t_on_failure("PBX_SILENT");
+	}
 	$du = "sip:__SIP_IP__:__FS_PORT__";
 	route(RELAY);
+}
+
+route[GATE] {
+	if ($sht(zcgate=>mode) == $null) return;
+	# No answer at all: this edge restarts in a moment, and the phone repeats the request until
+	# the new one answers. (A held call would be lost with this process.)
+	if ($sht(zcgate=>mode) == "silent") exit;
+	if ($sht(zcgate=>mode) == "refuse") {
+		$var(em) = $rU + "@" + $rd;
+		# with one digit in front, for companies that dial 9 or 0 for a line
+		$var(em1) = $(rU{s.substr,1,0}) + "@" + $rd;
+		if ($sht(zcemerg=>$var(em)) != $null || $sht(zcemerg=>$var(em1)) != $null) return;
+		append_to_reply("Retry-After: 120\r\n");
+		send_reply("503", "Update in progress");
+		exit;
+	}
+	if ($avp(held) == $null) $avp(held) = 0;
+	$avp(held) = $avp(held) + 1;
+	# Each wait uses up one of the call's branches (max_branches): 5 of 1 s, then 11 of 3 s, 38 s in all.
+	if ($avp(held) > 16) {
+		append_to_reply("Retry-After: 30\r\n");
+		send_reply("503", "Update in progress");
+		exit;
+	}
+	if ($avp(held) > 5) async_route("HELD", "3");
+	else async_route("HELD", "1");
+	exit;
+}
+
+route[HELD] {
+	route(TO_PBX);
+}
+
+# FreeSWITCH did not answer at all (it is restarting): ask again, up to 15 s more. A refusal is passed on.
+failure_route[PBX_SILENT] {
+	if (t_is_canceled()) exit;
+	if (t_branch_timeout() && !t_any_replied()) {
+		if ($avp(pbxtry) == $null) $avp(pbxtry) = 0;
+		if ($avp(pbxtry) < 3) {
+			$avp(pbxtry) = $avp(pbxtry) + 1;
+			$du = "sip:__SIP_IP__:__FS_PORT__";
+			t_on_failure("PBX_SILENT");
+			t_on_reply("RTP_REPLY");
+			t_relay();
+			exit;
+		}
+		rtpengine_delete();
+	}
 }
 
 # WebSocket client relayed by the web console's TLS proxy (nginx on the host, 127.0.0.1 -> :8088)
@@ -222,12 +320,15 @@ route[VIA_PROXY] {
 
 # The trunk's tag (pbx-provisioner edge_tag): disabled:<id>, noinbound:<id>, or <id>[|flags]
 # with R = the carrier may transfer (REFER), N = no INVITE with Replaces, S = calls must offer SRTP.
+# A trunk bound to a carrier interface (050) has @<local address> at the end of its tag.
 route[TRUNK_TAG] {
-	$var(tid) = $avp(trunk_tag);
+	$var(tt) = $avp(trunk_tag);
+	if ($var(tt) =~ "@") $var(tt) = $(var(tt){s.select,0,@});
+	$var(tid) = $var(tt);
 	$var(tfl) = "";
-	if ($avp(trunk_tag) =~ "\|") {
-		$var(tid) = $(avp(trunk_tag){s.select,0,|});
-		$var(tfl) = $(avp(trunk_tag){s.select,1,|});
+	if ($var(tt) =~ "\|") {
+		$var(tid) = $(var(tt){s.select,0,|});
+		$var(tfl) = $(var(tt){s.select,1,|});
 	}
 }
 
@@ -258,15 +359,28 @@ route[CARRIER] {
 		sl_send_reply("488", "SRTP required");
 		exit;
 	}
+#!ifdef WITH_CARRIER_IF
+	# a bound trunk's media may only come from its media networks (grp 2): the carrier interface has
+	# routes to nothing else
+	if ($avp(trunk_tag) =~ "@" && has_body("application/sdp")) {
+		route(CARRIER_MEDIA_OK);
+		if ($var(media_ok) != 1) {
+			xlog("L_WARN", "ZEN-CARRIER-MEDIA trunk $var(tid): media address $sdp(c:ip) not allowed, refused\n");
+			sl_send_reply("488", "Media address not allowed");
+			exit;
+		}
+	}
+#!endif
 	append_hf("X-Zen-Trunk: $var(tid)\r\n");
 	# the first Diversion number, for the DID lookup when neither the request URI nor To holds the DID
 	if (is_present_hf("Diversion")) {
 		$var(dv) = $(hdr(Diversion){re.subst,/^[^<]*<?(sips?|tel):([^@;>]+).*$/\2/});
 		if ($var(dv) =~ "^\+?[0-9]{3,16}$") append_hf("X-Zen-Diversion: $var(dv)\r\n");
 	}
-	route(RTP_TO_PBX);
-	$du = "sip:__SIP_IP__:__FS_PORT__";
-	route(RELAY);
+#!ifdef WITH_CARRIER_IF
+	if ($Ri != "__SIP_IP__") force_send_socket(udp:__SIP_IP__:5060);
+#!endif
+	route(TO_PBX);
 }
 
 # A trunk's REGISTER (FreeSWITCH gateway -> carrier, ADR 0014): the carrier must send calls to this
@@ -286,6 +400,8 @@ route[PBX_REGISTER] {
 		$var(hp) = $avp(zt_pub);
 		if (!($var(hp) =~ ":")) $var(hp) = $var(hp) + ":" + $var(p);
 	}
+	# a trunk bound to a carrier interface: the carrier sends calls to that address
+	if ($avp(zt_bind) != $null && $avp(zt_bind) != "") $var(hp) = $avp(zt_bind) + ":" + $var(p);
 	if ($var(cu) != $null && $var(cu) != "" && $ct != "*") {
 		$var(gw) = $(var(cu){uri.param,gw});
 		remove_hf("Contact");
@@ -302,6 +418,10 @@ route[PBX_REGISTER] {
 # No reply from the carrier: say so (FreeSWITCH reports the reason; pbx-control adds the host).
 # t_reply does not expand variables in the reason, hence fixed words.
 failure_route[PBX_REGISTER_FAILED] {
+#!ifdef WITH_CARRIER_IF
+	# a bound trunk's next static peer when this one did not answer
+	if (route(CARRIER_NEXT_PEER)) exit;
+#!endif
 	# a reply from the carrier (401, 403...) goes to FreeSWITCH as it is
 	if (t_check_status("477|478")) {
 		if ($avp(reg_transport) == "tls") {
@@ -325,9 +445,12 @@ failure_route[PBX_REGISTER_FAILED] {
 # FreeSWITCH -> carrier (a trunk gateway's REGISTER or call): the gateway's Contact carries the edge's
 # per-trunk options (pbx-provisioner render.trunk_opts): zt trunk, zh next hop host~port~transport,
 # zv=1 verify the carrier's TLS certificate, zs SRTP off|offer|required, zp public address.
+# zb local carrier interface address (050): signalling and RTP leave only from it, zh is then the first
+# static peer and za the others (peer~peer), and the SNI stays the trunk's host name.
 route[TRUNK_OPTS] {
 	$avp(zt_srtp) = $null;
 	$avp(zt_pub) = $null;
+	$avp(zt_bind) = $null;
 	if (!is_method("INVITE|REGISTER|OPTIONS")) return;
     if ($ct != $null && $ct != "*") {
         $var(zcg) = $(ct{nameaddr.uri});
@@ -340,11 +463,25 @@ route[TRUNK_OPTS] {
 	if ($var(cu) == $null || $var(cu) == "" || $(var(cu){uri.param,zt}) == "") return;
 	$avp(zt_srtp) = $(var(cu){uri.param,zs});
 	$avp(zt_pub) = $(var(cu){uri.param,zp});
+	$avp(zt_bind) = $(var(cu){uri.param,zb});
 	$var(zh) = $(var(cu){uri.param,zh});
 	$var(sni) = $rd;
 	if ($var(zh) != "") {
 		$var(sni) = $(var(zh){s.select,0,~});
 		$du = "sip:" + $var(sni) + ":" + $(var(zh){s.select,1,~}) + ";transport=" + $(var(zh){s.select,2,~});
+	}
+	if ($avp(zt_bind) != "") {
+		$var(sni) = $rd;
+#!ifdef WITH_CARRIER_IF
+		route(CARRIER_OUT);
+#!else
+		# never send a bound trunk's traffic from the phone system address
+		xlog("L_ERR", "ZEN-CARRIER-OUT $rm: trunk bound to $avp(zt_bind) but no carrier interface is enabled, refused\n");
+		sl_send_reply("503", "Carrier interface not enabled");
+		exit;
+#!endif
+	} else {
+		$avp(zt_bind) = $null;
 	}
 	if ($(var(cu){uri.param,zv}) == "1") {
 		# TLS client profile zc-verify (tls.cfg): the carrier's certificate must chain to a public CA;
@@ -354,7 +491,7 @@ route[TRUNK_OPTS] {
 	}
 	if (is_method("INVITE")) {
 		# the options are for the edge only: the carrier gets the gateway's Contact without them
-		$var(cc) = $(var(cu){re.subst,/;z[thvsp]=[^;>]*//g});
+		$var(cc) = $(var(cu){re.subst,/;z[thvspba]=[^;>]*//g});
 		remove_hf("Contact");
 		append_hf("Contact: <$var(cc)>\r\n");
 	}
@@ -366,6 +503,9 @@ route[FROM_PBX] {
 }
 
 route[REQINIT] {
+#!ifdef WITH_CARRIER_IF
+	route(CARRIER_GATE);
+#!endif
 	# Banned sources are dropped silently.
 	if ($sht(ipban=>$si) != $null) {
 		exit;
@@ -479,13 +619,19 @@ route[WITHINDLG] {
 # FreeSWITCH gets plain RTP from RTPEngine on loopback.
 # Note: RTPEngine wants the answer's direction= pair in the reverse order of the offer's.
 route[RTP_TO_PBX] {
-	if (!has_body("application/sdp")) return;
+	if (!has_body("application/sdp")) return 1;
 	$avp(rtpcommon) = "trust-address replace-origin replace-session-connection";
-	$avp(rtpanswer) = "direction=priv direction=pub " + $avp(rtpcommon);
+	# the outside leg's RTPEngine interface: pub, or the carrier interface the request came in on
+	$var(side) = "pub";
+#!ifdef WITH_CARRIER_IF
+	if ($Ri != "__SIP_IP__" && $Ri != "127.0.0.1") $var(side) = "car-" + $Ri;
+#!endif
+	$avp(rtpanswer) = "direction=priv direction=" + $var(side) + " " + $avp(rtpcommon);
 	# browsers: one telephone-event (8000) per call; see RTP_FROM_PBX
 	if (proto == WS || proto == WSS) $avp(rtpcommon) = $avp(rtpcommon) + " codec-strip=telephone-event/48000";
-	rtpengine_offer("direction=pub direction=priv $avp(rtpcommon) ICE=remove rtcp-mux-demux transport-protocol=RTP/AVP");
 	t_on_reply("RTP_REPLY");
+	if (!rtpengine_offer("direction=$var(side) direction=priv $avp(rtpcommon) ICE=remove rtcp-mux-demux transport-protocol=RTP/AVP")) return -1;
+	return 1;
 }
 
 # FreeSWITCH -> endpoint offer: match what the endpoint registered with.
@@ -493,6 +639,30 @@ route[RTP_FROM_PBX] {
 	if (!has_body("application/sdp")) return;
 	$avp(rtpcommon) = "trust-address replace-origin replace-session-connection";
 	$avp(rtpanswer) = "direction=pub direction=priv " + $avp(rtpcommon);
+#!ifdef WITH_CARRIER_IF
+	# towards a carrier interface: a new call out a bound trunk (zb), or in-dialog where the double
+	# Record-Route made loose_route() pick the carrier socket
+	$var(cif) = "";
+	if ($avp(zt_bind) != $null && $avp(zt_bind) != "") {
+		$var(cif) = $avp(zt_bind);
+	} else if ($fs != $null && $fs != "") {
+		$var(cif) = $(fs{s.select,1,:});
+		if ($var(cif) == "__SIP_IP__" || $var(cif) == "127.0.0.1") $var(cif) = "";
+	}
+	if ($var(cif) != "") {
+		$var(side) = "car-" + $var(cif);
+		$avp(rtpcommon) = "trust-address replace-origin replace-session-connection";
+		$avp(rtpanswer) = "direction=" + $var(side) + " direction=priv " + $avp(rtpcommon);
+		$var(tp) = "RTP/AVP";
+		$var(osrtp) = "";
+		if ($avp(zt_srtp) == "required") $var(tp) = "RTP/SAVP";
+		if ($avp(zt_srtp) == "offer") $var(osrtp) = " OSRTP-offer";
+		rtpengine_offer("direction=priv direction=$var(side) $avp(rtpcommon) transport-protocol=$var(tp)$var(osrtp)");
+		route(HIDE_SDP);
+		t_on_reply("RTP_REPLY");
+		return;
+	}
+#!endif
 	if ($avp(zt_srtp) != $null && $avp(zt_srtp) != "") {
 		# a call out a trunk: off = RTP, offer = SRTP if the carrier takes it (OSRTP), required = SRTP
 		if ($avp(zt_pub) =~ "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$") $avp(rtpcommon) = $avp(rtpcommon) + " media-address=" + $avp(zt_pub);
@@ -525,6 +695,22 @@ route[HIDE_SDP] {
 }
 
 onreply_route[RTP_REPLY] {
+#!ifdef WITH_CARRIER_IF
+	# a carrier's answer on a carrier interface: its media address must be one of the trunk's networks
+	if ($Ri != "__SIP_IP__" && $Ri != "127.0.0.1" && has_body("application/sdp") && status =~ "^(18[0-9]|2[0-9][0-9])$") {
+		$avp(trunk_tag) = $null;
+		if (allow_source_address("1")) {
+			route(TRUNK_TAG);
+			route(CARRIER_MEDIA_OK);
+		} else {
+			$var(media_ok) = 0;
+		}
+		if ($var(media_ok) != 1) {
+			xlog("L_WARN", "ZEN-CARRIER-MEDIA answer from $si with media address $sdp(c:ip) not allowed, dropped\n");
+			drop;
+		}
+	}
+#!endif
 	if ((proto == WS || proto == WSS) && status =~ "^(18[0-9]|2[0-9][0-9])$") add_contact_alias();
 	if (has_body("application/sdp") && status =~ "^(18[0-9]|2[0-9][0-9])$") {
 		rtpengine_answer("$avp(rtpanswer)");
@@ -546,6 +732,129 @@ route[RELAY] {
 	}
 	exit;
 }
+
+#!ifdef WITH_CARRIER_IF
+# ---- Dedicated carrier interface (050, docs/carrier-interface.md) ----
+# Every request: on a carrier socket only an enabled bound trunk's peers, bound to that very address,
+# get anywhere; anything else is dropped without an answer (no 403/407 for scanners). On the phone side
+# a bound trunk's peer is never taken for a carrier.
+route[CARRIER_GATE] {
+	$avp(trunk_tag) = $null;
+	if ($Ri == "__SIP_IP__" || $Ri == "127.0.0.1") {
+		if (allow_source_address("1") && $avp(trunk_tag) =~ "@") {
+			route(CARRIER_DROP_LOG);
+			exit;
+		}
+		$avp(trunk_tag) = $null;
+		return;
+	}
+	if (!allow_source_address("1")) {
+		route(CARRIER_DROP_LOG);
+		exit;
+	}
+	if (!($avp(trunk_tag) =~ "@") || $(avp(trunk_tag){s.select,1,@}) != $Ri || $avp(trunk_tag) =~ "^disabled:") {
+		route(CARRIER_DROP_LOG);
+		exit;
+	}
+}
+
+route[CARRIER_DROP_LOG] {
+	if ($sht(cdrop=>$si) == $null) {
+		$sht(cdrop=>$si) = 1;
+		xlog("L_NOTICE", "ZEN-CARRIER-DROP $rm from $si:$sp on $Ri:$Rp (not a peer of a trunk bound to this address)\n");
+	}
+}
+
+# $var(media_ok) = 1 when the SDP connection address is in the trunk's media networks (grp 2, tag = $var(tid))
+route[CARRIER_MEDIA_OK] {
+	$var(media_ok) = 0;
+	$var(keep_tag) = $avp(trunk_tag);
+	$var(cip) = $sdp(c:ip);
+	if ($var(cip) != $null && $var(cip) != "" && allow_address("2", "$var(cip)", "0")) {
+		if ($avp(trunk_tag) == $var(tid)) $var(media_ok) = 1;
+	}
+	$avp(trunk_tag) = $var(keep_tag);
+}
+
+# FreeSWITCH -> carrier through a bound trunk: force the carrier socket; if this edge has no such
+# socket, refuse rather than let the message leave from another address.
+route[CARRIER_OUT] {
+	$var(ctp) = $(var(zh){s.select,2,~});
+	if ($var(zh) == "" || !($(var(zh){s.select,0,~}) =~ "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$")) {
+		xlog("L_ERR", "ZEN-CARRIER-OUT $rm: bound trunk without a static peer, refused\n");
+		sl_send_reply("503", "Carrier peer not configured");
+		exit;
+	}
+	if ($var(ctp) == "" || $var(ctp) == "0") $var(ctp) = "udp";
+	$var(cport) = "5060";
+	if ($var(ctp) == "tls") $var(cport) = "5061";
+	$avp(zt_fs) = $var(ctp) + ":" + $avp(zt_bind) + ":" + $var(cport);
+	$fs = $avp(zt_fs);
+	if ($fs != $avp(zt_fs)) {
+		xlog("L_ERR", "ZEN-CARRIER-OUT $rm: no carrier socket $avp(zt_fs) on this edge, refused\n");
+		sl_send_reply("503", "Carrier interface not available");
+		exit;
+	}
+	$avp(zt_peer_port) = $(var(zh){s.select,1,~});
+	$avp(zt_alt) = $(var(cu){uri.param,za});
+	if (is_method("INVITE")) t_on_failure("CARRIER_INVITE_FAILED");
+	if (is_method("REGISTER")) {
+		# topology hiding (topoh) leaves REGISTER alone: keep FreeSWITCH's Via (SIP_IP:5070) away from the
+		# carrier and put it back on the replies. rport goes first (and the change is applied), or the core
+		# would add received/rport to a Via that is no longer there.
+		$avp(zt_via) = $hdr(Via);
+		subst_hf("Via", "/;rport(=[0-9]*)?//", "f");
+		if (!msg_apply_changes()) {
+			sl_send_reply("500", "Cannot prepare REGISTER");
+			exit;
+		}
+		remove_hf("Via");
+		t_on_reply("CARRIER_REGISTER_REPLY");
+	}
+}
+
+onreply_route[CARRIER_REGISTER_REPLY] {
+	if ($avp(zt_via) != $null && $avp(zt_via) != "") insert_hf("Via: $avp(zt_via)\r\n");
+}
+
+# The next static peer of a bound trunk when this one did not answer at all (timeout, or the
+# connection failed). Returns 1 when the request was sent again.
+route[CARRIER_NEXT_PEER] {
+	if ($avp(zt_bind) == $null || $avp(zt_alt) == $null || $avp(zt_alt) == "") return -1;
+	if (t_any_replied() && !t_check_status("477|478")) return -1;
+	if (!t_branch_timeout() && !t_check_status("477|478")) return -1;
+	$var(next) = $(avp(zt_alt){s.select,0,~});
+	if ($avp(zt_alt) =~ "~") {
+		$avp(zt_alt) = $(avp(zt_alt){re.subst,/^[^~]*~//});
+	} else {
+		$avp(zt_alt) = "";
+	}
+	$du = "sip:" + $var(next) + ":" + $avp(zt_peer_port) + ";transport=" + $(avp(zt_fs){s.select,0,:});
+	$fs = $avp(zt_fs);
+	xlog("L_NOTICE", "ZEN-CARRIER-NEXT $rm to $var(next) (previous peer did not answer)\n");
+	if (is_method("INVITE")) {
+		t_on_failure("CARRIER_INVITE_FAILED");
+	} else {
+		t_on_failure("PBX_REGISTER_FAILED");
+		t_on_reply("CARRIER_REGISTER_REPLY");
+	}
+	if (!t_relay()) return -1;
+	return 1;
+}
+
+failure_route[CARRIER_INVITE_FAILED] {
+	if (t_is_canceled()) exit;
+	if (route(CARRIER_NEXT_PEER)) exit;
+}
+
+# Replies on a carrier socket only from the peers of a bound trunk.
+reply_route {
+	if ($Ri != "__SIP_IP__" && $Ri != "127.0.0.1" && !allow_source_address("1")) {
+		xlog("L_NOTICE", "ZEN-CARRIER-DROP reply from $si:$sp on $Ri (not a peer)\n");
+		drop;
+	}
+}
+#!endif
 
 # Topology hiding applies only to what goes to endpoints, not to FreeSWITCH.
 event_route[topoh:msg-outgoing] {

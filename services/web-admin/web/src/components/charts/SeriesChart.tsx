@@ -36,12 +36,12 @@ function niceMax(v: number) {
   return v;
 }
 
-export function SeriesChart({ labels, series, type, height = 220, unit }: { labels: string[]; series: Series[]; type: "line" | "bar"; height?: number; unit?: string }) {
+export function SeriesChart({ labels, series, type, height = 220, unit, top }: { labels: string[]; series: Series[]; type: "line" | "bar"; height?: number; unit?: string; /** The least the axis reaches, for example 100 for a share of something. */ top?: number }) {
   const [hover, setHover] = useState<number | null>(null);
   // One y-axis, so one unit: series in another unit than the first are left to the table.
   const shown = series.filter((s) => (s.unit ?? "") === (series[0]?.unit ?? "")).slice(0, 6);
   const all = shown.flatMap((s) => s.values.filter((v): v is number => v !== null));
-  const max = niceMax(Math.max(0, ...all));
+  const max = niceMax(Math.max(top ?? 0, ...all));
   const ticks = [0, max / 2, max];
   const n = Math.max(1, labels.length);
   const u = unit ?? shown[0]?.unit;

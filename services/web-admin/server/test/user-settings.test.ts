@@ -108,8 +108,8 @@ suite("user profile and extension call settings (migration 023)", () => {
 
   it("keeps settings inside their company", async () => {
     const boss = client(h.app);
-    await root.post(`/tenants/${globex}/users`, { email: "boss@globex.test", display_name: "Boss", roles: ["tenant_admin"], password: "Globex-Passw0rd!" });
-    expect((await boss.login("boss@globex.test", "Globex-Passw0rd!")).status).toBe(200);
+    await root.post(`/tenants/${globex}/users`, { email: "boss@globex.test", display_name: "Boss", roles: ["tenant_admin"], password: "Harbour-Passw0rd!" });
+    expect((await boss.login("boss@globex.test", "Harbour-Passw0rd!")).status).toBe(200);
     expect((await boss.get(`/tenants/${acme}/extensions/${ext}/settings`)).status).toBe(404);
     expect((await boss.get(`/tenants/${globex}/extensions/${ext}/settings`)).status).toBe(404);
     expect((await boss.put(`/tenants/${globex}/extensions/${ext}/settings`, { ring_seconds: 10 })).status).toBe(404);
@@ -118,9 +118,9 @@ suite("user profile and extension call settings (migration 023)", () => {
   });
 
   it("agents cannot change call settings", async () => {
-    await root.post(`/tenants/${acme}/users/${user}/reset_password`, { password: "Agent-1" });
+    await root.post(`/tenants/${acme}/users/${user}/reset_password`, { password: "Red-Brick-17" });
     const agent = client(h.app);
-    expect((await agent.login("sara@acme.test", "Agent-1")).status).toBe(200);
+    expect((await agent.login("sara@acme.test", "Red-Brick-17")).status).toBe(200);
     expect((await agent.put(`/tenants/${acme}/extensions/${ext}/settings`, { ring_seconds: 10 })).status).toBe(403);
   });
 

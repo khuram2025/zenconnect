@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalJWKSet, jwtVerify } from "jose";
+import { parseKeyRing } from "../src/lib/at-rest.js";
 import { ADMIN_URL, bootstrapAdmin, client, freshDatabase, linkDir, linkFile, makeApp } from "./helpers.js";
 
 const suite = ADMIN_URL ? describe : describe.skip;
@@ -108,15 +109,15 @@ suite("web-admin API against PostgreSQL with RLS", () => {
 
     // A linked user's sign-in password can be set to a custom one too, and they can then change it themselves.
     const u = await root.post(`/tenants/${acme}/users`, { email: "custom@acme.test", display_name: "Custom", roles: ["agent"], sip_subscriber_id: id });
-    expect((await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`, { password: "abcd" })).status).toBe(422);
-    const set = await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`, { password: "hello" });
+    expect((await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`, { password: "hello" })).status).toBe(422);
+    const set = await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`, { password: "Blue-Kettle-81" });
     expect(set.status).toBe(200);
     expect(set.body).toEqual({ custom: true });
     const person = client(h.app);
-    expect((await person.login("custom@acme.test", "hello")).status).toBe(200);
-    expect((await person.post("/auth/password", { current_password: "hello", new_password: "four" })).status).toBe(422);
-    expect((await person.post("/auth/password", { current_password: "hello", new_password: "five5" })).status).toBe(204);
-    expect((await client(h.app).login("custom@acme.test", "five5")).status).toBe(200);
+    expect((await person.login("custom@acme.test", "Blue-Kettle-81")).status).toBe(200);
+    expect((await person.post("/auth/password", { current_password: "Blue-Kettle-81", new_password: "five5" })).status).toBe(422);
+    expect((await person.post("/auth/password", { current_password: "Blue-Kettle-81", new_password: "Green-Lamp-42" })).status).toBe(204);
+    expect((await client(h.app).login("custom@acme.test", "Green-Lamp-42")).status).toBe(200);
     expect((await root.post(`/tenants/${acme}/users/${u.body.id}/reset_password`)).body.initial_password).toMatch(/^[A-Za-z0-9]{16}$/);
 
     await root.del(`/tenants/${acme}/users/${u.body.id}`);
@@ -129,7 +130,7 @@ suite("web-admin API against PostgreSQL with RLS", () => {
     expect(u.status).toBe(201);
     expect(u.body.email).toBe("agent@acme.test");
     expect(u.body.extension).toBe("1001");
-    await root.post(`/tenants/${globex}/users`, { email: "boss@globex.test", display_name: "Globex Admin", roles: ["tenant_admin"], password: "Globex-Passw0rd!" });
+    await root.post(`/tenants/${globex}/users`, { email: "boss@globex.test", display_name: "Globex Admin", roles: ["tenant_admin"], password: "Harbour-Passw0rd!" });
 
     const agent = client(h.app);
     expect((await agent.login("agent@acme.test", u.body.initial_password)).status).toBe(200);
@@ -145,7 +146,7 @@ suite("web-admin API against PostgreSQL with RLS", () => {
 
   it("keeps tenant admins inside their tenant", async () => {
     const g = client(h.app);
-    expect((await g.login("boss@globex.test", "Globex-Passw0rd!")).status).toBe(200);
+    expect((await g.login("boss@globex.test", "Harbour-Passw0rd!")).status).toBe(200);
     const users = await g.get(`/tenants/${globex}/users`);
     expect(users.body.items.map((u: any) => u.email)).toEqual(["boss@globex.test"]);
     expect((await g.get(`/tenants/${acme}/users`)).status).toBe(404);
@@ -183,8 +184,8 @@ suite("web-admin API against PostgreSQL with RLS", () => {
 
   it("disabling a user ends their session on the next request", async () => {
     const c = client(h.app);
-    await root.post(`/tenants/${acme}/users`, { email: "temp@acme.test", display_name: "Temp", roles: ["agent"], password: "Temp-Passw0rd!" });
-    expect((await c.login("temp@acme.test", "Temp-Passw0rd!")).status).toBe(200);
+    await root.post(`/tenants/${acme}/users`, { email: "temp@acme.test", display_name: "Temp", roles: ["agent"], password: "Brief-Passw0rd!" });
+    expect((await c.login("temp@acme.test", "Brief-Passw0rd!")).status).toBe(200);
     expect((await c.get("/auth/me")).status).toBe(200);
     const id = (await dbi.admin.query("SELECT id FROM web_users WHERE email = 'temp@acme.test'")).rows[0].id;
     expect((await root.patch(`/tenants/${acme}/users/${id}`, { disabled: true })).status).toBe(200);
@@ -239,8 +240,8 @@ suite("web-admin API against PostgreSQL with RLS", () => {
   });
 
   it("ends a bearer session when the user is disabled", async () => {
-    await root.post(`/tenants/${acme}/users`, { email: "gone@acme.test", display_name: "Gone", roles: ["agent"], password: "Gone-Passw0rd!" });
-    const r = await h.app.inject({ method: "POST", url: "/api/v1/auth/token", headers: { "x-requested-with": "zenconnect" }, payload: { email: "gone@acme.test", password: "Gone-Passw0rd!", client: "android" } });
+    await root.post(`/tenants/${acme}/users`, { email: "gone@acme.test", display_name: "Gone", roles: ["agent"], password: "Left-Passw0rd!" });
+    const r = await h.app.inject({ method: "POST", url: "/api/v1/auth/token", headers: { "x-requested-with": "zenconnect" }, payload: { email: "gone@acme.test", password: "Left-Passw0rd!", client: "android" } });
     const auth = { authorization: `Bearer ${JSON.parse(r.body).access_token}` };
     expect((await h.app.inject({ url: "/api/v1/auth/me", headers: auth })).statusCode).toBe(200);
     const id = (await dbi.admin.query("SELECT id FROM web_users WHERE email = 'gone@acme.test'")).rows[0].id;
@@ -281,9 +282,9 @@ suite("live wallboard and agent desktop (simulated)", () => {
       await root.post(`/tenants/${tid}/extensions`, { extension: e, display_name: n });
     }
     const ext = (await root.get(`/tenants/${tid}/extensions`)).body.items[0];
-    await root.post(`/tenants/${tid}/users`, { email: "alice@acme.test", display_name: "Alice", roles: ["agent"], sip_subscriber_id: ext.id, password: "Alice-Passw0rd!" });
+    await root.post(`/tenants/${tid}/users`, { email: "alice@acme.test", display_name: "Alice", roles: ["agent"], sip_subscriber_id: ext.id, password: "Agent-One-Passw0rd!" });
     alice = client(h.app);
-    await alice.login("alice@acme.test", "Alice-Passw0rd!");
+    await alice.login("alice@acme.test", "Agent-One-Passw0rd!");
     rootC = root;
   });
   afterAll(async () => {
@@ -291,8 +292,16 @@ suite("live wallboard and agent desktop (simulated)", () => {
     await dbi?.drop();
   });
 
+  it("shows an agent colleagues' states, but no queue they do not answer", async () => {
+    const s = await alice.get(`/tenants/${tid}/live/snapshot`);
+    expect(s.status).toBe(200);
+    expect(s.body.agents.map((a: any) => a.extension)).toEqual(["1001", "1002", "1003", "1004"]);
+    expect(s.body.queues).toEqual([]);
+    for (const c of s.body.calls) expect(c.agent_extension).toBe("1001");
+  });
+
   it("returns a warmed-up snapshot with queues and agents", async () => {
-    const c = alice;
+    const c = rootC;
     const s = await c.get(`/tenants/${tid}/live/snapshot`);
     expect(s.status).toBe(200);
     expect(s.body.simulated).toBe(true);
@@ -318,6 +327,17 @@ suite("live wallboard and agent desktop (simulated)", () => {
     const db = (await dbi.admin.query("SELECT ha1 FROM sip_subscribers WHERE username = '1001' AND domain = 'acme.test'")).rows[0];
     expect(r.body).toMatchObject({ extension: "1001", sip_domain: "acme.test", ha1: String(db.ha1).trim() });
     expect(r.body.password).toBeUndefined();
+    // The media relay is offered only when one is set up, with a login of its own for each person.
+    expect(r.body).not.toHaveProperty("ice_servers");
+    h.cfg.turn = { urls: ["turn:relay.test:3478"], secret: "test-relay-secret" };
+    try {
+      const [ice] = (await c.get(`/tenants/${tid}/agent/sip`)).body.ice_servers;
+      expect(ice.urls).toEqual(["turn:relay.test:3478"]);
+      expect(ice.username).toMatch(/^\d{10}:[0-9a-f-]{36}$/);
+      expect(JSON.stringify(ice)).not.toContain("test-relay-secret");
+    } finally {
+      h.cfg.turn = null;
+    }
     // A platform admin with no extension of their own gets nothing, even in this tenant.
     const root = rootC;
     expect((await root.get(`/tenants/${tid}/agent/sip`)).status).toBe(422);
@@ -627,6 +647,24 @@ suite("live wallboard and agent desktop (simulated)", () => {
       expect((await alice.get(url("999999"))).status).toBe(404);
       expect((await alice.get(`/tenants/${tid}/cdrs/abc/recording`)).status).toBe(404);
       expect((await client(h.app).get(url(own))).status).toBe(401);
+
+      // Encrypted by the recordings service (docs/adr/0167): the same audio, ranges and rules; without the key, a clear answer.
+      const v = JSON.parse(readFileSync(new URL("../../../recordings/internal/recfile/testdata/vector.json", import.meta.url), "utf8"));
+      const audio = Buffer.from("ZenConnect recording. ".repeat(4000));
+      mkdirSync(join(dir, "acme.test", "20261222"), { recursive: true });
+      writeFileSync(join(dir, v.Rel), Buffer.from(v.File, "base64"));
+      const enc = await cdr(`${fsDir}/${v.Rel}`, "+97150000", "1001");
+      expect((await alice.get(url(enc))).body.code).toBe("recording_locked");
+      h.cfg.recordingKeys = parseKeyRing(v.Keys, "RECORDING_KEYS");
+      const whole = await alice.get(url(enc));
+      expect([whole.status, whole.headers["content-length"]]).toEqual([200, String(audio.length)]);
+      expect(Buffer.compare(whole.body, audio)).toBe(0);
+      const mid = await alice.get(url(enc), { range: "bytes=65500-65599" });
+      expect([mid.status, mid.headers["content-range"]]).toEqual([206, `bytes 65500-65599/${audio.length}`]);
+      expect(Buffer.compare(mid.body, audio.subarray(65_500, 65_600))).toBe(0);
+      expect((await alice.get(url(enc), { range: `bytes=${audio.length}-` })).status).toBe(416);
+      writeFileSync(join(dir, v.Rel), Buffer.from(v.File, "base64").subarray(0, 5000));
+      expect((await alice.get(url(enc))).body.code).toBe("recording_damaged");
 
       // A supervisor-level user (the platform admin here) hears any call in the tenant.
       const root = rootC;

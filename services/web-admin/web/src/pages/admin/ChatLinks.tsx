@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -95,7 +96,7 @@ export function ChatLinksSection({ tid, isAdmin, accounts }: { tid: string; isAd
                         {isAdmin && <Switch checked={l.published} onCheckedChange={() => publish.mutate(l)} />}
                         {l.live ? <Badge tone="success">Published</Badge> : l.published ? <Badge tone="warning">Expired</Badge> : <Badge>Private</Badge>}
                       </div>
-                      {l.expires_at && <div className="mt-0.5 text-[11.5px] text-muted-fg">Until {new Date(l.expires_at).toLocaleDateString()}</div>}
+                      {l.expires_at && <div className="mt-0.5 text-[11.5px] text-muted-fg">Until {new Date(l.expires_at).toLocaleDateString(undefined, { timeZone: displayZone() })}</div>}
                     </Td>
                     {isAdmin && (
                       <Td>

@@ -1,5 +1,6 @@
 // Directory sync over SCIM 2.0 (build plan P6-05, migration 117, ADR 0035 s13). Server: routes/directory.ts and
 // public/scim.ts. Microsoft Entra ID or Okta create, change and disable people; their groups can set roles.
+import { displayZone } from "@/lib/zone";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -77,7 +78,7 @@ export function DirectorySyncCard({ tid, readOnly = false }: { tid: string; read
                 <p className={d.keys_with_scope ? "text-muted-fg" : "text-danger"}>
                   {d.keys_with_scope ? `${d.keys_with_scope} active API key${d.keys_with_scope === 1 ? "" : "s"} can sync.` : "No API key can sync yet."}
                   {" "}The directory manages {d.people} {d.people === 1 ? "person" : "people"}{d.people_disabled ? ` (${d.people_disabled} disabled)` : ""} and {d.groups.length} group{d.groups.length === 1 ? "" : "s"}
-                  {d.last_change_at ? `; last change ${new Date(d.last_change_at).toLocaleString()}` : ""}.
+                  {d.last_change_at ? `; last change ${new Date(d.last_change_at).toLocaleString(undefined, { timeZone: displayZone() })}` : ""}.
                 </p>
               </div>
 

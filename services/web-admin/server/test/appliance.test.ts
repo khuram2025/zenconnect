@@ -49,7 +49,7 @@ suite("appliance: one company per install", () => {
     expect(bad.status).toBe(422);
     const shortPw = await root.post("/site/setup", { name: "Acme", slug: "acme", sip_domain: "acme.test", admin: { email: "it@acme.test", display_name: "IT", password: "123" } });
     expect(shortPw.status).toBe(422);
-    const taken = await root.post("/site/setup", { name: "Acme", slug: "acme", sip_domain: "acme.test", admin: { email: creds.email, display_name: "IT", password: "Admin-Passw0rd!" } });
+    const taken = await root.post("/site/setup", { name: "Acme", slug: "acme", sip_domain: "acme.test", admin: { email: creds.email, display_name: "IT", password: "Harbour-Passw0rd!" } });
     expect(taken.status).toBe(422);
     // Nothing was created by the failed attempts.
     expect((await root.get("/site")).body.setup_needed).toBe(true);
@@ -59,7 +59,7 @@ suite("appliance: one company per install", () => {
   it("creates the company and its admin, and continues signed in as that admin", async () => {
     const c = client(h.app);
     expect((await c.login(creds.email, creds.password)).status).toBe(200);
-    const r = await c.post("/site/setup", { name: "Acme Corp", slug: "acme", sip_domain: "acme.test", admin: { email: "IT@acme.test", display_name: "IT Admin", password: "Admin-Passw0rd!" } });
+    const r = await c.post("/site/setup", { name: "Acme Corp", slug: "acme", sip_domain: "acme.test", admin: { email: "IT@acme.test", display_name: "IT Admin", password: "Harbour-Passw0rd!" } });
     expect(r.status).toBe(201);
     acme = r.body.company.id;
     const me = await c.get("/auth/me");
@@ -91,15 +91,15 @@ suite("appliance: one company per install", () => {
 
   it("signs in with an extension and no company code, in the browser and in the apps", async () => {
     const c = client(h.app);
-    const r = await c.post("/auth/login", { extension: "1001", password: "Admin-Passw0rd!" });
+    const r = await c.post("/auth/login", { extension: "1001", password: "Harbour-Passw0rd!" });
     expect(r.status).toBe(200);
     expect((await c.get("/auth/me")).body.user.extension).toBe("1001");
-    const t = await client(h.app).post("/auth/token", { extension: "1001", password: "Admin-Passw0rd!", client: "android" });
+    const t = await client(h.app).post("/auth/token", { extension: "1001", password: "Harbour-Passw0rd!", client: "android" });
     expect(t.status).toBe(200);
     expect(t.body.site.company_id).toBe(acme);
     // A company code still works (older apps send one) and a wrong one still fails.
-    expect((await client(h.app).post("/auth/login", { extension: "1001", tenant: "acme", password: "Admin-Passw0rd!" })).status).toBe(200);
-    expect((await client(h.app).post("/auth/login", { extension: "1001", tenant: "globex", password: "Admin-Passw0rd!" })).status).toBe(401);
+    expect((await client(h.app).post("/auth/login", { extension: "1001", tenant: "acme", password: "Harbour-Passw0rd!" })).status).toBe(200);
+    expect((await client(h.app).post("/auth/login", { extension: "1001", tenant: "globex", password: "Harbour-Passw0rd!" })).status).toBe(401);
     expect((await client(h.app).post("/auth/login", { extension: "1001", password: "wrong" })).status).toBe(401);
   });
 });

@@ -48,6 +48,10 @@ export interface LiveCall {
   topic: string | null;
   /** When an AI agent handed this call over with a brief (P2-06); the brief is in callDetail. */
   ai_handoff_at?: number | null;
+  /** A payment is being taken. hidden: everything that records or hears the call confirmed the pause; unsure: not all did. */
+  payment?: "hidden" | "unsure" | null;
+  /** Known only from a payment that was transferred with the customer: its end comes with that event, not call.ended. */
+  payment_only?: boolean;
 }
 
 export interface LiveAgent {
@@ -196,7 +200,29 @@ export function briefFrom(env: Envelope): { callId: string; brief: AiBrief } | n
   };
 }
 
-export interface Alert { id: string; at: number; severity: "info" | "warning" | "critical"; message: string; call_uuid?: string; agent_extension?: string }
+export interface Alert { id: string; at: number; severity: "info" | "warning" | "critical"; message: string; call_uuid?: string; agent_extension?: string;
+  /** "emergency": someone dialled an emergency number. Others come from the supervisor AI. */
+  kind?: "emergency" }
+
+export type MonitorMode = "listen" | "whisper" | "barge";
+/** A supervisor on a live call (ADR 0060). `since`: when they joined, or while their phone rings, when they asked. */
+export interface LiveMonitor {
+  id: string;
+  call_id: string;
+  mode: MonitorMode;
+  /** paused: a payment is being taken, the supervisor hears nothing. */
+  state: "ringing" | "active" | "paused" | "ended";
+  supervisor_user_id: string;
+  supervisor_name: string;
+  agent_extension: string;
+  /** Whether the company tells the agent. False: nothing of this may reach the agent's screen. */
+  agent_notified: boolean;
+  since: number;
+}
+
+/** How long an emergency call stays on the supervisors' screens. */
+export const EMERGENCY_ALERT_MS = 30 * 60_000;
+export const emergencyAlerts = (alerts: Alert[], now = Date.now()) => alerts.filter((a) => a.kind === "emergency" && now - a.at < EMERGENCY_ALERT_MS);
 
 /** The call an event is about: ADR 0004 `call_id`, or the simulator's `call_uuid`. */
 export function callIdOf(env: Envelope): string | null {
@@ -266,6 +292,8 @@ export class TenantLive {
   agents = new Map<string, LiveAgent>();
   queues = new Map<string, QueueStat>();
   alerts: Alert[] = [];
+  /** Supervisors on calls now, by session id. */
+  monitors = new Map<string, LiveMonitor>();
   transcripts = new Map<string, Segment[]>();
   suggestions = new Map<string, Suggestion[]>();
   /** "Detected so far" chips by call id (P2-09). */
@@ -389,6 +417,11 @@ export class TenantLive {
     a.call_uuid = c.call_uuid;
   }
 
+  private release(a: LiveAgent, at: number) {
+    a.state = a.off_call_state ?? "offline";
+    a.since = at;
+    a.call_uuid = null;
+  }
   private answered(c: LiveCall, ext: string, at: number) {
     const first = c.answered_at === null;
     c.state = "talking";
@@ -459,12 +492,25 @@ export class TenantLive {
         this.agentChanged(d, at);
         break;
 
+      case "zc.monitor.updated":
+        if (d.state === "ended") this.monitors.delete(String(d.id));
+        else this.monitors.set(String(d.id), d as LiveMonitor);
+        break;
+
+      // Someone dialled an emergency number: shown until it is EMERGENCY_ALERT_MS old, also after the call ends.
+      case "zc.call.emergency": {
+        const alertId = `emergency-${id ?? env.id}`;
+        if (this.alerts.some((x) => x.id === alertId)) break;
+        this.alerts.unshift({ id: alertId, at, severity: "critical", kind: "emergency", message: `Emergency call: extension ${d.extension ?? "unknown"} dialled ${d.number ?? "an emergency number"}`, call_uuid: id ?? undefined, agent_extension: d.extension ?? undefined });
+        break;
+      }
+
       // ---- calls (pbx-control, ADR 0004; the simulator uses the same types) ----
       case "zc.call.started": {
         if (!id) break;
         const prev = this.calls.get(id);
         const c = this.newCall(id, Date.parse(d.started_at) || at, d);
-        if (prev) Object.assign(c, { queue: prev.queue, queue_id: prev.queue_id, contact_id: prev.contact_id, state: prev.state, queued_at: prev.queued_at, agent_extension: prev.agent_extension, answered_at: prev.answered_at });
+        if (prev) Object.assign(c, { queue: prev.queue, queue_id: prev.queue_id, contact_id: prev.contact_id, state: prev.state, queued_at: prev.queued_at, agent_extension: prev.agent_extension, answered_at: prev.answered_at, payment: prev.payment });
         // The simulator names the queue on call.started; real calls get it from the ACD's contact events.
         if (d.queue && !d.call_id) {
           c.queue = d.queue;
@@ -534,12 +580,38 @@ export class TenantLive {
         if (c && c.state !== "ended") c.state = env.type === "zc.call.held" ? "held" : "talking";
         break;
       }
+      case "zc.call.payment_pause": {
+        let c = id ? this.calls.get(id) : undefined;
+        if (d.paused === true && d.extension != null && c?.state !== "ended") {
+          // Transferred during the payment: this agent has the customer now, and must see the pause to end it.
+          const ext = String(d.extension);
+          const known = !!c;
+          c = this.callFor(id, at, d) ?? undefined;
+          if (!c) break;
+          if (!known) c.payment_only = true; // a leg that went on by itself: no call.ended comes for it
+          const before = c.agent_extension && c.agent_extension !== ext ? this.agent(c.agent_extension) : null;
+          if (before && !c.contact_id && before.call_uuid === c.call_uuid) this.release(before, at); // else the ACD says
+          c.state = "talking";
+          c.answered_at ??= at;
+          this.seat(c, ext, "busy", at);
+        }
+        if (c?.payment_only && d.ended === true) {
+          c.state = "ended";
+          c.payment = null;
+          c.ended_at = at;
+          const a = c.agent_extension ? this.agent(c.agent_extension) : null;
+          if (a && a.call_uuid === c.call_uuid) this.release(a, at);
+        }
+        if (c && c.state !== "ended") c.payment = d.paused !== true ? null : d.confirmed === true ? "hidden" : "unsure";
+        break;
+      }
       case "zc.call.ended": {
         const c = id ? this.calls.get(id) : undefined;
         if (!c || c.state === "ended") break;
         const wasWaiting = c.state === "queued" || c.state === "ringing";
         const endedAt = Date.parse(d.ended_at) || at;
         c.state = "ended";
+        c.payment = null;
         c.ended_at = endedAt;
         if (c.answered_at) {
           const secs = Math.max(0, Math.round((endedAt - c.answered_at) / 1000));
@@ -768,6 +840,7 @@ export class TenantLive {
       agents: [...this.agents.values()].sort((a, b) => a.extension.localeCompare(b.extension)),
       queues: [...this.queues.values()].sort((a, b) => a.name.localeCompare(b.name)),
       alerts: this.alerts,
+      monitors: [...this.monitors.values()],
     };
   }
 
@@ -785,6 +858,7 @@ export class TenantLive {
       if (!q.external) t.targets.set(q.name, { goal: q.service_level_goal_pct ?? null, limit: q.abandon_limit_pct ?? null });
     });
     t.alerts = [...s.alerts];
+    (s.monitors ?? []).forEach((m) => t.monitors.set(m.id, { ...m }));
     t.last_event_at = s.server_time;
     return t;
   }

@@ -1,3 +1,4 @@
+import { fromServer } from "@/i18n";
 import { useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -62,7 +63,7 @@ const RIGHTS: Array<{ id: Right; label: string }> = [
   { id: "view_call_history", label: "See the department's call history" },
   { id: "listen_recordings", label: "Listen to the department's recordings" },
   { id: "view_reports", label: "See the department's reports" },
-  { id: "monitor_calls", label: "Listen in, whisper and barge on calls" },
+  { id: "monitor_calls", label: "Listen in on live calls (not decided here: see Live team, Settings)" },
   { id: "manage_members", label: "Add and remove members" },
   { id: "manage_groups", label: "Edit its ring and paging groups" },
   { id: "edit_settings", label: "Change office hours and call routing" },
@@ -726,7 +727,7 @@ function RingGroupForm({ tid, g, departmentId, onClose, onSaved }: { tid: string
           <div className="rounded-lg bg-muted/60 p-4">
             <div className="mb-2 flex items-center gap-3"><span className="text-[13px] font-medium">Test the routing (saved settings)</span>
               <Input type="datetime-local" value={at} onChange={(e) => setAt(e.target.value)} className="ml-auto w-56" aria-label="At" /></div>
-            {preview.data && <ol className="list-decimal space-y-0.5 pl-5 text-[13px]">{preview.data.steps.map((s, i) => <li key={i}>{s}</li>)}<li>{destText(preview.data.destination)}</li></ol>}
+            {preview.data && <ol className="list-decimal space-y-0.5 pl-5 text-[13px]">{preview.data.steps.map((s, i) => <li key={i}>{fromServer(s)}</li>)}<li>{destText(preview.data.destination)}</li></ol>}
           </div>
         )}
       </form>

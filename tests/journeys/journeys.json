@@ -17,7 +17,7 @@
     {
       "no": 2, "name": "Agent call in Arabic", "slides": "5", "gate": "G2",
       "stack": ["phase2u:arabic", "phase2u:detected", "phase2v:wired", "phase2l:card", "phase3c:card", "phase2n:confirm", "phase2n:audit", "phase2m:agent", "phase5a:search"],
-      "browser": ["copilot-reply", "live-translation", "customer-card", "copilot-actions", "wrap-up"],
+      "browser": ["copilot-reply", "live-translation", "customer-card", "copilot-actions", "payment", "wrap-up"],
       "outside": ["Salesforce and Oracle sandboxes (the mock order system and sandbox connector stand in)", "real Arabic speech and an approved translation model (only the offline mock on the appliance)"],
       "gaps": []
     },

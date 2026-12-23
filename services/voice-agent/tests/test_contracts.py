@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 import aiohttp
 import pytest
@@ -14,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from tests.harness import TENANT
 from voice_agent import audio
-from voice_agent.agents import AgentCatalog
+from voice_agent.agents import AgentCatalog, Handoff
 from voice_agent.auth import Ed25519Minter, JwtVerifier, MediaTokens, StaticToken, jwks_for
 from voice_agent.brain import BrainUnavailable, GatewayBrain, ScriptedBrain, ToolCall
 from voice_agent.events import MemorySink, RecordingCallControl
@@ -367,6 +368,63 @@ async def test_rest_auth_rules():
             assert full.status == 503 and (await full.json())["code"] == "at_capacity"
             agents = await (await http.get(f"{base}/api/v1/tenants/{TENANT}/voice/agents", headers=sup)).json()
             assert {a["id"] for a in agents["items"]} == {"support", "reception"}
+    finally:
+        await srv.close()
+
+
+async def test_a_limited_supervisor_reaches_only_calls_for_their_queues():
+    """web-admin puts the queues of a supervisor limited to their own (migration 115) in the token."""
+    key = Ed25519PrivateKey.generate()
+    minter = Ed25519Minter(key.private_bytes_raw().hex())
+    m = make_manager(ScriptedBrain(), RecordingCallControl(), MemorySink())  # its agent hands over to "support"
+    srv = await start(App(m, verifier=JwtVerifier("voice-agent", jwks=jwks_for(key.public_key()))).app)
+    url = f"{str(srv.make_url('')).rstrip('/')}/api/v1/tenants/{TENANT}/voice/sessions"
+
+    def who(queues: object = None) -> dict[str, str]:
+        now = int(time.time())
+        claims = {"iss": "zenconnect", "sub": "user:3", "aud": "voice-agent", "iat": now, "exp": now + 60, "tid": TENANT,
+                  "roles": ["supervisor"], **({} if queues is None else {"queues": queues})}
+        return {"Authorization": f"Bearer {minter.mint(claims)}"}
+
+    class Live:
+        def __init__(self, sid: str, handoff: Handoff):
+            self.info = type("I", (), {"tenant_id": TENANT, "session_id": sid, "call_id": f"call-{sid}"})()
+            self.agent = type("A", (), {"handoff": handoff})()
+            self.transcript: list[dict[str, str]] = []
+            self.ended_by: list[str] = []
+
+        def snapshot(self) -> dict[str, str]:
+            return {"session_id": self.info.session_id}
+
+        async def end(self, by: str) -> dict[str, bool]:
+            self.ended_by.append(by)
+            return {"ok": True}
+
+    calls = [Live("s1", Handoff(queue="support")), Live("s2", Handoff(queue="support", queue_number="8001"))]
+    m.live = {c.info.session_id: c for c in calls}  # type: ignore[misc]
+    try:
+        async with aiohttp.ClientSession() as http:
+            async def seen(h: dict[str, str]) -> list[str]:
+                r = await http.get(url, headers=h)
+                assert r.status == 200
+                return [i["session_id"] for i in (await r.json())["items"]]
+
+            assert await seen(who()) == ["s1", "s2"]  # not limited
+            assert await seen(who(["support", "8001"])) == ["s1", "s2"]
+            assert await seen(who(["sales", "8000"])) == []
+            assert await seen(who([])) == []  # supervises no queue
+            assert await seen(who(["sales", "8001"])) == ["s2"]  # the number counts when the agent has one
+            assert (await http.get(url, headers=who("support"))).status == 401
+            for path, body in (("", None), ("/end", {}), ("/whisper", {"text": "x"}), ("/takeover", {"extension": "1001"}),
+                               ("/approvals/a1", {"approved": True})):
+                for sid in ("s1", "call-s1"):
+                    do = http.get if body is None else http.post
+                    r = await do(f"{url}/{sid}{path}", headers=who(["sales"]), **({} if body is None else {"json": body}))
+                    assert r.status == 404, path
+            assert calls[0].ended_by == []
+            assert (await http.get(f"{url}/s1", headers=who(["support"]))).status == 200
+            assert (await http.post(f"{url}/s1/end", json={}, headers=who(["support"]))).status == 200
+            assert calls[0].ended_by == ["user:3"]
     finally:
         await srv.close()
 

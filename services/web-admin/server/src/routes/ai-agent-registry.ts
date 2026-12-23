@@ -138,12 +138,12 @@ const TestCall = z.object({ version: z.number().int().positive().optional(), cal
 
 interface AgentRow {
   agent_id: string; name: string; status: "draft" | "published" | "archived";
-  draft_version: number | null; published_version: number | null; created_at: string; updated_at: string;
+  draft_version: number | null; published_version: number | null; paused_version: number | null; created_at: string; updated_at: string;
 }
 
 async function loadAgent(c: Tx, tid: string, aid: string): Promise<AgentRow> {
   const r = await c.query<AgentRow>(
-    `SELECT agent_id, name, status, draft_version, published_version, created_at, updated_at
+    `SELECT agent_id, name, status, draft_version, published_version, paused_version, created_at, updated_at
        FROM ai_agents WHERE tenant_id = $1 AND agent_id = $2 FOR UPDATE`, [tid, aid]);
   if (!r.rows[0]) throw notFound("AI agent");
   return r.rows[0];
@@ -209,12 +209,12 @@ export async function aiAgentRegistryRoutes(api: FastifyInstance, ctx: Ctx) {
     const { tid } = req.params;
     await requireTenant(req, ctx.db, tid, [...VIEW]);
     const r = await ctx.db.tenant(tid, (c) => c.query(
-      `SELECT a.agent_id, a.name, a.status, a.draft_version, a.published_version, a.updated_at,
+      `SELECT a.agent_id, a.name, a.status, a.draft_version, a.published_version, a.paused_version, a.updated_at,
               v.definition->'languages' AS languages, v.definition->>'profile' AS profile,
               (v.definition->'handoff'->>'queue') AS handoff_queue, jsonb_array_length(coalesce(v.definition->'tools', '[]')) AS tools
          FROM ai_agents a
          LEFT JOIN ai_agent_versions v ON v.tenant_id = a.tenant_id AND v.agent_id = a.agent_id
-                                      AND v.version = coalesce(a.draft_version, a.published_version)
+                                      AND v.version = coalesce(a.published_version, a.paused_version, a.draft_version)
         WHERE a.tenant_id = $1
         ORDER BY a.status = 'archived', a.name`, [tid]));
     return { items: r.rows };
@@ -244,7 +244,7 @@ export async function aiAgentRegistryRoutes(api: FastifyInstance, ctx: Ctx) {
     await requireTenant(req, ctx.db, tid, [...VIEW]);
     return ctx.db.tenant(tid, async (c) => {
       const a = await loadAgent(c, tid, aid);
-      return { ...a, draft: await definitionOf(c, tid, aid, a.draft_version), published: await definitionOf(c, tid, aid, a.published_version) };
+      return { ...a, draft: await definitionOf(c, tid, aid, a.draft_version), published: await definitionOf(c, tid, aid, a.published_version), paused: await definitionOf(c, tid, aid, a.paused_version) };
     });
   });
 
@@ -281,8 +281,8 @@ export async function aiAgentRegistryRoutes(api: FastifyInstance, ctx: Ctx) {
       }
       // An archived agent comes back as a draft when someone edits it.
       await c.query(
-        `UPDATE ai_agents SET draft_version = $3, name = CASE WHEN status = 'published' THEN name ELSE $4 END,
-                status = CASE WHEN status = 'archived' THEN 'draft' ELSE status END, updated_at = now()
+        `UPDATE ai_agents SET draft_version = $3, name = CASE WHEN status = 'published' OR paused_version IS NOT NULL THEN name ELSE $4 END,
+                status = CASE WHEN status = 'archived' AND paused_version IS NULL THEN 'draft' ELSE status END, updated_at = now()
           WHERE tenant_id = $1 AND agent_id = $2`, [tid, aid, version, b.definition.name]);
       await audit(c, tid, principal.id, "ai_agent.save_draft", aid, { version });
       return { agent_id: aid, draft_version: version, published_version: a.published_version };
@@ -317,7 +317,7 @@ export async function aiAgentRegistryRoutes(api: FastifyInstance, ctx: Ctx) {
         `UPDATE ai_agent_versions SET published_at = coalesce(published_at, now())
           WHERE tenant_id = $1 AND agent_id = $2 AND version = $3 RETURNING published_at`, [tid, aid, version]);
       await c.query(
-        `UPDATE ai_agents SET status = 'published', published_version = $3, name = $4,
+        `UPDATE ai_agents SET status = 'published', published_version = $3, paused_version = NULL, name = $4,
                 draft_version = CASE WHEN draft_version = $3 THEN NULL ELSE draft_version END, updated_at = now()
           WHERE tenant_id = $1 AND agent_id = $2`, [tid, aid, version, def.name]);
       const rollback = a.published_version !== null && version < a.published_version;
@@ -365,13 +365,47 @@ export async function aiAgentRegistryRoutes(api: FastifyInstance, ctx: Ctx) {
     return body;
   });
 
+  // Changes only the last published version. New drafts stay separate until explicitly published.
+  api.post<P>(`${base}/:aid/availability`, async (req) => {
+    const { tid, aid } = req.params;
+    const { principal } = await requireTenant(req, ctx.db, tid, [...ADMIN]);
+    const { enabled, version } = parse(z.object({ enabled:z.boolean(), version:z.number().int().positive() }).strict(), req.body);
+    await ctx.db.tenant(tid, async c => {
+      const a = await loadAgent(c, tid, aid);
+      if (version !== (enabled ? a.paused_version : a.published_version)) {
+        throw conflict("version_changed", "The live version changed. Refresh the agent list before trying again.");
+      }
+      const v = await definitionOf(c, tid, aid, version);
+      if (!v?.published_at) throw conflict("not_published", "Publish a reviewed version before enabling this agent.");
+      const definition = Definition.parse(v.definition);
+      if (enabled) {
+        const q = await c.query("SELECT 1 FROM acd_queues WHERE tenant_id=$1 AND name=$2", [tid, definition.handoff?.queue]);
+        if (!q.rowCount) throw new Problem(422,"unknown_queue","Handover unavailable","Configure an existing handover queue before enabling calls.");
+        await publishGate(c, evals, tid, aid, version, null, true, principal.id);
+      }
+      await c.query(`UPDATE ai_agents SET status=$3, published_version=$4, paused_version=$5, updated_at=now()
+        WHERE tenant_id=$1 AND agent_id=$2`, [tid, aid, enabled?"published":"archived", enabled?version:null, enabled?null:version]);
+      await audit(c,tid,principal.id,enabled?"ai_agent.enable":"ai_agent.disable",aid,{version});
+      // Keep the row locked until the voice registry accepts the update.
+      // A tombstone also blocks a built-in fallback that happens to share this ID.
+      const synced = enabled
+        ? await sync(tid,aid,{version,definition,published_at:new Date(v.published_at).toISOString()})
+        : await ctx.bus.kvPut(KV_BUCKET,tid+"."+aid,JSON.stringify({tenant_id:tid,agent_id:aid,paused:true})).then(()=>true,()=>false);
+      if (!synced) throw new Problem(503,"registry_unavailable","Voice registry unavailable","Could not confirm the change. Check the voice service and retry.");
+    });
+    const ev = makeEvent({ tenantId:tid, domain:"ai", event:enabled?"agent.published":"agent.archived",
+      data:{agent_id:aid,version:enabled?version:null,previous_version:enabled?null:version} });
+    await ctx.bus.publish(ev.subject,ev.envelope);
+    return {agent_id:aid, enabled, version, synced:true};
+  });
+
   api.post<P>(`${base}/:aid/archive`, async (req) => {
     const { tid, aid } = req.params;
     const { principal } = await requireTenant(req, ctx.db, tid, [...ADMIN]);
     const prev = await ctx.db.tenant(tid, async (c) => {
       const a = await loadAgent(c, tid, aid);
       await c.query(
-        `UPDATE ai_agents SET status = 'archived', published_version = NULL, updated_at = now() WHERE tenant_id = $1 AND agent_id = $2`, [tid, aid]);
+        `UPDATE ai_agents SET status = 'archived', published_version = NULL, paused_version = NULL, updated_at = now() WHERE tenant_id = $1 AND agent_id = $2`, [tid, aid]);
       await audit(c, tid, principal.id, "ai_agent.archive", aid, { previous: a.published_version });
       return a.published_version;
     });

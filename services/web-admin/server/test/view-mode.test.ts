@@ -33,6 +33,15 @@ describe("user view and admin settings (web/src/lib/view.ts)", () => {
     expect(homePath(admin)).toBe("/acme/overview");
   });
 
+  it("opens Home for provisioned users and Live floor for supervisors who also take calls", () => {
+    const agent = me(["agent"]);
+    agent.user.extension = "1001";
+    expect(homePath(agent)).toBe("/acme/phone?tab=home");
+    const supervisor = me(["agent", "supervisor"]);
+    supervisor.user.extension = "1002";
+    expect(homePath(supervisor)).toBe("/acme/wallboard");
+  });
+
   it("agents only ever have the user view and land on the agent desktop", () => {
     const agent = me(["agent"]);
     expect(canAdmin(agent)).toBe(false);

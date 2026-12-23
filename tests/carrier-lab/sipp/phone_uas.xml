@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- A phone on the phone network: what the edge sends it names SIP_IP (10.20.0.10), never the carrier side. -->
+<scenario name="lab phone uas">
+  <recv request="INVITE">
+    <action>
+      <ereg regexp="^ ?SIP/2\.0/UDP 10\.20\.0\.10(:5060)?;" search_in="hdr" header="Via:" check_it="true" assign_to="v"/>
+      <ereg regexp="sip:[^>]*10\.20\.0\.10[;:>]" search_in="hdr" header="Contact:" check_it="true" assign_to="c"/>
+      <ereg regexp="c=IN IP4 10\.20\.0\.10" search_in="body" check_it="true" assign_to="s"/>
+      <ereg regexp="100\.64\.50\.|198\.51\.100\.|127\.0\.0\.1" search_in="msg" check_it_inverse="true" assign_to="leak"/>
+    </action>
+  </recv>
+  <send retrans="500">
+    <![CDATA[
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=ph[pid]x[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      [last_Record-Route:]
+      Contact: <sip:1001@[local_ip]:[local_port]>
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=phone 6 6 IN IP4 [local_ip]
+      s=-
+      c=IN IP4 [local_ip]
+      t=0 0
+      m=audio 40010 RTP/AVP 8
+      a=rtpmap:8 PCMA/8000
+    ]]>
+  </send>
+  <recv request="ACK"/>
+  <recv request="BYE"/>
+  <send>
+    <![CDATA[
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <Reference variables="v,c,s,leak"/>
+</scenario>

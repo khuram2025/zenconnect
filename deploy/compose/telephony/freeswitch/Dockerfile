@@ -56,7 +56,7 @@ RUN cd /etc/freeswitch \
  && sed -i -E 's|<gateways>|<gateways>\n    <X-PRE-PROCESS cmd="include" data="/etc/freeswitch/zen/gateways/*.xml"/>|' $P \
  && [ "$(grep -c 'zen/gateways/' $P)" = 1 ] \
  && grep -q 'zen/gateways/\*.xml' $P \
- # FreeSWITCH RTP on loopback, outside the RTPEngine range.
+ # FreeSWITCH RTP on loopback, outside the RTPEngine range (the entrypoint sets the final numbers).
  && sed -i -E 's|<!-- *<param name="rtp-start-port" value="[0-9]+"/> *-->|<param name="rtp-start-port" value="20000"/>|; s|<!-- *<param name="rtp-end-port" value="[0-9]+"/> *-->|<param name="rtp-end-port" value="20999"/>|' \
       autoload_configs/switch.conf.xml \
  && grep -q 'rtp-start-port" value="20000"' autoload_configs/switch.conf.xml \
@@ -70,6 +70,12 @@ RUN cd /etc/freeswitch \
  # IVR `say` prompts (English): flite text-to-speech
  && sed -i -E 's#<!-- *(<load module="mod_flite"/>) *-->#\1#' autoload_configs/modules.conf.xml \
  && grep -q '^ *<load module="mod_flite"/>' autoload_configs/modules.conf.xml \
+ # Voicemail in other languages than English: pbx-provisioner writes the phrases (lang/ar.xml), read again at every
+ # reloadxml like the dial plan. zen_languages tells the dial plan that this image reads them; without it, English.
+ && sed -i -E 's|(<section name="languages"[^>]*>)|\1\n    <X-PRE-PROCESS cmd="include" data="/etc/freeswitch/zen/lang/*.xml"/>|' freeswitch.xml \
+ && [ "$(grep -c 'zen/lang/\*.xml' freeswitch.xml)" = 1 ] \
+ && sed -i -E 's|(<X-PRE-PROCESS cmd="set" data="internal_sip_port=5070"/>)|\1\n  <X-PRE-PROCESS cmd="set" data="zen_languages=1"/>|' vars.xml \
+ && grep -q 'zen_languages=1' vars.xml \
  # Event socket only on loopback.
  && sed -i -E 's|<param name="listen-ip" value="[^"]*"/>|<param name="listen-ip" value="127.0.0.1"/>|' autoload_configs/event_socket.conf.xml \
  && grep -q 'internal_sip_port=5070' vars.xml \

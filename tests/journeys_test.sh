@@ -33,6 +33,9 @@ lint() {
   done < <(jq -r '.journeys[].stack[]' "$MAP" | sort -u)
   while read -r b; do
     [ -f "$E2E/$b.e2e.ts" ] || { echo "browser test $b: no $E2E/$b.e2e.ts"; bad=1; }
+    grep -Fxq "npx tsx e2e/$b.e2e.ts" "$ROOT/services/web-admin/ci.sh" || {
+      echo "browser test $b: missing from web-admin/ci.sh as a standalone test"; bad=1
+    }
   done < <(jq -r '.journeys[].browser[]' "$MAP" | sort -u)
   while read -r s; do
     local want; want=$(jq -r --arg s "$s" '.runs[$s]' "$MAP")
@@ -53,6 +56,12 @@ if pgrep -f '_test\.sh' | grep -vq "^$$\$"; then
 fi
 
 SEL=("$@"); [ ${#SEL[@]} -eq 0 ] && SEL=($(seq 1 12))
+declare -A selected=()
+for n in "${SEL[@]}"; do
+  [[ "$n" =~ ^([1-9]|1[0-2])$ ]] || { echo "Select journeys 1 to 12" >&2; exit 2; }
+  [[ -z ${selected[$n]:-} ]] || { echo "Duplicate journey $n" >&2; exit 2; }
+  selected[$n]=1
+done
 SELJSON=$(printf '%s\n' "${SEL[@]}" | jq -sc 'map(tonumber)')
 OUT=${JOURNEY_OUT:-/tmp/zen_journeys.$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$OUT"
@@ -71,10 +80,12 @@ for s in $SCRIPTS; do
   t0=$(date +%s)
   # shellcheck disable=SC2086
   bash "$(script_of "$s")" $args < /dev/null > "$OUT/$s.log" 2>&1
-  echo "   exit $? in $(( $(date +%s) - t0 )) s; $(grep -c '^PASS (' "$OUT/$s.log") pass, $(grep -c '^FAIL (' "$OUT/$s.log") fail"
+  rc=$?
+  echo "   exit $rc in $(( $(date +%s) - t0 )) s; $(grep -c '^PASS (' "$OUT/$s.log") pass, $(grep -c '^FAIL (' "$OUT/$s.log") fail"
   for c in $(checks_of "$s"); do
-    if grep -q "^PASS ($c)" "$OUT/$s.log"; then RESULT[$s:$c]=PASS
-    elif grep -q "^FAIL ($c)" "$OUT/$s.log"; then RESULT[$s:$c]="FAIL: $(grep -m1 "^FAIL ($c)" "$OUT/$s.log" | cut -c1-300)"
+    if grep -q "^FAIL ($c)" "$OUT/$s.log"; then RESULT[$s:$c]="FAIL: $s reported a failed check"
+    elif [ "$rc" -ne 0 ] && ! grep -q '^FAIL (' "$OUT/$s.log"; then RESULT[$s:$c]="FAIL: $s exited $rc without a check result explaining it"
+    elif grep -q "^PASS ($c)" "$OUT/$s.log"; then RESULT[$s:$c]=PASS
     else RESULT[$s:$c]="not run (see $s.log)"; fi
   done
 done
@@ -117,4 +128,4 @@ done
 echo
 echo "report: $REPORT"
 echo "RESULT: $NPASS pass, $NFAIL fail, $NOTRUN not run"
-[ $NFAIL = 0 ] && [ $NOTRUN = 0 ]
+[ $NFAIL = 0 ] && [ $NOTRUN = 0 ] && [ "$NPASS" -eq "${#SEL[@]}" ]

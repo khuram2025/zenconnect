@@ -1,3 +1,4 @@
+import { td } from "@/i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { PhoneDetails, PhoneDetailsLink } from "@/components/phone/PhoneDetails";
 import { WorkspaceHome } from "./WorkspaceHome";
@@ -14,13 +15,16 @@ import { cn } from "@/lib/cn";
 import { ApiError, api, del, errorText, post } from "@/lib/api";
 import { duration, phone as fmtPhone, relative } from "@/lib/format";
 import { usePhone } from "@/lib/phone";
+import { agentStatus, AWAY_CHOICES } from "@/lib/presence-status";
+import type { AwayReason } from "@server/lib/away";
 import { LinkExtension } from "@/components/phone/LinkExtension";
 import { PeopleView, SpeedDialDialog } from "@/components/phone/PeopleView";
 import { CallHistoryView } from "@/components/phone/CallHistoryView";
+import { VoicemailText, type Transcript } from "@/components/phone/VoicemailText";
 import { tenantPath, useMe, useTenantId } from "@/lib/session";
 import { audioPrefs, canPickOutput, isTestDevice, listAudioDevices, micConstraints, micProblem, routeOutput, setAudioPrefs, type DeviceList } from "@/lib/audio";
 import type { Softphone } from "@/lib/softphone";
-import { useFavorites, usePhonePrefs, useRefreshOnCallEnd, type CallType } from "@/lib/call-history";
+import { useFavorites, usePhonePrefs, type CallType } from "@/lib/call-history";
 
 // ---------------------------------------------------------------------------------------------
 // API shapes (routes/phone.ts)
@@ -30,6 +34,8 @@ export interface DirectoryEntry { extension: string; name: string; label: string
 export interface VoicemailMessage {
   id: string; folder: string; created_at: string | null; read_at: string | null;
   caller_name: string | null; caller_number: string | null; duration_seconds: number; audio: boolean;
+  /** Voicemail to text; null when the company has not switched it on (or the message is older than that). */
+  transcript?: Transcript | null;
 }
 export interface AgentProfile {
   eligible: boolean;
@@ -95,9 +101,8 @@ export function PhonePage() {
     retry: false,
     refetchInterval: 30_000,
   });
-  useRefreshOnCallEnd(tid, sp, me?.user.extension);
   const call = useCall(sp);
-  const ready = !!sp && sp.enabled && sp.status === "ready" && !sp.call;
+  const ready = !!sp?.canAdd;
   const onHistory = (n:string) => {setFocusNumber(n);setTab("calls")};
   const consumeFocus = useCallback(() => setFocusNumber(null), []);
 
@@ -108,7 +113,7 @@ export function PhonePage() {
   return (
     <div className="mx-auto max-w-[1400px] px-3 py-5 sm:px-6 sm:py-6">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">{td(title)}</h1>
         {hasExt && tab!=="details" && <PhoneDetailsLink tid={tid}/>}
       </div>
       {reason === "no_extension" && !hasExt && (
@@ -291,14 +296,16 @@ function VoicemailPanel({ tid, sp, hasExtension, q }: {
                   <Trash2 className="h-4 w-4 text-danger" />
                 </Button>
               </div>
+              {open !== m.id && <div className="ps-7"><VoicemailText transcript={m.transcript} short /></div>}
               {open === m.id && (
-                <div className="mt-2 pl-7">
+                <div className="mt-2 ps-7">
                   {m.audio ? (
                     // eslint-disable-next-line jsx-a11y/media-has-caption
                     <audio controls autoPlay preload="none" className="h-9 w-full" src={`/api/v1/tenants/${tid}/me/voicemail/${m.id}/audio`} aria-label={`Voicemail from ${who}`} data-testid="vm-audio" />
                   ) : (
                     <p className="text-[12.5px] text-muted-fg">This message has no audio.</p>
                   )}
+                  {m.transcript && <div className="mt-2"><VoicemailText transcript={m.transcript} /></div>}
                 </div>
               )}
             </li>
@@ -408,6 +415,15 @@ function SettingsPanel({ tid, sp }: { tid: string; sp: Softphone | null }) {
           <Switch id="phone-on" checked={sp.enabled} onCheckedChange={sp.setEnabled} />
         </div>
       )}
+      {sp && (
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <label htmlFor="call-waiting" className="text-[13.5px] font-medium">Call waiting</label>
+            <p className="text-[12.5px] text-muted-fg">A second caller shows on screen with a soft beep while you talk. When off, they hear a busy tone.</p>
+          </div>
+          <Switch id="call-waiting" checked={sp.callWaiting} onCheckedChange={sp.setCallWaiting} />
+        </div>
+      )}
 
       <div className="space-y-2">
         <label htmlFor="mic" className="flex items-center gap-2 text-[13.5px] font-medium"><Mic className="h-4 w-4" />Microphone</label>
@@ -488,11 +504,10 @@ const STATE_LABEL: Record<string, { label: string; tone: "success" | "warning" |
   away: { label: "Away", tone: "warning" },
   logged_out: { label: "Logged out", tone: "neutral" },
 };
-const AWAY_REASONS = ["break", "lunch", "meeting", "training", "outbound", "other"] as const;
 
 function CallCenterCard({ tid }: { tid: string }) {
   const qc = useQueryClient();
-  const [reason, setReason] = useState<(typeof AWAY_REASONS)[number]>("break");
+  const [reason, setReason] = useState<AwayReason>("break");
   const p = useQuery({
     queryKey: ["agent-profile", tid],
     queryFn: () => api<AgentProfile>(`/tenants/${tid}/agent/profile`),
@@ -527,7 +542,8 @@ function CallCenterCard({ tid }: { tid: string }) {
       <CardHeader title={<span className="inline-flex items-center gap-2"><Headset className="h-4 w-4" />Call center</span>} description={`${a.answered_today} answered today`} />
       <CardBody className="space-y-4">
         <div className="flex flex-wrap items-center gap-2" aria-live="polite">
-          <Badge tone={st.tone} data-testid="agent-state">{st.label}{a.state === "away" && a.reason ? ` (${a.reason})` : ""}</Badge>
+          <Badge tone={st.tone} data-testid="agent-state">{a.state === "away" ? agentStatus("away", a.reason).en : st.label}</Badge>
+          {a.state === "away" && <span lang="ar" dir="rtl" className="text-[12px] text-muted-fg">{agentStatus("away", a.reason).ar}</span>}
           {since && <span className="text-[12px] text-muted-fg">since {since}</span>}
           {a.pending_state && <Badge tone="info">Next: {STATE_LABEL[a.pending_state]?.label ?? a.pending_state}</Badge>}
           {!a.enabled && <Badge tone="danger">Disabled by your supervisor</Badge>}
@@ -538,13 +554,13 @@ function CallCenterCard({ tid }: { tid: string }) {
           </Button>
         )}
         <div className="grid grid-cols-2 gap-2">
-          <Button variant={a.state === "available" ? "success" : "secondary"} aria-pressed={a.state === "available"} disabled={!a.enabled || set.isPending} onClick={() => set.mutate({ state: "available" })} data-testid="agent-available">Available</Button>
+          <Button variant={a.state === "available" || a.state === "away" ? "success" : "secondary"} aria-pressed={a.state === "available"} disabled={!a.enabled || set.isPending} onClick={() => set.mutate({ state: "available" })} data-testid="agent-available">{a.state === "away" ? "Go available" : "Available"}</Button>
           <Button variant="secondary" aria-pressed={a.state === "logged_out"} disabled={set.isPending} onClick={() => set.mutate({ state: "logged_out" })}>Log out</Button>
         </div>
         <div className="flex gap-2">
           <label htmlFor="away-reason" className="sr-only">Away reason</label>
-          <select id="away-reason" value={reason} onChange={(e) => setReason(e.target.value as typeof reason)} className="h-9 min-w-0 flex-1 rounded-lg border border-input bg-card px-2 text-[13px] capitalize">
-            {AWAY_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
+          <select id="away-reason" value={reason} onChange={(e) => setReason(e.target.value as typeof reason)} className="h-9 min-w-0 flex-1 rounded-lg border border-input bg-card px-2 text-[13px]">
+            {AWAY_CHOICES.map((r) => <option key={r.id} value={r.id}>{r.en} · {r.ar}</option>)}
           </select>
           <Button variant="secondary" aria-pressed={a.state === "away"} disabled={set.isPending} onClick={() => set.mutate({ state: "away", reason })}>Away</Button>
         </div>

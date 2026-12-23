@@ -39,8 +39,16 @@ stop, on-demand start, checksums and verify, dialplan recordings indexed, foreig
 agents seeing only their own calls, tenant isolation, legal hold blocking deletion, the audit
 trail (append-only), retention, and policy `off`.
 
+## Encryption and screen recording
+
+`RECORDING_ENCRYPTION=on` with `RECORDING_KEYS` stores finished recordings encrypted, older ones too; `decrypt` is the
+way back ([ADR 0167](../../docs/adr/0167-encryption-at-rest.md)). `recordings-svc export <path>` writes one
+recording as plain audio without the database.
+
+Screen recording needs encryption to be on ([ADR 0169](../../docs/adr/0169-screen-recording.md)). The browser side is in
+`services/web-admin/web/src/lib/screen-recorder.ts`; `services/web-admin/e2e/screen-recording.e2e.ts` runs both together.
+
 ## Not done
 
-Encryption at rest (use disk encryption on the appliance), compressed storage, screen
-recording, recording calls answered only by the AI voice agent, a recording announcement
+Compressed storage, recording calls answered only by the AI voice agent, a recording announcement
 (an IVR prompt does that).

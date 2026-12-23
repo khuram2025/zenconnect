@@ -3,13 +3,16 @@
  *   - supervisors: flagged moments with reason and time; Make a clip opens prefilled around the moment (10 s before,
  *     20 s after) and posts call, moment, title and span; the clip appears and plays only when asked (its own audio
  *     URL); Share posts the people picked; New plan posts the agent, title, clip and practice steps; Complete closes it;
+ *   - AI moments (ADR 0060): off until an administrator switches it on; each shows the words it is about; Write feedback
+ *     drafts from the moments picked (this agent's only), keeps the supervisor's own text, and sends only on Send; the
+ *     agent reads it with the quotes and answers;
  *   - agents: "My coaching" without moments, their clips marked as their call or shared, ticking a plan step posts it;
  *   - axe (WCAG 2.1 A/AA) light and dark at 320/768/1440 px for both views and with a dialog open; no page errors.
  *
  *   npm run build && npx tsx e2e/coaching.e2e.ts
  */
 import { createServer } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -36,7 +39,15 @@ function wav(secs: number): Buffer {
 }
 const AUDIO = wav(10);
 
-let who: "sup" | "agent" = "sup";
+let who: "sup" | "agent" | "admin" = "sup";
+let aiOn = false;
+let feedback: Array<Record<string, unknown>> = [];
+const aiMoments = () => [
+  { id: "a1", call_id: CALL, source: "ai", agent_extension: "1001", agent_user_id: ALICE, agent_name: "Alice Haddad", kind: "improve", title: "Sent the customer elsewhere", detail: "The customer was told to write.",
+    quote: "you have to write an e-mail for that", suggestion: "Next time, open the case yourself while the customer is on the line", at_ms: 6000, score_pct: null, status: "open", occurred_at: ago(3_600_000), clip_id: null, recorded: true },
+  { id: "a2", call_id: CALL, source: "ai", agent_extension: "1001", agent_user_id: ALICE, agent_name: "Alice Haddad", kind: "praise", title: "Gave a clear next step", detail: "You named a day and a time.",
+    quote: "سأتصل بك غدا الساعة العاشرة", suggestion: "Keep giving the customer an exact time.", at_ms: 20_000, score_pct: null, status: "open", occurred_at: ago(3_600_000), clip_id: null, recorded: true },
+];
 let moments: Array<Record<string, unknown>> = [];
 let clips: Array<Record<string, unknown>> = [];
 let plans: Array<Record<string, unknown>> = [];
@@ -57,10 +68,10 @@ const reset = () => {
       detail: "Weakest part: Compliance 20%", at_ms: null, score_pct: 40, status: "open", occurred_at: ago(9_000_000), clip_id: null, recorded: false },
   ];
   clips = [clip("c1", "Greeting done well", BOB, false)];
-  plans = [];
+  plans = []; feedback = []; aiOn = false;
 };
-const session = () => who === "sup"
-  ? { user: { id: SUP, tenant_id: TID, email: "sara@northwind.demo", display_name: "Sara Lead", roles: ["supervisor"], sip_subscriber_id: null, extension: null, recording_playback_allowed: true } }
+const session = () => who !== "agent"
+  ? { user: { id: SUP, tenant_id: TID, email: "sara@northwind.demo", display_name: "Sara Lead", roles: who === "admin" ? ["tenant_admin"] : ["supervisor"], sip_subscriber_id: null, extension: null, recording_playback_allowed: true } }
   : { user: { id: ALICE, tenant_id: TID, email: "alice@northwind.demo", display_name: "Alice Haddad", roles: ["agent"], sip_subscriber_id: null, extension: "1001", recording_playback_allowed: true } };
 const PEOPLE = [
   { id: ALICE, name: "Alice Haddad", roles: ["agent"], extension: "1001" },
@@ -80,13 +91,23 @@ function serve(): Promise<{ url: string; close: () => void }> {
       if (path === "/api/v1/auth/session") return json(200, { ...session(), tenants: [{ id: TID, slug: "northwind", name: "Northwind Demo", sip_domain: "northwind.demo", demo: true }],
         site: { deployment: "appliance", company_id: TID, setup_needed: false } });
       if (path === "/api/v1/services") return json(200, { items: [{ name: "conv-intel", available: true }] });
-      if (path === `${cb}/moments`) return who === "sup" ? json(200, { items: moments.filter((m) => m.status === "open"), days: 30 }) : json(403, { title: "Forbidden", status: 403 });
+      if (path === `${cb}/moments`) return who !== "agent" ? json(200, { items: moments.filter((m) => m.status === "open"), days: 30 }) : json(403, { title: "Forbidden", status: 403 });
+      if (path === `${cb}/settings`) return req.method === "PUT" ? body((b) => { aiOn = b.ai_moments === true; json(200, { ai_moments: aiOn, can_change: true }); }) : json(200, { ai_moments: aiOn, can_change: who === "admin" });
+      if (path === `${cb}/feedback` && req.method === "POST") return body((b) => {
+        const ids = b.moment_ids as string[];
+        const f = { id: "f1", agent_name: "Alice Haddad", body: b.body, ai_drafted: b.ai_drafted, created_by_name: "Sara Lead", created_at: ago(0), read_at: null, reply: null, moments: moments.filter((m) => ids.includes(m.id as string)) };
+        feedback.unshift(f); moments = moments.map((m) => (ids.includes(m.id as string) ? { ...m, status: "sent" } : m)); json(201, { ...f, about_me: false });
+      });
+      if (path === `${cb}/feedback`) return json(200, { items: feedback.map((f) => ({ ...f, about_me: who === "agent" })) });
+      if (path === `${cb}/feedback/f1/read`) return body((b) => {
+        feedback = feedback.map((f) => ({ ...f, read_at: ago(0), reply: b.reply ?? null, replied_at: b.reply ? ago(0) : null })); json(200, { ...feedback[0], about_me: true });
+      });
       if (path === `${cb}/people`) return json(200, { items: PEOPLE });
       if (path === `${cb}/clips` && req.method === "POST") return body((b) => {
         const c = { ...clip("c2", String(b.title), ALICE, false), start_ms: b.start_ms, end_ms: b.end_ms, moment_id: b.moment_id };
         clips.unshift(c); moments = moments.map((m) => (m.id === b.moment_id ? { ...m, status: "clipped" } : m)); json(201, c);
       });
-      if (path === `${cb}/clips`) return json(200, { items: who === "sup" ? clips : [clip("c2", "Identity check", ALICE, true), clip("c1", "Greeting done well", BOB, false)] });
+      if (path === `${cb}/clips`) return json(200, { items: who !== "agent" ? clips : [clip("c2", "Identity check", ALICE, true), clip("c1", "Greeting done well", BOB, false)] });
       const audio = /\/clips\/([^/]+)\/audio$/.exec(path);
       if (audio) {
         audioHits.push(audio[1]!);
@@ -116,7 +137,7 @@ function serve(): Promise<{ url: string; close: () => void }> {
       return json(404, { type: "about:blank", title: "Not found", status: 404 });
     }
     let file = join(DIST, path);
-    if (!file.startsWith(DIST) || !existsSync(file) || path.endsWith("/")) file = join(DIST, "index.html");
+    if (!file.startsWith(DIST) || !statSync(file, { throwIfNoEntry: false })?.isFile()) file = join(DIST, "index.html");
     res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" }).end(readFileSync(file));
   });
   return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({ url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, close: () => srv.close() })));
@@ -235,10 +256,61 @@ try {
     check(errors.length === 0, "no page errors (agent)", errors);
     await ctx.close();
   }
+  {
+    reset(); who = "sup"; moments = [...aiMoments(), ...moments];
+    let { ctx, page } = await open();
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    const sw = () => page.getByLabel(/^Let the AI look for moments/);
+    await sw().waitFor({ timeout: 6000 });
+    check(await sw().isDisabled() && await sw().getAttribute("aria-checked") === "false", "a supervisor sees that the AI is off, and cannot switch it on");
+    await ctx.close();
+    who = "admin"; ({ ctx, page } = await open());
+    page.on("pageerror", (e) => errors.push(e.message));
+    await sw().click();
+    await page.waitForFunction(() => document.querySelector("#coach-ai")?.getAttribute("aria-checked") === "true", undefined, { timeout: 4000 }).catch(() => {});
+    check(JSON.stringify(posted.at(-1)?.body) === JSON.stringify({ ai_moments: true }) && await sw().getAttribute("aria-checked") === "true", "an administrator switches it on", posted.at(-1));
+    const a1 = (await page.getByTestId("moment").first().innerText()).replace(/\s+/g, " ");
+    check(a1.includes("To improve") && a1.includes("Found by AI") && a1.includes("you have to write an e-mail for that") && a1.includes("at 0:06"), "an AI moment shows the words it is about", a1);
+    await page.getByRole("button", { name: /^Write feedback: Sent the customer elsewhere/ }).click();
+    const dlg = page.getByRole("dialog");
+    const area = dlg.getByLabel("Your message");
+    check(await dlg.getByRole("checkbox").count() === 3 && !(await dlg.innerText()).includes("Auto-fail"), "only this agent's moments can be added");
+    check(await area.inputValue() === "Hi Alice,\n\nHere is something to try next time:\n- Sent the customer elsewhere: Next time, open the case yourself while the customer is on the line.\n\nTell me if you see it differently.", "the draft says what to try", await area.inputValue());
+    await dlg.getByLabel(/^Gave a clear next step/).check();
+    check(/This went well:\n- Gave a clear next step: Keep giving/.test(await area.inputValue()), "and what went well, once picked", await area.inputValue());
+    const v = await axe(page);
+    check(v.length === 0, "axe with the feedback dialog open", v);
+    if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT.replace(".png", "-feedback.png") });
+    await area.fill("Hi Alice, let us talk about this call tomorrow.");
+    await dlg.getByLabel(/^Gave a clear next step/).uncheck();
+    check(await area.inputValue() === "Hi Alice, let us talk about this call tomorrow.", "the supervisor's own text is never overwritten");
+    check(!posted.some((p) => p.path.endsWith("/feedback")), "nothing is sent before Send");
+    await dlg.getByTestId("feedback-send").click();
+    await dlg.waitFor({ state: "hidden", timeout: 4000 });
+    check(JSON.stringify(posted.at(-1)?.body) === JSON.stringify({ agent_user_id: ALICE, body: "Hi Alice, let us talk about this call tomorrow.", moment_ids: ["a1"], ai_drafted: true }), "Send posts the text and the moments", posted.at(-1)?.body);
+    await page.getByTestId("feedback").getByText("Not read yet").waitFor({ timeout: 4000 }).catch(() => {});
+    check(!(await page.getByTestId("moments").innerText()).includes("Sent the customer elsewhere"), "the moment leaves the open list");
+    if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT.replace(".png", "-moments.png"), fullPage: true });
+    await ctx.close();
+    who = "agent"; ({ ctx, page } = await open());
+    page.on("pageerror", (e) => errors.push(e.message));
+    const mine = page.getByTestId("feedback");
+    await mine.waitFor({ timeout: 6000 });
+    const t = (await mine.innerText()).replace(/\s+/g, " ");
+    check(t.includes("From Sara Lead") && t.includes("let us talk about this call") && t.includes("you have to write an e-mail for that") && !(await page.getByLabel(/^Let the AI/).count()), "the agent reads it with the words it is about", t);
+    await mine.getByLabel("Your answer (optional)").fill("The case system was down.");
+    await mine.getByRole("button", { name: "Send answer" }).click();
+    await mine.getByText("Your answer", { exact: true }).waitFor({ timeout: 4000 }).catch(() => {});
+    check(JSON.stringify(posted.at(-1)?.body) === JSON.stringify({ reply: "The case system was down." }) && !(await mine.getByRole("button").count()), "and answers once", posted.at(-1));
+    check(errors.length === 0, "no page errors (feedback)", errors);
+    await ctx.close();
+  }
   for (const role of ["sup", "agent"] as const) {
     for (const theme of ["light", "dark"] as const) {
       for (const width of [320, 768, 1440]) {
-        reset(); who = role;
+        reset(); who = role; moments = [...aiMoments(), ...moments];
+        feedback = [{ id: "f1", agent_name: "Alice Haddad", body: "Hi Alice,\nplease read this.", ai_drafted: true, created_by_name: "Sara Lead", created_at: ago(0), read_at: null, reply: null, moments: aiMoments() }];
         plans = [{ id: "p1", agent_user_id: ALICE, agent_name: "Alice Haddad", title: "Check identity first", goal: null, status: "active", due_on: null, created_by_name: "Sara Lead",
           created_at: ago(1000), items: [{ id: "i0", position: 0, kind: "task", clip_id: null, text: "Practise twice", done_at: ago(500) }] }];
         const { ctx, page } = await open(width, theme);

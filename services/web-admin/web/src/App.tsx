@@ -5,16 +5,20 @@ import { Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-r
 import { Loader2 } from "lucide-react";
 import { useMe, homePath, tenantHome, useTenantId, findTenant, rememberTenants, tenantPath, isAppliance, isPlatform } from "@/lib/session";
 import type { Me } from "@/lib/types";
+import { setCompanyZone } from "@/lib/zone";
 import { LoginPage } from "@/pages/LoginPage";
 import { NotFoundPage } from "@/pages/NotFoundPage";
 import { SetupPage } from "@/pages/SetupPage";
 import { AppSetupPage } from "@/pages/AppSetupPage";
+import { StatusPage } from "@/pages/StatusPage";
+import { CONNECT_AI_TOOL, keepAiToolRequest } from "@/lib/ai-tool-request";
 
 const AppShell = lazy(() => import("@/layout/AppShell").then(m=>({default:m.AppShell})));
 const AccountPage = lazy(() => import("@/pages/AccountPage").then(m=>({default:m.AccountPage})));
 const HelpPage = lazy(() => import("@/pages/HelpPage").then(m=>({default:m.HelpPage})));
 const OverviewPage = lazy(() => import("@/pages/admin/OverviewPage").then(m=>({default:m.OverviewPage})));
 const ExtensionsPage = lazy(() => import("@/pages/admin/ExtensionsPage").then(m=>({default:m.ExtensionsPage})));
+const RolesPage = lazy(() => import("@/pages/admin/RolesPage").then(m => ({default:m.RolesPage})));
 const UsersPage = lazy(() => import("@/pages/admin/UsersPage").then(m=>({default:m.UsersPage})));
 const UserEditorPage = lazy(() => import("@/pages/admin/UserEditorPage").then(m=>({default:m.UserEditorPage})));
 
@@ -41,6 +45,8 @@ const CallRulesPage = named(() => import("@/pages/admin/CallRulesPage"), "CallRu
 const DialCodesPage = named(() => import("@/pages/admin/DialCodesPage"), "DialCodesPage");
 const ChannelsPage = named(() => import("@/pages/admin/ChannelsPage"), "ChannelsPage");
 const DevicesPage = named(() => import("@/pages/admin/DevicesPage"), "DevicesPage");
+const WorkforcePage = named(() => import("@/pages/live/WorkforcePage"), "WorkforcePage");
+const MySchedulePage = named(() => import("@/pages/live/MySchedulePage"), "MySchedulePage");
 const QualityPage = named(() => import("@/pages/live/QualityPage"), "QualityPage");
 const RecordingSettingsPage = named(() => import("@/pages/admin/RecordingSettingsPage"), "RecordingSettingsPage");
 const CallsPage = named(() => import("@/pages/admin/CallsPage"), "CallsPage");
@@ -48,17 +54,20 @@ const AuditPage = named(() => import("@/pages/admin/AuditPage"), "AuditPage");
 const PrivacyPage = named(() => import("@/pages/admin/PrivacyPage"), "PrivacyPage");
 const SecurityPage = named(() => import("@/pages/admin/SecurityPage"), "SecurityPage");
 const SystemPage = named(() => import("@/pages/admin/SystemPage"), "SystemPage");
+const MoveOverPage = named(() => import("@/pages/admin/MoveOverPage"), "MoveOverPage");
 const GettingStartedPage = named(() => import("@/pages/admin/GettingStartedPage"), "GettingStartedPage");
 const TenantsPage = named(() => import("@/pages/platform/TenantsPage"), "TenantsPage");
 const AdminsPage = named(() => import("@/pages/platform/AdminsPage"), "AdminsPage");
 const AiPage = named(() => import("@/pages/admin/AiPage"), "AiPage");
 const PlatformAiPage = named(() => import("@/pages/admin/AiPage"), "PlatformAiPage");
+const LiveTeamPage = named(() => import("@/pages/live/LiveTeamPage"), "LiveTeamPage");
 const WallboardPage = named(() => import("@/pages/live/WallboardPage"), "WallboardPage");
 const AiAgentsPage = named(() => import("@/pages/live/AiAgentsPage"), "AiAgentsPage");
 const KnowledgePage = named(() => import("@/pages/live/KnowledgePage"), "KnowledgePage");
 const AgentDesktopPage = named(() => import("@/pages/live/AgentDesktopPage"), "AgentDesktopPage");
 const TeamPage = named(() => import("@/pages/live/TeamPage"), "TeamPage");
 const PhonePage = named(() => import("@/pages/PhonePage"), "PhonePage");
+const ConnectAiToolPage = named(() => import("@/pages/ConnectAiToolPage"), "ConnectAiToolPage");
 const MeetPage = named(() => import("@/pages/MeetPage"), "MeetPage");
 const MeetingPage = named(() => import("@/pages/MeetingPage"), "MeetingPage");
 
@@ -85,12 +94,14 @@ function companyPages() {
     <Route key="assistant" path="assistant" element={<AdminAssistantPage />} />,
     <Route key="overview" path="overview" element={<OverviewPage />} />,
     <Route key="overview/getting-started" path="overview/getting-started" element={<GettingStartedPage />} />,
+    <Route key="overview/move-over" path="overview/move-over" element={<MoveOverPage />} />,
     <Route key="extensions" path="extensions" element={<ExtensionsPage />} />,
     <Route key="lines" path="lines" element={<TrunksPage />} />,
     <Route key="call-rules" path="call-rules" element={<CallRulesPage />} />,
     <Route key="dial-codes" path="dial-codes" element={<DialCodesPage />} />,
     <Route key="email" path="email" element={<EmailPage />} />,
     <Route key="users" path="users" element={<UsersPage />} />,
+    <Route key="users/roles" path="users/roles" element={<RolesPage />} />,
     <Route key="users/:userId" path="users/:userId" element={<UserEditorPage />} />,
     <Route key="departments" path="departments" element={<DepartmentsPage />} />,
     <Route key="departments/:deptId" path="departments/:deptId" element={<DepartmentPage />} />,
@@ -104,6 +115,8 @@ function companyPages() {
     <Route key="phones" path="phones" element={<DevicesPage />} />,
     <Route key="calls" path="calls" element={<CallsPage />} />,
     <Route key="quality" path="quality" element={<QualityPage />} />,
+    <Route key="workforce" path="workforce" element={<WorkforcePage />} />,
+    <Route key="schedule" path="schedule" element={<MySchedulePage />} />,
     <Route key="recording" path="recording" element={<RecordingSettingsPage />} />,
     <Route key="audit" path="audit" element={<AuditPage />} />,
     // System page: /system once the menu has its item (AppShell owner); until then it opens under the Audit log menu item.
@@ -112,6 +125,7 @@ function companyPages() {
     <Route key="audit-privacy" path="audit/privacy" element={<PrivacyPage />} />,
     <Route key="audit-security" path="audit/security" element={<SecurityPage />} />,
     <Route key="wallboard" path="wallboard" element={<WallboardPage />} />,
+    <Route key="live-team" path="live-team" element={<LiveTeamPage />} />,
     <Route key="ai-agents" path="ai-agents" element={<AiAgentsPage />} />,
     <Route key="ai-agents/knowledge" path="ai-agents/knowledge" element={<KnowledgePage />} />,
     <Route key="reports" path="reports" element={<ReportsPage />} />,
@@ -137,6 +151,8 @@ export function App() {
   if (loc.pathname === "/design-system") return <Suspense fallback={null}><DesignSystemPage /></Suspense>;
   // A phone app set-up QR code opened by a phone's own camera (migration 125): no sign-in, nothing sent.
   if (loc.pathname === "/app/setup") return <AppSetupPage />;
+  // The public status page (ADR 0170): no sign-in, and off until an administrator turns it on.
+  if (loc.pathname === "/status") return <StatusPage />;
   return <SignedInApp />;
 }
 
@@ -153,11 +169,14 @@ function SignedInApp() {
       </div>
     );
   }
+  // An AI tool sent somebody here (ADR 0175). Its request is too long to carry through every way of signing in.
+  if (loc.pathname === CONNECT_AI_TOOL) keepAiToolRequest(loc.search);
   if (!me) {
     return (
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route path="/m/:code" element={<MeetingRoute />} />
+        <Route path={CONNECT_AI_TOOL} element={<Navigate to={`/login?next=${encodeURIComponent(CONNECT_AI_TOOL)}`} replace />} />
         <Route path="*" element={<Navigate to={`/login${loc.pathname !== "/" ? `?next=${encodeURIComponent(loc.pathname+loc.search+loc.hash)}` : ""}`} replace />} />
       </Routes>
     );
@@ -176,8 +195,9 @@ function SignedInApp() {
   return (
     <Routes>
       <Route path="/setup" element={<Navigate to={homePath(me)} replace />} />
-      <Route path="/login" element={<Navigate to={(()=>{const next=new URLSearchParams(loc.search).get("next");return next && /^\/intelligence(?:\/calls\/[a-f\d-]{36})?(?:[?#].*)?$/i.test(next)?next:homePath(me)})()} replace />} />
+      <Route path="/login" element={<Navigate to={(()=>{const next=new URLSearchParams(loc.search).get("next");return next && (next===CONNECT_AI_TOOL || /^\/intelligence(?:\/calls\/[a-f\d-]{36})?(?:[?#].*)?$/i.test(next))?next:homePath(me)})()} replace />} />
       <Route path="/m/:code" element={<MeetingRoute />} />
+      <Route path={CONNECT_AI_TOOL} element={<Suspense fallback={null}><ConnectAiToolPage /></Suspense>} />
       <Route element={<Suspense fallback={<div role="status" className="grid min-h-screen place-items-center text-muted-fg">Opening workspace…</div>}><AppShell me={me} /></Suspense>}>
         {!appliance && <Route index element={<Navigate to={homePath(me)} replace />} />}
         <Route path="/account" element={<AccountPage />} />
@@ -206,6 +226,7 @@ function CompanyGate({ me }: { me: Me }) {
   const loc = useLocation();
   const t = findTenant(me, company);
   if (!t) return <NotFoundPage />;
+  setCompanyZone(t.time_zone); // before the company's pages render
   // Typed with capitals, or an id pasted in place of the short name: show the canonical URL.
   if (company !== t.slug) {
     const rest = loc.pathname.split("/").slice(2).join("/");

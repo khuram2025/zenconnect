@@ -66,16 +66,26 @@ export function useViewMode(me: Me): [ViewMode, (m: ViewMode) => void] {
   return [mode, set];
 }
 
-/** The first page of the user view in a company: the agent desktop for agents, else the phone. */
+/** Users with an extension start at Home. Supervisors open Live floor. Agents without an extension need the setup guidance on the agent desktop. */
 export function userHome(me: Me, tid: string): string {
-  return tenantPath(me.tenants.find((t) => t.id === tid) ?? tid, me.user.roles.includes("agent") ? "agent" : me.user.roles.includes("supervisor") ? "phone?tab=home" : "phone");
+  const { roles, extension } = me.user;
+  const page = roles.includes("supervisor") ? "wallboard"
+    : !roles.some(r => ["tenant_admin","agent","developer"].includes(r)) && roles.includes("quality") ? "quality"
+    : !roles.some(r => ["tenant_admin","agent","developer"].includes(r)) && roles.includes("auditor") ? "audit/security"
+    : !roles.some(r => ["tenant_admin","agent","developer"].includes(r)) && roles.includes("integration_admin") ? "integrations"
+    : extension ? "phone?tab=home"
+    : roles.includes("agent") ? "agent" : "phone";
+  return tenantPath(me.tenants.find((t) => t.id === tid) ?? tid, page);
 }
 
 /** Top-level console paths that are not a company. */
 const NOT_COMPANY = new Set(["account", "login", "platform", "setup"]);
 
 /** Sections of a company that belong to the user view; every other one is an admin page. */
-const USER_SECTIONS = new Set(["agent", "phone", "team", "inbox", "meet", "analytics", "intelligence", "wallboard", "quality", "reports", "campaigns", "calls", "ai-agents", "integrations"]);
+const USER_SECTIONS = new Set(["agent", "phone", "team", "inbox", "meet", "analytics", "intelligence", "wallboard", "live-team", "quality", "reports", "campaigns", "calls", "ai-agents", "integrations"]);
+
+// Workforce management: the plan for supervisors, an agent's own week.
+for (const s of ["workforce", "schedule"]) USER_SECTIONS.add(s);
 
 /** True for a page that only makes sense in the admin view (so opening one switches to it). */
 export function isAdminPath(path: string): boolean {

@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- Stand-in for FreeSWITCH calling a phone on the phone network (SIP_IP side): unchanged behaviour. -->
+<scenario name="lab fs call phone">
+  <send retrans="500">
+    <![CDATA[
+      INVITE sip:1001@10.20.0.50:5060 SIP/2.0
+      Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch];rport
+      Max-Forwards: 70
+      From: "Reception" <sip:1000@acme.local>;tag=fp[pid]x[call_number]
+      To: <sip:1001@acme.local>
+      Call-ID: [call_id]
+      CSeq: 1 INVITE
+      Contact: <sip:mod_sofia@[local_ip]:[local_port]>
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=FreeSWITCH 5 5 IN IP4 127.0.0.1
+      s=FreeSWITCH
+      c=IN IP4 127.0.0.1
+      t=0 0
+      m=audio 30004 RTP/AVP 8
+      a=rtpmap:8 PCMA/8000
+    ]]>
+  </send>
+  <recv response="100" optional="true"/>
+  <recv response="200" rrs="true"/>
+  <send>
+    <![CDATA[
+      ACK [next_url] SIP/2.0
+      Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch];rport
+      [routes]
+      Max-Forwards: 70
+      From: "Reception" <sip:1000@acme.local>;tag=fp[pid]x[call_number]
+      [last_To:]
+      Call-ID: [call_id]
+      CSeq: 1 ACK
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <pause milliseconds="300"/>
+  <send retrans="500">
+    <![CDATA[
+      BYE [next_url] SIP/2.0
+      Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch];rport
+      [routes]
+      Max-Forwards: 70
+      From: "Reception" <sip:1000@acme.local>;tag=fp[pid]x[call_number]
+      [last_To:]
+      Call-ID: [call_id]
+      CSeq: 2 BYE
+      Content-Length: 0
+
+    ]]>
+  </send>
+  <recv response="200"/>
+</scenario>

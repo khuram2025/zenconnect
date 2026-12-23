@@ -32,7 +32,10 @@ services:
   pbx-provisioner: { logging: *zc-logging }
   kamailio: { logging: *zc-logging }
   freeswitch: { logging: *zc-logging }
+  cdr-recovery: { logging: *zc-logging }
   rtpengine: { logging: *zc-logging }
   media-gateway: { logging: *zc-logging }
   livekit: { logging: *zc-logging }
+  ops-host: { logging: *zc-logging }
+  turn: { logging: *zc-logging }
   webphone: { logging: *zc-logging }

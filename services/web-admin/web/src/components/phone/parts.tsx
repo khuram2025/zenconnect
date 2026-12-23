@@ -5,9 +5,10 @@ import { Link } from "react-router-dom";
 import { useEffect, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import {
-  ArrowRightLeft, Delete, Grid3x3, Mic, MicOff, Pause, Phone, PhoneCall, PhoneIncoming, PhoneMissed, PhoneOff, PhoneOutgoing,
+  ArrowRightLeft, Delete, Grid3x3, Merge, Mic, MicOff, ParkingSquare, Pause, Phone, PhoneCall, PhoneIncoming, PhoneMissed, PhoneOff, PhoneOutgoing, UserPlus,
   Play, RotateCw, Signal, SignalHigh, SignalLow, SignalMedium, Users, Video, VideoOff,
 } from "lucide-react";
+import { AddCallPanel, CallSteps, CallStrip, TransferPanel, conferenceTitle, parkCall, useAction } from "./Calls";
 import { VideoStage, toggleCamera, useMoveToMeeting } from "./VideoCall";
 import { useTenantIdOptional } from "@/lib/session";
 import { Button } from "@/components/ui/button";
@@ -16,7 +17,9 @@ import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/cn";
 import { duration, phone, relative } from "@/lib/format";
 import { api, errorText, post } from "@/lib/api";
-import type { CallLogEntry, CallQuality, Softphone } from "@/lib/softphone";
+import { STATUS_LABEL, useMyCalls } from "@/lib/call-history";
+import { DIALABLE_TARGET } from "@/lib/phone-calls";
+import type { CallQuality, Softphone } from "@/lib/softphone";
 
 const KEYS: Array<[string, string]> = [
   ["1", ""], ["2", "ABC"], ["3", "DEF"],
@@ -24,7 +27,7 @@ const KEYS: Array<[string, string]> = [
   ["7", "PQRS"], ["8", "TUV"], ["9", "WXYZ"],
   ["*", ""], ["0", "+"], ["#", ""],
 ];
-export const VALID_TARGET = /^\+?[0-9*#]{2,20}$/;
+export const VALID_TARGET = DIALABLE_TARGET;
 
 function useMicMissing() {
   const [missing, setMissing] = useState(false);
@@ -144,29 +147,22 @@ export function QualityIndicator({ q }: { q: CallQuality | null }) {
   );
 }
 
-/** The live call: who, state, timer, quality, and every control. */
-export function InCall({ sp, now, compactKeys }: { sp: Softphone; now: number; compactKeys?: boolean }) {
+/** The call in front (who, state, timer, quality, every control), with the other calls above it. */
+export function InCall({ sp, now, compactKeys, tenant }: {
+  sp: Softphone; now: number; compactKeys?: boolean;
+  /** Where the page has no company in its address (the phone app). */
+  tenant?: string;
+}) {
   const c = sp.call!;
-  const [panel, setPanel] = useState<"none" | "keys" | "transfer">("none");
-  const [target, setTarget] = useState("");
-  const [busy, setBusy] = useState(false);
-  const talking = c.state === "talking";
-  const tid = useTenantIdOptional();
+  const [panel, setPanel] = useState<"none" | "keys" | "transfer" | "add">("none");
+  const { busy, run } = useAction();
+  const talking = c.state === "talking" && !c.resuming;
+  const tid = useTenantIdOptional() ?? tenant;
   const moveToMeeting = useMoveToMeeting(tid);
-
-  async function transfer(e: FormEvent) {
-    e.preventDefault();
-    if (!VALID_TARGET.test(target)) return;
-    setBusy(true);
-    try {
-      await sp.transfer(target);
-      toast.success(`Call transferred to ${target}`);
-    } catch (err) {
-      toast.error(errorText(err));
-    } finally {
-      setBusy(false);
-    }
-  }
+  const together = conferenceTitle(sp);
+  const answered = sp.calls.filter((x) => x.state === "talking" && !x.resuming);
+  const canJoin = answered.length > 1 && answered.some((x) => !x.inConference);
+  const toggle = (p: typeof panel) => () => setPanel((now) => (now === p ? "none" : p));
 
   return (
     <div className="space-y-3" data-testid="in-call">
@@ -179,14 +175,16 @@ export function InCall({ sp, now, compactKeys }: { sp: Softphone; now: number; c
         <div className="min-w-0 flex-1">
           <div className="line-clamp-2 break-words text-[16px] font-semibold leading-tight" title={c.peerName || phone(c.peer)}>{c.peerName ?? phone(c.peer)}</div>
           {c.peerName && <div className="truncate font-mono text-[12px] text-muted-fg">{phone(c.peer)}</div>}
+          {together && <div className="text-[12px] text-muted-fg" data-testid="conference-people">{together}</div>}
           <div className="flex items-center gap-1.5 flex-wrap text-[13px] font-medium text-primary" role="status">
-            {c.answering ? "Connecting…" : c.state === "ringing" ? <><PhoneIncoming className="h-3 w-3 text-st-ringing" />{c.videoOffered ? "Incoming video call" : "Incoming call"}</>
+            {c.answering ? "Connecting…" : c.resuming ? "Reconnecting the call…" : c.state === "ringing" ? <><PhoneIncoming className="h-3 w-3 text-st-ringing" />{c.videoOffered ? "Incoming video call" : "Incoming call"}</>
               : c.state === "dialing" ? <><PhoneCall className="h-3 w-3" />{c.videoOffered ? "Video calling…" : c.ringingRemote ? "Ringing…" : "Calling…"}</>
               : c.remoteHeld && !c.held ? "On hold by other party" : c.held ? <><Pause className="h-3 w-3" />On hold · <span className="font-mono tabular">{duration((now - (c.answeredAt ?? now)) / 1000)}</span></>
-              : <>In call · <span className="font-mono tabular">{duration((now - (c.answeredAt ?? now)) / 1000)}</span></>}
+              : <>{c.inConference ? "In conference" : "In call"} · <span className="font-mono tabular">{duration((now - (c.answeredAt ?? now)) / 1000)}</span></>}
           </div>
         </div>
       </div>
+      <CallStrip sp={sp} now={now} />
       {talking && (c.video.local || c.video.remote) && <VideoStage sp={sp}/>}
         {sp.playBlocked && <button type="button" className="mt-2 w-full rounded bg-primary p-2 text-primary-fg" onClick={() => sp.resumeAudio()}>Enable call sound</button>}
       {c.state === "ringing" && !c.answering ? (
@@ -197,30 +195,22 @@ export function InCall({ sp, now, compactKeys }: { sp: Softphone; now: number; c
         </div>
       ) : (
         <>
+          <CallSteps sp={sp} />
           {talking && <div className="grid grid-cols-3 gap-1.5">
             <CtlButton active={c.muted} disabled={!talking} onClick={sp.toggleMute} icon={c.muted ? <MicOff /> : <Mic />} label={c.muted ? "Unmute" : "Mute"} />
-            <CtlButton active={c.video.local} disabled={!talking || busy || c.video.screen} onClick={async () => { setBusy(true); try { await toggleCamera(sp); } finally { setBusy(false); } }}
+            <CtlButton active={c.video.local} disabled={!talking || busy || !!c.holdPending || c.video.screen} onClick={() => void run(() => toggleCamera(sp))}
               icon={c.video.local ? <Video /> : <VideoOff />} label={c.video.screen?"Sharing":c.video.local ? "Stop video" : "Start video"} testid="call-video" />
-            <CtlButton active={c.held} disabled={!talking} onClick={sp.toggleHold} icon={c.held ? <Play /> : <Pause />} label={c.held ? "Resume" : "Hold"} />
-            <CtlButton active={panel === "keys"} disabled={!talking} onClick={() => setPanel((p) => (p === "keys" ? "none" : "keys"))} icon={<Grid3x3 />} label="Keypad" />
-            <CtlButton active={panel === "transfer"} disabled={!talking} onClick={() => setPanel((p) => (p === "transfer" ? "none" : "transfer"))} icon={<ArrowRightLeft />} label="Transfer" />
-            <CtlButton active={false} disabled={!talking || !tid} onClick={() => void moveToMeeting(sp)} icon={<Users />} label="Meeting" />
+            <CtlButton active={c.held} disabled={!talking || !!c.holdPending || busy} onClick={sp.toggleHold} icon={c.held ? <Play /> : <Pause />} label={c.holdPending === "holding" ? "Holding…" : c.holdPending === "resuming" ? "Resuming…" : c.held ? "Resume" : "Hold"} />
+            <CtlButton active={panel === "keys"} disabled={!talking} onClick={toggle("keys")} icon={<Grid3x3 />} label="Keypad" />
+            <CtlButton active={panel === "transfer"} disabled={!talking || !tid || busy} onClick={toggle("transfer")} icon={<ArrowRightLeft />} label="Transfer" testid="call-transfer" />
+            <CtlButton active={panel === "add"} disabled={!talking || !tid || !sp.canAdd} onClick={toggle("add")} icon={<UserPlus />} label="Add call" testid="call-add" />
+            <CtlButton active={false} disabled={busy || !canJoin} onClick={() => void run(sp.merge)} icon={<Merge />} label="Merge" testid="call-merge" />
+            <CtlButton active={false} disabled={!talking || busy || !!c.inConference || !!c.holdPending} onClick={() => void run(() => parkCall(sp))} icon={<ParkingSquare />} label="Park" testid="call-park" />
+            <CtlButton active={false} disabled={!talking || !tid || sp.calls.length > 1} onClick={() => void moveToMeeting(sp)} icon={<Users />} label="Meeting" />
           </div>}
           {panel === "keys" && talking && <Keypad compact={compactKeys} onKey={sp.dtmf} />}
-          {panel === "transfer" && talking && (
-            <form onSubmit={transfer} className="flex gap-2">
-              <input
-                value={target}
-                onChange={(e) => setTarget(e.target.value.replace(/[^0-9*#+]/g, ""))}
-                autoFocus
-                inputMode="tel"
-                placeholder="Extension or number"
-                aria-label="Transfer to"
-                className="h-9 min-w-0 flex-1 rounded-lg border border-input bg-card px-3 font-mono text-[14px] outline-none focus:border-primary focus:ring-4 focus:ring-primary/15"
-              />
-              <Button type="submit" size="md" loading={busy} disabled={!VALID_TARGET.test(target)}>Transfer</Button>
-            </form>
-          )}
+          {panel === "transfer" && talking && tid && <TransferPanel tid={tid} sp={sp} onDone={() => setPanel("none")} />}
+          {panel === "add" && talking && tid && <AddCallPanel tid={tid} sp={sp} onDone={() => setPanel("none")} />}
           {talking && !c.held && !c.remoteHeld && <details className="text-xs text-muted-fg">
             <summary className="cursor-pointer py-1 font-medium">Audio &amp; connection</summary>
           {talking && <div className="mt-0.5"><QualityIndicator q={sp.quality} /></div>}
@@ -243,7 +233,7 @@ export function InCall({ sp, now, compactKeys }: { sp: Softphone; now: number; c
         </div>}
       </div>
           </details>}
-          <Button variant="danger" className="sticky bottom-0 z-10 min-h-11 w-full" onClick={sp.hangup} data-testid="phone-hangup"><PhoneOff className="h-4 w-4" />{c.state === "dialing" ? "Cancel" : "End call"}</Button>
+          <Button variant="danger" className="sticky bottom-0 z-10 min-h-11 w-full" onClick={sp.hangup} data-testid="phone-hangup"><PhoneOff className="h-4 w-4" />{c.state === "dialing" ? "Cancel" : together ? "End conference" : "End call"}</Button>
         </>
       )}
     </div>
@@ -379,38 +369,37 @@ export function ConnectionProblem({ sp }: { sp: Softphone }) {
   );
 }
 
-const RESULT: Record<CallLogEntry["result"], string> = {
-  answered: "", missed: "Missed", declined: "Declined", no_answer: "No answer", busy: "Busy", failed: "Failed",
-};
-
-/** Recent calls, newest first; a row calls the number back. */
-export function RecentCalls({ sp, filter, onCall }: { sp: Softphone; filter: "all" | "missed"; onCall: (n: string) => void }) {
-  const items = sp.log.filter((e) => filter === "all" || e.result === "missed");
+/** Recent calls on my extension from any device, newest first; a row calls the number back. */
+export function RecentCalls({ tid, sp, filter, onCall }: { tid: string; sp: Softphone; filter: "all" | "missed"; onCall: (n: string, name?: string) => void }) {
+  const q = useMyCalls(tid, { type: filter });
+  const items = q.data?.pages[0]?.items ?? [];
   if (!items.length) {
-    return <p className="px-1 py-8 text-center text-[13px] text-muted-fg">{filter === "missed" ? "No missed calls." : "Calls you make and receive in this browser show up here."}</p>;
+    return <p className="px-1 py-8 text-center text-[13px] text-muted-fg">{q.isPending ? "Loading calls…" : q.isError ? "Your calls can't be loaded right now." : filter === "missed" ? "No missed calls." : "Calls you make and receive on any phone show up here."}</p>;
   }
   return (
     <ul className="divide-y divide-border" data-testid="recent-calls">
       {items.map((e) => {
-        const Icon = e.result === "missed" ? PhoneMissed : e.direction === "incoming" ? PhoneIncoming : PhoneOutgoing;
-        const bad = e.result === "missed";
+        const bad = e.status === "missed";
+        const Icon = bad ? PhoneMissed : e.direction === "incoming" ? PhoneIncoming : PhoneOutgoing;
+        const number = e.party.number ?? e.party.extension;
+        const shown = number ? phone(number) : "Unknown number";
         return (
           <li key={e.id} className="group flex items-center gap-3 py-2">
             <span className={cn("flex h-8 w-8 shrink-0 items-center justify-center rounded-full", bad ? "bg-danger/10 text-danger" : "bg-muted text-muted-fg")}><Icon className="h-3.5 w-3.5" /></span>
             <div className="min-w-0 flex-1">
-              <div className={cn("truncate text-[13px] font-medium", bad && "text-danger")}>{e.peerName ?? phone(e.peer)}</div>
+              <div className={cn("truncate text-[13px] font-medium", bad && "text-danger")}>{e.party.name ?? shown}</div>
               <div className="truncate text-[11.5px] text-muted-fg">
-                {relative(e.at)}
-                {e.result === "answered" ? ` · ${duration(e.seconds)}` : ` · ${e.reason ?? RESULT[e.result]}`}
-                {e.peerName && <span className="font-mono"> · {phone(e.peer)}</span>}
+                {relative(e.started_at)}
+                {e.status === "answered" ? ` · ${duration(e.talk_seconds)}` : ` · ${STATUS_LABEL[e.status]}`}
+                {e.party.name && number && <span className="font-mono"> · {shown}</span>}
               </div>
             </div>
-            <Tip label={`Call ${e.peer}`}>
-              <button type="button" onClick={() => onCall(e.peer)} disabled={!!sp.call} aria-label={`Call ${e.peer} back`}
+            {number && <Tip label={`Call ${shown}`}>
+              <button type="button" onClick={() => onCall(number, e.party.name ?? undefined)} disabled={sp.status === "ready" && !sp.canAdd} aria-label={`Call ${shown} back`}
                 className="flex h-8 w-8 items-center justify-center rounded-full text-success hover:bg-success/10 disabled:opacity-40">
                 <Phone className="h-4 w-4" />
               </button>
-            </Tip>
+            </Tip>}
           </li>
         );
       })}

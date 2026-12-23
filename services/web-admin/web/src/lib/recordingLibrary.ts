@@ -1,5 +1,6 @@
 // Calls > Recordings: shapes of web-admin's /tenants/:tid/recordings/library API and the player's timeline,
 // and the pure helpers the page uses (kept here so they are unit-tested in web-units).
+import { parseYmd, startOfDay } from "@/lib/zone";
 
 export type Mood = "positive" | "neutral" | "negative";
 
@@ -110,17 +111,16 @@ export function writeFilters(p: URLSearchParams, f: Filters): URLSearchParams {
 export const activeFilters = (f: Filters) =>
   [f.q, f.text, f.agent, f.queue, f.direction, f.mood, f.score, f.topic, f.status !== "available" ? f.status : ""].filter(Boolean).length + f.flags.length;
 
-/** The period as an ISO range, in the viewer's local days. */
+/** The period as an ISO range, in days of the console's time zone. */
 export function range(f: Filters, now = new Date()): { from: string; to: string } {
-  const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  const to = new Date(day(now).getTime() + 86_400_000);
+  const to = startOfDay(now, 1);
   if (f.period === "custom" && f.from) {
-    const a = new Date(`${f.from}T00:00:00`);
-    const b = f.to ? new Date(new Date(`${f.to}T00:00:00`).getTime() + 86_400_000) : to;
+    const a = parseYmd(f.from);
+    const b = f.to ? parseYmd(f.to, 1) : to;
     if (!Number.isNaN(a.getTime()) && !Number.isNaN(b.getTime()) && a < b) return { from: a.toISOString(), to: b.toISOString() };
   }
   const days = f.period === "today" ? 1 : f.period === "7d" ? 7 : f.period === "90d" ? 90 : 30;
-  return { from: new Date(to.getTime() - days * 86_400_000).toISOString(), to: to.toISOString() };
+  return { from: startOfDay(now, 1 - days).toISOString(), to: to.toISOString() };
 }
 
 /** The API query string for the filters. */

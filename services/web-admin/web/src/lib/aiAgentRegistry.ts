@@ -15,6 +15,7 @@ export interface RegistryAgent {
   status: AgentStatus;
   draft_version: number | null;
   published_version: number | null;
+  paused_version?: number | null;
   updated_at: string;
   languages: string[] | null;
   profile: string | null;
@@ -41,6 +42,7 @@ export interface AgentVersionDoc { version: number; definition: AgentDefinition;
 export interface RegistryAgentDetail extends RegistryAgent {
   draft: AgentVersionDoc | null;
   published: AgentVersionDoc | null;
+  paused?: AgentVersionDoc | null;
 }
 
 export interface AgentVersion {
@@ -110,7 +112,18 @@ export function useRegistryActions(tid: string) {
     ...opts((a: { aid: string }) => post(`${base(tid)}/${encodeURIComponent(a.aid)}/archive`), () => "Archived. It takes no new calls"),
     onError: (e: unknown) => toast.error(errorText(e)),
   });
-  return { create, saveDraft, publish, archive };
+  const availability = useMutation({
+    ...opts((a: {aid:string; version:number; enabled:boolean}) =>
+      post(base(tid)+"/"+encodeURIComponent(a.aid)+"/availability",{version:a.version,enabled:a.enabled}),
+      a => a.enabled ? "Enabled for new calls" : "Disabled for new calls"),
+    onError: (e:unknown) => {toast.error(errorText(e)); refresh();},
+  });
+  const builtin = useMutation({
+    ...opts((a:{aid:string; enabled:boolean})=>post(base(tid)+"/"+encodeURIComponent(a.aid)+"/builtin-availability",{enabled:a.enabled}),
+      a=>a.enabled?"Enabled for this company":"Disabled for this company"),
+    onError:(e:unknown)=>{toast.error(errorText(e));refresh();},
+  });
+  return { create, saveDraft, publish, archive, availability, builtin };
 }
 
 /** A new agent's first draft: the fields the voice agent needs, nothing it would have to guess. */
@@ -126,7 +139,8 @@ export function starterDefinition(name: string, language: string, queue: string 
 }
 
 /** Status for people: what callers get now, and whether there are unpublished changes. */
-export function statusOf(a: Pick<RegistryAgent, "status" | "draft_version" | "published_version">): { label: string; tone: "info" | "warning" | "neutral"; changes: boolean } {
+export function statusOf(a: Pick<RegistryAgent, "status" | "draft_version" | "published_version" | "paused_version">): { label: string; tone: "info" | "warning" | "neutral"; changes: boolean } {
+  if (a.paused_version) return {label:"Disabled · v"+a.paused_version, tone:"neutral", changes:a.draft_version!==null};
   if (a.status === "archived") return { label: "Archived", tone: "neutral", changes: false };
   if (a.status === "published") {
     return { label: `Live, version ${a.published_version}`, tone: "info", changes: a.draft_version !== null };

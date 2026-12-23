@@ -1,3 +1,4 @@
+import { displayZone } from "@/lib/zone";
 import { useRef, useState } from "react";
 import { ArrowRight, Headphones, MessageCircle, Play, Sparkles } from "lucide-react";
 import {useQuery} from "@tanstack/react-query";
@@ -53,7 +54,7 @@ function Cards({r,seek}:{r:Review;seek?:(t:number)=>void}){
    <p className="mt-1">{r.coaching}</p>
   </article>
  </div>
- <p className="text-xs text-muted-fg">Draft for human review · {r.model} · {new Date(r.at).toLocaleString()} {r.cost!=null&&" · $"+r.cost.toFixed(6)}{seek&&!r.sample&&" · Agent channel "+r.agent+" · "+r.omitted+" lines excluded"}</p>
+ <p className="text-xs text-muted-fg">Draft for human review · {r.model} · {new Date(r.at).toLocaleString(undefined, { timeZone: displayZone() })} {r.cost!=null&&" · $"+r.cost.toFixed(6)}{seek&&!r.sample&&" · Agent channel "+r.agent+" · "+r.omitted+" lines excluded"}</p>
  </>;
 }
 async function seal(value:string,spki:string){
@@ -80,7 +81,7 @@ function ConversationCard({review,seek}:{review:Conversation;seek:(t:number)=>vo
     <h4 className="mb-1 mt-5 font-semibold">Suggested next step</h4><p className="break-words leading-relaxed">{review.next_step}</p>
    </article>
   </div>
-  <p className="text-xs text-muted-fg">Draft for human review · {review.model} · {new Date(review.at).toLocaleString()} · {review.omitted} lines excluded</p>
+  <p className="text-xs text-muted-fg">Draft for human review · {review.model} · {new Date(review.at).toLocaleString(undefined, { timeZone: displayZone() })} · {review.omitted} lines excluded</p>
  </div>;
 }
 function ReviewForm({ai,whole,busy,ready,seek,send}:{ai:AiState;whole:boolean;busy:boolean;ready:boolean;seek:(t:number)=>void;send:(args:object)=>void}){
@@ -137,7 +138,7 @@ export function AiCallReview({ai,path,refresh,seek}:{ai:AiState;path:string;refr
  return <section className="mt-3 min-w-0 space-y-3 rounded-xl border border-border bg-card p-4 text-sm">
   <div className="flex flex-wrap items-center justify-between gap-2">
    <h3 className="flex items-center gap-2 font-semibold"><Sparkles size={17} className="text-primary"/>AI call review</h3>
-   <span className="text-xs text-muted-fg">{ai.usage?"OpenRouter · $"+ai.usage.spent.toFixed(6)+" / $5 total · "+(expired?"Expired ":"Expires ")+new Date(ai.usage.expires).toLocaleString():"OpenRouter disconnected · $5 total test limit"}</span>
+   <span className="text-xs text-muted-fg">{ai.usage?"OpenRouter · $"+ai.usage.spent.toFixed(6)+" / $5 total · "+(expired?"Expired ":"Expires ")+new Date(ai.usage.expires).toLocaleString(undefined, { timeZone: displayZone() }):"OpenRouter disconnected · $5 total test limit"}</span>
   </div>
   {!ai.configured&&<details className="rounded-lg bg-subtle p-3 text-xs">
    <summary className="cursor-pointer font-semibold">Connect OpenRouter</summary>

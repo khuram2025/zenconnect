@@ -1,0 +1,171 @@
+{
+  "schema_version": "zenconnect.ivr/v1",
+  "name": "Post-call CSAT 8252",
+  "description": "Synthetic post-call satisfaction survey: rating 1-5 then solved 1=yes 2=no, 5 s timeout, 2 retries",
+  "languages": [
+    "en"
+  ],
+  "default_language": "en",
+  "start": "answer",
+  "nodes": [
+    {
+      "id": "answer",
+      "type": "answer",
+      "next": "intro"
+    },
+    {
+      "id": "intro",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "Thank you for your call. Please answer two short questions about it."
+        }
+      },
+      "next": "rating"
+    },
+    {
+      "id": "rating",
+      "type": "collect_dtmf",
+      "mode": "input",
+      "prompt": {
+        "say": {
+          "en": "How satisfied were you? Press a number from 1 to 5, where 5 is very satisfied."
+        }
+      },
+      "no_input_prompt": {
+        "say": {
+          "en": "We did not hear a key."
+        }
+      },
+      "invalid_prompt": {
+        "say": {
+          "en": "Please press a number from 1 to 5."
+        }
+      },
+      "min_digits": 1,
+      "max_digits": 1,
+      "pattern": "[1-5]",
+      "timeout_ms": 5000,
+      "max_attempts": 3,
+      "save_as": "rating",
+      "next": "solved",
+      "on_failure": "solved"
+    },
+    {
+      "id": "solved",
+      "type": "collect_dtmf",
+      "mode": "menu",
+      "prompt": {
+        "say": {
+          "en": "Was your issue solved? Press 1 for yes, or 2 for no."
+        }
+      },
+      "no_input_prompt": {
+        "say": {
+          "en": "We did not hear a key."
+        }
+      },
+      "invalid_prompt": {
+        "say": {
+          "en": "Press 1 for yes, or 2 for no."
+        }
+      },
+      "min_digits": 1,
+      "max_digits": 1,
+      "timeout_ms": 5000,
+      "max_attempts": 3,
+      "options": {
+        "1": {
+          "next": "goodbye"
+        },
+        "2": {
+          "next": "goodbye"
+        }
+      },
+      "on_failure": "goodbye"
+    },
+    {
+      "id": "goodbye",
+      "type": "play",
+      "prompt": {
+        "say": {
+          "en": "Thank you for your feedback. Goodbye."
+        }
+      },
+      "next": "end"
+    },
+    {
+      "id": "end",
+      "type": "hangup"
+    }
+  ],
+  "emergency": {
+    "pack": "default",
+    "numbers": [
+      "999"
+    ],
+    "destination": "999"
+  },
+  "tests": [
+    {
+      "name": "rates 4, solved yes",
+      "scenario": {
+        "events": [
+          {
+            "dtmf": "4"
+          },
+          {
+            "dtmf": "1"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "hangup",
+        "end_node": "end"
+      }
+    },
+    {
+      "name": "silent on the rating 3 times, then solved no",
+      "scenario": {
+        "events": [
+          {
+            "no_input": true
+          },
+          {
+            "no_input": true
+          },
+          {
+            "no_input": true
+          },
+          {
+            "dtmf": "2"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "hangup",
+        "end_node": "end"
+      }
+    },
+    {
+      "name": "9 is not a rating, then 5, then solved no",
+      "scenario": {
+        "events": [
+          {
+            "dtmf": "9"
+          },
+          {
+            "dtmf": "5"
+          },
+          {
+            "dtmf": "2"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "hangup",
+        "end_node": "end"
+      }
+    }
+  ]
+}

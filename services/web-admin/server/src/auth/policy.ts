@@ -27,6 +27,17 @@ export const DEFAULT_RULES: SignInRules = {
   max_session_hours: null,
 };
 
+/** What a company starts with when it is created in the console. Companies from before this keep their own rules. */
+export const NEW_COMPANY_RULES: SignInRules = { ...DEFAULT_RULES, min_length: 10, require_mix: true, block_common: true, lockout_attempts: 10 };
+
+export async function startSignInRules(db: Db, tenantId: string): Promise<void> {
+  const r = NEW_COMPANY_RULES;
+  await db.tenant(tenantId, (c) => c.query(
+    `INSERT INTO auth_sign_in_policy (tenant_id, min_length, require_mix, block_common, lockout_attempts, lockout_minutes)
+     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id) DO NOTHING`,
+    [tenantId, r.min_length, r.require_mix, r.block_common, r.lockout_attempts, r.lockout_minutes]));
+}
+
 export type PersonRules = SignInRules & {
   /** Seconds left on a lock after too many wrong passwords, or null. */
   locked_seconds: number | null;

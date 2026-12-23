@@ -445,7 +445,7 @@ paths:
   /api/v1/tenants/{tenant_id}/customers/card:
     parameters: [{ $ref: "#/components/parameters/TenantId" }]
     get:
-      summary: Customer 360 card by phone number (any spelling, e.g. 00971..., +971 ...) or e-mail address
+      summary: Customer 360 card by phone number (any spelling, e.g. 00971..., +971 ...) or e-mail address. A number with earlier calls but no customer gets one
       parameters:
         - { name: phone, in: query, schema: { type: string } }
         - { name: email, in: query, schema: { type: string } }

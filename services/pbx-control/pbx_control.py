@@ -41,7 +41,10 @@ the call/extension (else tenant_mismatch):
                                     <recordings>/<sip_domain>/<YYYYMMDD>/<call_id>.wav and sets zen_recording (CDR
                                     recording_path); idempotent (already:true). Reply {ok, path (relative), state,
                                     already, channel_roles}. pause/resume = uuid_record mask/unmask; resume is refused
-                                    while a PCI pause holds the call. stop on a call not recording -> not_recording.
+                                    while a PCI pause holds the call; a start then records masked (state paused, pci).
+                                    stop on a call not recording -> not_recording.
+  zc.<tid>.call.cmd.parties        {call_id} -> {ok, extensions, pci}: the extensions on the call now (not the ones it was
+                                    transferred away from) and whether a payment pause holds it (ADR 0169)
   zc.<tid>.pbx.cmd.device_check_sync {extension, sip_domain, event}
   zc.<tid>.pbx.cmd.vm_list         {extension} -> {ok, extension, new, total, messages:[{id, folder, created_at, read_at,
                                     caller_name, caller_number, duration_seconds, path}]}, newest first; path is relative
@@ -49,13 +52,17 @@ the call/extension (else tenant_mismatch):
   zc.<tid>.pbx.cmd.vm_update       {extension, id, action: read|unread|delete} -> {ok, id, action, new, total}; the message
                                     must be in that extension's box; vm_read / vm_delete refresh the MWI lamp.
                                     For both, the FreeSWITCH domain comes from <tid> (generated directory), never the request.
+  zc.<tid>.pbx.cmd.calls_alive     {call_ids (at most 200)} -> {ok, alive: [...]}: which calls still exist, so the ACD can free
+                                    an agent whose call ended without it hearing; ok:false means unknown.
   zc.<tid>.pbx.cmd.registrations  {} -> {ok, extensions: ["1001", ...]}: the tenant's extensions with a phone registered
                                     now (desk phone, softphone, app); collab seeds presence with it.
+  zc.<tid>.pbx.cmd.phone_calls | park | parked   browser phone: calls kept over a page refresh, call parking (phonecalls.py)
 Registration events (core NATS, not stored): zc.<tid>.pbx.registration.changed {extension, registered} when an
   extension goes from no phone registered to at least one, or back (sofia::register|unregister|expire).
-Agent desktop (web-admin), fire-and-forget, no reply: zc.<tid>.pbx.cmd.set_state|hangup|hold|resume|transfer|answer
-  {agent_extension, state?, call_id? (or call_uuid), target?}: set_state -> zc.<tid>.queue.cmd.agent_state at the ACD
-  (offline = logged_out); hangup/hold/resume/transfer act on the call (it must be this tenant's).
+Agent desktop (web-admin): zc.<tid>.pbx.cmd.set_state|hangup|hold|resume|transfer|answer
+  {agent_extension, state?, call_id? (or call_uuid), target?} -> {ok} or {ok:false, code, message}: set_state ->
+  zc.<tid>.queue.cmd.agent_state at the ACD (offline = logged_out); hangup/hold/resume/transfer act on the call,
+  which must be this tenant's and have agent_extension on it now (else not_your_call).
 Streams never capture command subjects (ZC_CALL = zc.*.call.*), so the reply always comes from here.
 
 Queue entry: tenant numbers 8000-8099 answer, hold on music and fire CUSTOM zc::queue; pbx-control
@@ -65,7 +72,10 @@ languages, recording: policy|off|opt_out, opt_out_digit} is applied by queue_med
 comfort prompt every interval, are played over the hold music with uuid_broadcast (recordings written by
 pbx-provisioner to /zen/queue/prompts/<tid>/<lang>/<name>.wav, or the IVR's copy); they stop when an agent
 answers or the call leaves the queue. While the caller waits, the opt-out key sets zc_rec_optout; call.cmd.recording
-start then answers caller_opted_out, and queue_no_record for a queue whose recording is off (zc_queue_recording).
+start then answers caller_opted_out, and queue_no_record for a queue whose recording is off (zc_queue_recording). The dial
+plan follows both as well, and they hold when FreeSWITCH refuses to store them (denials.py): the dial plan sets
+zc_queue_recording to undecided for a caller who enters a queue, it is <rule>_waiting while they wait, and only when they leave
+without an opt-out is it policy or opt_out, which allows recording (may_record).
 The IVR runtime calls queue_media() after its own enqueue. Callback key (ADR 0005 s13): media callback_digit; the
 caller presses it, pbx-control asks zc.<tid>.queue.cmd.callback {call_id}, plays callback_prompt and hangs up.
 IVR: a DID with target ivr parks the call in zc_ivr (CUSTOM zc::ivr); ivr.py runs the published flow
@@ -74,6 +84,9 @@ IVR: a DID with target ivr parks the call in zc_ivr (CUSTOM zc::ivr); ivr.py run
 No secrets in any payload. GET /healthz, /readyz on 127.0.0.1:HEALTH_PORT.
 """
 import asyncio
+import contextlib
+import collections
+import functools
 import json
 import socket
 import ssl
@@ -83,8 +96,10 @@ import re
 import struct
 import threading
 import time
+import unicodedata
 import urllib.parse
 import uuid
+import weakref
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -97,7 +112,13 @@ import extstatus
 import featurecodes
 import vmretention
 import ivr
+import phonecalls
+import denials
+import monitor
+import phonealerts
+import queueannounce
 import queuenotify
+import voicemailtext
 
 log = logging.getLogger("pbx-control")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -113,21 +134,26 @@ PROMPTS_DIR = ENV("FS_PROMPTS_DIR", "/var/lib/freeswitch/prompts")
 FS_RECORDINGS_DIR = ENV("FS_RECORDINGS_DIR", "/var/lib/freeswitch/recordings")
 FS_VOICEMAIL_DIR = ENV("FS_VOICEMAIL_DIR", "/var/lib/freeswitch/storage/voicemail")
 RECORDINGS_DIR = ENV("RECORDINGS_DIR", "/recordings")
+DENIED_DIR = Path(ENV("NOTIFY_SPOOL_DIR") or Path(ENV("ZEN_DIR", "/zen")) / "notify-spool") / "no-recording"  # denials.py
 PROMPT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 LANG_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
 QUEUE_PROMPT_DIRS = (  # (as pbx-control sees it, as FreeSWITCH sees it): queue copy first, then the IVR's
     (Path(ENV("ZEN_DIR", "/zen")) / "queue" / "prompts", ENV("FS_QUEUE_DIR", "/etc/freeswitch/zen/queue") + "/prompts"),
     (Path(ENV("ZEN_DIR", "/zen")) / "ivr" / "prompts", ENV("FS_IVR_DIR", "/etc/freeswitch/zen/ivr") + "/prompts"),
 )
+SOUNDS_DIR = (Path(ENV("ZEN_DIR", "/zen")) / "sounds",  # built-in prompts, put there by pbx-provisioner
+              ENV("FS_SOUNDS_DIR", "/etc/freeswitch/zen/sounds"))
+ANNOUNCE_RETRY_S = 10.0  # an agent's phone is ringing for the caller: ask for the place in line again after this
 QUEUE_MEDIA_DELAY = float(ENV("QUEUE_MEDIA_DELAY_S", "0.5"))  # let the hold music start before the intro
 RING_ALL_MAX = 50
-ESL_EVENTS = ("DTMF RELOADXML CHANNEL_HOLD CHANNEL_UNHOLD RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
+ESL_EVENTS = ("DTMF RELOADXML CHANNEL_HOLD CHANNEL_UNHOLD RECORD_START RECORD_STOP CHANNEL_CREATE CHANNEL_EXECUTE CHANNEL_PROGRESS CHANNEL_PROGRESS_MEDIA CHANNEL_ANSWER CHANNEL_BRIDGE "
               "CHANNEL_HANGUP_COMPLETE CHANNEL_EXECUTE_COMPLETE BACKGROUND_JOB CUSTOM zc::queue zc::emergency zc::ivr vm::maintenance zc::trunk "
               "sofia::gateway_state "
-              "sofia::register sofia::unregister sofia::expire zc::feature")
+              "sofia::register sofia::unregister sofia::expire zc::feature zc::phone")
 REG_EVENTS = ("sofia::register", "sofia::unregister", "sofia::expire")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXT_RE = re.compile(r"^[0-9]{3,6}$")
+PICKUP_LEG_RE = re.compile(r"pickup/zcphone_([0-9]{3,6})_")  # app alert legs in a bridge (render.phone_offer, groups.py)
 QUEUE_RE = re.compile(r"^80[0-9]{2}$")
 QNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.-]{0,63}$")  # ACD queue name (handoff by name)
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,64}$")
@@ -135,7 +161,11 @@ AGENT_RE = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")  # AI agent id (registry, migr
 NUMBER_RE = re.compile(r"^\+?[0-9]{2,20}$")
 E164_RE = re.compile(r"^\+[1-9][0-9]{6,14}$")
 CID_RE = re.compile(r"^\+?[0-9]{3,16}$")
-NAME_RE = re.compile(r"^[A-Za-z0-9 ._'-]{0,40}$")
+NAME_RE = re.compile(r"^[\w\u0610-\u061a\u064b-\u065f\u0670 ._'-]{0,40}$")  # letters of any language, Arabic vowel marks
+OUTBOX_MAX = 5000      # call events kept while NATS is away
+OUTBOX_RETRY_S = 1.0   # first retry; doubles up to 15 s
+SWEEP_S = 60           # how often calls are checked against FreeSWITCH
+ALIVE_MAX = 200        # call ids per pbx.cmd.calls_alive
 # Outbound routes. No carrier trunks yet: only the lab loopback trunk (dev/CI) is a route. Numbers starting
 # with LAB_TRUNK_PREFIX go to the SIP UAS at LAB_TRUNK_TARGET (host:port); everything else is no_route.
 LAB_TRUNK_PREFIX = ENV("LAB_TRUNK_PREFIX", "")
@@ -144,6 +174,17 @@ DIAL_MAX_PER_TENANT = int(ENV("DIAL_MAX_PER_TENANT", "4"))   # concurrent call.c
 AMD_MAX_S = float(ENV("AMD_MAX_S", "6"))
 CHECK_SYNC_EVENTS = {"check-sync", "check-sync;reboot=false", "check-sync;reboot=true", "resync"}
 ENQUEUE_TIMEOUT = float(ENV("ENQUEUE_TIMEOUT_S", "2"))
+HIDE_TELL_S = 2.0   # a recording that is not hidden after this long during a payment: the agent is told
+# What FreeSWITCH may answer for these. Anything else, such as -ERR, must not pass for an unset variable.
+MUST_KNOW = {"zc_pci_paused": ("true", "false", "_undef_"), "zc_pci_owner": ("true", "_undef_"),
+             "zc_pci_joined": ("true", "_undef_"), "zc_rec_state": ("recording", "paused", "stopped", "_undef_")}
+# Set on every leg that a payment holds. FreeSWITCH runs it a moment (10 frames) after it has connected the leg to another one,
+# also while this service is down: the recording of that leg is muted, and one that begins there later starts muted.
+STREAM_RETRY_S = 1  # between attempts to end a stream, or to ask for the streams, that got no answer
+PAYMENT_HOOK = ("eval ${uuid_setvar(${bridge_uuid} zc_pci_paused true)}${uuid_setvar(${bridge_uuid} zc_pci_joined true)}"
+                "${uuid_record(${bridge_uuid} mask ${uuid_getvar(${bridge_uuid} zen_recording)})}")
+OWN_TRIES = 20  # half seconds in which the call that a transferred customer came from must end
+HIDE_RETRY_S = 0.5  # first wait before a recording that a payment must not be on is masked again
 DIRECTORY = Path(ENV("ZEN_DIR", "/zen")) / "directory"
 TRUNKS_FILE = Path(ENV("ZEN_DIR", "/zen")) / "trunks.json"   # written by pbx-provisioner, no secrets (ADR 0014)
 # Browser phones (the web console, JsSIP). mod_sofia sends a display update (UPDATE with
@@ -156,7 +197,7 @@ JSSIP_ALLOW = "INVITE,ACK,CANCEL,BYE,UPDATE,MESSAGE,OPTIONS,REFER,INFO,NOTIFY"
 GW_STATES = {"REGED": "up", "TRYING": "registering", "REGISTER": "registering", "UNREGED": "down",
              "UNREGISTER": "down", "DOWN": "down", "FAILED": "failed", "FAIL_WAIT": "failed", "EXPIRED": "failed", "NOREG": "unknown"}
 # trunk_events (028): kind -> severity; limit/CPS/failed-call events at most once a minute per trunk and kind
-TRUNK_EVENT_SEVERITY = {"up": "info", "registering": "info", "down": "warning", "register_failed": "error",
+TRUNK_EVENT_SEVERITY = {"check_run": "warning", "up": "info", "registering": "info", "down": "warning", "register_failed": "error",
                         "auth_rejected": "error", "options_timeout": "warning", "limit_hit": "warning",
                         "cps_hit": "warning", "call_failed": "warning"}
 TRUNK_EVENT_QUIET_S = 60
@@ -266,10 +307,11 @@ class TrunkEvents:
         if not self.on:
             return 0
         self._run("DELETE FROM zc_call_signals WHERE at < now() - interval '7 days'", ())
+        self._run("DELETE FROM trunk_samples WHERE at < now() - interval '7 days'", ())
         return self._run(f"DELETE FROM trunk_events WHERE at < now() - interval '{TRUNK_EVENT_KEEP_DAYS} days'", ())
 
 
-def sip_options(host, port, transport, verify, timeout, source=None, addr=None, trace=None, trunk=None):
+def sip_options(host, port, transport, verify, timeout, source=None, addr=None, trace=None, trunk=None, monitor=False):
     """One OPTIONS to the carrier (blocking, run in a thread): (rtt_ms, status line) or (None, error).
     source: local address to send from (a trunk bound to a carrier interface, 050); addr: the address to
     connect to instead of resolving host (static peers; host still names the TLS certificate and URI)."""
@@ -340,6 +382,13 @@ def sip_options(host, port, transport, verify, timeout, source=None, addr=None, 
     line = data.split(b"\r\n", 1)[0].decode(errors="replace")
     if not line.startswith("SIP/2.0 "):
         return None, "not a SIP reply"
+    if monitor:
+        headers = data.split(b"\r\n\r\n", 1)[0].decode(errors="replace")
+        if not (re.match(r"^SIP/2.0 [2-6]\d\d\b", line)
+                and re.search(r"(?im)^(?:Call-ID|i):[ \t]*" + re.escape(callid) + r"[ \t]*\r?$", headers)
+                and re.search(r"(?im)^CSeq:[ \t]*1[ \t]+OPTIONS[ \t]*\r?$", headers)):
+            return None, "no matching SIP response"
+        return rtt, line[8:11]
     return rtt, safe_phrase(line[8:].strip()) or "response redacted"
 
 
@@ -373,6 +422,12 @@ def wav_seconds(path):
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def cmd_envelope(tid, typ, subject, data):
+    """A CloudEvents request to another service."""
+    return {"specversion": "1.0", "id": uuid7(), "type": typ, "source": SOURCE, "time": now_iso(), "tenantid": tid,
+            "subject": subject, "datacontenttype": "application/json", "dataschema": f"{typ}/v1", "data": data}
 
 
 def uuid7():
@@ -431,6 +486,13 @@ def parse_vm_list(xml, ext, dom):
     return out
 
 
+def caller_name(name, limit):
+    """A caller name safe inside an originate variable: letters (with their marks) and digits of any language and
+    a few signs. Quotes, commas, braces, control and text-direction characters are dropped."""
+    out = "".join(c for c in str(name or "") if c.isalnum() or c in " _.[]@+-" or unicodedata.category(c) in ("Mn", "Mc"))
+    return out[:limit].strip()
+
+
 def tenant_of(e):
     return e.get("variable_zc_tenant_id") or e.get("variable_zen_tenant_id")
 
@@ -442,9 +504,10 @@ class Esl:
     def __init__(self, on_event):
         self.on_event = on_event
         self.reader = self.writer = None
-        self.replies = asyncio.Queue()
+        self.waiting = collections.deque()  # one Future per command sent, in order: FreeSWITCH answers in order
         self.lock = asyncio.Lock()
         self.jobs = {}
+        self.on_connect = None
 
     async def frame(self):
         headers = {}
@@ -468,9 +531,29 @@ class Esl:
         if not STATE["esl"]:
             raise ConnectionError("ESL not connected")
         async with self.lock:
+            fut = asyncio.get_running_loop().create_future()
+            # A command that timed out or was cancelled keeps its place in the line: its late reply is
+            # dropped with it, instead of being read as the answer to the next command.
+            self.waiting.append(fut)
             self.writer.write(f"{cmd}\n\n".encode())
             await self.writer.drain()
-            return await asyncio.wait_for(self.replies.get(), timeout)
+            return await asyncio.wait_for(fut, timeout)
+
+    def on_reply(self, headers, body):
+        if not self.waiting:
+            log.warning("a FreeSWITCH reply without a command was dropped")
+            return
+        fut = self.waiting.popleft()
+        if not fut.done():
+            fut.set_result((headers, body))
+
+    def drop_waiting(self):
+        """The connection is gone: nothing sent on it will be answered."""
+        waiting, self.waiting = self.waiting, collections.deque()
+        self.jobs = {}  # results that will not come; their callers time out, as the calls may still be up
+        for fut in waiting:
+            if not fut.done():
+                fut.set_exception(ConnectionError("ESL closed"))
 
     async def api(self, cmd):
         _, body = await self.command(f"api {cmd}")
@@ -478,9 +561,13 @@ class Esl:
 
     async def bgapi(self, cmd):
         loop = asyncio.get_running_loop()
-        h, _ = await self.command(f"bgapi {cmd}")
-        fut = loop.create_future()
-        self.jobs[h.get("Job-UUID")] = fut
+        job, fut = str(uuid.uuid4()), loop.create_future()
+        self.jobs[job] = fut  # our own id, known before the job runs: a fast result cannot arrive too early
+        try:
+            await self.command(f"bgapi {cmd}\nJob-UUID: {job}")
+        except BaseException:
+            self.jobs.pop(job, None)
+            raise
         return fut
 
     async def run(self):
@@ -499,6 +586,8 @@ class Esl:
                 await self.frame()
                 STATE["esl"] = True
                 log.info("connected to FreeSWITCH event socket")
+                if self.on_connect:
+                    self.on_connect()  # must not wait for replies: they are read below
                 while True:
                     h, body = await self.frame()
                     ct = h.get("Content-Type")
@@ -511,11 +600,12 @@ class Esl:
                             continue
                         await self.on_event(e)  # handlers never block on ESL replies (they spawn tasks)
                     elif ct in ("command/reply", "api/response"):
-                        await self.replies.put((h, body))
+                        self.on_reply(h, body)
                     elif ct == "text/disconnect-notice":
                         raise ConnectionError("ESL disconnect notice")
             except Exception as ex:  # noqa: BLE001
                 STATE["esl"] = False
+                self.drop_waiting()
                 log.warning("ESL connection problem (%s); retrying in 3 s", ex)
                 await asyncio.sleep(3)
 
@@ -529,10 +619,14 @@ class Call:
         self.original_identity = {}
         self.answered_by = None
         self.first_bridge = None
+        self.peer_ext = None     # the extension this A-leg is bridged to now (see call_parties)
         self.pickup_extension = None
+        self.dialed = None       # agent-first call answered in the phone app: the number it is for
         self.dial = False        # placed by call.cmd.dial: the customer answers, not an extension
         self.app_answered = False  # answered by an application (queue, IVR, voicemail...), not by a bridge
         self.started = self.answered = False
+        self.t0 = self.seen = time.time()  # first seen; last time FreeSWITCH was known to have it
+        self.t_answered = None
         self.lock = asyncio.Lock()
 
     def add_ext(self, ext):
@@ -545,14 +639,27 @@ class Control:
         self.nc, self.js = nc, js
         self.esl = Esl(self.on_event)
         self.calls = {}          # A-leg uuid -> Call
-        self.bridges = {}        # (call_id, contact_id) -> reply (idempotency)
-        self.agent_legs = {}     # agent leg uuid -> dict
+        self.bridges = {}        # (tid, call_id, contact_id, attempt) -> reply (idempotency), until the call ends
+        self.outbox = collections.deque()  # call events NATS has not taken yet, oldest first
+        self.outbox_task = None
+        self.agent_legs = {}     # actual FreeSWITCH channel UUID -> agent offer
+        self.agent_offers = {}   # one pending originate per agent, possibly several registered devices
         self.orig_wait = {}      # originated leg uuid -> Future(ringing bool)
         self.tenants = {}        # tenant id -> sip domain (from the generated FreeSWITCH directory)
         self.pending_sync = {}   # (ext, domain) -> event string (deferred check-sync)
+        self.payment_peers = {}  # call_id -> the other legs that its payment hides as well (zc_pci_legs in FreeSWITCH)
+        self.paying = {}         # call_id -> {tid, ok, unsure}: a payment is being taken; whether its pause was
+        # confirmed (None: before a restart, not known); the recordings that are not hidden after all
         self.streams = {}        # stream_id -> {call_id, tid, mode, leg, ai}
+        self.hiding = {}         # (call_id, path) -> task that repeats masking a recording that a payment must not be on
+        self.saying = {}         # call_id -> the last task that sends its call.payment_pause
+        self.payment_tasks = set()  # agents' payment commands being carried out
+        self.resuming = set()    # calls that a payment may hold though the marker does not say so: a pci_pause whose marker
+                                 # is not confirmed, or a pci_resume that is not confirmed everywhere
+        self.payment_locks = weakref.WeakValueDictionary()  # call_id -> Lock, while somebody uses it
         self.stream_legs = {}    # gateway leg uuid -> stream_id
         self.enqueue_opts = {}   # call_id -> extra queue.cmd.enqueue fields
+        self.denials = denials.Denials(self, DENIED_DIR)  # calls that must not be recorded
         self.qmedia = {}         # call_id -> {tid, media, task, playing} while the caller waits in an ACD queue
         self.dials = {}          # call_id -> live call.cmd.dial call {tid, to, amd, on_answer, origin, dom}
         self.dial_ids = {}       # call_id -> time first used (duplicate_call_id), kept 24 h
@@ -563,7 +670,10 @@ class Control:
         self.ivr = ivr.Runtime(self)
         self.xs = extstatus.ExtStatus(self)   # extension status globals for call handling (023-025, 036)
         self.fc = featurecodes.FeatureCodes(self, uuid7, now_iso)  # *3 status, *62/*63, hot desking (048/049)
+        self.phones = phonecalls.PhoneCalls(self)  # browser phone: page refresh, park
         self.vmr = vmretention.Retention(self, vmretention.Db(self.fc.db))  # voicemail retention (057)
+        self.vmtext = voicemailtext.VoicemailText(  # voicemail to text (156)
+            self, voicemailtext.Db(self.fc.db), queuenotify.FS_VOICEMAIL_DIR, cmd_envelope)
         self.registered = {}     # (tid, ext) -> a phone is registered (last state published)
         self.trunk_events = TrunkEvents()
         self.trunk_quiet = {}    # (trunk_id, kind, direction) -> time of the last limit/cps/call_failed row
@@ -571,6 +681,13 @@ class Control:
         self.signal_queue = asyncio.Queue(maxsize=1024)
         self.signal_writer = None
         self.callbacks = {}      # callback agent leg uuid -> {tid, contact_id, queue_id, attempt, answered, bridged}
+        self.sip_ip = SIP_IP
+        self.monitors = monitor.Monitors(self)   # supervisor listen / whisper / barge (ADR 0060)
+        self.esl.on_connect = self.connected
+        self.alerts = phonealerts.PhoneAlerts(self)  # push alerts for the calls placed from here
+        self.app_first = {}      # agent-first leg uuid -> alert attempt, until a phone answers
+        self.replaced = {}       # agent-first legs given up because the app answered instead (no events) -> its channel
+        self.rings = {}          # agent-first call id -> several registered phones ringing at once (ring_phones)
         self.mailer = queuenotify.Mailer(self)   # queue notifications and voicemail e-mail (durable spool)
 
     # --- tenant directory
@@ -661,10 +778,112 @@ class Control:
         env = {"specversion": "1.0", "id": eid, "type": f"zc.call.{kind}", "source": SOURCE, "time": now_iso(),
                "tenantid": tid, "correlationid": correlation, "subject": f"call/{correlation}",
                "datacontenttype": "application/json", "dataschema": f"zc.call.{kind}/v1", "data": data}
-        await self.js.publish(f"zc.{tid}.call.{kind}", json.dumps(env, separators=(",", ":")).encode(),
-                              headers={"Nats-Msg-Id": eid})
+        item = (f"zc.{tid}.call.{kind}", json.dumps(env, separators=(",", ":")).encode(), eid)
+        if not self.outbox:  # events waiting go first, so a call's events keep their order
+            try:
+                await self.send_event(item)
+                return
+            except Exception as ex:  # noqa: BLE001
+                log.warning("call event %s %s kept for retry (%s)", kind, correlation, type(ex).__name__)
+        if len(self.outbox) >= OUTBOX_MAX:
+            log.error("call event %s dropped: %d events are waiting for NATS", self.outbox.popleft()[0], OUTBOX_MAX)
+        self.outbox.append(item)
+        if self.outbox_task is None or self.outbox_task.done():
+            self.outbox_task = asyncio.create_task(self.drain_outbox())
+
+    async def send_event(self, item):
+        subject, body, eid = item
+        await self.js.publish(subject, body, headers={"Nats-Msg-Id": eid})  # same id on a retry: stored once
         STATE["published"] += 1
-        log.info("published zc.%s.call.%s %s", tid, kind, correlation)
+        log.info("published %s", subject)
+
+    async def drain_outbox(self):
+        wait = OUTBOX_RETRY_S
+        while self.outbox:
+            item = self.outbox[0]
+            try:
+                await self.send_event(item)
+            except Exception:  # noqa: BLE001
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, 15)
+                continue
+            wait = OUTBOX_RETRY_S
+            if self.outbox and self.outbox[0] is item:
+                self.outbox.popleft()
+
+    # --- calls whose hangup was never seen (the event socket was down, FreeSWITCH restarted)
+    async def alive(self, u):
+        return (await self.esl.api(f"uuid_exists {u}")).strip() == "true"
+
+    async def calls_alive(self, tid, req):
+        """zc.<tid>.pbx.cmd.calls_alive {call_ids}: which of them still exist, so the ACD can free an agent
+        whose call ended without it hearing. An error means unknown, never "gone"."""
+        ids = req.get("call_ids")
+        if not isinstance(ids, list) or len(ids) > ALIVE_MAX or not all(isinstance(x, str) and UUID_RE.match(x) for x in ids):
+            return {"ok": False, "code": "invalid", "message": f"call_ids must list at most {ALIVE_MAX} call ids"}
+        out = []
+        for u in ids:
+            call = self.calls.get(u)
+            if (call is None or call.tid == tid) and await self.alive(u):
+                out.append(u)
+        return {"ok": True, "alive": out}
+
+    async def sweep_calls(self, recheck=5):
+        now, gone = time.time(), []
+        for u, call in list(self.calls.items()):
+            if await self.alive(u):
+                call.seen = now
+            elif now - call.t0 > SWEEP_S:
+                gone.append(u)
+        legs = [x for x, leg in list(self.agent_legs.items())
+                if time.monotonic() - leg["t0"] > SWEEP_S and not await self.alive(x)]
+        if not gone and not legs:
+            return
+        await asyncio.sleep(recheck)  # a hangup that is on its way is reported as usual
+        for x in legs:
+            if x in self.agent_legs:
+                log.warning("agent leg %s is gone without a hangup event", x)
+                await self.on_agent_leg({"Unique-ID": x, "Hangup-Cause": "NORMAL_CLEARING"}, "CHANNEL_HANGUP_COMPLETE")
+        for u in gone:
+            call = self.calls.get(u)
+            if call:
+                await self.call_lost(u, call)
+
+    async def call_lost(self, u, call):
+        async with call.lock:
+            if self.calls.get(u) is not call:
+                return
+            log.warning("call %s is gone without a hangup event: closing it", u)
+            now = time.time()
+            end = now if now - call.seen < 2 * SWEEP_S + 10 else call.seen  # after a long gap: when it was last there
+            try:
+                if call.started:
+                    await self.publish(call.tid, "ended", {
+                        "call_id": u, "direction": call.direction, "extensions": list(call.extensions),
+                        **call.original_identity, "ended_at": ts(int(end * 1e6)), "duration_sec": int(end - call.t0),
+                        "billsec": max(0, int(end - call.t_answered)) if call.t_answered else 0,
+                        "hangup_cause": "NORMAL_UNSPECIFIED", "reconciled": True}, u)
+            finally:
+                self.forget_call(u)
+
+    def forget_call(self, u):
+        for d in (self.calls, self.dials, self.enqueue_opts, self.held, self.bridged_to):
+            d.pop(u, None)
+        self.forget_bridges(u)
+
+    def forget_bridges(self, u):
+        for key in [k for k in self.bridges if k[1] == u]:
+            self.bridges.pop(key, None)
+
+    async def sweep_loop(self):
+        while True:
+            await asyncio.sleep(SWEEP_S)
+            if not STATE["esl"]:
+                continue
+            try:
+                await self.sweep_calls()
+            except Exception as ex:  # noqa: BLE001
+                log.warning("call sweep failed: %s", ex)
 
     def common(self, e, call):
         d = {
@@ -676,6 +895,8 @@ class Control:
             "destination_number": urllib.parse.unquote(e.get("Caller-Destination-Number") or "") or None,
             "extensions": list(call.extensions),
         }
+        if call.dialed and phonealerts.RESUME_RE.match(d["destination_number"] or ""):
+            d["destination_number"] = call.dialed  # answered in the phone app, whose own leg dialled *981*...
         if e.get("variable_zc_did"):
             d["did"] = e["variable_zc_did"]  # the number the caller dialled (carrier calls)
         if e.get("variable_zc_contact_id"):
@@ -692,6 +913,8 @@ class Control:
         u = e.get("Unique-ID")
         if u in self.calls:
             return self.calls[u]
+        if u in self.replaced or self.alerts.ours(e):
+            return None  # the phone app answering a call placed from here (phonealerts.py)
         tid = tenant_of(e)
         if not tid or not e.get("Channel-Name", "").startswith("sofia/internal/"):
             return None
@@ -735,25 +958,45 @@ class Control:
         active = self.__dict__.setdefault("_phone_alerts", {})
         if start:
             tid = e.get("variable_zc_tenant_id", "")
-            ext = e.get("variable_zc_phone_ext", "")
             attempt = e.get("variable_zc_phone_attempt", "")
-            if not (UUID_RE.fullmatch(tid) and UUID_RE.fullmatch(attempt) and EXT_RE.fullmatch(ext)
-                    and f"pickup/zcphone_{ext}_" in e.get("Application-Data", "")
+            # one extension, or the ring group members this bridge rings (groups.py)
+            exts = list(dict.fromkeys(PICKUP_LEG_RE.findall(e.get("Application-Data", ""))))
+            if not (UUID_RE.fullmatch(tid) and UUID_RE.fullmatch(attempt) and exts
                     and e.get("variable_domain_name") == self.domain(tid)):
                 return
-            if active.get(u) == (tid, ext, attempt):
+            source = "group" if e.get("variable_zc_phone_source") == "group" else "direct"
+            if active.get(u) == (tid, exts, attempt, source):
                 return
-            active[u] = (tid, ext, attempt)
+            active[u] = (tid, exts, attempt, source)
         elif u in active:
-            tid, ext, attempt = active.pop(u)
+            tid, exts, attempt, source = active.pop(u)
         else:
             return
-        data = {"extension": ext, "attempt": attempt, "ringing": start,
-                "seconds": min(120, as_int(e.get("variable_call_timeout")) or 30)}
-        try:
-            await self.publish_core(tid, "phone", "offer", data, "extension/" + ext)
-        except Exception:
-            log.warning("phone offer unavailable")
+        for ext in exts:
+            data = {"extension": ext, "attempt": attempt, "ringing": start,
+                    "seconds": min(120, as_int(e.get("variable_call_timeout")) or 30), "source": source}
+            try:
+                await self.publish_core(tid, "phone", "offer", data, "extension/" + ext)
+            except Exception:
+                log.warning("phone offer unavailable")
+
+    def on_guarded_event(self, e, name, u):
+        """What must not be heard or recorded, whichever leg the event is of. The rest of on_event returns early for the legs of
+        agents and of ringing phones, and a connection is reported on its first leg only: that can be the agent's."""
+        if name == "RECORD_START":
+            path = e.get("Record-File-Path") or ""
+            if self.denials.event(e):
+                asyncio.create_task(self.denials.stop(u, path))
+            if e.get("variable_zc_pci_paused") not in (None, "", "false") or u in self.resuming:
+                asyncio.create_task(self.on_record_start(u, path))
+        elif name == "CHANNEL_BRIDGE":
+            a_id, b_id = e.get("Bridge-A-Unique-ID"), e.get("Bridge-B-Unique-ID")
+            if a_id in self.agent_legs and b_id in self.calls:
+                self.bridged_to[b_id] = a_id
+            asyncio.create_task(self.payment_follows(a_id, b_id))
+            self.denials.bridged(a_id, b_id)
+            asyncio.create_task(self.agent_moved(a_id, b_id))
+            self.monitors.bridged(a_id, b_id)
 
     async def on_event(self, e):
         name = e.get("Event-Name")
@@ -767,6 +1010,10 @@ class Control:
                 if early:self.capture.link(e,early[0])
             except Exception:
                 pass
+        if e.get("variable_zc_monitor_id"):  # a supervisor's leg: never a call of its own
+            asyncio.create_task(self.monitors.on_leg(e, name))
+            return
+        self.on_guarded_event(e, name, u)
         if name == "CHANNEL_EXECUTE_COMPLETE":
             fut = self.exec_wait.pop(e.get("Application-UUID"), None)
             if fut and not fut.done():
@@ -778,13 +1025,28 @@ class Control:
         if name == "CUSTOM" and e.get("Event-Subclass") == "zc::feature":
             asyncio.create_task(self.fc.on_event(e))
             return
+        if name == "CUSTOM" and e.get("Event-Subclass") == "zc::phone":
+            asyncio.create_task(self.alerts.resume(e, tenant_of(e)))
+            return
         if name == "RELOADXML":
             self.xs.reset()  # the dial plan's X-PRE-PROCESS defaults overwrote the ring-group globals
             return
         if name == "CUSTOM" and e.get("Event-Subclass") == "vm::maintenance":
             asyncio.create_task(self.xs.on_voicemail(e))
             return
+        if name == "CHANNEL_CREATE" and u in self.replaced:  # the app answered before this phone had its channel
+            asyncio.create_task(self.esl.api(f"uuid_kill {u} LOSE_RACE"))
+        if self.rings and self.ring_event(e, name, u):
+            return
+        if u in self.app_first and self.app_first_event(e, name, u):
+            return
         if name == "CHANNEL_HANGUP_COMPLETE":
+            self.resuming.discard(u)
+            self.paying.pop(u, None)
+            self.payment_peers.pop(u, None)
+            tid = tenant_of(e) or e.get("variable_zc_pci_tenant")
+            if e.get("variable_zc_pci_followed") == "true" and tid:  # no call.ended comes for it
+                self.say_payment(tid, {"call_id": u, "paused": False, "confirmed": True, "ended": True, "at": now_iso()})
             # Never block the phone event loop on a diagnostic write.
             if getattr(self, "signal_queue", None) is not None and self.trunk_events.on:
                 try:
@@ -798,10 +1060,14 @@ class Control:
                 except Exception as exc:
                     log.warning("SIP diagnostic skipped (%s)", type(exc).__name__)
             self.ivr.hangup(u)
+            self.denials.forget(u)
             self.drop_queue_media(u)
+            self.monitors.target_gone(u)
+            self.forget_bridges(u)  # a repeated bridge command now gets call_gone
             if u in self.callbacks:
                 asyncio.create_task(self.on_callback_hangup(e))
-            if any(lg["call_id"] == u and not lg.get("answered") for lg in self.agent_legs.values()):
+            if any(lg["call_id"] == u and not lg.get("answered")
+                   for lg in (*self.agent_legs.values(), *self.agent_offers.values())):
                 asyncio.create_task(self.cancel_agent_legs(u))  # the caller hung up: stop ringing the agents
         if name == "DTMF":
             if u in self.qmedia:
@@ -810,6 +1076,17 @@ class Control:
         if name in ("CHANNEL_HOLD", "CHANNEL_UNHOLD"):
             asyncio.create_task(self.on_hold(e, name == "CHANNEL_HOLD"))
             return
+        # user/ can fork to a desk phone, multiple browser tabs and a mobile client.
+        # FreeSWITCH assigns their UUIDs. Only accept our own outstanding, tenant-bound offer.
+        offer = e.get("variable_zc_agent_offer")
+        if offer and u and UUID_RE.fullmatch(u) and u not in self.agent_legs:
+            leg = self.agent_offers.get(offer)
+            if (leg and e.get("variable_zc_tenant_id") == leg["tid"]
+                    and name in ("CHANNEL_CREATE", "CHANNEL_PROGRESS", "CHANNEL_PROGRESS_MEDIA", "CHANNEL_ANSWER")):
+                self.agent_legs[u] = leg
+                if leg.get("cancelled") or leg.get("app") or leg.get("group", {}).get("won"):
+                    asyncio.create_task(self.esl.api(f"uuid_kill {u} LOSE_RACE"))
+                    return
         if u in self.agent_legs:
             asyncio.create_task(self.on_agent_leg(e, name))
             return
@@ -836,6 +1113,8 @@ class Control:
         if name == "CUSTOM" and e.get("Event-Subclass") == "zc::emergency":
             asyncio.create_task(self.on_emergency(e))
             return
+        if name == "RECORD_START":
+            return  # on_guarded_event
         if name == "RECORD_STOP":
             asyncio.create_task(self.on_record_stop(e))
             return
@@ -863,6 +1142,16 @@ class Control:
                             if phone.tid == self.calls[original].tid:
                                 self.bridged_extension([original], phone.pickup_extension, at)
                             return
+                    # An agent joined two calls: each now has whoever placed the other one, not the extension that was dialled.
+                    placed = {leg: c.extensions[0] for leg in legs for c in [self.calls[leg]]
+                              if c.direction != "inbound" and not c.dial and c.extensions}
+                    if placed and all(self.calls[u].peer_ext for u in legs) and self.calls[a_id].tid == self.calls[b_id].tid:
+                        for leg, far in ((a_id, b_id), (b_id, a_id)):
+                            if far in placed:
+                                self.bridged_extension([leg], placed[far], at)
+                            else:
+                                self.calls[leg].peer_ext = None  # an outside caller
+                        return
                 # On a consultation transfer FreeSWITCH can report the new
                 # phone first and the original caller second. The destination
                 # on the caller side is then the queue, not the new phone.
@@ -901,6 +1190,7 @@ class Control:
             call = self.calls.get(leg)
             if call:
                 call.add_ext(ext)
+                call.peer_ext = ext
                 if at and call.first_bridge is None and call.direction in ("internal", "inbound"):
                     call.first_bridge = (at, ext)
                 if call.answered_by is None and not call.app_answered and call.direction in ("internal", "inbound"):
@@ -939,7 +1229,7 @@ class Control:
                     await self.publish(call.tid, "started", d, u)
                 if not call.answered and (name == "CHANNEL_ANSWER" or (
                         name == "CHANNEL_HANGUP_COMPLETE" and as_int(e.get("Caller-Channel-Answered-Time")) > 0)):
-                    call.answered = True
+                    call.answered, call.t_answered = True, time.time()
                     if call.direction == "internal" and (e.get("variable_zc_trunk_id") or e.get("variable_zc_emergency")):
                         call.direction = "outbound"
                     # a bridge that comes later (an ACD agent) did not answer this call
@@ -969,17 +1259,15 @@ class Control:
                         d["consult_leg_id"] = call.consult_leg
                         d.update(call.original_identity)
                     await self.publish(call.tid, "ended", d, u)
-                    self.calls.pop(u, None)
-                    self.dials.pop(u, None)
-                    self.enqueue_opts.pop(u, None)
-                    self.held.pop(u, None)
-                    self.bridged_to.pop(u, None)
+                    self.forget_call(u)
                     try:
                         self.mailer.missed_call(call, e, d)
                     except Exception as exc:  # notification failure must never impair call cleanup
                         log.warning("missed call alert failed: %s", type(exc).__name__)
             except Exception as ex:  # noqa: BLE001
                 log.error("call event %s failed: %s", name, ex)
+                if name == "CHANNEL_HANGUP_COMPLETE":
+                    self.forget_call(u)
 
     def hold_target(self, u):
         """(tid, call_id, extension) for a hold event on a tenant A-leg or on its ACD agent leg."""
@@ -1157,6 +1445,15 @@ class Control:
                    else f"local address {tr['local_bind']} is not a carrier interface on this appliance")
             return {"ok": False, "dns": {"ok": False, "addresses": [], "static": True}, "options_rtt_ms": None,
                     "register": None, "message": f"{why}: nothing was sent"}
+        if tr.get("local_bind"):
+            from trunkmonitor import bound_interface
+            try:
+                _, _, error = await asyncio.to_thread(bound_interface, tr["local_bind"], tr["peer_addresses"][0])
+            except Exception:
+                error = "Unable to verify carrier route"
+            if error:
+                return {"ok": False, "dns": {"ok": bool(tr.get("peer_addresses")), "addresses": tr.get("peer_addresses") or [], "static": True},
+                        "options_rtt_ms": None, "register": None, "message": error + " No traffic sent."}
         try:
             return await asyncio.wait_for(self._trunk_check(trunk_id, tr), TRUNK_CHECK_S)
         except asyncio.TimeoutError:
@@ -1309,45 +1606,23 @@ class Control:
                 if not leg["ringing"].done():
                     leg["ringing"].set_result(True)
             elif name == "CHANNEL_ANSWER":
-                group = leg.get("group")
-                if group is not None and group["won"]:
-                    # ring_all: another agent answered first; this leg lost the race
-                    leg["cancelled"] = True
+                # Only the endpoint selected by the originate job can win a fork.
+                if leg.get("offer") and not leg.get("winner"):
+                    return
+                if leg.get("winner", e["Unique-ID"]) != e["Unique-ID"] or leg.get("answered"):
+                    return
+                if leg.get("cancelled"):
                     await self.esl.api(f"uuid_kill {e['Unique-ID']} LOSE_RACE")
                     return
-                if group is not None:
-                    group["won"] = True  # set before any await: one winner per round
-                leg["answered"] = True
-                if not leg["ringing"].done():
-                    leg["ringing"].set_result(True)
-                if group is not None:
-                    for other_id, other in list(self.agent_legs.items()):
-                        if other is not leg and other.get("group") is group and not other.get("answered"):
-                            other["cancelled"] = True
-                            await self.esl.api(f"uuid_kill {other_id} LOSE_RACE")
-                await self.stop_queue_media(leg["call_id"])
-                # The caller goes first: uuid_bridge makes the first leg the originator, and mod_cdr_pg_csv
-                # (legs=a) skips legs that have one. With the agent leg first, the caller's A-leg lost its
-                # cdrs row and the agent leg was written instead (call_uuid != call_id).
-                out = await self.esl.api(f"uuid_bridge {leg['call_id']} {e['Unique-ID']}")
-                if out.startswith("+OK"):
-                    call = self.calls.get(leg["call_id"])
-                    if call:
-                        call.add_ext(leg["extension"])
-                    # A fast queue pickup can precede the delayed answered event.
-                    # Give recording consumers the same policy inputs in either order.
-                    context = {"direction": call.direction, "extensions": list(call.extensions)} if call else {}
-                    leg["joined"] = True
-                    await self.publish(leg["tid"], "bridged", {
-                        **context,
-                        "call_id": leg["call_id"], "contact_id": leg["contact_id"], "queue_id": leg["queue_id"],
-                        "attempt": leg["attempt"], "extension": leg["extension"], "agent_leg_id": e["Unique-ID"],
-                        "ring_seconds": round(time.monotonic() - leg["t0"], 1)}, leg["call_id"])
-                else:
-                    await self.esl.api(f"uuid_kill {e['Unique-ID']}")
-                    await self.bridge_failed(leg, "call_gone")
+                await self.agent_answered(leg, e["Unique-ID"])
             elif name == "CHANNEL_HANGUP_COMPLETE":
                 self.agent_legs.pop(e["Unique-ID"], None)
+                if leg.get("offer") and leg.get("winner") != e["Unique-ID"]:
+                    # Another device can still answer. The job reports aggregate failure.
+                    return
+                left = self.calls.get(leg["call_id"])
+                if leg.get("joined") and left and left.peer_ext == leg["extension"]:
+                    left.peer_ext = None  # the agent is off the call, which may go on elsewhere
                 # After transfer the caller can outlive the agent leg. Keep the
                 # call itself alive and let the ACD finish just this contact.
                 if leg.get("joined") and leg["call_id"] in self.calls and leg.get("contact_id"):
@@ -1359,14 +1634,114 @@ class Control:
                     if not leg["ringing"].done():
                         leg["ringing"].set_result(False)
                     if not leg.get("cancelled"):  # cancelled by the ACD (cancel_bridge / re-offer): not a failure
-                        await self.bridge_failed(leg, CAUSES.get(e.get("Hangup-Cause", ""), "rejected"))
+                        await self.bridge_failed(leg, "no_answer" if leg.get("app")  # the app left before it was connected
+                                                 else CAUSES.get(e.get("Hangup-Cause", ""), "rejected"))
         except Exception as ex:  # noqa: BLE001
             log.error("agent leg event failed: %s", ex)
+
+    async def agent_answered(self, leg, leg_id):
+        """An agent's phone answered an offer: the first of a round gets the caller."""
+        group = leg.get("group")
+        if group is not None and group["won"]:
+            # ring_all: another agent answered first; this leg lost the race
+            leg["cancelled"] = True
+            await self.esl.api(f"uuid_kill {leg_id} LOSE_RACE")
+            return
+        if group is not None:
+            group["won"] = True  # set before any await: one winner per round
+        leg["answered"] = True
+        await self.end_alert(leg)
+        if not leg["ringing"].done():
+            leg["ringing"].set_result(True)
+        if group is not None:
+            await self.drop_offers([x for x in self.open_offers() if x is not leg and x.get("group") is group], "LOSE_RACE")
+        await self.stop_queue_media(leg["call_id"])
+        # The caller goes first: uuid_bridge makes the first leg the originator, and mod_cdr_pg_csv
+        # (legs=a) skips legs that have one. With the agent leg first, the caller's A-leg lost its
+        # cdrs row and the agent leg was written instead (call_uuid != call_id).
+        out = await self.esl.api(f"uuid_bridge {leg['call_id']} {leg_id}")
+        if out.startswith("+OK"):
+            call = self.calls.get(leg["call_id"])
+            if call:
+                call.add_ext(leg["extension"])
+                call.peer_ext = leg["extension"]
+            # A fast queue pickup can precede the delayed answered event.
+            # Give recording consumers the same policy inputs in either order.
+            context = {"direction": call.direction, "extensions": list(call.extensions)} if call else {}
+            leg["joined"] = True
+            await self.publish(leg["tid"], "bridged", {
+                **context,
+                "call_id": leg["call_id"], "contact_id": leg["contact_id"], "queue_id": leg["queue_id"],
+                "attempt": leg["attempt"], "extension": leg["extension"], "agent_leg_id": leg_id,
+                "ring_seconds": round(time.monotonic() - leg["t0"], 1)}, leg["call_id"])
+        else:
+            await self.esl.api(f"uuid_kill {leg_id}")
+            await self.bridge_failed(leg, "call_gone")
+
+    def open_offers(self):
+        """Every offer to an agent that nobody has answered: ringing devices, not yet created ones, or only the app."""
+        legs = {id(leg): leg for leg in (*self.agent_offers.values(), *self.agent_legs.values())}
+        return [leg for leg in legs.values() if not leg.get("answered")]
+
+    async def drop_offers(self, legs, cause):
+        """End these offers on every device and in the app."""
+        for leg in legs:  # all of them before any await: none can be answered from here
+            leg["cancelled"] = True
+            if leg.pop("app_only", False):
+                self.agent_offers.pop(leg["offer"], None)  # its originate job is over already
+        for leg in legs:
+            await self.end_alert(leg)
+            for u in [u for u, x in self.agent_legs.items() if x is leg]:
+                await self.esl.api(f"uuid_kill {u} {cause}")
+
+    async def end_alert(self, leg):
+        if leg.get("alert"):
+            await self.alerts.stop(leg.pop("alert"))
+
+    async def alert_agent(self, offer, leg, ring):
+        """Alert the agent's phone app as well. Then phones that are off or asleep do not end the offer: the app may
+        still answer until the ring time is over (leg["app_only"], the offer stays in agent_offers)."""
+        call = self.calls.get(leg["call_id"])
+        campaign = call and (call.dial or (call.origin or {}).get("connector") == "dialer")
+
+        async def take(app):
+            if (self.agent_offers.get(offer) is not leg or leg.get("winner") or leg.get("cancelled") or leg.get("failed")
+                    or (leg.get("group") or {}).get("won")):
+                return False
+            # Before any await: the app is the one winner of this offer, whatever its devices do from here.
+            leg["winner"], leg["app"] = app, True
+            devices = [u for u, x in self.agent_legs.items() if x is leg]
+            self.agent_legs[app] = leg
+            if leg.pop("app_only", False):
+                self.agent_offers.pop(offer, None)  # else when the originate job ends
+            ids = "".join(f";{var}={leg[k]}" for k, var in (("contact_id", "zc_contact_id"), ("queue_id", "zc_queue_id"))
+                          if leg.get(k))
+            await self.esl.api(f"uuid_setvar_multi {app} dialed_user={leg['extension']};"
+                               f"dialed_domain={self.domain(leg['tid'])};hangup_after_bridge=true{ids}")
+            for u in devices:
+                await self.esl.api(f"uuid_kill {u} LOSE_RACE")
+            await self.esl.api(f"uuid_answer {app}")  # its CHANNEL_ANSWER connects the caller (agent_answered)
+            return True
+
+        async def expired():
+            if leg.pop("app_only", False):
+                self.agent_offers.pop(offer, None)
+                await self.bridge_failed(leg, "no_answer")
+        leg["alert"] = await self.alerts.start(leg["tid"], leg["extension"], "campaign" if campaign else "queue", ring,
+                                               take, expired)
+        if leg.get("cancelled"):  # while the alert was being sent
+            await self.end_alert(leg)
+
+    def app_may_answer(self, leg, fs_cause):
+        """No device of the agent answered, but nobody declined and the app is still being alerted."""
+        return bool(leg.get("alert") and not leg.get("app") and not leg.get("cancelled") and fs_cause not in phonealerts.DECLINED
+                    and self.alerts.live(leg["alert"]))
 
     async def bridge_failed(self, leg, cause):
         if leg.get("failed"):
             return
         leg["failed"], leg["cause"] = True, cause
+        await self.end_alert(leg)
         await self.publish(leg["tid"], "bridge_failed", {
             "call_id": leg["call_id"], "contact_id": leg["contact_id"], "queue_id": leg["queue_id"],
             "attempt": leg["attempt"], "extension": leg["extension"], "cause": cause}, leg["call_id"])
@@ -1383,6 +1758,7 @@ class Control:
                                                   "number": e.get("zc_number") or e.get("variable_zc_dial"),
                                                   "trunk_id": e.get("zc_trunk") or None}, call_id)
             log.warning("emergency call %s from %s to %s", call_id, ext, e.get("zc_number"))
+            await self.mailer.emergency(tid, call_id, ext, e.get("zc_number") or e.get("variable_zc_dial"))
         except Exception as ex:  # noqa: BLE001
             log.error("emergency event failed: %s", ex)
 
@@ -1406,6 +1782,8 @@ class Control:
                 return
             fallback = (rep or {}).get("fallback")
             if fallback:
+                if not self.denials.reason(call_id):
+                    await self.queue_rule(call_id, "policy")  # it never was in this queue
                 res = await self.transfer(tid, call_id, fallback)
                 log.info("enqueue refused, fallback %s -> %s", fallback.get("type"), res.get("code", "ok"))
             else:
@@ -1504,10 +1882,65 @@ class Control:
         if not isinstance(call_id, str) or not UUID_RE.match(call_id):
             return {"ok": False, "code": "invalid", "message": "call_id must be a UUID"}
         owner = await self.esl.api(f"uuid_getvar {call_id} zc_tenant_id")
+        if owner == "_undef_":  # the customer's leg of a call that an agent placed: known only from a payment on it
+            owner = await self.esl.api(f"uuid_getvar {call_id} zc_pci_tenant")
         if not owner or owner.startswith("-ERR") or owner == "_undef_":
             return {"ok": False, "code": "call_gone", "message": "no such call"}
         if owner != tid:
             return {"ok": False, "code": "tenant_mismatch", "message": "call belongs to another tenant"}
+        return None
+
+    async def call_parties(self, tid, call_id):
+        """The extensions on this call now: the one that placed it and the one it is bridged to. Not everyone
+        it ever rang or was transferred away from (call.extensions)."""
+        call, found = self.calls.get(call_id), set()
+        if call:
+            if call.direction != "inbound" and not call.dial and call.extensions:
+                found.add(call.extensions[0])
+            if call.peer_ext:
+                found.add(call.peer_ext)
+                return found
+        # Not seen from here (a restart during the call): FreeSWITCH knows the other leg.
+        peer = await self.connected_to(call_id)
+        if peer:
+            found.add(await self.own_extension(peer, tid))
+        if not call:
+            found.add(await self.placed_by(call_id))
+        found.discard(None)
+        return found
+
+    async def connected_to(self, leg, sure=False):
+        """The leg that this one is connected to now, or None. Raises when that is not known. When a connection ends, FreeSWITCH
+        clears signal_bond and leaves bridge_uuid as it was, so a leg that names somebody else by now does not count. sure: one of the two signal_bonds
+        says so as well. FreeSWITCH sets them on both legs of a connection, a moment after its event."""
+        async def names(u, var):  # "": that leg is over
+            v = await self.esl.api(f"uuid_getvar {u} {var}")
+            if v == "_undef_" or UUID_RE.fullmatch(v):
+                return None if v == "_undef_" else v
+            if (await self.esl.api(f"uuid_exists {u}")).strip() == "false":
+                return ""
+            raise RuntimeError(f"{var} is not known")
+        silent = None
+        for var in ("signal_bond", "bridge_uuid"):
+            other = await names(leg, var)
+            bond = other and await names(other, "signal_bond")
+            back = other and (bond or await names(other, "bridge_uuid"))
+            if back == leg and (bond or var == "signal_bond" or not sure):
+                return other
+            if other and back is None:
+                silent = silent or other
+        return None if sure else silent
+
+    async def agent_on(self, call_id):
+        """The agent's leg on this call for a stream that hears only the agent, or None when that is not certain."""
+        for wait in (0.1, 0.2, 0.4, 0):
+            try:
+                other = await self.connected_to(call_id, sure=True)
+            except Exception:  # noqa: BLE001
+                return None
+            if other or call_id not in self.bridged_to:
+                return other
+            await asyncio.sleep(wait)
         return None
 
     async def transfer(self, tid, call_id, target):
@@ -1555,22 +1988,20 @@ class Control:
         else:
             return {"ok": False, "code": "invalid", "message": "unsupported target"}
         await self.cancel_agent_legs(call_id)
-        return {"ok": True} if out.startswith("+OK") else {"ok": False, "code": "call_gone", "message": out[:120]}
+        if not out.startswith("+OK"):
+            return {"ok": False, "code": "call_gone", "message": out[:120]}
+        if call_id in self.calls:
+            self.calls[call_id].peer_ext = None  # until the next bridge
+        return {"ok": True}
 
     async def cancel_agent_legs(self, call_id, contact_id=None, attempt=None):
-        """Hang up agent legs still ringing for this call (optionally only one offer). Returns count."""
-        n = 0
-        for leg_id, leg in list(self.agent_legs.items()):
-            if leg["call_id"] != call_id or leg.get("answered"):
-                continue
-            if contact_id is not None and leg["contact_id"] != contact_id:
-                continue
-            if attempt is not None and leg["attempt"] != attempt and leg.get("round") != attempt:
-                continue
-            leg["cancelled"] = True
-            await self.esl.api(f"uuid_kill {leg_id} ORIGINATOR_CANCEL")
-            n += 1
-        return n
+        """End the offers still open for this call (optionally only one of them). Returns how many agents."""
+        # Also offers without a channel: CHANNEL_CREATE has not arrived yet, or only the app is alerted.
+        legs = [leg for leg in self.open_offers() if leg["call_id"] == call_id
+                and (contact_id is None or leg["contact_id"] == contact_id)
+                and (attempt is None or attempt in (leg["attempt"], leg.get("round")))]
+        await self.drop_offers(legs, "ORIGINATOR_CANCEL")
+        return len(legs)
 
     async def cancel_bridge(self, tid, req):
         call_id = req.get("call_id")
@@ -1620,13 +2051,16 @@ class Control:
         leg = {"call_id": call_id, "contact_id": contact_id, "queue_id": req.get("queue_id"), "extension": ext,
                "attempt": attempt, "tid": tid, "t0": time.monotonic(),
                "ringing": asyncio.get_running_loop().create_future()}
-        self.agent_legs[agent] = leg
+        if await self.busy(ext, dom):  # on a direct or outgoing call: do not ring a second one at the agent
+            await self.bridge_failed(leg, "busy")
+            return {"ok": False, "code": "busy", "message": "the agent is on another call"}
         for k, var in (("contact_id", "zc_contact_id"), ("queue_id", "zc_queue_id")):
             if req.get(k):
                 await self.esl.api(f"uuid_setvar {call_id} {var} {req[k]}")
         cid = await self.esl.api(f"uuid_getvar {call_id} caller_id_number")
-        cname = re.sub(r"[^A-Za-z0-9 _.\[\]@+-]", "", str(req.get("caller_id_name") or ""))[:48]
-        vars_ = (f"origination_uuid={agent},originate_timeout={ring},ignore_early_media=true,hangup_after_bridge=true,"
+        cname = caller_name(req.get("caller_id_name"), 48)
+        vars_ = (f"zc_agent_offer={agent},process_cdr=false,originate_timeout={ring},"
+                 f"ignore_early_media=true,hangup_after_bridge=true,"
                  f"zc_tenant_id={tid},"
                  f"zc_contact_id={contact_id or ''},zc_queue_id={req.get('queue_id') or ''},"
                  f"origination_caller_id_number={cid if NUMBER_RE.match(cid or '') else 'queue'}"
@@ -1634,14 +2068,17 @@ class Control:
                  # auto_answer: headers phones understand as "answer at once" (others just ring as usual)
                  + (f",sip_h_Call-Info=<sip:{SIP_IP}>;answer-after=0,sip_h_Alert-Info=<http://127.0.0.1>;info=alert-autoanswer"
                     if req.get("auto_answer") is True else ""))
-        job = await self.esl.bgapi(f"originate {{{vars_}}}user/{ext}@{dom} &park()")
+        job = await self.start_agent_offer(agent, leg, ring, f"originate {{{vars_}}}user/{ext}@{dom} &park()")
         done, _ = await asyncio.wait({leg["ringing"], job}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
         if leg["ringing"].done() and leg["ringing"].result():
             reply = {"ok": True}
         elif job in done and not job.result().startswith("+OK"):
-            self.agent_legs.pop(agent, None)
-            code = CAUSES.get(job.result().replace("-ERR", "").strip(), "rejected")
-            await self.bridge_failed(leg, code)
+            fs = job.result().replace("-ERR", "").strip()
+            if leg.get("app") or leg.get("app_only") or self.app_may_answer(leg, fs):
+                return {"ok": True}
+            code = CAUSES.get(fs, "rejected")
+            if not leg.get("cancelled"):
+                await self.bridge_failed(leg, code)
             reply = {"ok": False, "code": code, "message": "agent leg failed"}
         elif leg.get("failed"):
             reply = {"ok": False, "code": leg.get("cause", "rejected"), "message": "agent leg failed"}
@@ -1671,39 +2108,83 @@ class Control:
             if req.get(k):
                 await self.esl.api(f"uuid_setvar {call_id} {var} {req[k]}")
         cid = await self.esl.api(f"uuid_getvar {call_id} caller_id_number")
-        cname = re.sub(r"[^A-Za-z0-9 _.\[\]@+-]", "", str(req.get("caller_id_name") or ""))[:48]
+        cname = caller_name(req.get("caller_id_name"), 48)
         group = {"won": False}
+        on_call = await self.busy_of([ext for ext, _ in legs], dom)
         started = []
         for ext, leg_attempt in legs:
             agent = str(uuid.uuid4())
             leg = {"call_id": call_id, "contact_id": contact_id, "queue_id": req.get("queue_id"), "extension": ext,
                    "attempt": leg_attempt, "round": attempt, "group": group, "tid": tid, "t0": time.monotonic(),
                    "ringing": asyncio.get_running_loop().create_future()}
-            self.agent_legs[agent] = leg
-            vars_ = (f"origination_uuid={agent},originate_timeout={ring},ignore_early_media=true,hangup_after_bridge=true,"
+            if ext in on_call:
+                await self.bridge_failed(leg, "busy")
+                continue
+            vars_ = (f"zc_agent_offer={agent},process_cdr=false,originate_timeout={ring},"
+                     f"ignore_early_media=true,hangup_after_bridge=true,"
                      f"zc_tenant_id={tid},"
                      f"zc_contact_id={contact_id or ''},zc_queue_id={req.get('queue_id') or ''},"
                      f"origination_caller_id_number={cid if NUMBER_RE.match(cid or '') else 'queue'}"
                      + (f",origination_caller_id_name='{cname}'" if cname else "")
                      + (f",sip_h_Call-Info=<sip:{SIP_IP}>;answer-after=0,sip_h_Alert-Info=<http://127.0.0.1>;info=alert-autoanswer"
                         if req.get("auto_answer") is True else ""))
-            job = await self.esl.bgapi(f"originate {{{vars_}}}user/{ext}@{dom} &park()")
+            job = await self.start_agent_offer(agent, leg, ring, f"originate {{{vars_}}}user/{ext}@{dom} &park()")
             started.append((agent, leg, job))
-        # A leg whose originate failed at once (not registered, busy) reports bridge_failed for that agent only.
-        for agent, leg, job in started:
-            asyncio.create_task(self._group_leg_job(agent, leg, job))
         return {"ok": True, "legs": len(started)}
 
-    async def _group_leg_job(self, agent, leg, job):
+    async def start_agent_offer(self, offer, leg, ring, command):
+        """One job for all contacts, and an alert to the agent's phone app. Passing origination_uuid to user/ would
+        reuse it on every device.
+
+        process_cdr=false in the command: the caller's leg is the call. A phone that did not get it has no other leg, so
+        FreeSWITCH would try to write a cdrs row for it too. PostgreSQL refuses that row (no tenant_id) and the module
+        then drops its database connection and keeps the row in a file; with a tenant_id it would be a second call."""
+        leg["offer"] = offer
+        self.agent_offers[offer] = leg
+        try:
+            await self.alert_agent(offer, leg, ring)
+            if leg.get("cancelled") or leg.get("app"):  # over before the phones rang
+                self.agent_offers.pop(offer, None)
+                job = asyncio.get_running_loop().create_future()
+                job.set_result("-ERR ORIGINATOR_CANCEL")
+                return job
+            job = await self.esl.bgapi(command)
+        except BaseException:
+            self.agent_offers.pop(offer, None)
+            await self.end_alert(leg)
+            raise
+        asyncio.create_task(self.finish_agent_offer(offer, leg, job))
+        return job
+
+    async def finish_agent_offer(self, offer, leg, job):
+        """The originate job is over: one device won, or none of them answered."""
         try:
             res = await asyncio.wait_for(asyncio.shield(job), timeout=130)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except Exception:  # an event socket failure must not leave an offer reserved
+            res = "-ERR NORMAL_TEMPORARY_FAILURE"
+        # The job completes after FreeSWITCH chooses the answering device. A stale
+        # contact can hang up first, and several CHANNEL_ANSWER events may race.
+        winner = res[4:].strip() if isinstance(res, str) and res.startswith("+OK ") else ""
+        cause = str(res).removeprefix("-ERR").strip()
+        if not winner and not (leg.get("group") or {}).get("won") and self.app_may_answer(leg, cause):
+            leg["app_only"] = True  # stays in agent_offers: take, expired and cancel find it there
+            if not leg["ringing"].done():
+                leg["ringing"].set_result(True)
             return
-        except Exception:  # noqa: BLE001
+        self.agent_offers.pop(offer, None)
+        if leg.get("app"):  # the app answered first, which is what ended the job
+            if UUID_RE.fullmatch(winner):
+                await self.esl.api(f"uuid_kill {winner} LOSE_RACE")
             return
-        if isinstance(res, str) and not res.startswith("+OK") and agent in self.agent_legs and not leg.get("cancelled"):
-            self.agent_legs.pop(agent, None)
-            await self.bridge_failed(leg, CAUSES.get(res.replace("-ERR", "").strip(), "rejected"))
+        if UUID_RE.fullmatch(winner):
+            leg["winner"] = winner
+            self.agent_legs[winner] = leg
+            await self.on_agent_leg({"Unique-ID": winner}, "CHANNEL_ANSWER")
+            return
+        if not leg["ringing"].done():
+            leg["ringing"].set_result(False)
+        if not leg.get("cancelled") and not (leg.get("group") or {}).get("won"):
+            await self.bridge_failed(leg, CAUSES.get(cause, "rejected"))
 
     # --- queue media (ADR 0005 section 12)
     def queue_prompt(self, tid, name, languages):
@@ -1721,13 +2202,18 @@ class Control:
     async def queue_media(self, tid, call_id, rep):
         """Apply a queue's media (enqueue reply or call.cmd.queue_media): recording rule now, prompts from a task."""
         m = (rep or {}).get("media")
+        if m is None and (rep or {}).get("ok"):
+            m = {}  # an ACD without queue media: no rule against recording
         if not isinstance(m, dict) or not UUID_RE.match(str(call_id or "")):
             return {"ok": False, "code": "invalid", "message": "media must be an object"}
         rec = m.get("recording") if m.get("recording") in ("policy", "off", "opt_out") else "policy"
         digit = str(m.get("opt_out_digit") or "")
         langs = [x for x in (m.get("languages") or []) if isinstance(x, str) and LANG_RE.match(x)][:4] or ["en"]
-        await self.stop_queue_media(call_id)
-        await self.esl.api(f"uuid_setvar {call_id} zc_queue_recording {rec}")
+        await self.stop_queue_media(call_id, left=False)
+        if rec == "off":
+            await self.denials.deny(call_id, denials.QUEUE)
+        else:
+            await self.queue_rule(call_id, rec + "_waiting")
         qm = {"tid": tid, "recording": rec, "digit": digit if rec == "opt_out" and re.match(r"^[0-9]$", digit) else "",
               "playing": None, "task": None, "langs": langs}
         cb = str(m.get("callback_digit") or "")
@@ -1735,30 +2221,77 @@ class Control:
             qm["cb_digit"] = cb
             qm["cb_prompt"] = m.get("callback_prompt") if PROMPT_RE.match(str(m.get("callback_prompt") or "")) else None
         self.qmedia[call_id] = qm
-        intro, comfort = m.get("intro_prompt"), m.get("comfort_prompt")
+        intro = m.get("intro_prompt")
+        more = m.get("comfort_prompts") if isinstance(m.get("comfort_prompts"), list) else []
+        comfort = [p for p in [m.get("comfort_prompt"), *more[:14]] if p]
         every = max(0, min(as_int(m.get("comfort_interval_seconds")), 3600))
-        if intro or comfort:
-            qm["task"] = asyncio.create_task(self._queue_prompts(call_id, qm, intro, comfort, every, langs))
+        ann = m.get("announce") if isinstance(m.get("announce"), dict) else None
+        if intro or comfort or ann:
+            qm["task"] = asyncio.create_task(self._queue_prompts(call_id, qm, intro, comfort, every, langs, ann))
         return {"ok": True}
 
-    async def _queue_prompts(self, call_id, qm, intro, comfort, every, langs):
+    async def _queue_prompts(self, call_id, qm, intro, comfort, every, langs, ann=None):
+        """Everything a waiting caller hears over the hold music, one thing at a time: the intro, then the place in
+        line and expected wait (ann), and the comfort recordings in turn. Intervals count from the end of the last."""
+        now = time.monotonic
         try:
             await asyncio.sleep(QUEUE_MEDIA_DELAY)
             if intro:
                 await self._play_queue_prompt(call_id, qm, self.queue_prompt(qm["tid"], intro, langs))
-            if not comfort:
-                return
-            while self.qmedia.get(call_id) is qm:
-                await asyncio.sleep(every or 0)
+            ann_every = max(0, min(as_int((ann or {}).get("interval_seconds")), 3600))
+            next_ann = now() if ann else None
+            next_comfort, played = now() + every if comfort else None, 0
+            while next_ann is not None or next_comfort is not None:
+                due = min(t for t in (next_ann, next_comfort) if t is not None)
+                await asyncio.sleep(max(0.0, due - now()))
                 if self.qmedia.get(call_id) is not qm:
                     return
-                await self._play_queue_prompt(call_id, qm, self.queue_prompt(qm["tid"], comfort, langs))
-                if not every:
-                    return  # interval 0: the comfort prompt plays once
+                if next_ann is not None and next_ann <= due:
+                    done = await self._announce(call_id, qm, ann, langs)
+                    if done == "later":
+                        next_ann = now() + (min(ann_every, ANNOUNCE_RETRY_S) if ann_every else ANNOUNCE_RETRY_S)
+                    else:
+                        next_ann = now() + ann_every if ann_every and done != "stop" else None
+                    continue
+                await self._play_queue_prompt(call_id, qm, self.queue_prompt(qm["tid"], comfort[played % len(comfort)], langs))
+                played += 1
+                if every:
+                    next_comfort = now() + every
+                else:  # interval 0: each recording plays once
+                    next_comfort = now() if played < len(comfort) else None
         except asyncio.CancelledError:
             pass
         except Exception as ex:  # noqa: BLE001
             log.error("queue prompts for %s failed: %s", call_id, ex)
+
+    async def _announce(self, call_id, qm, ann, langs):
+        """One announcement with the built-in phrases. "later" while an agent's phone rings for this caller or the ACD
+        does not answer, "stop" when the caller is no longer waiting."""
+        place = {}
+        if ann.get("position") is True or ann.get("wait") is True:
+            place = await self.queue_request(qm["tid"], "position", {"call_id": call_id}, call_id)
+            if place is None or place.get("status") == "offered":
+                return "later"
+            if not place.get("ok"):
+                return "stop"
+        if self.qmedia.get(call_id) is not qm:
+            return "stop"
+        said = queueannounce.phrases(ann, place, qm.get("said_position"))
+        if isinstance(place.get("position"), int) and place["position"] > 0:
+            qm["said_position"] = min(place["position"], qm.get("said_position") or place["position"])
+        paths, secs = [], 0.0
+        local, fs = SOUNDS_DIR
+        for lang in queueannounce.languages(langs, ann.get("languages") == "both"):
+            for name in said:
+                f = local / lang / "queue" / f"{name}.wav"
+                if f.exists():
+                    paths.append(f"{fs}/{lang}/queue/{name}.wav")
+                    secs += wav_seconds(f)
+                else:
+                    log.warning("queue phrase %s/%s is missing", lang, name)
+        if paths:
+            await self._play_queue_prompt(call_id, qm, (paths[0] if len(paths) == 1 else "file_string://" + "!".join(paths), secs))
+        return "done"
 
     async def _play_queue_prompt(self, call_id, qm, prompt):
         """Play one recording to the waiting caller in place of the hold music, and wait until it ends."""
@@ -1777,9 +2310,33 @@ class Control:
             if qm.get("playing") == path:
                 qm["playing"] = None
 
-    async def stop_queue_media(self, call_id):
+    async def queue_rule(self, call_id, value):
+        """Store the rule of a queue that records. When that is not confirmed, the rule of the queue before stays."""
+        try:
+            if (await self.esl.api(f"uuid_setvar {call_id} zc_queue_recording {value}")).startswith("+OK"):
+                self.denials.allow_queue(call_id)
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        log.warning("the recording rule %s could not be stored on %s", value, call_id)
+
+    async def may_record(self, call_id, qm):
+        """The caller leaves a queue: from here on the call can be recorded, unless its queue or the caller said no."""
+        rule = qm and qm["recording"]
+        if not qm:  # it waited while this service started again: whether the opt-out key was pressed is not known then
+            try:
+                waiting = await self.esl.api(f"uuid_getvar {call_id} zc_queue_recording")
+            except Exception:  # noqa: BLE001
+                return
+            rule = "policy" if waiting == "policy_waiting" and not self.denials.reason(call_id) else None
+        if rule in ("policy", "opt_out") and self.denials.reason(call_id) != "caller_opted_out":
+            await self.queue_rule(call_id, rule)
+
+    async def stop_queue_media(self, call_id, left=True):
         """The caller left the queue (agent answered, transfer): stop prompts; the recording rule stays."""
         qm = self.qmedia.pop(call_id, None)
+        if left:
+            await self.may_record(call_id, qm)
         if not qm:
             return
         if qm.get("task"):
@@ -1800,7 +2357,7 @@ class Control:
         if not qm or not qm["digit"] or digit != qm["digit"] or qm.get("opted_out"):
             return
         qm["opted_out"] = True
-        await self.esl.api(f"uuid_setvar {call_id} zc_rec_optout true")
+        await self.denials.deny(call_id, denials.OPT_OUT)
         log.info("caller on %s opted out of recording", call_id)  # no caller input in logs, only the outcome
 
     async def cmd_queue_media(self, tid, req):
@@ -1855,7 +2412,7 @@ class Control:
             return {"ok": False, "code": "invalid", "message": "contact_id, attempt and target extension are required"}
         for leg, cb in self.callbacks.items():
             if cb["contact_id"] == contact_id and cb["attempt"] == attempt:
-                return {"ok": True, "call_id": leg}  # retried command: already ringing
+                return self.ring_reply(leg)  # retried command: already ringing
         if not NUMBER_RE.match(number):
             return {"ok": False, "code": "invalid", "message": "number must be digits"}
         if not re.fullmatch(r"[0-9]{2,8}", number) and not self.outbound_trunk(tid, number):
@@ -1863,19 +2420,42 @@ class Control:
         if await self.esl.api(f"user_exists id {ext} {dom}") != "true":
             return {"ok": False, "code": "unknown_extension", "message": "no such extension"}
         ring = max(5, min(as_int(req.get("ring_timeout_seconds")) or 20, 120))
-        name = re.sub(r"[^A-Za-z0-9 +_.\[\]-]", "", str(req.get("caller_id_name") or "Callback"))[:60].strip() or "Callback"
+        name = caller_name(req.get("caller_id_name"), 60) or "Callback"
         queue_id = str(req.get("queue_id") or "")
         x = str(uuid.uuid4())
-        self.callbacks[x] = {"tid": tid, "contact_id": contact_id, "attempt": attempt,
-                             "queue_id": queue_id if UUID_RE.match(queue_id) else "", "answered": False,
-                             "bridged": False, "done": False}
-        vars_ = (f"origination_uuid={x},originate_timeout={ring},ignore_early_media=true,zc_tenant_id={tid},"
+        cb = self.callbacks[x] = {"tid": tid, "contact_id": contact_id, "attempt": attempt,
+                                  "queue_id": queue_id if UUID_RE.match(queue_id) else "", "answered": False,
+                                  "bridged": False, "done": False}
+        vars_ = (f"originate_timeout={ring},ignore_early_media=true,zc_tenant_id={tid},"
                  f"zen_tenant_id={tid},zc_originate=true,zc_from_extension={ext},zc_callback_contact={contact_id},"
                  f"zc_callback_attempt={attempt},origination_caller_id_number={number},"
                  f"origination_caller_id_name='{name}'")
-        job = await self.esl.bgapi(f"originate {{{vars_}}}user/{ext}@{dom} {number} XML {dom}")
+
+        def taken(app):
+            if self.callbacks.pop(x, None):
+                cb["answered"] = True
+                self.callbacks[app] = cb
+                asyncio.create_task(self.callback_result(app, "agent_answered"))
+
+        async def unanswered(_):
+            await self.callback_result(x, "agent_no_answer", "no_answer")
+            self.callbacks.pop(x, None)
+        await self.alert_first(x, tid, ext, "callback", ring, f"{number} XML {dom}",
+                               {"zc_originate": "true", "zc_from_extension": ext, "zc_callback_contact": contact_id,
+                                "zc_callback_attempt": attempt}, number, on_take=taken, on_expire=unanswered)
+        try:
+            job = await self.ring_phones(x, tid, ext, dom, ring, vars_, f"{number} XML {dom}", lambda: cb["done"])
+        except BaseException:
+            await self.drop_first(x)
+            self.callbacks.pop(x, None)
+            raise
+        if job is None:  # withdrawn before a phone rang
+            if x in self.replaced:
+                return self.ring_reply(x)
+            self.callbacks.pop(x, None)
+            return {"ok": False, "code": "call_gone", "message": "the callback was withdrawn"}
         asyncio.create_task(self._callback_job(x, job))
-        return {"ok": True, "call_id": x}
+        return self.ring_reply(x)
 
     async def callback_result(self, leg, outcome, cause=""):
         cb = self.callbacks.get(leg)
@@ -1888,12 +2468,19 @@ class Control:
         await self.publish_event(cb["tid"], "call.callback_result", data, cb["contact_id"], STREAM)
         log.info("callback %s attempt %d: %s %s", cb["contact_id"], cb["attempt"], outcome, cause or "")
 
-    async def _callback_job(self, leg, job):
+    async def _callback_job(self, x, job):
         """The originate job ends when the agent answers (+OK) or does not (-ERR <cause>)."""
+        leg, res = await self.ring_result(x, job)
+        if not await self.first_over(x, leg, res):
+            return
+        if leg and leg != x and x in self.callbacks:  # one of several phones answered: it is the call from here on
+            self.callbacks[leg] = self.callbacks.pop(x)
         try:
-            res = await job
-        except Exception:  # noqa: BLE001
-            res = "-ERR SYSTEM"
+            await self._callback_ring_over(leg or x, res)
+        finally:
+            await self.release_ring(x, leg)
+
+    async def _callback_ring_over(self, leg, res):
         cb = self.callbacks.get(leg)
         if not cb:
             return
@@ -1946,9 +2533,248 @@ class Control:
             if req.get("call_id") and req["call_id"] != leg:
                 continue
             cb["done"] = True  # withdrawn by the ACD: no result to report
-            await self.esl.api(f"uuid_kill {leg} ORIGINATOR_CANCEL")
+            first = await self.drop_first(leg)
+            if first and first["gone"]:  # only the app was still being alerted
+                self.callbacks.pop(leg, None)
+                await self.release_ring(leg, None, report=False)
+            elif leg in self.rings:
+                await self.stop_ring(leg)
+            else:
+                await self.esl.api(f"uuid_kill {leg} ORIGINATOR_CANCEL")
             n += 1
         return {"ok": True, "cancelled": n}
+
+    # --- agent-first calls (callback, originate) and the agent's phone app
+    async def alert_first(self, x, tid, ext, source, ring, dest, vars_, dialed, origin=None, on_take=None, on_expire=None):
+        """Alert the app of the extension that agent-first leg x rings. When the app answers, its own leg takes over
+        from x and goes on to dest; x then leaves no events. on_take(app leg), on_expire(x already reported its end)."""
+        async def take(app):
+            first = self.app_first.pop(x, None)
+            if first is None:
+                return False  # another phone answered, or the call was withdrawn
+            self.replaced[x] = app
+            while len(self.replaced) > phonealerts.KEEP:
+                self.replaced.pop(next(iter(self.replaced)))
+            self.calls.pop(x, None)
+            call = Call(tid, "outbound", origin)
+            call.add_ext(ext)
+            call.dialed = dialed
+            self.calls[app] = call
+            if on_take:
+                on_take(app)
+            await self.esl.api(f"uuid_setvar_multi {app} " + ";".join(f"{k}={v}" for k, v in vars_.items() if v))
+            if first["gone"]:
+                await self.release_ring(x, None, report=False)
+            elif x in self.rings:
+                await self.stop_ring(x, taken=True)  # first_over releases it when the originate job ends
+            else:
+                await self.esl.api(f"uuid_setvar {x} process_cdr false")
+                await self.esl.api(f"uuid_kill {x} LOSE_RACE")
+            await self.esl.api(f"uuid_answer {app}")
+            await self.esl.api(f"uuid_transfer {app} {dest}")
+            return True
+
+        async def expired():
+            first = self.app_first.pop(x, None)
+            if first is None:
+                return
+            reported = bool(first["held"])
+            if reported:
+                await self.on_event(first["held"])
+            if first["gone"]:
+                if x in self.rings:  # several phones rang and all failed: one failed call
+                    reported = bool(self.rings[x]["legs"])
+                    await self.release_ring(x, None)
+                if on_expire:
+                    await on_expire(reported)
+        self.app_first[x] = first = {"attempt": None, "held": None, "gone": False}
+        first["attempt"] = await self.alerts.start(tid, ext, source, ring, take, expired)
+        if not first["attempt"]:
+            self.app_first.pop(x, None)
+        elif self.app_first.get(x) is not first:  # withdrawn while the alert was being sent
+            await self.alerts.stop(first["attempt"])
+
+    def app_first_event(self, e, name, u):
+        """Events of an agent-first leg while the app is alerted too. True = held back: the call is reported from the
+        moment a phone answers, and a phone that is off does not end it while the app may still answer."""
+        first = self.app_first[u]
+        if name in ("CHANNEL_CREATE", "CHANNEL_EXECUTE"):
+            return True
+        if name == "CHANNEL_HANGUP_COMPLETE" and self.first_may_wait(u, e.get("Hangup-Cause", "")):
+            first["held"] = e
+            fut = self.orig_wait.pop(u, None)
+            if fut and not fut.done():
+                fut.set_result(True)
+            return True
+        if name in ("CHANNEL_ANSWER", "CHANNEL_HANGUP_COMPLETE"):
+            self.app_first.pop(u, None)
+            asyncio.create_task(self.alerts.stop(first["attempt"]))
+        return False
+
+    async def drop_first(self, x):
+        first = self.app_first.pop(x, None)
+        if first:
+            await self.alerts.stop(first["attempt"])
+        return first
+
+    async def first_over(self, x, leg, res):
+        """The originate job of agent-first call x ended (ring_result). False: this does not end the call, because
+        the app has taken it or may still answer; release_ring then runs when that is decided."""
+        if x in self.replaced:
+            if leg:  # the only phone answered at the same moment
+                await self.esl.api(f"uuid_setvar {leg} process_cdr false")
+                await self.esl.api(f"uuid_kill {leg} LOSE_RACE")
+            await self.release_ring(x, None, report=False)
+            return False
+        if not leg and self.first_may_wait(x, res.replace("-ERR", "").strip().split(" ")[0]):
+            return False
+        await self.drop_first(x)
+        return True
+
+    def first_may_wait(self, x, fs_cause):
+        first = self.app_first.get(x)
+        if first and fs_cause not in phonealerts.DECLINED and self.alerts.live(first["attempt"]):
+            first["gone"] = True
+            return True
+        return False
+
+    # --- agent-first calls (callback, originate): ring every registered phone of one extension
+    async def ring_phones(self, x, tid, ext, dom, seconds, vars_, destination, withdrawn=lambda: False):
+        """Ring the extension for agent-first call x and return the originate job (None: withdrawn meanwhile).
+
+        With one registered phone, x is its channel. user/ would give the same origination_uuid to every phone of an
+        extension, and FreeSWITCH then rings only the first, which may be a browser that is gone. With several
+        phones each channel gets its own uuid, and its events wait in self.rings until the job names the phone that
+        answered. That channel is then the call: the only one that is reported and written to cdrs."""
+        phones = (await self.esl.api(f"sofia_contact */{ext}@{dom}")).count("sofia/")
+        if withdrawn() or x in self.replaced:
+            return None
+        several = phones > 1
+        if not several and x not in self.app_first:
+            return await self.esl.bgapi(f"originate {{origination_uuid={x},{vars_}}}user/{ext}@{dom} {destination}")
+        if several:
+            self.rings[x] = {"tid": tid, "seconds": seconds, "legs": {}, "now": None, "cancelled": False,
+                             "taken": False, "over": False}
+        try:
+            # Only the phone that wins runs the destination, so only its call record is switched on, also without us.
+            # Not with execute_on_answer: phones that answer at the same moment all run it, and originate then sets
+            # its variables on the winner again (process_cdr=false).
+            app = destination[1:].replace("(", ":", 1).rstrip(")") if destination.startswith("&") else f"transfer:{destination}"
+            # The same for one phone while the app is alerted too: if the phone fails, the app may still take the call.
+            return await self.esl.bgapi(f"originate {{{'zc_ring' if several else 'origination_uuid'}={x},"
+                                        f"process_cdr=false,{vars_}}}user/{ext}@{dom} "
+                                        f"'set:process_cdr=true,{app}' inline")
+        except BaseException:
+            self.rings.pop(x, None)
+            raise
+
+    def ring_reply(self, x):
+        """The call id is known at once only when one phone rings; otherwise the call's events carry it."""
+        return {"ok": True} if x in self.rings else {"ok": True, "call_id": self.replaced.get(x, x)}
+
+    def ring_event(self, e, name, u):
+        """True: e belongs to one of several phones ringing for one call and is kept, or dropped if another answered."""
+        if not u or not (name or "").startswith("CHANNEL_"):
+            return False
+        x, ring = next(((k, r) for k, r in self.rings.items() if u in r["legs"]), (None, None))
+        if ring is None:
+            x = e.get("variable_zc_ring") or ""
+            ring = self.rings.get(x)
+            if (ring is None or ring["over"] or not UUID_RE.fullmatch(u)
+                    or e.get("variable_zc_tenant_id") != ring["tid"]):
+                return False
+            ring["legs"][u] = []
+            if ring["cancelled"]:
+                asyncio.create_task(self.stop_phone(ring, u))
+        if ring["now"] is e:
+            return False  # handed back by release_ring
+        if ring["over"]:
+            if name == "CHANNEL_HANGUP_COMPLETE":
+                ring["legs"].pop(u)
+                if not ring["legs"]:
+                    self.rings.pop(x, None)
+            return True
+        ring["legs"][u].append(e)
+        if name == "CHANNEL_ANSWER" and x in self.app_first:  # the app is too late
+            asyncio.create_task(self.alerts.stop(self.app_first.pop(x)["attempt"]))
+        if name in ("CHANNEL_PROGRESS", "CHANNEL_PROGRESS_MEDIA", "CHANNEL_ANSWER"):
+            fut = self.orig_wait.pop(x, None)
+            if fut and not fut.done():
+                fut.set_result(True)
+        return True
+
+    async def stop_ring(self, x, taken=False):
+        """Stop all phones ringing for x, also one whose channel does not exist yet. taken: the app has the call."""
+        ring = self.rings.get(x)
+        if ring and not ring["over"]:
+            ring["cancelled"], ring["taken"] = True, taken
+            for u in list(ring["legs"]):
+                await self.stop_phone(ring, u)
+
+    async def stop_phone(self, ring, u):
+        if ring["taken"]:  # the call record is the app's
+            await self.esl.api(f"uuid_setvar {u} process_cdr false")
+        await self.esl.api(f"uuid_kill {u} {'LOSE_RACE' if ring['taken'] else 'ORIGINATOR_CANCEL'}")
+
+    async def ring_result(self, x, job):
+        """(channel that answered or None, result of the originate job). The caller must call release_ring after it."""
+        ring = self.rings.get(x)
+        try:
+            res = str(await (asyncio.wait_for(asyncio.shield(job), ring["seconds"] + 10) if ring else job))
+        except Exception:  # noqa: BLE001
+            res = "-ERR SYSTEM"
+            # The event socket was lost, not the call: go by the phone that is known to have answered.
+            for u, held in (ring["legs"].items() if ring else ()):
+                names = [h.get("Event-Name") for h in held]
+                if "CHANNEL_ANSWER" in names and "CHANNEL_HANGUP_COMPLETE" not in names:
+                    res = "+OK " + u
+                    break
+        if not res.startswith("+OK"):
+            return None, res
+        if ring is None:
+            return x, res
+        leg = res[4:].strip()
+        if not UUID_RE.fullmatch(leg):
+            return None, "-ERR SYSTEM"
+        if ring["cancelled"]:  # answered in the moment it was withdrawn
+            await self.stop_phone(ring, leg)
+            return None, "-ERR ORIGINATOR_CANCEL"
+        return leg, res
+
+    async def release_ring(self, x, leg, report=True):
+        """Several phones rang: report the call of the one that answered (leg), or one failed call if none did.
+        report=False: nothing to report, the call went on in the app or was withdrawn."""
+        self.orig_wait.pop(x, None)
+        ring = self.rings.get(x)
+        if ring is None or ring["over"]:
+            return
+        legs = ring["legs"]
+        if leg:
+            try:
+                await self.esl.api(f"uuid_setvar {leg} process_cdr true")  # normally done by the destination
+            except Exception as ex:  # noqa: BLE001
+                log.warning("call %s: call record not confirmed: %s", leg, type(ex).__name__)
+        else:  # prefer a phone that really rang to one that could not be reached
+            leg = next((u for u, held in legs.items() if any(
+                (h.get("Event-Name") or "").startswith("CHANNEL_PROGRESS") for h in held)), next(iter(legs), None))
+        held = legs.get(leg, [])
+        while report and held:
+            ring["now"] = held.pop(0)
+            try:
+                await self.on_event(ring["now"])
+            except Exception as ex:  # noqa: BLE001
+                log.error("call event of %s failed: %s", leg, ex)
+        ring["now"], ring["over"] = None, True
+        for u in [u for u, h in legs.items() if (u == leg and report) or any(
+                k.get("Event-Name") == "CHANNEL_HANGUP_COMPLETE" for k in h)]:
+            legs.pop(u)  # the reported call goes on by itself; the others that ended leave nothing to wait for
+        if not legs:
+            self.rings.pop(x, None)
+
+    async def _originate_job(self, x, job):
+        leg, res = await self.ring_result(x, job)
+        if await self.first_over(x, leg, res):
+            await self.release_ring(x, leg)
 
     async def originate(self, tid, req):
         fr, to = str(req.get("from_extension", "")), str(req.get("to_number", ""))
@@ -1977,31 +2803,68 @@ class Control:
         x = str(uuid.uuid4())
         fut = asyncio.get_running_loop().create_future()
         self.orig_wait[x] = fut
-        vars_ = (f"origination_uuid={x},originate_timeout={ring},ignore_early_media=true,zc_tenant_id={tid},"
+        vars_ = (f"originate_timeout={ring},ignore_early_media=true,zc_tenant_id={tid},"
                  f"zen_tenant_id={tid},zc_originate=true,zc_from_extension={fr},"
                  f"zc_origin_connector={conn},zc_origin_record_id={rec},origination_caller_id_number={cid},"
                  f"origination_caller_id_name={cid}")
         destination = f"&bridge(sofia/internal/{to}@{LAB_TRUNK_TARGET})" if preview_lab else f"{to} XML {dom}"
-        job = await self.esl.bgapi(f"originate {{{vars_}}}user/{fr}@{dom} {destination}")
+
+        async def unanswered(reported):
+            if not reported:  # the phone had no channel at all, so nothing else tells the caller of this command
+                at = now_iso()
+                d = {"call_id": x, "direction": "outbound", "caller_id_number": cid, "destination_number": to,
+                     "extensions": [fr], "started_at": at, **({"origin": {"connector": conn, "record_id": rec}} if conn else {})}
+                await self.publish(tid, "started", d, x)
+                await self.publish(tid, "ended", {**d, "ended_at": at, "duration_sec": 0, "billsec": 0,
+                                                  "hangup_cause": "NO_ANSWER", "recording": False}, x)
+        await self.alert_first(
+            x, tid, fr, "campaign" if conn == "dialer" else "direct", ring,
+            f"bridge:sofia/internal/{to}@{LAB_TRUNK_TARGET} inline" if preview_lab else destination,
+            {"zc_originate": "true", "zc_from_extension": fr, "zc_origin_connector": conn, "zc_origin_record_id": rec},
+            to, {"connector": conn, "record_id": rec} if conn else None, on_expire=unanswered)
+        try:
+            job = await self.ring_phones(x, tid, fr, dom, ring, vars_, destination)
+        except BaseException:
+            self.orig_wait.pop(x, None)
+            await self.drop_first(x)
+            raise
+        reply = self.ring_reply(x)
+        if job is None:  # the app answered before a phone rang
+            self.orig_wait.pop(x, None)
+            return reply
+        if x in self.rings:
+            asyncio.create_task(self._originate_job(x, job))
         # reply within 3 s even if the phone is slow to ring (the web console waits 4 s)
         done, _ = await asyncio.wait({fut, job}, timeout=3, return_when=asyncio.FIRST_COMPLETED)
+        if x in self.replaced:  # the app answered meanwhile
+            return {"ok": True, "call_id": self.replaced[x]}
         if fut.done() and fut.result():
-            return {"ok": True, "call_id": x}
+            return reply
         if job in done and not job.result().startswith("+OK"):
             self.orig_wait.pop(x, None)
+            if self.first_may_wait(x, job.result().replace("-ERR", "").strip()):
+                return reply
+            await self.drop_first(x)
             return {"ok": False, "code": CAUSES.get(job.result().replace("-ERR", "").strip(), "rejected"),
                     "message": "could not ring from_extension"}
-        return {"ok": True, "call_id": x}
+        return reply
 
     async def busy(self, ext, dom):
+        return bool(await self.busy_of([ext], dom))
+
+    async def busy_of(self, exts, dom):
+        """Which of these extensions have a call (ringing or talking) on any of their phones."""
         out = await self.esl.api("show channels as json")
         try:
             rows = json.loads(out).get("rows") or []
-        except ValueError:
-            return False
-        me = f"{ext}@{dom}"
-        return any(r.get("presence_id") == me or (r.get("cid_num") == ext and r.get("context") == dom)
-                   or me in (r.get("name") or "") for r in rows)
+        except (ValueError, AttributeError):
+            return set()
+
+        def on_call(ext):
+            me = f"{ext}@{dom}"
+            return any(r.get("presence_id") == me or (r.get("cid_num") == ext and r.get("context") == dom)
+                       or f"/{me}" in (r.get("name") or "") for r in rows)
+        return {ext for ext in exts if on_call(ext)}
 
     async def send_check_sync(self, ext, dom, event):
         cmd = (f"sendevent NOTIFY\nprofile: internal\nevent-string: {event}\nuser: {ext}\nhost: {dom}\n"
@@ -2064,16 +2927,34 @@ class Control:
             return {"ok": False, "code": "invalid", "message": "url must be ws:// or wss://"}
         if mode == "bidirectional" and legs != "caller":
             return {"ok": False, "code": "invalid", "message": "bidirectional streams talk to the caller (legs: caller)"}
-        sid = str(uuid.uuid4())
-        status, rep = await self.gw("POST", "/streams", {"stream_id": sid, "call_id": call_id, "tenant_id": tid, "mode": mode,
-                                                          "legs": legs, "sample_rate": rate, "url": url, "token": token})
-        if status != 201:
-            return {"ok": False, "code": "invalid", "message": rep.get("message", "gateway refused")}
-        leg = str(uuid.uuid4())
-        codec = f"L16@{rate}h@20i"
-        dom = self.domain(tid)
-        self.streams[sid] = {"call_id": call_id, "tid": tid, "mode": mode, "leg": leg, "ai": ai}
-        self.stream_legs[leg] = sid
+        target = await self.agent_on(call_id) if legs == "agent" else call_id
+        if not target:
+            return {"ok": False, "code": "invalid", "message": "no agent is connected to this call"}
+        sid, leg = str(uuid.uuid4()), str(uuid.uuid4())
+        # after it, a pci_pause or pci_resume finds the stream itself
+        async with self.payment_lock(call_id) if target == call_id else self.payment_locked(call_id, target):
+            try:
+                held = await self.payment_held(call_id) or target != call_id and await self.payment_held(target)
+            except Exception:  # noqa: BLE001
+                return {"ok": False, "code": "failed", "message": "payment state unknown, retry before streaming"}
+            status, rep = await self.gw("POST", "/streams", {"stream_id": sid, "call_id": call_id, "tenant_id": tid, "mode": mode,
+                                                              "legs": legs, "sample_rate": rate, "url": url, "token": token,
+                                                              **({} if target == call_id else {"target": target, "leg": leg})})
+            if status != 201:
+                return {"ok": False, "code": "invalid", "message": rep.get("message", "gateway refused")}
+            codec = f"L16@{rate}h@20i"
+            dom = self.domain(tid)
+            self.streams[sid] = {"call_id": call_id, "target": target, "tid": tid, "mode": mode, "leg": leg, "ai": ai}
+            self.stream_legs[leg] = sid
+            if held:
+                try:
+                    st, _ = await self.gw("POST", f"/streams/{sid}/pause", {"reason": "pci"})
+                except Exception as ex:  # noqa: BLE001
+                    st = type(ex).__name__
+                if st != 200:
+                    log.error("stream on %s not started: a payment holds the call and the pause was not confirmed: %s", call_id, st)
+                    await self.drop_stream(sid)
+                    return {"ok": False, "code": "pci_paused", "message": "a payment is being taken on this call"}
         if mode == "bidirectional":
             # the caller leaves whatever it was doing and is bridged to the gateway (zc_media_gw in the dial plan)
             for var, val in (("zc_stream_id", sid), ("zc_gw_leg", leg), ("zc_gw_codec", codec), ("zc_gw_host", f"{SIP_IP}:{GW_SIP_PORT}")):
@@ -2081,25 +2962,118 @@ class Control:
             out = await self.esl.api(f"uuid_transfer {call_id} zc_media_gw XML {dom}")
         else:
             # listen: a gateway leg eavesdrops on the call (stock FreeSWITCH mixes both directions)
-            target = call_id
-            if legs == "agent":
-                other = await self.esl.api(f"uuid_getvar {call_id} bridge_uuid")
-                if not UUID_RE.match(other or ""):
-                    return {"ok": False, "code": "invalid", "message": "call has no agent leg to listen to"}
-                target = other
-            # eavesdrop paces frames at the target's rate: give the gateway leg that rate (the gateway
-            # resamples to the requested sample_rate); otherwise FreeSWITCH sends half the frames
-            native = as_int(await self.esl.api(f"uuid_getvar {target} read_rate"))
-            codec = f"L16@{native if native in (8000, 16000) else rate}h@20i"
-            vars_ = (f"origination_uuid={leg},absolute_codec_string='{codec}',process_cdr=false,zc_tenant_id={tid},"
-                     f"zc_stream_id={sid},eavesdrop_enable_dtmf=false,origination_caller_id_number=zc-stream")
-            out = await self.esl.api(f"originate {{{vars_}}}sofia/internal/zcgw-{sid}@{SIP_IP}:{GW_SIP_PORT} &eavesdrop({target})")
+            try:
+                # eavesdrop paces frames at the target's rate: give the gateway leg that rate (the gateway
+                # resamples to the requested sample_rate); otherwise FreeSWITCH sends half the frames
+                native = as_int(await self.esl.api(f"uuid_getvar {target} read_rate"))
+                codec = f"L16@{native if native in (8000, 16000) else rate}h@20i"
+                vars_ = (f"origination_uuid={leg},absolute_codec_string='{codec}',process_cdr=false,zc_tenant_id={tid},"
+                         f"zc_stream_id={sid},eavesdrop_enable_dtmf=false,origination_caller_id_number=zc-stream")
+                # Connected to a customer who is paying while this service is down: the stream ends. Otherwise it is only paused:
+                # zc_pci_by says that this service has the payment in hand.
+                name, run = monitor.guard(leg, "uuid_kill({})", "${zc_pci_by}")
+                if target != call_id:  # nor does it hear whoever this agent has next, see agent_moved
+                    run += f"${{uuid_kill(${{cond(${{bridge_uuid}} == {call_id} ? none : {leg})}})}}"
+                self.streams[sid]["guards"] = target, name
+                out = await self.esl.api(f"uuid_setvar {target} {name} {run}")
+                if target != call_id and await self.connected_to(call_id, sure=True) != target:
+                    out = "-ERR the agent has left the call"
+                if out.startswith("+OK"):
+                    out = await self.esl.api(f"originate {{{vars_}}}sofia/internal/zcgw-{sid}@{SIP_IP}:{GW_SIP_PORT} &eavesdrop({target})")
+            except Exception as ex:  # noqa: BLE001
+                out = f"-ERR no answer from FreeSWITCH: {type(ex).__name__}"  # it can have begun: drop_stream hangs it up
+            if sid not in self.streams:  # the agent was connected to somebody else meanwhile (agent_moved)
+                out = "-ERR the stream has ended"
         if not out.startswith("+OK"):
-            self.streams.pop(sid, None)
-            self.stream_legs.pop(leg, None)
-            await self.gw("DELETE", f"/streams/{sid}")
+            await self.drop_stream(sid)
             return {"ok": False, "code": "call_gone", "message": out[:120]}
         return {"ok": True, "stream_id": sid, "channels": 1, "legs": "mixed" if mode == "listen" and legs == "both" else legs}
+
+    async def drop_stream(self, sid):
+        """Nothing is left of a stream that did not begin or must not go on: it is forgotten here first, so that this happens
+        once, and what is not confirmed is tried again. Never raises."""
+        s = self.streams.pop(sid, None) or {}
+        self.stream_legs.pop(s.get("leg"), None)
+        leg = s["leg"] if s.get("guards") else None  # only a leg that FreeSWITCH was asked for
+        if not await self.stream_over(sid, leg):
+            asyncio.create_task(self.drop_again(sid, leg))
+        await self.unguard(s)
+
+    async def stream_over(self, sid, leg):
+        """Hang up the leg that hears the call and end the stream at the gateway. One of the two is enough: the other follows."""
+        over = False
+        try:
+            over = bool(leg) and (await self.esl.api(f"uuid_kill {leg}")).startswith("+OK")
+        except Exception as ex:  # noqa: BLE001
+            log.warning("stream %s: the hangup of its leg is not confirmed: %s", sid, type(ex).__name__)
+        try:
+            st, _ = await self.gw("DELETE", f"/streams/{sid}")
+            return over or st in (200, 404)
+        except ConnectionRefusedError:
+            return True  # no gateway runs, so nothing hears a call through it
+        except Exception as ex:  # noqa: BLE001
+            log.warning("stream %s: its end is not confirmed by the gateway: %s", sid, type(ex).__name__)
+            return over
+
+    async def drop_again(self, sid, leg):
+        while True:
+            await asyncio.sleep(STREAM_RETRY_S)
+            if await self.stream_over(sid, leg):
+                return
+
+    async def unguard(self, s):
+        if s.get("guards"):
+            try:
+                await self.esl.api("uuid_setvar %s %s" % s["guards"])
+            except Exception:  # noqa: BLE001  (left behind it does nothing: that leg is gone)
+                pass
+
+    async def agent_moved(self, a, b):
+        """Two legs were connected. A stream that hears the agent of a call ends when that agent has somebody else now.
+        FreeSWITCH does this by itself as well (see guards), also while this service is down."""
+        for sid, s in list(self.streams.items()):
+            if sid in self.streams and s.get("target") in (a, b) and s["call_id"] not in (a, b):
+                log.info("stream %s ends: the agent has left the call", sid)
+                await self.drop_stream(sid)
+
+    async def check_agent_streams(self, socket):
+        """After a restart or a loss of the event socket: the streams that hear an agent, as the gateway knows them, and whether
+        their agents have moved on meanwhile. One that cannot be checked goes on, and is asked for again."""
+        checked = set()
+        while socket == self.monitors.sockets:
+            before, sure = set(self.streams), True
+            try:
+                st, rep = await self.gw("GET", "/stats")
+                if st != 200:
+                    raise RuntimeError(f"status {st}")
+            except ConnectionRefusedError:
+                return
+            except Exception as ex:  # noqa: BLE001
+                log.warning("streams that hear an agent are not known: %s", type(ex).__name__)
+                await asyncio.sleep(STREAM_RETRY_S)
+                continue
+            there = {s["stream_id"]: s for s in rep.get("streams") or [] if s.get("target") and not s.get("closed")}
+            for sid, s in there.items():  # all of them, before anything is asked: an agent can be connected at any moment
+                if sid not in self.streams and sid not in checked:
+                    leg = s.get("leg")
+                    self.streams[sid] = {"call_id": s["call_id"], "target": s["target"], "tid": s.get("tenant_id"), "mode": s.get("mode"),
+                                         "leg": leg, "ai": None, "guards": (s["target"], monitor.guard(leg, "")[0]) if leg else None}
+                    if leg:
+                        self.stream_legs[leg] = sid
+            for sid, s in list(self.streams.items()):
+                if sid in checked or s.get("target") in (None, s["call_id"]):
+                    continue
+                try:
+                    if sid in before and sid not in there or await self.connected_to(s["target"], sure=True) not in (None, s["call_id"]):
+                        log.info("stream %s ends: it is over, or the agent has left the call", sid)
+                        await self.drop_stream(sid)
+                    checked.add(sid)
+                except Exception as ex:  # noqa: BLE001
+                    sure = False
+                    log.warning("stream %s: who the agent is connected to is not known: %s", sid, type(ex).__name__)
+            if sure:
+                return
+            await asyncio.sleep(STREAM_RETRY_S)
 
     async def media_stream_stop(self, tid, req):
         sid = req.get("stream_id")
@@ -2112,30 +3086,731 @@ class Control:
         return {"ok": True}
 
     def call_streams(self, call_id):
-        return [sid for sid, s in self.streams.items() if s["call_id"] == call_id]
+        """Those that hear this leg: they were started for this call, or for one whose agent it is."""
+        return [sid for sid, s in self.streams.items() if call_id in (s["call_id"], s.get("target"))]
+
+    async def streams_on(self, legs):
+        """Every stream that may hear one of these legs, also one from before a restart of this service: the gateway knows them all.
+        Raises when it does not say."""
+        found = dict.fromkeys(sid for u in legs for sid in self.call_streams(u))
+        try:
+            st, rep = await self.gw("GET", "/stats")
+        except ConnectionRefusedError:
+            return list(found)  # no gateway runs, so nothing hears a call through it
+        if st != 200:
+            raise RuntimeError(f"status {st}")
+        for s in rep.get("streams") or []:
+            if not s.get("closed"):
+                if not s.get("call_id"):
+                    raise RuntimeError("the gateway does not say whose stream it is")  # one of an older version
+                if s["call_id"] in legs or s.get("target") in legs:
+                    found[s["stream_id"]] = None
+        return list(found)
+
+    def payment_lock(self, call_id):
+        """One step at a time on a call for whatever depends on the payment marker: pci_pause, pci_resume, a stream or a
+        recording that starts. Otherwise one of them could act on a marker that has just changed."""
+        return self.payment_locks.setdefault(call_id, asyncio.Lock())
+
+    @contextlib.asynccontextmanager
+    async def payment_locked(self, call_id, *more):
+        """The locks of a call and of every leg that its payment reaches: a stream or a payment that starts on the other leg
+        waits. Always taken in the same order, so two payments on the same legs cannot wait for each other."""
+        need = {call_id, *more} | await self.payment_reach(call_id)
+        for last in (False, False, False, True):
+            async with contextlib.AsyncExitStack() as held:
+                for lock in [self.payment_lock(u) for u in sorted(need)]:
+                    await held.enter_async_context(lock)
+                now = need | await self.payment_reach(call_id)
+                if last or now == need:
+                    yield
+                    return
+            need = now  # it was transferred while this waited
+
+    async def payment_reach(self, call_id):
+        """The legs that belong to a payment on this call, other payments that hold one of them, and their legs, as far as is
+        known. Never raises."""
+        found, ask = set(), {call_id}
+        while ask:
+            found |= ask
+            near = set()
+            for u in ask:
+                near |= {self.bridged_to.get(u), *self.payment_peers.get(u, ()), *(o for o, legs in self.payment_peers.items() if u in legs)}
+                for name in ("bridge_uuid", "signal_bond", "zc_pci_legs", "zc_pci_by"):
+                    try:
+                        near.update((await self.getvar(u, name) or "").split(","))
+                    except Exception:  # noqa: BLE001  (the pause or resume asks again, and says so)
+                        pass
+            ask = {u for u in near if u and UUID_RE.match(u)} - found
+        return found - {call_id}
+
+    async def payment_owners(self, u):
+        """The calls whose payments hold this leg: itself, or others that are not over."""
+        if await self.getvar(u, "zc_pci_owner") == "true":
+            return [u]
+        now = (await self.getvar(u, "bridge_uuid"), await self.getvar(u, "signal_bond"))
+        return [o for o in sorted(await self.payment_reach(u))
+                if await self.getvar(o, "zc_pci_owner") == "true" and (o in now or u in await self.payment_legs(o))]
+
+    async def payment_owner(self, u):
+        return next(iter(await self.payment_owners(u)), None)
+
+    async def noted_legs(self, u, name):
+        """The legs that a variable of this one names. Raises when that is not known, unless the call is over."""
+        v = await self.esl.api(f"uuid_getvar {u} {name}")
+        if not v or v.startswith("-ERR"):
+            if (await self.esl.api(f"uuid_exists {u}")).strip() != "false":
+                raise RuntimeError(f"{name} is not known")
+            return []
+        if v == "_undef_":
+            return []
+        legs = v.split(",")
+        if not all(UUID_RE.fullmatch(x) for x in legs):  # one that is missing could be the payment that still holds the leg
+            raise RuntimeError(f"{name} is not complete")
+        return legs
+
+    async def payment_legs(self, u):
+        """The other legs that a payment on this call has marked."""
+        return await self.noted_legs(u, "zc_pci_legs")
+
+    async def payment_held(self, call_id):
+        """Whether a payment pause holds the call: the marker says so, or it may (see `resuming`)."""
+        return call_id in self.resuming or await self.getvar(call_id, "zc_pci_paused") == "true"
+
+    async def payment_parts(self, call_id, pause, more=()):
+        """Hide the call from everything that listens, or show it again: {recording_masked, streams, failed}. failed
+        names what was not confirmed. A pause goes on after a failure, to hide as much as it can. A resume stops at
+        the first one, so nothing is shown before the marker is confirmed, and the recording goes on last.
+        more: legs that belong to the call beside the one it is connected to. legs: all of them. other: another payment
+        holds this call as well, so nothing is shown and that one ends for both."""
+        out = {"recording_masked": False, "streams": 0, "failed": [], "legs": [], "other": None}
+
+        async def must(cmd):
+            if not (await self.esl.api(cmd)).startswith("+OK"):
+                raise RuntimeError("refused")
+
+        async def marker():
+            await must(f"uuid_setvar {call_id} zc_pci_paused {'true' if pause else 'false'}")
+
+        async def var(name):
+            v = await self.esl.api(f"uuid_getvar {call_id} {name}")
+            if not v or v.startswith("-ERR"):
+                raise RuntimeError(f"{name} is not known")
+            return "" if v == "_undef_" else v
+
+        async def other_leg():
+            """The leg this call is connected to is marked too: a phone can transfer it to an extension that is recorded, and
+            the dial plan mutes that recording by the marker of the leg it runs on. zc_pci_legs: which legs to clear.
+            zc_pci_owner: the payment is taken on this call; a leg without it only follows. zc_pci_by, on such a leg: the calls
+            whose payments hold it, so that the end of one does not show what another one hides. zc_pci_joined: it was connected
+            after the payment began, so it is not the customer's."""
+            unsure, joined, tid = None, set(), None
+            if pause:
+                near = [*self.payment_peers.get(call_id, ()), self.bridged_to.get(call_id), *more]
+                for name in ("zc_pci_legs", "bridge_uuid", "signal_bond"):
+                    try:
+                        near += (await var(name)).split(",")
+                    except Exception as ex:  # noqa: BLE001  (those that are known are hidden all the same)
+                        unsure = ex
+                legs[:] = [u for u in dict.fromkeys(near) if u and u != call_id and UUID_RE.match(u)]
+                self.payment_peers[call_id] = set(legs)
+                try:
+                    joined = {u for u in legs if u in more} - set(await self.payment_legs(call_id))
+                    tid = self.calls[call_id].tid if call_id in self.calls else await self.company(call_id)
+                    await must(f"uuid_setvar {call_id} execute_on_pre_bridge {PAYMENT_HOOK}")
+                    await must(f"uuid_setvar {call_id} zc_pci_owner true")
+                    if legs:
+                        await must(f"uuid_setvar {call_id} zc_pci_legs {','.join(legs)}")
+                except Exception as ex:  # noqa: BLE001
+                    unsure = ex
+            else:
+                await must(f"uuid_setvar {call_id} execute_on_pre_bridge")
+            for u in legs:
+                try:
+                    await must(f"uuid_setvar {u} zc_pci_paused {'true' if pause else 'false'}")
+                    await must(f"uuid_setvar {u} execute_on_pre_bridge{' ' + PAYMENT_HOOK if pause else ''}")
+                    if pause:
+                        await held_by(u, call_id)
+                    if pause and tid:  # it can go on without this call (attended transfer), and only its own payment tells whose it is
+                        await must(f"uuid_setvar {u} zc_pci_tenant {tid}")
+                    if u in joined or not pause:
+                        await must(f"uuid_setvar {u} zc_pci_joined{' true' if pause else ''}")
+                except Exception as ex:  # noqa: BLE001
+                    try:
+                        if await gone(u):
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if not pause:
+                        raise
+                    unsure = ex  # the next leg is marked all the same
+            if unsure:
+                raise unsure
+
+        async def held_by(u, o):
+            by = await self.noted_legs(u, "zc_pci_by")
+            if o not in by:
+                await must(f"uuid_setvar {u} zc_pci_by {','.join([*by, o])}")
+
+        async def hand_over(o, its, more):
+            """The payment on o holds these legs from now on as well."""
+            for u in more:
+                if not await gone(u):
+                    await held_by(u, o)
+            its |= more
+            await must(f"uuid_setvar {o} zc_pci_legs {','.join(sorted(its - {o}))}")
+            self.payment_peers[o] = its - {o}
+
+        async def others():
+            """Before the end of a payment: the legs that another payment holds stay hidden, and so does one that is connected
+            to such a leg. When one holds this call too, it takes over the legs of this one, and ends for both."""
+            noted = await self.payment_legs(call_id)
+            now = {self.bridged_to.get(call_id), await var("bridge_uuid"), await var("signal_bond")}
+            peer = {u: set(await self.noted_legs(u, "bridge_uuid")) for u in (call_id, *noted)}
+            late = [p for p in sorted(set().union(*peer.values()) - set(peer)) if await self.getvar(p, "zc_pci_joined") == "true"]
+            if late:  # FreeSWITCH has marked a leg that was just connected, and its event has not come yet
+                noted += late
+                await must(f"uuid_setvar {call_id} zc_pci_legs {','.join(noted)}")
+                peer |= {p: set(await self.noted_legs(p, "bridge_uuid")) for p in late}
+            near = await self.payment_reach(call_id) | now | set(noted)
+            for u in (call_id, *noted):
+                near |= peer[u] | set(await self.noted_legs(u, "zc_pci_by"))
+            owners = {}
+            for o in sorted(near - {None, "", call_id}):
+                if UUID_RE.match(o) and await self.getvar(o, "zc_pci_owner") == "true":
+                    owners[o] = {o, *await self.payment_legs(o)}
+            for o, its in owners.items():
+                if call_id in its or o in now or peer[call_id] & its:
+                    await hand_over(o, its, {call_id, *noted} - its)
+                    await must(f"uuid_setvar {call_id} zc_pci_owner")
+                    out["other"] = o
+                    return
+            for o, its in owners.items():
+                more = {u for u in noted if u not in its and peer[u] & its}
+                if more:
+                    await hand_over(o, its, more)
+            legs[:] = [u for u in noted if not any(u in its for its in owners.values())]
+
+        async def gone(u):
+            return (await self.esl.api(f"uuid_exists {u}")).strip() == "false"
+
+        async def leg_recording(u):  # one that already ran on that leg, or began on it during the payment
+            try:
+                await recording(u)
+            except Exception:  # noqa: BLE001
+                if not await gone(u):
+                    raise
+
+        async def legs_done():  # last, so that a resume that is repeated still finds them
+            for u in legs:  # one whose own payment ended earlier: a later one must not find the legs of today
+                if not await gone(u):
+                    await must(f"uuid_setvar {u} zc_pci_legs")
+                    await must(f"uuid_setvar {u} zc_pci_by")
+            await must(f"uuid_setvar {call_id} zc_pci_by")
+            await must(f"uuid_setvar {call_id} zc_pci_joined")
+            await must(f"uuid_setvar {call_id} zc_pci_legs")
+            await must(f"uuid_setvar {call_id} zc_pci_owner")
+
+        async def supervisor(leg=call_id):  # a listening supervisor hears silence, or is taken off the call (never raises)
+            if not await self.monitors.payment(leg, True):
+                raise RuntimeError("may still hear the call")
+
+        async def recording(leg=call_id):
+            # A transfer or a reconnect can leave multiple active files. zen_recording names just one.
+            # A failed pause still masks all other known targets. A resume must know the full set first.
+            seen = set()
+            failed = False
+
+            async def change(path):
+                nonlocal failed
+                if path in seen:
+                    return
+                seen.add(path)
+                if not path.startswith("/") or any(c.isspace() for c in path):
+                    failed = True
+                    return
+                try:
+                    await must(f"uuid_record {leg} {'mask' if pause else 'unmask'} {path}")
+                except Exception:  # noqa: BLE001
+                    if not pause:
+                        raise
+                    failed = True
+
+            if pause:
+                for c, path in list(self.hiding):
+                    if c == leg:
+                        await change(path)
+            try:
+                rec = await self.esl.api(f"uuid_getvar {leg} zen_recording")
+                state = await self.esl.api(f"uuid_getvar {leg} zc_rec_state")
+                if not pause and state not in ("", "_undef_", "recording", "paused", "stopped"):
+                    failed = True
+                primary = rec if rec not in ("", "_undef_") and state != "stopped" else None
+            except Exception:  # noqa: BLE001
+                failed, primary, state = True, None, None
+            if pause and primary:
+                await change(primary)
+            running = await self.recordings_on(leg)
+            if running is None or (not pause and failed):
+                raise RuntimeError("recording inventory not confirmed")
+            if not pause:
+                if state in ("paused", "stopped"):  # a manual pause/stop must outlast the payment, on the file it was made for
+                    mine = await self.paused_by_hand(leg)
+                    if not mine:
+                        return
+                    seen.add(mine)
+                elif primary:
+                    await change(primary)
+            for path in running:
+                await change(path)
+            if failed:
+                raise RuntimeError("not all recordings confirmed")
+            out["recording_masked"] |= pause and bool(seen)
+
+        async def stream(sid):
+            st, _ = await self.gw("POST", f"/streams/{sid}/{'pause' if pause else 'resume'}", {"reason": "pci"} if pause else {})
+            if st not in (200, 404):  # 404: the gateway has no such stream any more, so nothing hears the call there
+                raise RuntimeError(f"status {st}")
+            out["streams"] += st == 200
+
+        legs = out["legs"]  # the other legs, see other_leg
+        streams = self.call_streams(call_id)  # those that are known are paused even if the gateway does not say which there are
+
+        async def known():
+            streams.extend(sid for u in legs for sid in self.call_streams(u) if sid not in streams)
+            streams[:] = await self.streams_on([call_id, *legs])
+
+        def steps():  # one after the other: known() completes the streams
+            if not pause:
+                yield "leg", others
+                if out["other"]:
+                    return
+            yield "marker", marker
+            if pause:
+                yield "supervisor", supervisor
+                yield "recording", recording
+            yield "leg", other_leg
+            if pause:
+                for u in legs:
+                    yield "supervisor", functools.partial(supervisor, u)
+                    yield "leg", functools.partial(leg_recording, u)
+            yield "stream", known
+            for sid in streams:
+                yield "stream", functools.partial(stream, sid)
+            if not pause:
+                yield "recording", recording
+                for u in legs:
+                    yield "leg", functools.partial(leg_recording, u)
+                yield "leg", legs_done
+        for part, step in steps():
+            try:
+                await step()
+            except Exception as ex:  # noqa: BLE001
+                log.error("payment %s on %s: %s not confirmed: %s", "pause" if pause else "resume", call_id, part,
+                          str(ex) or type(ex).__name__)
+                out["failed"].append(part)
+                if not pause:
+                    break
+        return out
 
     async def pci(self, tid, req, pause):
+        call_id = req.get("call_id")
+        try:
+            err = await self.check_call(tid, call_id)
+        except Exception:
+            if pause:
+                async with self.payment_lock(call_id):  # after a resume that is running, which would let the supervisor back in
+                    await self.monitors.payment(call_id, True, tid)
+                    if any(m["call_id"] == call_id and m["tid"] == tid for m in self.monitors.live.values()):
+                        self.resuming.add(call_id)  # known to be a call of this company: silent until a confirmed resume
+            raise
+        if err:
+            return err
+        lock = self.payment_lock(call_id)
+        if pause and lock.locked():  # perhaps for seconds: a supervisor stops hearing the call now, and again below
+            await self.monitors.payment(call_id, True)
+        async with self.payment_locked(call_id):
+            try:
+                return await self.payment_change(call_id, pause)
+            finally:
+                if call_id in self.resuming:
+                    await self.forget_if_ended(call_id)
+
+    async def forget_if_ended(self, call_id):
+        """The hangup may have come before the call was noted in `resuming` or `paying`."""
+        try:
+            if (await self.esl.api(f"uuid_exists {call_id}")).strip() == "false":
+                self.resuming.discard(call_id)
+                self.paying.pop(call_id, None)
+                self.payment_peers.pop(call_id, None)
+        except Exception as ex:  # noqa: BLE001
+            log.warning("not known whether %s has ended: %s", call_id, type(ex).__name__)
+
+    async def payment_change(self, call_id, pause, more=()):
+        self.resuming.add(call_id)  # also for a pause: until the marker is confirmed, only this says that a payment holds the call
+        out = await self.payment_parts(call_id, pause, more)
+        failed, legs, other = out.pop("failed"), out.pop("legs"), out.pop("other")
+        if pause and "marker" not in failed:
+            self.resuming.discard(call_id)
+        if other and not failed:
+            self.resuming.discard(call_id)  # the marker stays
+            return {"ok": False, "code": "still_paused", "failed": ["other_payment"], **out,
+                    "message": "another payment holds this call too: the pause ends with that one"}
+        if not failed:
+            self.resuming.discard(call_id)
+            if not pause:  # supervisors last: only now is the payment over everywhere
+                self.payment_peers.pop(call_id, None)
+                for u in (call_id, *legs):
+                    await self.monitors.payment(u, False)
+                for u in legs:  # its own payment had ended before this one
+                    self.payment_peers.pop(u, None)
+                    p = self.paying.pop(u, None)
+                    if p:
+                        self.say_payment(p["tid"], {"call_id": u, "paused": False, "confirmed": True, "at": now_iso()})
+            return {"ok": True, **out}
+        if pause and set(failed) == {"supervisor"}:
+            return {"ok": False, "code": "monitored", "failed": failed, **out,
+                    "message": "a supervisor may still hear this call: do not ask for card details, try again"}
+        if pause:
+            return {"ok": False, "code": "not_hidden", "failed": failed, **out,
+                    "message": "the payment is not hidden everywhere: do not ask for card details, try again"}
+        out = await self.payment_parts(call_id, True)  # part of it may be showing again: the pause holds until all is confirmed
+        del out["legs"], out["other"]
+        if out.pop("failed"):
+            return {"ok": False, "code": "not_hidden", "failed": failed, **out,
+                    "message": "the payment pause did not end and may not hold everywhere: try again"}
+        self.resuming.discard(call_id)  # the marker holds it again
+        return {"ok": False, "code": "still_paused", "failed": failed, **out, "message": "the payment pause still holds: try again"}
+
+    async def payment_step(self, tid, req, pause):
+        """pci_pause and pci_resume, then call.payment_pause for the screen recorder. The event waits for NATS, so it
+        goes out only after everything that hides the payment. A pause is announced with the time it was asked for,
+        and also when it was not confirmed everywhere: the payment may go on all the same. A resume is announced only
+        when all of it was confirmed; one that left the call possibly heard is announced as an unconfirmed pause."""
+        at, out = now_iso(), None
+        try:
+            out = await self.pci(tid, req, pause)
+            return out
+        finally:
+            call_id = req.get("call_id")
+            known = isinstance(call_id, str) and UUID_RE.match(call_id)
+            refused = out is not None and out.get("code") in ("invalid", "call_gone", "tenant_mismatch")
+            ok = out is not None and out["ok"]
+            holds = pause or out is not None and out.get("code") == "not_hidden"
+            if known and not refused and holds:
+                self.paying[call_id] = {"tid": tid, "ok": ok, "unsure": set()}
+                if not ok:
+                    asyncio.create_task(self.forget_if_ended(call_id))
+            elif ok:
+                self.paying.pop(call_id, None)
+            if known and not refused and (holds or ok):
+                await asyncio.shield(self.say_payment(tid, {"call_id": call_id, "paused": holds, "confirmed": ok,
+                                                            "at": at if holds else now_iso()}))
+
+    async def parties(self, tid, req):
+        """Who is on a call now, for the screen recorder: an agent who passed the call on is no longer recorded."""
         call_id = req.get("call_id")
         err = await self.check_call(tid, call_id)
         if err:
             return err
-        rec = await self.esl.api(f"uuid_getvar {call_id} zen_recording")
-        masked = False
-        # Unmask only a recording that is meant to be running: an agent's own pause
-        # (zc_rec_state "paused") or stop outlasts the payment pause.
-        rec_state = await self.getvar(call_id, "zc_rec_state")
-        if rec and rec.startswith("/") and (pause or rec_state in (None, "", "recording")):
-            out = await self.esl.api(f"uuid_record {call_id} {'mask' if pause else 'unmask'} {rec}")
-            masked = pause and out.startswith("+OK")
-        n = 0
-        for sid in self.call_streams(call_id):
-            if pause:
-                st, _ = await self.gw("POST", f"/streams/{sid}/pause", {"reason": "pci"})
-            else:
-                st, _ = await self.gw("POST", f"/streams/{sid}/resume", {})
-            n += st == 200
-        await self.esl.api(f"uuid_setvar {call_id} zc_pci_paused {'true' if pause else 'false'}")
-        return {"ok": True, "recording_masked": masked, "streams": n}
+        return {"ok": True, "extensions": sorted(await self.call_parties(tid, call_id)),
+                "pci": await self.payment_held(call_id)}
+
+    async def on_record_start(self, call_id, path):
+        """A recording began while a payment held the call. It is masked at once: whatever has the lock may be waiting for
+        the gateway. Under the lock it then ends up as the call does."""
+        if not path.startswith(FS_RECORDINGS_DIR + "/"):
+            return
+        async def at_once():
+            try:
+                held = await self.payment_held(call_id)
+            except Exception:  # noqa: BLE001
+                held = True  # not known: hide it first
+            return held, await self.mask_or_stop(call_id, path) if held else None
+        held, first = await self.telling(call_id, path, at_once())
+        if first is False:
+            return self.hidden_again(call_id, path)
+        if held and first is None:
+            self.not_hidden(call_id, path)
+        async with self.payment_lock(call_id):
+            await self.hide_recording(call_id, path, bool(first))
+
+    async def mask_or_stop(self, call_id, path):
+        """Keep card details off a recording. True: masked; False: stopped, as it could not be masked; None: neither is
+        confirmed. A command without an answer counts as refused."""
+        async def done(cmd):
+            try:
+                return (await self.esl.api(cmd)).startswith("+OK")
+            except Exception as ex:  # noqa: BLE001
+                log.warning("%s on %s: %s", " ".join(cmd.split(" ")[::2]), call_id, type(ex).__name__)
+                return False
+        if await done(f"uuid_record {call_id} mask {path}"):
+            return True
+        if await done(f"uuid_record {call_id} stop {path}"):
+            log.error("recording on %s could not be masked during a payment pause: stopped", call_id)
+            await done(f"uuid_setvar {call_id} zc_rec_held {path}")
+            await done(f"uuid_setvar {call_id} zc_rec_state stopped")
+            return False
+        log.error("recording on %s could be neither masked nor stopped during a payment pause", call_id)
+        return None  # not noted as stopped, so that the next pci_pause tries again and says so
+
+    async def hide_recording(self, call_id, path, masked=False):
+        """Under the lock, for a recording that has started: masked or stopped when a payment pause holds the call, so card
+        details are never recorded. pci_resume unmasks it. "open": no pause holds the call; "masked"; "stopped"; None: not
+        confirmed, and tried again in the background until it is."""
+        state, masked = await self.telling(call_id, path, self.settle_recording(call_id, path, masked), masked)
+        if state:
+            self.hidden_again(call_id, path, state != "open")
+        elif (call_id, path) not in self.hiding:
+            self.hiding[(call_id, path)] = asyncio.create_task(self.keep_hiding(call_id, path, masked))
+        elif not masked:  # tried again already, perhaps from before it was known here that a payment holds the call
+            self.not_hidden(call_id, path)
+        return state
+
+    async def settle_recording(self, call_id, path, masked):
+        """-> (state, masked), see hide_recording. Never raises: what FreeSWITCH does not answer is not confirmed."""
+        try:
+            held = await self.payment_held(call_id)
+        except Exception:  # noqa: BLE001
+            held = None  # not known: hidden for now
+        if held is not False:
+            done = await self.mask_or_stop(call_id, path)
+            if done is False:
+                return "stopped", False
+            return "masked" if held and done else None, masked or bool(done)
+        try:
+            if masked and not (await self.getvar(call_id, "zc_rec_state") in ("paused", "stopped")
+                               and await self.paused_by_hand(call_id) in (None, path)) \
+                    and not (await self.esl.api(f"uuid_record {call_id} unmask {path}")).startswith("+OK"):
+                raise RuntimeError("refused")
+        except Exception as ex:  # noqa: BLE001
+            log.warning("recording on %s is still masked after the payment: %s", call_id, str(ex) or type(ex).__name__)
+            return None, True
+        return "open", False
+
+    async def paused_by_hand(self, leg):
+        """The file of a call whose recording an agent paused or stopped (zc_rec_state). Others may run on it too, after a
+        transfer. None: not known, so none of them may be opened."""
+        for name in ("zc_rec_held", "zen_recording"):
+            v = await self.esl.api(f"uuid_getvar {leg} {name}")
+            if not v or v.startswith("-ERR"):
+                raise RuntimeError(f"{name} is not known")
+            if v != "_undef_":
+                return v
+        return None
+
+    async def keep_hiding(self, call_id, path, masked):
+        """Repeats hide_recording. Meanwhile the agent is told that the payment is not hidden."""
+        wait, state = HIDE_RETRY_S, None
+        try:
+            if not masked:
+                self.not_hidden(call_id, path)
+            while True:
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, 5)
+                try:
+                    if (await self.esl.api(f"uuid_exists {call_id}")).strip() == "false":
+                        return
+                    async with self.payment_lock(call_id):
+                        running = await self.recordings_on(call_id)
+                        if running is not None and path not in running:
+                            break  # it ended by itself
+                        state, masked = await self.settle_recording(call_id, path, masked)
+                    if state:
+                        break
+                except Exception as ex:  # noqa: BLE001
+                    log.warning("recording on %s is not hidden yet: %s", call_id, type(ex).__name__)
+        finally:
+            self.hiding.pop((call_id, path), None)
+        self.hidden_again(call_id, path, state != "open")
+
+    async def telling(self, call_id, path, step, masked=False):
+        """The result of a step that hides a recording. The agent is told when it takes long, as each command may take 10 s."""
+        step = asyncio.ensure_future(step)
+        if not (await asyncio.wait({step}, timeout=HIDE_TELL_S))[0] and not masked:
+            self.not_hidden(call_id, path)
+        return await step
+
+    def payments_on(self, leg):
+        """The payments that hide this leg: of the call itself, and of calls that it is or was connected to."""
+        return [(o, p) for o, p in self.paying.items() if o == leg or leg in self.payment_peers.get(o, ())]
+
+    def not_hidden(self, call_id, path):
+        """During a payment: this recording is not hidden after all. The agent is told once."""
+        for owner, p in self.payments_on(call_id):
+            if p["ok"] is False:
+                continue
+            first = not p["unsure"]
+            p["unsure"].add((call_id, path))
+            if p["ok"] is None:
+                p["ok"] = False  # only a new pause can say that all is hidden: what was not before the restart is not known
+            if first:
+                self.payment_said(owner, p, False)
+
+    def hidden_again(self, call_id, path, held=True):
+        for owner, p in self.payments_on(call_id):
+            if (call_id, path) in p["unsure"]:
+                p["unsure"].discard((call_id, path))
+                if held and p["ok"] and not p["unsure"]:
+                    self.payment_said(owner, p, True)
+
+    def payment_said(self, call_id, p, sure):
+        self.say_payment(p["tid"], {"call_id": call_id, "paused": True, "confirmed": sure, "at": now_iso()})
+
+    async def payment_follows(self, a, b):
+        """Two legs were connected. When a payment holds one of them, the other is hidden as well: a recording, a stream or
+        a supervisor may be on it already. The agent who has the customer now is told: only somebody who sees the pause can
+        end it. On a call that an agent placed, the customer's leg goes on alone after a transfer; the payment is its own then."""
+        done = set()
+        for u, other in ((a, b), (b, a)):
+            try:
+                if not all(isinstance(x, str) and UUID_RE.match(x) for x in (u, other)) or u in done or not await self.payment_held(u):
+                    continue
+                owners = await self.payment_owners(u)
+                if other in owners:
+                    continue  # its turn comes
+                joined = await self.getvar(u, "zc_pci_joined") == "true"
+                if owners and u not in owners:
+                    for o in owners:
+                        await self.payment_again(o, (u, other))
+                    if joined or u in self.calls or not all([await self.over(o) for o in owners]):
+                        continue  # an agent who asks a colleague: the payment is still theirs
+                elif not owners and (joined or u not in self.calls and await self.own_extension(u)):
+                    continue  # an agent's phone whose customer has gone: nobody is paying on it
+                done |= {u, other}
+                await self.payment_again(u, (other,), other)
+            except Exception as ex:  # noqa: BLE001
+                log.error("payment pause on %s: the next agent was not told: %s", u, str(ex) or type(ex).__name__)
+
+    async def payment_again(self, u, more, agent=None):
+        """The pause of a payment once more, with the legs that belong to it now. agent: the leg of whoever has the customer."""
+        call = self.calls.get(u)
+        tid = call.tid if call else await self.company(u)
+        async with self.payment_locked(u, *more):
+            if not await self.payment_held(u):
+                return
+            at, before = now_iso(), self.paying.get(u)
+            ok = (await self.payment_change(u, True, more))["ok"]
+            if u in self.resuming:
+                await self.forget_if_ended(u)
+            if not tid or (await self.esl.api(f"uuid_exists {u}")).strip() == "false":
+                return
+            self.paying[u] = {"tid": tid, "ok": ok, "unsure": set()}
+            data = {"call_id": u, "paused": True, "confirmed": ok, "at": at}
+            if agent and not (call and call.direction == "internal") and await self.alive(agent):
+                ext = await self.own_extension(agent, tid)
+                if ext:
+                    data["extension"] = ext
+                    if call:
+                        call.peer_ext = ext
+                    else:
+                        await self.esl.api(f"uuid_setvar {u} zc_pci_followed true")
+            if "extension" in data or not before or bool(before["ok"] and not before["unsure"]) != ok:
+                self.say_payment(tid, data)
+
+    async def own_extension(self, leg, tid=None):
+        """The extension whose phone this leg is, when it is one of the company: the leg rang it, or it placed the call."""
+        ext, dom = await self.getvar(leg, "dialed_user"), (await self.getvar(leg, "dialed_domain") or "").lower()
+        own = [self.domain(tid)] if tid else self.tenants.values()
+        if EXT_RE.match(ext or "") and dom and dom in [str(d).lower() for d in own]:
+            return ext
+        ext = await self.placed_by(leg)
+        return ext if ext and await self.getvar(leg, "zc_tenant_id") in ([tid] if tid else self.tenants) else None
+
+    async def placed_by(self, leg):
+        """The extension that placed the call of this leg. zc_caller_ext says so only on a leg that came from a phone: a
+        customer's leg that went through the dial plan (blind transfer) can carry the number of the agent who called it."""
+        ext = await self.getvar(leg, "zc_from_extension")
+        if not ext and await self.getvar(leg, "direction") == "inbound":
+            ext = await self.getvar(leg, "zc_caller_ext")
+        return ext if EXT_RE.match(ext or "") else None
+
+    async def company(self, leg):
+        """The tenant of a leg. The customer's leg of a call that an agent placed knows it only from a payment."""
+        for name in ("zc_tenant_id", "zen_tenant_id", "zc_pci_tenant"):
+            tid = await self.getvar(leg, name)
+            if tid:
+                return tid
+        return None
+
+    async def over(self, call_id):
+        """Whether a call has ended. The hangup of an agent who transferred the customer can come late."""
+        for _ in range(OWN_TRIES):
+            if (await self.esl.api(f"uuid_exists {call_id}")).strip() == "false":
+                return True
+            await asyncio.sleep(0.5)
+        return False
+
+    def say_payment(self, tid, data):
+        """Sends call.payment_pause, one after the other for each call. Returns the task: hiding a recording must not wait
+        for NATS."""
+        call_id, before = data["call_id"], self.saying.get(data["call_id"])
+
+        async def say():
+            if before:
+                await asyncio.wait({before})
+            await self.publish(tid, "payment_pause", data, call_id)
+        t = self.saying[call_id] = asyncio.create_task(say())
+        t.add_done_callback(lambda t: self.saying.pop(call_id) if self.saying.get(call_id) is t else None)
+        return t
+
+    async def recordings_on(self, call_id):
+        """The files that are being recorded on a call now. None: FreeSWITCH does not say."""
+        out = await self.esl.api(f"uuid_buglist {call_id}")
+        if "</media-bugs>" not in out:
+            return None
+        return [t for t in re.findall(r"<target>([^<]+)</target>", out) if t.startswith(FS_RECORDINGS_DIR + "/")]
+
+    def connected(self):
+        """The event socket is up, perhaps after a loss or a restart in which events were missed."""
+        self.monitors.connected()
+        asyncio.create_task(self.denials.connected())
+        asyncio.create_task(self.check_agent_streams(self.monitors.sockets))
+        asyncio.create_task(self.check_recordings(self.monitors.sockets))
+
+    async def check_recordings(self, socket):
+        """A recording that began meanwhile on a call that a payment holds is hidden now."""
+        left = None
+        while socket == self.monitors.sockets:  # otherwise lost again: the next connection checks
+            try:
+                if left is None:
+                    left = [leg for leg, _, _ in await self.monitors.channels()]
+                left = [u for u in left if not await self.check_call_recordings(u)]
+                if not left:
+                    return
+            except Exception as ex:  # noqa: BLE001
+                log.error("recordings during payments could not be checked: %s", type(ex).__name__)
+            await asyncio.sleep(HIDE_RETRY_S)
+
+    async def check_call_recordings(self, call_id):
+        """False: not known, ask again."""
+        try:
+            if not await self.payment_held(call_id):
+                return True
+            async with self.payment_lock(call_id):
+                if not await self.payment_held(call_id):
+                    return True
+                known = await self.payment_owner(call_id)
+                owner = known or call_id
+                tid = await self.company(owner)
+                if tid and owner not in self.resuming:
+                    self.paying.setdefault(owner, {"tid": tid, "ok": None, "unsure": set()})
+                    self.payment_peers.setdefault(owner, set()).update(await self.payment_legs(owner))
+                running = await self.recordings_on(call_id)
+                if running is None:
+                    path = await self.getvar(call_id, "zen_recording") or ""
+                    stopped = await self.getvar(call_id, "zc_rec_state") == "stopped"
+                    running = [path] if path.startswith(FS_RECORDINGS_DIR + "/") and not stopped else []
+                for path in running:
+                    await self.hide_recording(call_id, path)
+                peer = await self.connected_to(call_id)
+                new = peer and (not known or peer != known and peer not in await self.payment_legs(known))
+            if new:  # it was transferred meanwhile
+                await self.payment_follows(call_id, peer)
+            return True
+        except Exception as ex:  # noqa: BLE001
+            log.error("recordings on %s could not be checked: %s", call_id, type(ex).__name__)
+            return False
 
     async def ai_agent(self, tid, call_id, target):
         """Route the call to an AI voice agent: open a session with the voice runtime, then stream."""
@@ -2343,7 +4018,8 @@ class Control:
         else:
             # counted with the dialplan's outgoing calls (trunk.usage); CDR direction + trunk (zc_cdr.lua)
             vars_ += (f",zc_trunk_id={trunk_id},zc_leg_trunk={trunk_id},zc_dir=outbound,"
-                      f"execute_on_originate='limit hash zc_trunk_out {trunk_id} -1'")
+                      f"execute_on_originate_1='limit hash zc_trunk_out {trunk_id} -1',"
+                      f"execute_on_originate_2='limit hash zc_trunk {trunk_id} -1'")
             dest = f"sofia/gateway/{trunk['gateway']}/{send}"
         job = await self.esl.bgapi(f"originate {{{vars_}}}{dest} &park()")
         asyncio.create_task(self.dial_job(call_id, job))
@@ -2436,6 +4112,7 @@ class Control:
         s = self.streams.pop(sid, None) if sid else None
         if not s:
             return
+        await self.unguard(s)
         end = None
         try:
             st, stats = await self.gw("GET", f"/streams/{sid}/stats")
@@ -2485,6 +4162,9 @@ class Control:
 
     async def getvar(self, uid, name):
         v = await self.esl.api(f"uuid_getvar {uid} {name}")
+        if name in MUST_KNOW and v not in MUST_KNOW[name]:  # not known is not "no payment" or "not paused"
+            if (await self.esl.api(f"uuid_exists {uid}")).strip() != "false":  # unless the call is over
+                raise RuntimeError(f"{name} is not known")
         return None if not v or v == "_undef_" or v.startswith("-ERR") else v
 
     async def recording(self, tid, req):
@@ -2494,11 +4174,25 @@ class Control:
         err = await self.check_call(tid, call_id)
         if err:
             return err
+        async with self.payment_lock(call_id):
+            return await self.recording_step(tid, req, call_id, action)
+
+    async def no_recording(self, call_id):
+        """The call does not count as recorded: its file was named, but nothing was started."""
+        try:
+            await self.esl.api(f"uuid_setvar {call_id} zen_recording")
+        except Exception as ex:  # noqa: BLE001
+            log.warning("zen_recording on %s could not be removed: %s", call_id, type(ex).__name__)
+
+    async def recording_step(self, tid, req, call_id, action):
         dom = self.domain(tid)
         if not dom:
             return {"ok": False, "code": "invalid", "message": "tenant has no SIP domain"}
-        cur = await self.getvar(call_id, "zen_recording")
-        cur = cur if cur and cur.startswith(FS_RECORDINGS_DIR + "/") else None
+        unsure = {"ok": False, "code": "failed", "message": "the recording rule or state of this call is not known, try again"}
+        cur = await self.esl.api(f"uuid_getvar {call_id} zen_recording")
+        if cur != "_undef_" and not cur.startswith(FS_RECORDINGS_DIR + "/"):
+            return unsure
+        cur = None if cur == "_undef_" else cur
         state = await self.getvar(call_id, "zc_rec_state")
         if cur and not state:
             state = "recording"  # started by the dialplan (an extension with record_calls)
@@ -2510,10 +4204,19 @@ class Control:
             return p[len(FS_RECORDINGS_DIR) + 1:]
 
         if action == "start":
-            if await self.getvar(call_id, "zc_rec_optout") == "true":
-                return {"ok": False, "code": "caller_opted_out", "message": "the caller opted out of recording"}
-            if await self.getvar(call_id, "zc_queue_recording") == "off":
-                return {"ok": False, "code": "queue_no_record", "message": "the caller's queue is set not to record"}
+            try:
+                denied = await self.denials.rule(call_id)
+                other = None if denied else await self.connected_to(call_id)
+                denied = denied or other and await self.denials.rule(other)
+            except Exception as ex:  # noqa: BLE001
+                log.warning("recording of %s not started: %s", call_id, str(ex) or type(ex).__name__)
+                return unsure
+            if denied == "caller_opted_out":
+                return {"ok": False, "code": denied, "message": "the caller opted out of recording"}
+            if denied:
+                return {"ok": False, "code": denied, "message": "the caller's queue is set not to record"}
+            if state in ("recording", "paused") and not cur:
+                return unsure
             if state == "stopped":
                 return {"ok": False, "code": "stopped", "message": "recording of this call was stopped"}
             if state in ("recording", "paused"):
@@ -2525,15 +4228,37 @@ class Control:
                        ("zc_rec_reason", reason)]
             if call:
                 setvars.append(("zc_rec_direction", call.direction))
-            for var, val in setvars:
-                await self.esl.api(f"uuid_setvar {call_id} {var} {val}")
-            out = await self.esl.api(f"uuid_record {call_id} start {path}")
+            try:  # the path last: with it the call counts as recorded, here and in the dial plan
+                for var, val in sorted(setvars, key=lambda s: s[0] == "zen_recording"):
+                    if not (await self.esl.api(f"uuid_setvar {call_id} {var} {val}")).startswith("+OK"):
+                        raise RuntimeError(f"{var} refused")
+            except Exception as ex:  # noqa: BLE001
+                log.warning("recording of %s not started: %s", call_id, str(ex) or type(ex).__name__)
+                await self.no_recording(call_id)
+                return unsure
+            try:
+                held = await self.payment_held(call_id)
+            except Exception:  # noqa: BLE001
+                held = True  # not known: muted until it is
+            if self.denials.reason(call_id):  # meanwhile
+                await self.no_recording(call_id)
+                return {"ok": False, "code": self.denials.reason(call_id), "message": "this call must not be recorded"}
+            if held:  # started and muted in one command, so that nothing is heard in between, nor if this service stops there
+                out = await self.esl.api(f"eval ${{uuid_record({call_id} start {path})}}${{uuid_record({call_id} mask {path})}}")
+            else:
+                out = await self.esl.api(f"uuid_record {call_id} start {path}")
             if not out.startswith("+OK"):
                 for var, _ in setvars[1:]:
                     await self.esl.api(f"uuid_setvar {call_id} {var}")
                 log.warning("uuid_record start on %s failed: %s", call_id, out.strip())
                 return {"ok": False, "code": "failed", "message": "the recording did not start"}
             await self.esl.api(f"uuid_setvar {call_id} zc_rec_state recording")
+            await self.esl.api(f"uuid_setvar {call_id} zc_rec_held")
+            state = await self.hide_recording(call_id, path)
+            if state != "open":
+                if state != "masked":
+                    return {"ok": False, "code": "failed", "message": "the recording could not be masked during a payment"}
+                return {"ok": True, "path": rel(path), "state": "paused", "pci": True, "already": False, "channel_roles": roles}
             return {"ok": True, "path": rel(path), "state": "recording", "already": False, "channel_roles": roles}
 
         if not cur or state not in ("recording", "paused"):
@@ -2542,15 +4267,17 @@ class Control:
             out = await self.esl.api(f"uuid_record {call_id} stop {cur}")
             if not out.startswith("+OK"):
                 return {"ok": False, "code": "failed", "message": "the recording did not stop"}
+            await self.esl.api(f"uuid_setvar {call_id} zc_rec_held {cur}")
             await self.esl.api(f"uuid_setvar {call_id} zc_rec_state stopped")
             return {"ok": True, "path": rel(cur), "state": "stopped"}
         want = "paused" if action == "pause" else "recording"
-        if await self.getvar(call_id, "zc_pci_paused") == "true":
+        if await self.payment_held(call_id):
             # The audio is masked by a payment pause. A pause is noted, so pci_resume
             # leaves it masked; a resume has to wait for pci_resume.
             if action == "resume":
                 return {"ok": False, "code": "pci_paused", "state": "paused", "pci": True,
                         "message": "a payment pause holds the recording; it resumes with pci_resume"}
+            await self.esl.api(f"uuid_setvar {call_id} zc_rec_held {cur}")
             await self.esl.api(f"uuid_setvar {call_id} zc_rec_state paused")
             return {"ok": True, "path": rel(cur), "state": "paused", "pci": True, "already": state == "paused"}
         if state == want:
@@ -2558,6 +4285,7 @@ class Control:
         out = await self.esl.api(f"uuid_record {call_id} {'mask' if action == 'pause' else 'unmask'} {cur}")
         if not out.startswith("+OK"):
             return {"ok": False, "code": "failed", "message": f"the recording did not {action}"}
+        await self.esl.api(f"uuid_setvar {call_id} zc_rec_held{' ' + cur if want == 'paused' else ''}")
         await self.esl.api(f"uuid_setvar {call_id} zc_rec_state {want}")
         return {"ok": True, "path": rel(cur), "state": want}
 
@@ -2585,7 +4313,10 @@ class Control:
         roles = e.get("variable_zc_rec_roles")
         roles = roles.split(",") if roles else self.rec_roles(call)
         direction = e.get("variable_zc_rec_direction") or (call.direction if call else None)
-        await self.publish(tid, "recording_ready", {"call_id": u, "path": rel, "duration_sec": dur, "channels": ch,
+        # When the audio began, so a screen recording can be lined up with it (the file plays from there).
+        stopped = as_int(e.get("Event-Date-Timestamp"))
+        started = ts(stopped - round(dur * 1e6)) if stopped and dur else None
+        await self.publish(tid, "recording_ready", {"call_id": u, "path": rel, "duration_sec": dur, "channels": ch, "started_at": started,
                                                     "direction": direction, "channel_roles": roles,
                                                     "reason": e.get("variable_zc_rec_reason") or "extension_setting"}, u)
 
@@ -2654,6 +4385,8 @@ class Control:
         out = await self.esl.api(cmd)
         if not out.startswith("+OK"):
             return {"ok": False, "code": "failed", "message": out.strip()[:120]}
+        if action == "delete":
+            await self.vmtext.forget(tid, msg_id)
         msgs = await self.vm_messages(ext, dom)
         log.info("voicemail %s@%s %s %s", ext, dom, action, msg_id)
         return {"ok": True, "extension": ext, "id": msg_id, "action": action,
@@ -2668,41 +4401,69 @@ class Control:
         try:
             env = json.loads(msg.data)
             if not isinstance(env, dict) or env.get("tenantid") != tid or not UUID_RE.match(tid):
-                return
-            d = env.get("data") or {}
-            ext, call_id = str(d.get("agent_extension") or ""), d.get("call_id") or d.get("call_uuid")
-            if not EXT_RE.match(ext):
-                return
-            if action == "set_state":
-                state = self.DESK_STATES.get(d.get("state"))
-                if not state:
-                    log.info("desktop %s: state %s is not an ACD state, ignored", ext, d.get("state"))
-                    return
-                body = {"specversion": "1.0", "id": uuid7(), "type": "zc.queue.cmd.agent_state", "source": SOURCE,
-                        "time": now_iso(), "tenantid": tid, "datacontenttype": "application/json",
-                        "dataschema": "zc.queue.cmd.agent_state/v1", "data": {"extension": ext, "state": state}}
-                try:
-                    m = await self.nc.request(f"zc.{tid}.queue.cmd.agent_state", json.dumps(body).encode(), timeout=2)
-                    rep = json.loads(m.data)
-                except Exception:  # noqa: BLE001
-                    rep = {"ok": False, "code": "no_acd"}
-                log.info("desktop %s set_state %s -> %s", ext, state, rep.get("state") if rep.get("ok") else rep.get("code"))
-                return
-            if action == "answer":
-                return  # the phone (or web phone) answers the offered leg
-            if await self.check_call(tid, call_id):
-                return
-            if action == "hangup":
-                out = await self.esl.api(f"uuid_kill {call_id} NORMAL_CLEARING")
-            elif action in ("hold", "resume"):
-                out = await self.esl.api(f"uuid_hold {'off ' if action == 'resume' else ''}{call_id}")
-            elif action == "transfer" and EXT_RE.match(str(d.get("target") or "")):
-                out = str(await self.transfer(tid, call_id, {"type": "extension", "value": str(d["target"])}))
+                reply = {"ok": False, "code": "invalid", "message": "bad envelope"}
             else:
-                return
-            log.info("desktop %s %s %s -> %s", ext, action, call_id, out[:60])
+                reply = await self.desktop(tid, action, env.get("data") or {})
+        except ValueError:
+            reply = {"ok": False, "code": "invalid", "message": "body must be a JSON object"}
         except Exception as ex:  # noqa: BLE001
             log.error("desktop command %s failed: %s", action, ex)
+            reply = {"ok": False, "code": "internal", "message": "command failed"}
+        if msg.reply:
+            await msg.respond(json.dumps(reply).encode())
+
+    async def desktop(self, tid, action, d):
+        """One agent desktop command. The reply says what the phone system did, so the screen never claims more."""
+        ext, call_id = str(d.get("agent_extension") or ""), d.get("call_id") or d.get("call_uuid")
+        if not EXT_RE.match(ext):
+            return {"ok": False, "code": "invalid", "message": "agent_extension is required"}
+        if action == "set_state":
+            state = self.DESK_STATES.get(d.get("state"))
+            if not state:
+                return {"ok": False, "code": "invalid", "message": "state must be available, away or offline"}
+            data = {"extension": ext, "state": state}
+            if state == "away" and isinstance(d.get("reason"), str):
+                data["reason"] = d["reason"][:40]  # the ACD knows which reasons exist and refuses others
+            body = {"specversion": "1.0", "id": uuid7(), "type": "zc.queue.cmd.agent_state", "source": SOURCE,
+                    "time": now_iso(), "tenantid": tid, "datacontenttype": "application/json",
+                    "dataschema": "zc.queue.cmd.agent_state/v1", "data": data}
+            try:
+                m = await self.nc.request(f"zc.{tid}.queue.cmd.agent_state", json.dumps(body).encode(), timeout=2)
+                rep = json.loads(m.data)
+            except Exception:  # noqa: BLE001
+                rep = {"ok": False, "code": "no_acd", "message": "the queue service did not answer"}
+            log.info("desktop %s set_state %s -> %s", ext, state, rep.get("state") if rep.get("ok") else rep.get("code"))
+            return rep
+        if action == "answer":
+            return {"ok": False, "code": "unsupported", "message": "answer on the phone"}
+        err = await self.check_call(tid, call_id)
+        if err:
+            return err
+        if ext not in await self.call_parties(tid, call_id):
+            log.warning("desktop %s %s %s refused: not on this call", ext, action, call_id)
+            return {"ok": False, "code": "not_your_call", "message": "this call is not on your extension"}
+        if action == "transfer":
+            if not EXT_RE.match(str(d.get("target") or "")):
+                return {"ok": False, "code": "invalid", "message": "target must be an extension"}
+            rep = await self.transfer(tid, call_id, {"type": "extension", "value": str(d["target"])})
+        elif action in ("hangup", "hold", "resume"):
+            out = await self.esl.api(f"uuid_kill {call_id} NORMAL_CLEARING" if action == "hangup"
+                                     else f"uuid_hold {'off ' if action == 'resume' else ''}{call_id}")
+            rep = {"ok": True} if out.startswith("+OK") else {"ok": False, "code": "failed", "message": "the phone system refused"}
+            if not rep["ok"]:
+                log.warning("desktop %s %s %s: %s", ext, action, call_id, out.strip()[:120])
+        elif action in ("payment_start", "payment_end"):
+            rep = await self.payment_step(tid, {"call_id": call_id}, action == "payment_start")
+        else:
+            return {"ok": False, "code": "invalid", "message": f"unknown command {action}"}
+        log.info("desktop %s %s %s -> %s", ext, action, call_id, "ok" if rep.get("ok") else rep.get("code"))
+        return rep
+
+    async def on_desktop_payment(self, msg):
+        """In a task of its own: a payment on one call must not keep an agent on another call waiting."""
+        t = asyncio.create_task(self.on_desktop(msg))
+        self.payment_tasks.add(t)
+        t.add_done_callback(self.payment_tasks.discard)
 
     async def on_command(self, msg):
         parts = msg.subject.split(".")  # zc.<tid>.<domain>.cmd.<action>
@@ -2728,6 +4489,8 @@ class Control:
                 reply = await self.cancel_bridge(tid, req)
             elif (area, action) == ("call", "queue_media"):
                 reply = await self.cmd_queue_media(tid, req)
+            elif (area, action) == ("call", "parties"):
+                reply = await self.parties(tid, req)
             elif (area, action) == ("call", "callback"):
                 reply = await self.callback(tid, req)
             elif (area, action) == ("call", "queue_notify"):
@@ -2741,9 +4504,15 @@ class Control:
             elif (area, action) == ("call", "media_stream_stop"):
                 reply = await self.media_stream_stop(tid, req)
             elif (area, action) == ("call", "pci_pause"):
-                reply = await self.pci(tid, req, True)
+                reply = await self.payment_step(tid, req, True)
             elif (area, action) == ("call", "pci_resume"):
-                reply = await self.pci(tid, req, False)
+                reply = await self.payment_step(tid, req, False)
+            elif (area, action) == ("call", "monitor"):
+                reply = await self.monitors.start(tid, req)
+            elif (area, action) == ("call", "monitor_stop"):
+                reply = await self.monitors.stop(tid, req)
+            elif (area, action) == ("call", "monitor_list"):
+                reply = await self.monitors.list(tid, req)
             elif (area, action) == ("call", "recording"):
                 reply = await self.recording(tid, req)
             elif (area, action) == ("call", "dial"):
@@ -2756,6 +4525,14 @@ class Control:
                 reply = await self.vm_update(tid, req)
             elif (area, action) == ("pbx", "registrations"):
                 reply = await self.registrations(tid, req)
+            elif (area, action) == ("pbx", "phone_calls"):
+                reply = await self.phones.calls(tid, req)
+            elif (area, action) == ("pbx", "park"):
+                reply = await self.phones.park(tid, req)
+            elif (area, action) == ("pbx", "parked"):
+                reply = await self.phones.parked(tid, req)
+            elif (area, action) == ("pbx", "calls_alive"):
+                reply = await self.calls_alive(tid, req)
             elif (area, action) == ("pbx", "trunk_check"):
                 reply = await self.trunk_check(tid, req)
             elif (area, action) == ("pbx", "vm_retention_run"):
@@ -2837,10 +4614,13 @@ async def main():
     ctl.capture = sipcapture.Capture(ctl,SIP_IP)
     ctl.capture.start()
     for subj in ("zc.*.call.cmd.*", "zc.*.pbx.cmd.device_check_sync", "zc.*.pbx.cmd.vm_list", "zc.*.pbx.cmd.vm_update",
-                 "zc.*.pbx.cmd.registrations", "zc.*.pbx.cmd.trunk_check", "zc.*.pbx.cmd.vm_retention_run"):
+                 "zc.*.pbx.cmd.registrations", "zc.*.pbx.cmd.trunk_check", "zc.*.pbx.cmd.vm_retention_run", "zc.*.pbx.cmd.calls_alive",
+                 "zc.*.pbx.cmd.phone_calls", "zc.*.pbx.cmd.park", "zc.*.pbx.cmd.parked"):
         await nc.subscribe(subj, queue="pbx-control", cb=ctl.on_command)
     for action in ("set_state", "answer", "hold", "resume", "hangup", "transfer"):
         await nc.subscribe(f"zc.*.pbx.cmd.{action}", queue="pbx-control", cb=ctl.on_desktop)
+    for action in ("payment_start", "payment_end"):
+        await nc.subscribe(f"zc.*.pbx.cmd.{action}", queue="pbx-control", cb=ctl.on_desktop_payment)
     async def on_presence(m):
         parts = m.subject.split(".")
         try:
@@ -2853,9 +4633,15 @@ async def main():
     asyncio.create_task(ctl.xs.run(STATE))
     asyncio.create_task(ctl.fc.run(STATE))
     asyncio.create_task(ctl.vmr.loop(STATE))
+    asyncio.create_task(ctl.vmtext.refresh())
+    asyncio.create_task(ctl.mailer.refresh_policies())
     asyncio.create_task(ctl.mailer.run())
     log.info("serving call.cmd.*, pbx.cmd.device_check_sync, pbx.cmd.vm_list|vm_update and pbx.cmd.registrations; lab trunk %s", "on" if LAB_TRUNK_PREFIX and LAB_TRUNK_TARGET else "off")
     asyncio.create_task(ctl.trunk_usage_loop())
+    asyncio.create_task(ctl.sweep_loop())
+    if ctl.trunk_events.on:
+        from trunkmonitor import Monitor
+        asyncio.create_task(Monitor(ctl, sip_options).run())
     asyncio.create_task(ctl.trunk_tidy_loop())
     await ctl.esl.run()
 

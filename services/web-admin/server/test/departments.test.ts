@@ -27,7 +27,7 @@ suite("departments, ring groups and paging groups (migrations 033/034)", () => {
     }
     for (const [n, name] of [["1001", "Sara"], ["1002", "Omar"], ["1003", "Lina"]]) {
       usr[n!] = (await root.post(`/tenants/${acme}/users`, {
-        email: `${name!.toLowerCase()}@acme.test`, display_name: name, roles: ["agent"], sip_subscriber_id: ext[n!], password: "Passw0rd-1",
+        email: `${name!.toLowerCase()}@acme.test`, display_name: name, roles: ["agent"], sip_subscriber_id: ext[n!], password: "Blue-Kettle-81",
       })).body.id;
     }
     // a shared business-hours schedule (018), Sunday-Thursday 08:00-17:00 Riyadh, National Day off
@@ -83,7 +83,7 @@ suite("departments, ring groups and paging groups (migrations 033/034)", () => {
 
   it("lets a department manager manage members but not make managers; members only see their own department", async () => {
     const sara = client(h.app);
-    expect((await sara.login("sara@acme.test", "Passw0rd-1")).status).toBe(200);
+    expect((await sara.login("sara@acme.test", "Blue-Kettle-81")).status).toBe(200);
     const add = await sara.post(`/tenants/${acme}/departments/${sales}/members`, { user_ids: [usr["1003"]], role: "receptionist" });
     expect(add.status).toBe(200);
     expect(add.body.members.find((m: any) => m.extension === "1003").role).toBe("receptionist");
@@ -93,7 +93,7 @@ suite("departments, ring groups and paging groups (migrations 033/034)", () => {
     expect((await sara.post(`/tenants/${acme}/departments`, { name: "Mine" })).status).toBe(403);
 
     const omar = client(h.app);
-    expect((await omar.login("omar@acme.test", "Passw0rd-1")).status).toBe(200);
+    expect((await omar.login("omar@acme.test", "Blue-Kettle-81")).status).toBe(200);
     expect((await omar.del(`/tenants/${acme}/departments/${sales}/members/${usr["1003"]}`)).status).toBe(403);
     const mine = await omar.get(`/tenants/${acme}/departments/mine`);
     expect(mine.body.items).toHaveLength(1);
@@ -155,11 +155,11 @@ suite("departments, ring groups and paging groups (migrations 033/034)", () => {
 
   it("lets a member list but not edit groups; a manager can", async () => {
     const omar = client(h.app);
-    await omar.login("omar@acme.test", "Passw0rd-1");
+    await omar.login("omar@acme.test", "Blue-Kettle-81");
     expect((await omar.get(`/tenants/${acme}/ring-groups`)).body.items.map((g: any) => g.number)).toEqual(["6200"]);
     expect((await omar.patch(`/tenants/${acme}/ring-groups/${rg}`, { ring_seconds: 30 })).status).toBe(403);
     const sara = client(h.app);
-    await sara.login("sara@acme.test", "Passw0rd-1");
+    await sara.login("sara@acme.test", "Blue-Kettle-81");
     const ok = await sara.patch(`/tenants/${acme}/ring-groups/${rg}`, { ring_seconds: 30, members: [{ extension_id: ext["1001"] }] });
     expect(ok.status).toBe(200);
     expect(ok.body).toMatchObject({ ring_seconds: 30, version: 2 });

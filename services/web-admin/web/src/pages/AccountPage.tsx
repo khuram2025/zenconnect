@@ -1,3 +1,4 @@
+import { fromServer } from "@/i18n";
 import { MobileAppTab } from "@/components/MobileSetup";
 import { useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -9,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Avatar, PageHeader } from "@/components/ui/misc";
 import { Badge } from "@/components/ui/badge";
 import { TwoStepCard } from "@/components/TwoStep";
+import { LanguageChoice } from "@/components/LanguageChoice";
 import { api, ApiError, errorText, post } from "@/lib/api";
 import { useMe } from "@/lib/session";
 import { MIN_PASSWORD, ROLE_LABEL } from "@/lib/types";
@@ -73,6 +75,9 @@ export function AccountPage() {
           </div>
         </CardBody>
       </Card>
+      <Card className="mt-5">
+        <CardHeader title="Language" description="The language of the console in this browser. Screens that are not translated yet show in English." action={<LanguageChoice />} className="pb-4" />
+      </Card>
       {me.user.tenant_id&&me.user.extension&&<details className="my-5 min-w-0" open={new URLSearchParams(location.search).has("mobile")}>
         <summary className="cursor-pointer rounded-xl border border-border bg-surface p-4 text-sm font-semibold text-primary">Mobile app · Set up a phone or manage devices</summary>
         <div className="mt-3"><MobileAppTab tid={me.user.tenant_id} userId={me.user.id} name={me.user.display_name} extension={me.user.extension} appsAllowed={null} canEdit company={me.tenants.find(t=>t.id===me.user.tenant_id)?.name??""}/></div>
@@ -84,7 +89,7 @@ export function AccountPage() {
             <Field label="Current password" htmlFor="cur" error={err?.fieldError("current_password")}>
               <PasswordInput id="cur" autoComplete="current-password" value={cur} onChange={(e) => setCur(e.target.value)} aria-invalid={!!err?.fieldError("current_password")} />
             </Field>
-            <Field label="New password" htmlFor="new" error={err?.fieldError("new_password")} hint={(rules.data?.rules ?? [`At least ${min} characters`]).join(". ")}>
+            <Field label="New password" htmlFor="new" error={err?.fieldError("new_password")} hint={(rules.data?.rules.map(fromServer) ?? [`At least ${min} characters`]).join(". ")}>
               <PasswordInput id="new" autoComplete="new-password" minLength={min} value={next} onChange={(e) => setNext(e.target.value)} aria-invalid={!!err?.fieldError("new_password")} />
             </Field>
             <Field label="Confirm new password" htmlFor="again" error={mismatch ? "The two new passwords do not match" : undefined}>

@@ -2,9 +2,10 @@
 // score) and one call's full record (transcript, summary, quality answers, the customer, what happened).
 // The console's own API: GET /tenants/{tid}/call-intelligence/calls[/summary|/{call id}] and /filters.
 import type { PillTone } from "@/components/ds";
+import { daysBetween, displayZone, partsOf, startOfDay } from "@/lib/zone";
 
 export type Direction = "inbound" | "outbound" | "internal";
-export type Outcome = "answered" | "resolved_by_ai" | "abandoned" | "missed" | "no_answer" | "busy" | "failed";
+export type Outcome = "answered" | "menu_only" | "resolved_by_ai" | "abandoned" | "missed" | "no_answer" | "busy" | "failed";
 export type HandledBy = "person" | "ai" | "ai_then_person" | "none";
 export type Mood = "positive" | "neutral" | "negative";
 
@@ -27,7 +28,7 @@ export interface CallRow {
 export interface CallsPage { items: CallRow[]; next_cursor: string | null }
 export interface CallsSummary {
  ai_summaries?:number;partial?:number;reviewed?:number;rules_only?:number;internal_avg?:number|null;internal_scored?:number;placeholders?:number;
-  total: number; answered: number; resolved_by_ai: number; not_answered: number; conversations: number;
+  total: number; answered: number; resolved_by_ai: number; not_answered: number; menu_only?: number; conversations: number;
   with_transcript: number; with_summary: number; recorded: number; with_mood: number; positive: number; negative: number;
   scored: number; avg_score_pct: number | null; below_pass: number; needs_review: number; avg_talk_seconds: number | null;
   topics: Array<{ topic: string; calls: number }>;
@@ -93,6 +94,7 @@ export interface CallRecordData {
 
 export const OUTCOME: Record<Outcome, { label: string; tone: PillTone }> = {
   answered: { label: "Answered", tone: "success" },
+  menu_only: { label: "Menu only", tone: "neutral" },
   resolved_by_ai: { label: "Resolved by AI", tone: "ai" },
   abandoned: { label: "Abandoned", tone: "danger" },
   missed: { label: "Missed", tone: "danger" },
@@ -128,15 +130,15 @@ export function clock(ms: number) {
   return h ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${m}:${String(sec).padStart(2, "0")}`;
 }
 
-/** "Today 10:53", "Yesterday 18:02", "12 Dec 09:14" in the reader's own time zone. */
+/** "Today 10:53", "Yesterday 18:02", "12 Dec 09:14" in the console's time zone. */
 export function when(iso: string, now = new Date()) {
   const d = new Date(iso);
-  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-  const diff = Math.round((day(now) - day(d)) / 86_400_000);
-  const t = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  const diff = daysBetween(d, now);
+  const timeZone = displayZone();
+  const t = d.toLocaleTimeString("en-GB", { timeZone, hour: "2-digit", minute: "2-digit" });
   if (diff === 0) return `Today ${t}`;
   if (diff === 1) return `Yesterday ${t}`;
-  return `${d.toLocaleDateString("en-GB", { day: "numeric", month: "short", ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }) })} ${t}`;
+  return `${d.toLocaleDateString("en-GB", { timeZone, day: "numeric", month: "short", ...(partsOf(d).year === partsOf(now).year ? {} : { year: "numeric" }) })} ${t}`;
 }
 
 // ---------------------------------------------------------------------------------------------- filters
@@ -151,7 +153,7 @@ export type Period = (typeof PERIODS)[number]["value"];
 
 /** The start of a period, on a whole minute so the same period asks the same question twice. */
 export function periodStart(p: Period, now = new Date()): string {
-  if (p === "today") return new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+  if (p === "today") return startOfDay(now).toISOString();
   const d = new Date(now.getTime() - Number(p) * 86_400_000);
   d.setSeconds(0, 0);
   d.setMinutes(Math.floor(d.getMinutes() / 5) * 5);
@@ -201,12 +203,12 @@ export const parties=(c:CallRow)=>party(c.from)+" → "+party(c.to);
 export function voiceName(s:Segment,p:Part,c:CallRow){
  switch(s.speaker){case "caller":return party(c.from);case "recipient":return party(c.to);case "unknown":return "Unknown speaker";case "system":return "System";case "customer":return c.customer.name??"Customer";case "ai":return (p.who??"AI agent")+" (AI agent)";default:return p.who??"Agent"}
 }
-export const phase=(c:CallRow)=>c.processing==="failed"?"Failed":c.processing==="pending"?(c.attempts?"Retrying":"Processing"):c.placeholder?"Legacy placeholder":c.processing==="done"&&!c.has_transcript?"No speech":c.has_transcript&&c.summary?"Ready":c.has_transcript?"Transcript only":c.recorded?"Unprocessed":"No recording";
+export const phase=(c:CallRow)=>c.processing==="failed"?"Failed":c.processing==="pending"?(c.attempts?"Retrying":"Processing"):c.placeholder?"No real transcript":c.processing==="done"&&!c.has_transcript?"No speech":c.has_transcript&&c.summary?"Ready":c.has_transcript?"Transcript only":c.recorded?"Unprocessed":"No recording";
 export function transcriptText(d: CallRecordData): string {
   const who = (s: Segment, p: Part) => voiceName(s,p,d.call);
   const head = [
     `Call ${d.call.call_id}`,
-    `${new Date(d.call.started_at).toLocaleString("en-GB")} · ${DIRECTION[d.call.direction]} · ${OUTCOME[d.call.outcome].label}`,
+    `${new Date(d.call.started_at).toLocaleString("en-GB", { timeZone: displayZone() })} · ${DIRECTION[d.call.direction]} · ${OUTCOME[d.call.outcome].label}`,
     d.call.direction==="internal"? parties(d.call): `Customer: ${d.call.customer.name ?? "Unknown"} ${d.call.customer.number ?? ""}`.trim(),
     "",
   ];

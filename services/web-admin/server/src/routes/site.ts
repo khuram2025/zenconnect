@@ -1,7 +1,8 @@
 import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../app.js";
 import { requirePlatformAdmin } from "../auth/principal.js";
-import { hashPassword, passwordProblem } from "../auth/password.js";
+import { hashPassword } from "../auth/password.js";
+import { NEW_COMPANY_RULES, passwordProblemFor, startSignInRules } from "../auth/policy.js";
 import { audit } from "../lib/audit.js";
 import { badRequest, conflict } from "../lib/problem.js";
 import { parse, z } from "../lib/validate.js";
@@ -42,7 +43,7 @@ export async function siteRoutes(api: FastifyInstance, ctx: Ctx) {
     ctx.site.forget();
     if (await ctx.site.company()) throw conflict("already_set_up", "This appliance already has its company");
     const b = parse(Setup, req.body);
-    const why = passwordProblem(b.admin.password);
+    const why = passwordProblemFor(b.admin.password, NEW_COMPANY_RULES, { ...b.admin, company: b.name });
     if (why) throw badRequest(why, [{ field: "admin.password", message: why }]);
     const taken = await ctx.db.platform((c) => c.query("SELECT 1 FROM auth_find_user($1)", [b.admin.email]));
     if (taken.rowCount) throw badRequest("An account with this e-mail already exists", [{ field: "admin.email", message: "Already in use" }]);
@@ -51,6 +52,7 @@ export async function siteRoutes(api: FastifyInstance, ctx: Ctx) {
       c.query("SELECT platform_create_tenant($1, $2, $3, $4) AS id", [p.id, b.slug, b.name, b.sip_domain]),
     );
     const tid = r.rows[0].id as string;
+    await startSignInRules(ctx.db, tid);
     ctx.site.forget();
     const ev = makeEvent({ tenantId: PLATFORM, domain: "admin", event: "tenant.created", subject: `tenant/${tid}`, data: { tenant_id: tid, slug: b.slug, name: b.name, sip_domain: b.sip_domain } });
     await ctx.bus.publish(ev.subject, ev.envelope);

@@ -1,3 +1,4 @@
+import { fromServer } from "@/i18n";
 import {SipTrace} from "@/components/lines/SipTrace";
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -16,6 +17,7 @@ import { STATE, stateOf, type Trunk } from "@/lib/lines";
 import { KIND_LABEL, PHONE_SIDE_LIMITS, templateById, type TrunkTemplate } from "@server/lib/trunk-templates";
 import { LinesOverview } from "@/components/lines/LinesOverview";
 import { AddConnectionDialog } from "@/components/lines/AddConnection";
+import { ConnectionCard, MonitorBar, useTrunkMonitor } from "@/components/lines/TrunkMonitor";
 import { TrunkHealthView } from "@/components/lines/TrunkHealth";
 import { relative } from "@/lib/format";
 import { cn } from "@/lib/cn";
@@ -123,7 +125,8 @@ export function TrunksPage() {
 
   const list = trunks.data?.items ?? [];
   const healthOf = healthId ? list.find((t) => t.id === healthId) : undefined;
-  const up = list.filter((t) => stateOf(t)==="up").length;
+  const feed=useTrunkMonitor(tid);
+  const up = list.filter(t => feed.read(t).working).length;
   const def = list.find((t) => t.is_default_outbound && t.enabled);
 
   return (
@@ -137,7 +140,7 @@ export function TrunksPage() {
       />
 
       {!healthOf && tab !== "overview" && tab !== "trace" && <div className="mb-6 grid gap-3 sm:grid-cols-3">
-        <Summary icon={<Cable className="h-4 w-4" />} label="Confirmed up" value={trunks.isLoading ? "–" : `${up} of ${list.filter((t) => t.enabled).length}`} />
+        <Summary icon={<Cable className="h-4 w-4" />} label="Operational trunks" value={trunks.isLoading || feed.error ? "–" : `${up} of ${list.filter((t) => t.enabled).length}`} />
         <Summary icon={<Hash className="h-4 w-4" />} label="Phone numbers" value={dids.isLoading ? "–" : String(dids.data?.items.length ?? 0)} />
         <Summary icon={<PhoneOutgoing className="h-4 w-4" />} label="Outgoing calls use" value={trunks.isLoading ? "–" : def?.name ?? "No default trunk"} muted={!def} />
       </div>}
@@ -215,6 +218,7 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd, onHealth }: {
   tid: string; isAdmin: boolean; q: ReturnType<typeof useQuery<Page<Trunk>>>; onEdit: (t: Trunk) => void; onAdd: () => void; onHealth: (t: Trunk) => void;
 }) {
   const qc = useQueryClient();
+  const feed=useTrunkMonitor(tid);
   const [deleting, setDeleting] = useState<Trunk | null>(null);
   const refresh = () => { qc.invalidateQueries({ queryKey: ["trunks", tid] }); qc.invalidateQueries({ queryKey: ["dids", tid] }); };
   const save = useMutation({
@@ -249,15 +253,17 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd, onHealth }: {
 
   return (
     <>
-      <div className="grid gap-4 md:grid-cols-2">
+      <MonitorBar feed={feed} items={items}/>
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         {items.map((t) => {
-          const s = STATE[stateOf(t)];
+          // The registration's last error is a fault only on a trunk that does not work.
+          const fault = feed.read(t).fault && t.status?.state !== "registering";
           return (
-            <Card key={t.id} className={cn("flex flex-col p-5", !t.enabled && "opacity-70")} data-testid={`trunk-${t.name}`}>
+            <Card key={t.id} className={cn("flex min-w-0 flex-col p-3 sm:p-5", !t.enabled && "opacity-70")} data-testid={`trunk-${t.name}`}>
               <div className="flex items-start gap-3">
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"><Cable className="h-5 w-5" /></div>
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button type="button" onClick={() => onHealth(t)} className="truncate text-[15px] font-semibold hover:text-primary hover:underline">{t.name}</button>
                     {t.is_default_outbound && <Badge tone="primary"><Star className="h-3 w-3" />Default</Badge>}
                     {!t.is_default_outbound && t.failover_order != null && <Badge tone="info">Fallback {t.failover_order}</Badge>}
@@ -265,17 +271,13 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd, onHealth }: {
                   </div>
                   <div className="truncate font-mono text-[12.5px] text-muted-fg">{t.host}:{t.port} · {t.transport.toUpperCase()}</div>
                 </div>
-                {isAdmin && <Switch checked={t.enabled} onCheckedChange={(v) => save.mutate({ t, body: { enabled: v } })} />}
+                {isAdmin && <Switch aria-label={"Enable trunk "+t.name} checked={t.enabled} onCheckedChange={(v) => save.mutate({ t, body: { enabled: v } })} />}
               </div>
 
-              <div className="mt-4 flex items-center gap-2 text-[13px]">
-                <span className={cn("h-2 w-2 rounded-full", s.dot)} aria-hidden />
-                <span className="min-w-0 truncate font-medium">{stateOf(t) === "accepting" ? `IP authentication · ${t.inbound_cidrs.join(", ")}` : s.label}</span>
-                {t.status && t.enabled && stateOf(t) !== "accepting" && <span className="shrink-0 text-muted-fg">· {relative(t.status.updated_at)}</span>}
-              </div>
-              {t.enabled && t.status?.last_error && t.status.state !== "up" && (
-                <p className={cn("mt-1.5 break-words rounded-lg px-2.5 py-1.5 text-[12px]", t.status.state === "registering" ? "bg-warning/10 text-warning" : "bg-danger/5 text-danger")} title={t.status.last_error}>
-                  {t.status.state === "registering" ? "Last try: " : ""}{t.status.last_error}
+              <ConnectionCard trunk={t} feed={feed}/>
+              {t.enabled && t.register && t.status?.last_error && t.status.state !== "up" && (
+                <p className={cn("mt-1.5 break-words rounded-lg px-2.5 py-1.5 text-[12px]", t.status.state === "registering" ? "bg-warning/10 text-warning" : fault ? "bg-danger/5 text-danger" : "bg-subtle text-muted-fg")} title={t.status.last_error}>
+                  {t.status.state === "registering" ? "Last try: " : fault ? "" : "Registration: "}{t.status.last_error}
                 </p>
               )}
 
@@ -297,7 +299,7 @@ function TrunkList({ tid, isAdmin, q, onEdit, onAdd, onHealth }: {
               <div className="mt-3 flex flex-wrap gap-1">{t.codecs.map((c) => <Badge key={c}>{CODECS.find((x) => x.id === c)?.label ?? c}</Badge>)}</div>
               {t.auth_mode === "register" && !t.has_password && <p className="mt-3 text-[12px] text-warning">No password saved yet.</p>}
 
-              <div className="mt-auto flex items-center gap-2 pt-4 text-[12px] text-muted-fg">
+              <div className="mt-auto flex flex-wrap items-center gap-2 pt-4 text-[12px] text-muted-fg">
                 <span className="flex-1">{t.did_count === 1 ? "1 number" : `${t.did_count} numbers`} on this trunk</span>
                 <Button size="sm" variant="ghost" onClick={() => onHealth(t)}><Activity className="h-3.5 w-3.5" />Troubleshoot</Button>
                 {isAdmin && (
@@ -445,6 +447,8 @@ export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { 
     max_channels: trunk?.max_channels ? String(trunk.max_channels) : "",
     enabled: trunk?.enabled ?? false,
   }));
+  const feed = useTrunkMonitor(tid);
+  const verdict = trunk && feed.read(trunk);
   const [password, setPassword] = useState("");
   const [clearPassword, setClearPassword] = useState(false);
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }));
@@ -536,9 +540,9 @@ export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { 
       <form id="trunk-form" onSubmit={submit} className="space-y-6">
         {generic && <p className="rounded-lg bg-danger/5 px-3 py-2 text-[13px] text-danger">{generic}</p>}
         {trunk?.enabled && trunk.status && trunk.status.state !== "up" && trunk.status.last_error && (
-          <p className="flex items-start gap-2 rounded-lg bg-danger/5 px-3 py-2 text-[13px] text-danger">
+          <p className={cn("flex items-start gap-2 rounded-lg px-3 py-2 text-[13px]", verdict?.fault ? "bg-danger/5 text-danger" : "bg-subtle text-muted-fg")}>
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-            <span><span className="font-medium">{STATE[trunk.status.state].label}:</span> {trunk.status.last_error}</span>
+            <span><span className="font-medium">{verdict?.working ? "Working, but registration" : "Registration"} {STATE[trunk.status.state].label.toLowerCase()}:</span> {trunk.status.last_error}</span>
           </p>
         )}
 
@@ -548,11 +552,11 @@ export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { 
               Template: {tpl.name}{!tpl.verified && <Badge>Not tested with a live account yet</Badge>}
               {tpl.docs_url && <a href={tpl.docs_url} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-0.5 font-normal text-primary hover:underline">Provider's guide<ExternalLink className="h-3 w-3" /></a>}
             </div>
-            <ul className="list-disc space-y-0.5 pl-4 text-muted-fg">{tpl.notes.map((n) => <li key={n}>{n}</li>)}</ul>
+            <ul className="list-disc space-y-0.5 pl-4 text-muted-fg">{tpl.notes.map((n) => <li key={n}>{fromServer(n)}</li>)}</ul>
           </div>
         )}
 
-        <Section title={f.kind === "carrier" ? "Carrier" : KIND_LABEL[f.kind]}>
+        <Section title={f.kind === "carrier" ? "Carrier" : fromServer(KIND_LABEL[f.kind])}>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Name" htmlFor="t-name" error={fe(err, "name")} hint="For you, e.g. the carrier and the site">
               <Input id="t-name" value={f.name} onChange={(e) => set("name", e.target.value)} placeholder="du main line" autoFocus />
@@ -562,7 +566,7 @@ export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { 
             </Field>
             <Field label="Type of connection" htmlFor="t-kind" error={fe(err, "kind")}>
               <Select id="t-kind" value={f.kind} onValueChange={(v) => set("kind", v as Trunk["kind"])}
-                options={(Object.keys(KIND_LABEL) as Array<Trunk["kind"]>).map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
+                options={(Object.keys(KIND_LABEL) as Array<Trunk["kind"]>).map((k) => ({ value: k, label: fromServer(KIND_LABEL[k]) }))} />
             </Field>
             <div className="flex flex-wrap items-end gap-2 sm:col-span-1">
               <Toggle id="t-in" label="Incoming calls" checked={f.allow_inbound} onChange={(v) => set("allow_inbound", v)} />
@@ -706,7 +710,7 @@ export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { 
 
               <Section title="Calls and headers">
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <Field label="Keypad tones (DTMF)" htmlFor="t-dtmf" hint={f.dtmf_mode === "inband" ? PHONE_SIDE_LIMITS.inband : undefined}>
+                  <Field label="Keypad tones (DTMF)" htmlFor="t-dtmf" hint={f.dtmf_mode === "inband" ? fromServer(PHONE_SIDE_LIMITS.inband) : undefined}>
                     <Select id="t-dtmf" value={f.dtmf_mode} onValueChange={(v) => set("dtmf_mode", v as Trunk["dtmf_mode"])} options={[
                       { value: "rfc2833", label: "RFC 2833 / 4733 (most carriers)" }, { value: "info", label: "SIP INFO" },
                       { value: "auto", label: "Detect automatically" }, { value: "inband", label: "In the audio (not available yet)" },
@@ -722,7 +726,7 @@ export function TrunkDialog({ tid, trunk, template: tpl0, dialing, onClose }: { 
                   <Toggle id="t-div" label="Send Diversion on forwarded calls" hint="Tells the carrier which of your numbers forwarded the call" checked={f.send_diversion} onChange={(v) => set("send_diversion", v)} />
                   <Toggle id="t-refer" label="Let the carrier transfer calls (REFER)" hint="Hands transferred calls back to the carrier, freeing channels" checked={f.allow_refer} onChange={(v) => set("allow_refer", v)} />
                   <Toggle id="t-repl" label="Support Replaces" hint="Attended transfer and call pickup across systems" checked={f.allow_replaces} onChange={(v) => set("allow_replaces", v)} />
-                  <Toggle id="t-t38" label="Fax (T.38)" hint={PHONE_SIDE_LIMITS.t38} checked={f.t38} onChange={(v) => set("t38", v)} />
+                  <Toggle id="t-t38" label="Fax (T.38)" hint={fromServer(PHONE_SIDE_LIMITS.t38)} checked={f.t38} onChange={(v) => set("t38", v)} />
                 </div>
               </Section>
 
@@ -1013,6 +1017,7 @@ function DidDialog({ tid, did, trunks, dialing, onClose }: { tid: string; did?: 
 /** Which trunks outgoing calls fall back to, in order, when the default one can't place the call. */
 function FailoverCard({ tid, isAdmin, trunks }: { tid: string; isAdmin: boolean; trunks: Trunk[] }) {
   const qc = useQueryClient();
+  const feed = useTrunkMonitor(tid);
   const primary = trunks.find((t) => t.is_default_outbound);
   const saved = useMemo(
     () => trunks.filter((t) => !t.is_default_outbound && t.failover_order != null).sort((a, b) => a.failover_order! - b.failover_order!).map((t) => t.id),
@@ -1031,7 +1036,7 @@ function FailoverCard({ tid, isAdmin, trunks }: { tid: string; isAdmin: boolean;
   const move = (i: number, d: -1 | 1) => setOrder((o) => { const n = [...o]; [n[i], n[i + d]] = [n[i + d]!, n[i]!]; return n; });
 
   const Row = ({ n, t, children }: { n: ReactNode; t: Trunk; children?: ReactNode }) => {
-    const s = STATE[stateOf(t)];
+    const s = feed.read(t);
     return (
       <li className="flex items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5">
         <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-muted text-[12px] font-semibold">{n}</span>
@@ -1142,7 +1147,7 @@ function DialingForm({ tid, isAdmin, d, trunks }: { tid: string; isAdmin: boolea
   const err = save.error;
   const generic = err && !(err instanceof ApiError && err.errors.length) ? errorText(err) : null;
   const ro = !isAdmin;
-  const countryOptions = [...COUNTRIES.map((c) => ({ value: c.iso, label: `${c.name} (+${c.code})` })), { value: "custom", label: "Other: enter the codes yourself" }];
+  const countryOptions = [...COUNTRIES.map((c) => ({ value: c.iso, label: `${fromServer(c.name)} (+${c.code})` })), { value: "custom", label: "Other: enter the codes yourself" }];
 
   return (
     <form onSubmit={(e) => { e.preventDefault(); save.mutate(); }} className="grid gap-6 lg:grid-cols-[1fr_340px]">

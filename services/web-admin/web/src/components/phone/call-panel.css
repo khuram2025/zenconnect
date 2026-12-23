@@ -14,3 +14,7 @@ body:has(.zc-call-panel) [data-sonner-toast][data-y-position="bottom"]{bottom:au
   .zc-call-panel [data-testid="in-call"]>[data-testid="video-call"]{grid-column:1!important;grid-row:1 / span 5}
   .zc-call-panel .zc-video-frame{height:calc(100dvh - 64px)!important;aspect-ratio:auto}
 }
+/* The panel is dark in both themes: these two are light enough to read on it (WCAG AA). */
+.zc-call-panel .text-danger{color:#fca5a5}
+.zc-call-panel .text-success{color:#6ee7b7}
+.zc-call-panel[data-testid]{--primary-fg:222 50% 9%}

@@ -5,7 +5,7 @@ import { api } from "@/lib/api";
 export interface AiAgentsLive {
   live: number | null;
   source: "voice-agent" | "demo" | "unavailable";
-  agents: Array<{ id: string; name: string; languages: string[]; live: number }>;
+  agents: Array<{ id: string; name: string; languages: string[]; builtin_enabled?:boolean; profile?:string; outcomes?:string[]; live: number }>;
 }
 
 /** Shared with the menu's "N live" count: one request every 15 s, whichever asks first. */

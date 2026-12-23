@@ -36,6 +36,7 @@ from nats.js.errors import NotFoundError
 
 import groups
 import render
+import trunksecrets
 
 log = logging.getLogger("pbx-provisioner")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -58,6 +59,11 @@ EDGE = f"{SIP_IP}:5060"
 KAM_RPC = ENV("KAMAILIO_RPC_URL", "http://127.0.0.1:8088/RPC")
 TRIGGER_DURABLE = "pbx-provisioner-trunk-did"
 TRIGGER_FILTERS = ("zc.*.pbx.trunk.*", "zc.*.pbx.did.*", "zc.*.pbx.dialing.*", "zc.*.pbx.group.*", "zc.*.pbx.routing.*")
+# trunk passwords stored encrypted (168): off = as they are, on = encrypt, decrypt = the way back
+TRUNK_KEYS = trunksecrets.Keys(ENV("TRUNK_SECRET_KEYS", ""))
+TRUNK_ENC = ENV("TRUNK_SECRET_ENCRYPTION", "off") or "off"
+if TRUNK_ENC not in trunksecrets.MODES:
+    raise SystemExit("TRUNK_SECRET_ENCRYPTION must be off, on or decrypt")
 # IVR flows (ivr-studio owns ZC_IVR): published flows, shared schedules, recordings, dialable IVR numbers (044)
 IVR_STREAM = "ZC_IVR"
 IVR_DURABLE = "pbx-provisioner-ivr"
@@ -118,6 +124,7 @@ def read_db():
                 tenants[tid]["extensions"].append(e)
                 by_sid[sid] = e
         read_ext_settings(cur, by_sid)
+        read_spoken_language(cur, tenants, by_sid)
         cur.execute("SELECT subscriber FROM pbx_phone_lines()")
         for (sid,) in cur:
             e = by_sid.get(sid)
@@ -132,8 +139,7 @@ def read_db():
                     "outbound_prefix, max_channels, enabled, failover_order, caller_id_name, "
                     + ", ".join(TRUNK_V2) + ", " + TRUNK_CARRIER_SQL + " FROM sip_trunks ORDER BY name, id")
         trunks = [dict(zip(cols, row)) for row in cur if row[1] in tenants]
-        cur.execute("SELECT trunk_id::text, password FROM sip_trunk_secrets")
-        secrets_ = dict(cur.fetchall())
+        secrets_, locked, reseal = trunksecrets.read(cur, TRUNK_KEYS, TRUNK_ENC, log)
         cur.execute("SELECT id::text, tenant_id::text, e164, trunk_id::text, target_type, target_value, enabled, "
                     "description, use_as_caller_id FROM did_numbers ORDER BY e164")
         dcols = ("id", "tenant_id", "e164", "trunk_id", "target_type", "target_value", "enabled", "description",
@@ -153,7 +159,14 @@ def read_db():
         read_feature_codes(cur, tenants)
         read_vm_policy(cur, tenants)
         read_csat_surveys(cur, tenants)
+    if reseal:
+        try:
+            with psycopg.connect(db_conninfo()) as conn:
+                trunksecrets.store(conn, reseal, log)
+        except psycopg.Error as e:  # calls keep working on the form that is stored; tried again on the next resync
+            log.error("stored trunk passwords could not be changed: %s", type(e).__name__)
     for tr in trunks:
+        tr["secret_locked"] = tr["id"] in locked
         tenants[tr["tenant_id"]].setdefault("trunks", []).append(tr)
     for d in dids:
         tenants[d["tenant_id"]].setdefault("dids", []).append(d)
@@ -254,9 +267,9 @@ def read_groups(cur, tenants):
     cur.execute("SELECT id::text, tenant_id::text, timezone, weekly, holidays, override FROM ivr_schedules")
     schedules = {r[0]: {"tenant_id": r[1], "timezone": r[2], "weekly": r[3], "holidays": r[4], "override": r[5]} for r in cur}
     cur.execute("SELECT id::text, tenant_id::text, name, parent_id::text, hours_mode, schedule_id::text, operator_extension, "
-                "closed_dest, holiday_dest, pickup_enabled, record_calls FROM departments")
+                "closed_dest, holiday_dest, pickup_enabled, record_calls, language FROM departments")
     dcols = ("id", "tenant_id", "name", "parent_id", "hours_mode", "schedule_id", "operator_extension", "closed_dest",
-             "holiday_dest", "pickup_enabled", "record_calls")
+             "holiday_dest", "pickup_enabled", "record_calls", "language")
     depts = [dict(zip(dcols, r)) for r in cur]
     cur.execute("SELECT tenant_id::text, department_id::text, extension FROM department_extensions")
     dmembers = list(cur.fetchall())
@@ -333,6 +346,22 @@ def read_vm_policy(cur, tenants):
         t = tenants.get(tid)
         if t is not None:
             t["vm_policy"] = {"operator_transfer": bool(op), "mailbox_limit_mb": mb, "retention_days": days, "version": version}
+
+
+def read_spoken_language(cur, tenants, by_sid):
+    """Language of the system's own voice (158): the company's -> t["language"], a person's own language and time zone
+    (web_users, 023) -> e["language"], e["time_zone"] (features.spoken_language)."""
+    cur.execute("SELECT to_regclass('public.pbx_spoken_language') IS NOT NULL")
+    if not cur.fetchone()[0]:  # 158 not applied yet: English, as before
+        return
+    cur.execute("SELECT tenant_id::text, language FROM pbx_spoken_language")
+    for tid, lang in cur:
+        if tid in tenants:
+            tenants[tid]["language"] = lang
+    cur.execute("SELECT sip_subscriber_id, language, time_zone FROM web_users WHERE sip_subscriber_id IS NOT NULL")
+    for sid, lang, zone in cur:
+        if sid in by_sid:
+            by_sid[sid].update(language=lang, time_zone=zone)
 
 
 def read_csat_surveys(cur, tenants):
@@ -568,6 +597,27 @@ def sync_greetings(tenants):
                 d.rmdir()
 
 
+def sync_sounds(src=None):
+    """The recorded system prompts that ship with this service (sounds/README.md) ->
+    /zen-generated/sounds/<lang>/<group>/<name>.wav, in FreeSWITCH /etc/freeswitch/zen/sounds. Only files that
+    differ are written; prompts that no longer ship are removed. FreeSWITCH opens them per call: no reload."""
+    src = src or Path(__file__).with_name("sounds")
+    root = OUT / "sounds"
+    want = {f.relative_to(src): f for f in src.glob("*/*/*.wav")}
+    n = 0
+    for rel, f in want.items():
+        data, out = f.read_bytes(), root / rel
+        if not out.exists() or out.stat().st_size != len(data) or out.read_bytes() != data:
+            write_atomic_bytes(out, data)
+            n += 1
+    for old in root.glob("*/*/*.wav"):
+        if old.relative_to(root) not in want:
+            old.unlink()
+    if n:
+        log.info("%d system prompts installed", n)
+    return n
+
+
 def ext_status_doc(tenants):
     """What pbx-control needs to keep each handled extension's status in FreeSWITCH (no secrets: no
     PIN). Only include a mailbox address when a notification setting needs it."""
@@ -657,13 +707,20 @@ def render_all():
         sync_queue_notify()
     except Exception as e:  # noqa: BLE001  (notifications are optional: calls route without them)
         log.error("queue notification settings sync failed: %s", e)
+    if not STATE.get("sounds_ready"):  # they only change with a new image, so once per start is enough
+        try:
+            sync_sounds()
+            STATE["sounds_ready"] = True
+        except OSError as e:  # tried again with the next change; calls route without them
+            log.error("system prompts could not be installed: %s", e)
     features = load_features()
     pins = ensure_pins(tenants)
     try:
         sync_greetings(tenants)
     except Exception as e:  # noqa: BLE001  (greetings are optional: the default prompt plays)
         log.error("voicemail greeting sync failed: %s", e)
-    wanted = {}
+    # FreeSWITCH's phrases in Arabic (lang/); its image includes zen/lang/*.xml
+    wanted = {OUT / "lang" / f.name: f.read_text(encoding="utf-8") for f in sorted(Path(__file__).with_name("lang").iterdir())}
     if any(f.get("shared_voicemail_bytes") is not None for f in features.values()):
         wanted[OUT / "vm_deposit.lua"] = Path(__file__).with_name("vm_deposit.lua").read_text()
     for t in tenants.values():
@@ -686,7 +743,12 @@ def render_all():
         # a trunk bound to an address that is not a carrier interface here gets no gateway: nothing is sent
         if tr["enabled"] and render.carrier_state(tr, CARRIER_IPS) != "missing":
             path = OUT / "gateways" / f"{render.gateway_name(tr)}.xml"
-            wanted[path] = render.gateway_xml(tr, trunk_secrets.get(tr["id"]), EDGE)
+            if tr["secret_locked"]:  # never replace a working gateway by one that cannot sign in
+                if not path.is_file():
+                    continue
+                wanted[path] = path.read_text()
+            else:
+                wanted[path] = render.gateway_xml(tr, trunk_secrets.get(tr["id"]), EDGE)
             gateways[path] = render.gateway_name(tr)
     # for pbx-control (no secrets): trunk choice for call.cmd.dial, tenant of a gateway for status events
     warn_unsupported(trunks)
@@ -701,6 +763,9 @@ def render_all():
         "local_bind": tr["local_bind"], "peer_addresses": tr["peer_addresses"],
         "carrier": render.carrier_state(tr, CARRIER_IPS)}
         for tr in trunks}, indent=1, sort_keys=True) + "\n"
+    # for pbx-control: extensions whose web phone app takes alerts (phonealerts.py)
+    lines = {tid: sorted(e["ext"] for e in t["extensions"] if e.get("phone_push")) for tid, t in tenants.items()}
+    wanted[OUT / "phone-lines.json"] = json.dumps({k: v for k, v in lines.items() if v}, indent=1, sort_keys=True) + "\n"
     # for pbx-control: inputs of each extension's status (manual, team chat, office hours)
     doc = ext_status_doc(tenants)
     old = STATE.get("ext_status")

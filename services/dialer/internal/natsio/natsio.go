@@ -1,7 +1,7 @@
 // Package natsio connects the dialer to NATS (ADR 0003, ADR 0012): it sends
 // call.cmd.dial and call.cmd.originate to pbx-control, reads call.* and
-// queue.contact.* events and queue.stats_updated, asks the ACD for queue
-// stats, and publishes dialer.* events.
+// queue.contact.* events, queue.stats_updated and pbx.trunk.usage, asks the
+// ACD for queue stats, and publishes dialer.* events.
 package natsio
 
 import (
@@ -295,6 +295,9 @@ func HandleEvent(ctx context.Context, m Engines, subject string, body []byte) bo
 	if rest == "queue.stats_updated" {
 		return handleStats(m, tid, body)
 	}
+	if rest == "pbx.trunk.usage" {
+		return handleTrunkUsage(m, tid, body)
+	}
 	if rest == "voice.ended" {
 		return handleVoiceEnded(ctx, m, tid, body)
 	}
@@ -365,6 +368,24 @@ func handleStats(m Engines, tid string, body []byte) bool {
 	return true
 }
 
+// handleTrunkUsage applies pbx-control's count of the calls on each trunk (every 10 s, ADR 0004).
+func handleTrunkUsage(m Engines, tid string, body []byte) bool {
+	var env Envelope
+	if err := json.Unmarshal(body, &env); err != nil || env.TenantID != tid || env.Type != "zc.pbx.trunk.usage" {
+		return false
+	}
+	var d struct {
+		Trunks []campaign.TrunkUse `json:"trunks"`
+	}
+	if err := json.Unmarshal(env.Data, &d); err != nil {
+		return false
+	}
+	if e := m.Existing(tid); e != nil {
+		e.OnTrunkUsage(d.Trunks, env.Time)
+	}
+	return true
+}
+
 var (
 	callSubjects = []string{"zc.*.call.answered", "zc.*.call.amd", "zc.*.call.ended", "zc.*.call.ai_started",
 		"zc.*.call.ai_unavailable", "zc.*.call.ai_ended"}
@@ -374,9 +395,12 @@ var (
 
 // Consume subscribes to call and queue events (JetStream durable consumers
 // when the streams exist, with plain subscriptions until then) and to
-// queue.stats_updated on core NATS.
+// queue.stats_updated and pbx.trunk.usage on core NATS.
 func (b *Bus) Consume(ctx context.Context, m Engines) error {
 	if _, err := b.NC.Subscribe("zc.*.queue.stats_updated", func(msg *nats.Msg) { handleStats2(m, msg) }); err != nil {
+		return err
+	}
+	if _, err := b.NC.Subscribe("zc.*.pbx.trunk.usage", func(msg *nats.Msg) { handleStats2(m, msg) }); err != nil {
 		return err
 	}
 	b.consume(ctx, m, "ZC_CALL", "dialer-call-events", "zc.*.call.*", callSubjects)

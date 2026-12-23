@@ -1,21 +1,28 @@
-# Nightly full-stack run: builds the whole compose stack (AI gateway with its mock models, voice
-# agent, integrations, ACD, phone system), runs the phase checks that pass on a runner and posts a
-# results table to the run's summary page. A red row means a contract between services or a call
-# path broke since the last good night. Not part of "ci-ok"; runs on its own schedule and by hand.
+# Nightly full-stack run: every test script that can pass on a GitHub runner, spread over several
+# runners. Each one builds the whole compose stack (AI gateway with its mock models, voice agent,
+# integrations, ACD, phone system) and runs its share of tests/nightly.list, which also says why a
+# script stays out. The last job puts one results table on the run's summary page. A red night means
+# a contract between services or a call path broke since the last good one. Not part of "ci-ok"; runs
+# on its own schedule and by hand. To save runner minutes only the core suites run every night (one
+# runner); the whole list runs once a week, on Friday, and by hand.
 name: nightly
 
 on:
-  # A change to this file runs it once, so a new version is proven before it is relied on
+  # A change to this file, its script or its list runs it once, so a new version is proven before it is relied on
   # (GitHub runs schedules and "Run workflow" only for files on the default branch).
   push:
     paths:
       - .github/workflows/nightly.yml
+      - ci/nightly.sh
+      - ci/safe-output.sh
+      - tests/nightly.list
   schedule:
-    - cron: '41 1 * * *'
+    - cron: '41 1 * * 0-4,6'
+    - cron: '41 1 * * 5'
   workflow_dispatch:
     inputs:
       suites:
-        description: suites to run (space separated); empty = all
+        description: suites to run, e.g. "phase1d phase2o" (space separated); empty = all
         required: false
         default: ''
 
@@ -28,15 +35,38 @@ concurrency:
 
 env:
   COMPOSE: docker compose -f deploy/compose/docker-compose.yml
-  # Phase 1 checks that pass on a runner (same set as telephony.yml).
-  P1_CHECKS: edge tls tenant xtenant register echo rtpengine topo srtp ext cdr voicemail conf
-  SUITES_ALL: phase0 phase1 phase1g phase1l phase1m phase1n phase1o
+  # empty = the whole list; a push of this file and the nights other than Friday's run the core suites
+  INPUT_SUITES: >-
+    ${{ inputs.suites || ((github.event_name == 'push' || github.event.schedule == '41 1 * * 0-4,6')
+    && 'phase0 phase1 phase1g phase1l phase1m phase1n phase1o') || '' }}
 
 jobs:
-  stack:
-    name: nightly full stack
+  plan:
+    name: nightly plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: plan
+        run: |
+          bash ci/nightly.sh check
+          read -ra suites <<<"$INPUT_SUITES"
+          shards=$(bash ci/nightly.sh shards "${suites[@]}")
+          echo "$shards"
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+
+  stack:
+    name: nightly ${{ matrix.shard }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    # the longest shard, with every suite at its own limit, stays below this
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/telephony-stack
@@ -54,80 +84,58 @@ jobs:
           bash deploy/compose/web-admin-keys.sh
           bash deploy/compose/service-keys.sh
           $COMPOSE up -d --wait --wait-timeout 300
+          bash deploy/compose/web-admin-seed.sh
           $COMPOSE ps
+      - name: seed the demo company
+        if: matrix.shard == 'demo'
+        run: |
+          python3 deploy/demo/northwind.py reset
+          $COMPOSE --profile demo up -d --wait --wait-timeout 120 demo-orders
       - name: run suites
         env:
-          INPUT_SUITES: ${{ inputs.suites }}
-          SIPP_DEBUG: '1'
+          SHARD: ${{ matrix.shard }}
         run: |
-          mkdir -p nightly
-          suites=${INPUT_SUITES:-$SUITES_ALL}
-          : > nightly/results.tsv
-          for s in $suites; do
-            case $s in
-              phase0) cmd=(bash tests/phase0_test.sh a b c d e) ;;
-              # shellcheck disable=SC2206
-              phase1) cmd=(bash tests/phase1_test.sh $P1_CHECKS) ;;
-              *) cmd=(bash "tests/${s}_test.sh") ;;
-            esac
-            echo "::group::$s"
-            start=$(date +%s)
-            set +e
-            timeout 1200 "${cmd[@]}" > "nightly/$s.log" 2>&1
-            rc=$?
-            set -e
-            secs=$(( $(date +%s) - start ))
-            cat "nightly/$s.log"
-            echo "::endgroup::"
-            passed=$(grep -c '^PASS' "nightly/$s.log" || true)
-            failed=$(grep -c '^FAIL' "nightly/$s.log" || true)
-            printf '%s\t%s\t%s\t%s\t%s\n' "$s" "$rc" "$passed" "$failed" "$secs" >> nightly/results.tsv
-          done
-      - name: report
+          read -ra suites <<<"$INPUT_SUITES"
+          bash ci/nightly.sh run "$SHARD" "${suites[@]}"
+      # The suites' failures are judged in the summary job; the containers' states are kept every night
+      # because a failed suite does not fail this job. Service logs and SIP messages stay on the runner.
+      - name: containers that are not well
         if: always()
         run: |
-          [ -f nightly/results.tsv ] || { echo "No suite ran." >> "$GITHUB_STEP_SUMMARY"; exit 1; }
-          bad=0
-          {
-            echo "## Nightly full-stack run"
-            echo
-            echo "Commit \`${GITHUB_SHA::7}\` on \`${GITHUB_REF_NAME}\`, $(date -u '+%Y-%m-%d %H:%M UTC')."
-            echo
-            echo "| Suite | Result | Passed | Failed | Seconds |"
-            echo "|---|---|---|---|---|"
-            while IFS=$'\t' read -r s rc p f secs; do
-              if [ "$rc" = 0 ]; then r="pass"; else r="**FAIL** (exit $rc)"; bad=1; fi
-              echo "| $s | $r | $p | $f | $secs |"
-            done < nightly/results.tsv
-            echo
-            for log in nightly/*.log; do
-              s=$(basename "$log" .log)
-              grep -q '^FAIL' "$log" || continue
-              echo "<details><summary>$s failures</summary>"
-              echo
-              echo '```'
-              grep '^FAIL' "$log" | head -40
-              echo '```'
-              echo "</details>"
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
-          cat "$GITHUB_STEP_SUMMARY"
-          exit $bad
-      - name: container logs
-        if: failure()
-        run: |
-          mkdir -p nightly/containers
-          for svc in $($COMPOSE ps -a --services); do
-            $COMPOSE logs --no-color --tail=400 "$svc" > "nightly/containers/$svc.log" 2>&1 || true
-          done
-          $COMPOSE ps -a
-      - name: upload logs
+          mkdir -p nightly
+          bash ci/safe-output.sh states | tee nightly/containers.txt
+      - name: upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nightly-${{ github.run_id }}
-          path: |
-            nightly
-            tests/output
+          name: nightly-${{ matrix.shard }}-${{ github.run_id }}
+          path: nightly
           retention-days: 14
           if-no-files-found: ignore
+
+  summary:
+    name: nightly summary
+    needs: [plan, stack]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      # An empty night (no runner got as far as its suites) still gets a table: every suite "did not run".
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: nightly-*-${{ github.run_id }}
+          path: results
+      - name: results table
+        run: |
+          mkdir -p results
+          read -ra suites <<<"$INPUT_SUITES"
+          rc=0
+          bash ci/nightly.sh summary results "${suites[@]}" > summary.md || rc=$?
+          {
+            cat summary.md
+            echo
+            echo "Commit \`${GITHUB_SHA::7}\` on \`${GITHUB_REF_NAME}\`, $(date -u '+%Y-%m-%d %H:%M UTC'). Results of each check: the run's artifacts, one per runner."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$rc"

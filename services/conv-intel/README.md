@@ -85,7 +85,8 @@ streams stereo audio, the mock speech provider and a stand-in AI gateway.
 
 No AI or speech API key exists and there is no GPU, so:
 
-- **Speech quality is unmeasured.** Whisper and Deepgram adapters are tested
+- **Speech quality is unmeasured.** `cmd/accuracy` measures it, with answers and summaries, once there is a key
+  ([docs/accuracy.md](../../docs/accuracy.md)). Whisper and Deepgram adapters are tested
   against local fakes of their APIs only. Which provider is good enough for
   Gulf Arabic on 8 kHz telephone audio is the plan's speech bake-off, not
   assumed here. The mock produces scripted text or "(speech, 1.4 s)".

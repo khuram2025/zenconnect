@@ -79,7 +79,8 @@ def first_match(xml, dialled):
 class Defaults(unittest.TestCase):
     def test_zenconnect_set_is_unchanged(self):
         x = render.dialplan_xml(tenant())
-        self.assertIn(BUILTIN_BEFORE_048, x)
+        # but for the question whether a payment holds the caller, before every message (no_voicemail_in_payment)
+        self.assertIn(BUILTIN_BEFORE_048, re.sub(r'<action application="execute_extension" data="zc_vm_[^>]*/>\s*', "", x))
         self.assertEqual(features.features_xml(tenant()), "")
         self.assertNotIn("zc_feature", x)
         self.assertNotIn("${zc_hd}", x)

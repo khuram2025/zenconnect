@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -37,6 +38,7 @@ import (
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/gateway"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/knowledge"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/media"
+	"github.com/khuram2025/zenconnect/services/conv-intel/internal/recfile"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/server"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/speech"
 	"github.com/khuram2025/zenconnect/services/conv-intel/internal/store"
@@ -207,6 +209,15 @@ func fakeGateway(realTenant string, bodies chan string) *httptest.Server {
 			out = map[string]any{"reason": "Repeated internet drops", "topics": []string{"Internet Outage", "Engineer Visit", "Internet Outage"},
 				"action_items": []map[string]any{{"owner": "company", "text": "Engineer visit tomorrow 9-11", "due": "tomorrow"}, {"owner": "boss", "text": "x"}}}
 		case "qa-score":
+			if strings.Contains(req.System, "supervisor coach an agent") { // coaching moments (ADR 0060)
+				out = map[string]any{"moments": []map[string]any{
+					{"kind": "improve", "title": "Sent the customer elsewhere", "quote": "you have to write an e-mail for that", "what": "The customer had called three times and was told to write.",
+						"suggestion": "Next time, open the case yourself while the customer is on the line."},
+					{"kind": "improve", "title": "Invented", "quote": "I cannot be bothered", "what": "x", "suggestion": "y"},
+					{"kind": "praise", "title": "Sounded cheerful", "quote": "how can I help", "what": "A warm greeting.", "suggestion": "Keep it up."},
+				}}
+				break
+			}
 			out = map[string]any{"answers": []map[string]any{
 				{"criterion_id": "understood_need", "value": "yes", "quote": "Let me check the router reset steps for you", "reason": "checked"},
 				{"criterion_id": "empathy", "value": "yes", "quote": "I'm sorry to hear that", "reason": "apologised"},
@@ -277,6 +288,9 @@ func start(t *testing.T, realTenant string, dbURL string, recDir string) *env {
 	eng.Gateway = &gateway.Client{BaseURL: gw.URL, Token: gateway.StaticToken("dev")}
 	eng.TokenKey = []byte("test-media-key")
 	eng.RecordingsDir = recDir
+	if eng.RecordingKeys, err = recfile.ParseKeys("k1:" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))); err != nil {
+		t.Fatal(err)
+	}
 	eng.ModelInterval = 0
 	eng.Actions = e.acts
 	e.eng = eng
@@ -950,7 +964,13 @@ func TestConversationIntelligence(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(recDir, c.id), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(recDir, c.id, callID+".wav"), speech.WAV(pcm, rate, 2), 0o644); err != nil {
+		// This one was encrypted by the recordings service before it was read (docs/adr/0167).
+		var sealed bytes.Buffer
+		wav := speech.WAV(pcm, rate, 2)
+		if err := e.eng.RecordingKeys.Encrypt(&sealed, bytes.NewReader(wav), int64(len(wav)), c.id+"/"+callID+".wav"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(recDir, c.id, callID+".wav"), sealed.Bytes(), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		e.publishCall(c.id, "bridged", map[string]any{"call_id": callID, "extension": "1001", "queue_id": "ar-support"})

@@ -14,7 +14,7 @@
  *   npm run build && npx tsx e2e/knowledge.e2e.ts
  */
 import { createServer, type IncomingMessage } from "node:http";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -189,7 +189,7 @@ function serve(session: () => unknown): Promise<{ url: string; close: () => void
       return problem(404, "not_found", "Not found", "No such route");
     }
     let file = join(DIST, path);
-    if (!file.startsWith(DIST) || !existsSync(file) || path.endsWith("/")) file = join(DIST, "index.html");
+    if (!file.startsWith(DIST) || !statSync(file, { throwIfNoEntry: false })?.isFile()) file = join(DIST, "index.html");
     res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" }).end(readFileSync(file));
   });
   return new Promise((ok) => srv.listen(0, "127.0.0.1", () => ok({ url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, close: () => srv.close() })));
@@ -308,7 +308,7 @@ try {
     await page.locator("#kb-q").fill("كم يوم ياخذ الاسترداد؟");
     await page.locator("#kb-as").click();
     await page.getByRole("option", { name: "Billing help" }).click();
-    await page.getByRole("button", { name: "Search" }).click();
+    await page.getByRole("button", { name: "Search", exact: true }).click();
     await page.getByRole("list", { name: "Search results" }).waitFor();
     const last = searches.at(-1);
     check(last?.q === "كم يوم ياخذ الاسترداد؟" && last.agent === "billing_bot" && !last.audience, "search sent as the chosen AI agent", last);

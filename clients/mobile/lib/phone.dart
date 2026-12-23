@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -9,8 +10,24 @@ import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:logger/logger.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:sip_ua/sip_ua.dart' as sip;
+// Transfer needs the result of the REFER, which the package does not export.
+// ignore: implementation_imports
+import 'package:sip_ua/src/event_manager/event_manager.dart' as ev;
+import 'prefs.dart';
+import 'quality.dart';
+import 'strings.dart';
 
-const server = 'https://zcc.zentryc.com';
+const appVersion = '1.2.0';
+const production = 'https://zcc.zentryc.com';
+
+/// Development builds can point at a local test server. Release builds always
+/// use the production address.
+const server = kReleaseMode
+    ? production
+    : String.fromEnvironment('ZC_SERVER', defaultValue: production);
+bool trustedPhoneServer(Uri ws) =>
+    ws.host == Uri.parse(server).host &&
+    (ws.scheme == 'wss' || (server != production && ws.scheme == 'ws'));
 typedef Json = Map<String, dynamic>;
 String? parseSetup(String raw, {bool qr = true}) {
   String value = raw.trim();
@@ -40,18 +57,19 @@ String? parseSetup(String raw, {bool qr = true}) {
 class ZError implements Exception {
   final String message;
   final int status;
-  ZError(this.message, [this.status = 0]);
+  final String code;
+  ZError(this.message, [this.status = 0, this.code = '']);
 }
 
 String userError(Object e) => e is ZError
-    ? e.message
-    : 'Could not reach ZenConnect. Check your connection and retry.';
+    ? t(e.message)
+    : t('Could not reach ZenConnect. Check your connection and retry.');
 
 class ZApi {
   String? token;
-  Future<Json> fetch(String path, [Json? body]) async {
-    final req = http.Request(
-        body == null ? 'GET' : 'POST', Uri.parse('$server/api/v1$path'))
+  Future<Json> fetch(String path, [Json? body, String? method]) async {
+    final req = http.Request(method ?? (body == null ? 'GET' : 'POST'),
+        Uri.parse('$server/api/v1$path'))
       ..followRedirects = false;
     req.headers.addAll({
       'X-Requested-With': 'zenconnect',
@@ -73,7 +91,8 @@ class ZApi {
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw ZError(
           data['detail'] ?? data['title'] ?? 'Request failed. Please retry.',
-          res.statusCode);
+          res.statusCode,
+          data['code'] ?? '');
     }
     return data;
   }
@@ -94,7 +113,11 @@ class Phone extends ChangeNotifier
       line = 'Connecting',
       phase = '',
       remote = '',
+      remoteName = '',
       issue = '',
+      errorCode = '',
+      notice = '',
+      digits = '',
       dataIssue = '';
   bool loading = true,
       busy = false,
@@ -104,15 +127,37 @@ class Phone extends ChangeNotifier
       held = false,
       answering = false,
       ringing = false;
-  List<Json> people = [], recent = [];
+  List<Json> people = [], recent = [], favorites = [];
+
+  /// Colleagues' status by user id; null when the server does not offer it.
+  Map<String, Json>? presence;
+  int missedNew = 0;
   sip.Call? active;
   DateTime? connected;
+
+  /// The first call, on hold, while talking to the person it may go to.
+  sip.Call? parked;
+  String parkedRemote = '', parkedName = '';
+  DateTime? parkedSince;
+  bool transferring = false;
+  Completer<bool>? _moved;
+
+  /// The echo-line test: running, and its last result.
+  bool testing = false;
+  QualityMeter? meter;
+  QualitySample? testResult;
+  double testScore = 0;
+  Timer? probe, _noticeTimer;
+  DateTime? _hidden;
   Timer? refreshTimer, tick;
   int generation = 0;
   bool get loggedIn => tid.isNotEmpty;
-  String get elapsed {
-    if (connected == null) return phase;
-    final s = DateTime.now().difference(connected!).inSeconds;
+  String get elapsed => connected == null ? t(phase) : clock(connected!);
+  String nameOf(String number, [String fallback = '']) =>
+      people.where((u) => u['extension'] == number).firstOrNull?['name'] ??
+      (fallback.isEmpty ? number : fallback);
+  static String clock(DateTime since) {
+    final s = DateTime.now().difference(since).inSeconds;
     return '${(s ~/ 60).toString().padLeft(2, '0')}:${(s % 60).toString().padLeft(2, '0')}';
   }
 
@@ -143,7 +188,7 @@ class Phone extends ChangeNotifier
 
   Future<void> openSettings(String target) async {
     if (await native.invokeMethod<bool>('open', target) != true) {
-      setupIssue = 'Open Android Settings, then Apps and ZenConnect.';
+      setupIssue = t('Open Android Settings, then Apps and ZenConnect.');
       notifyListeners();
     }
   }
@@ -165,8 +210,8 @@ class Phone extends ChangeNotifier
         await Future<void>.delayed(const Duration(milliseconds: 350));
         if (run != generation || !loggedIn) return;
         if (await native.invokeMethod<bool>('enable') != true) {
-          setupIssue =
-              'Allow notifications and microphone access, then turn on background calls.';
+          setupIssue = t('Allow notifications and microphone access, then turn '
+              'on background calls.');
         }
       } else {
         await native.invokeMethod<void>('disable');
@@ -175,7 +220,7 @@ class Phone extends ChangeNotifier
       publish();
       if (!ready && canListen) unawaited(register());
     } catch (_) {
-      setupIssue = 'Check Android permissions and try again.';
+      setupIssue = t('Check Android permissions and try again.');
     } finally {
       changing = false;
       notifyListeners();
@@ -281,7 +326,14 @@ class Phone extends ChangeNotifier
       suspend?.cancel();
       if (loggedIn) {
         refresh();
-        if (!ready && !registering && (line != 'Connecting' || !background)) {
+        // iOS freezes the app in the background, so the connection that looks
+        // open may be gone. Sign the line in again.
+        final asleep = !android &&
+            _hidden != null &&
+            DateTime.now().difference(_hidden!).inSeconds > 5;
+        if ((!ready || asleep) &&
+            !registering &&
+            (line != 'Connecting' || !background)) {
           unawaited(register());
         }
       } else if (!loading && api.token != null) {
@@ -290,12 +342,18 @@ class Phone extends ChangeNotifier
     } else if (android) {
       pauseIfNeeded();
     }
+    if (state == AppLifecycleState.resumed) {
+      _hidden = null;
+    } else {
+      _hidden ??= DateTime.now();
+    }
   }
 
   Future<void> login(Json data, {String? via}) async {
     if (busy) return;
     busy = true;
     issue = '';
+    errorCode = '';
     notifyListeners();
     try {
       final result =
@@ -305,7 +363,7 @@ class Phone extends ChangeNotifier
         if (via != null) 'via': via,
         'device_name':
             Platform.isIOS ? 'ZenConnect · iPhone' : 'ZenConnect · Android',
-        'app_version': '1.1.0',
+        'app_version': appVersion,
         'platform': Platform.isIOS ? 'ios' : 'android',
         'os_version': Platform.operatingSystemVersion
             .substring(0, Platform.operatingSystemVersion.length.clamp(0, 60))
@@ -318,6 +376,7 @@ class Phone extends ChangeNotifier
       await enter(result);
     } catch (e) {
       issue = userError(e);
+      errorCode = e is ZError ? e.code : '';
     } finally {
       busy = false;
       notifyListeners();
@@ -375,7 +434,7 @@ class Phone extends ChangeNotifier
       if (!canListen || active != null) return;
       domain = s['sip_domain'];
       final ws = Uri.parse(s['wss_url'] ?? 'wss://zcc.zentryc.com/sip/ws');
-      if (ws.scheme != 'wss' || ws.host != 'zcc.zentryc.com') {
+      if (!trustedPhoneServer(ws)) {
         throw ZError('Unrecognized phone server.');
       }
       final cfg = sip.UaSettings()
@@ -386,7 +445,7 @@ class Phone extends ChangeNotifier
         ..displayName = name
         ..realm = domain
         ..ha1 = s['ha1']
-        ..userAgent = 'ZenConnect Mobile 1.1'
+        ..userAgent = 'ZenConnect Mobile $appVersion'
         ..register = true
         ..register_expires = 300
         ..iceGatheringTimeout = 2000
@@ -438,15 +497,90 @@ class Phone extends ChangeNotifier
           .toList();
       recent = (data[1]['items'] as List).cast<Json>();
       dataIssue = '';
+      unawaited(refreshExtras(run));
     } catch (e) {
       if (run != generation) return;
       if (e is ZError && e.status == 401) {
         await logout(revoke: false);
-        issue = 'Session ended. Sign in again.';
+        issue = t('Session ended. Sign in again.');
       } else {
         dataIssue = userError(e);
       }
     }
+    notifyListeners();
+  }
+
+  /// Favourites, colleagues' status and the missed badge. Each is optional:
+  /// the app works without them when a service is not installed.
+  Future<void> refreshExtras(int run) async {
+    Future<Json?> read(String path) async {
+      try {
+        return await api.fetch(path);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    final r = await Future.wait([
+      read('/tenants/$tid/me/favorites'),
+      read('/svc/collab/tenants/$tid/presence'),
+      read('/tenants/$tid/me/calls/summary')
+    ]);
+    if (run != generation || !loggedIn) return;
+    if (r[0] != null) favorites = (r[0]!['items'] as List).cast<Json>();
+    final seen = r[1]?['items'];
+    presence = seen is List
+        ? {for (final v in seen.cast<Json>()) '${v['user_id']}': v}
+        : null;
+    missedNew = r[2]?['missed_new'] ?? missedNew;
+    notifyListeners();
+  }
+
+  bool isFavorite(String ext) =>
+      favorites.any((f) => f['kind'] == 'extension' && f['value'] == ext);
+
+  Future<void> toggleFavorite(Json person) async {
+    final ext = '${person['extension']}';
+    final before = favorites;
+    final remove = isFavorite(ext);
+    favorites = remove
+        ? before
+            .where((f) => f['kind'] != 'extension' || f['value'] != ext)
+            .toList()
+        : [
+            ...before,
+            {'kind': 'extension', 'value': ext, 'name': person['name']}
+          ];
+    notifyListeners();
+    final run = generation;
+    try {
+      await api.fetch('/tenants/$tid/me/favorites/extension/$ext',
+          remove ? null : {}, remove ? 'DELETE' : 'PUT');
+    } catch (e) {
+      if (run != generation) return;
+      favorites = before;
+      issue = userError(e);
+      notifyListeners();
+    }
+  }
+
+  /// Clears the missed-call badge here and on the person's other devices.
+  Future<void> callsSeen() async {
+    if (missedNew == 0 || !loggedIn) return;
+    missedNew = 0;
+    notifyListeners();
+    try {
+      await api.fetch('/tenants/$tid/me/calls/seen', {});
+    } catch (_) {}
+  }
+
+  void say(String text) {
+    notice = text;
+    _noticeTimer?.cancel();
+    _noticeTimer = Timer(const Duration(seconds: 4), () {
+      notice = '';
+      notifyListeners();
+    });
     notifyListeners();
   }
 
@@ -459,6 +593,8 @@ class Phone extends ChangeNotifier
     if (android) unawaited(native.invokeMethod<void>('logout'));
     refreshTimer?.cancel();
     tick?.cancel();
+    parked?.hangup();
+    parked = null;
     if (active != null) {
       active?.hangup();
       finish();
@@ -467,6 +603,11 @@ class Phone extends ChangeNotifier
     tid = '';
     people = [];
     recent = [];
+    favorites = [];
+    presence = null;
+    missedNew = 0;
+    testResult = null;
+    notice = '';
     ready = false;
     name = '';
     extension = '';
@@ -480,8 +621,8 @@ class Phone extends ChangeNotifier
       try {
         await (ZApi()..token = old).fetch('/auth/token/revoke', {});
       } catch (_) {
-        issue =
-            'Signed out locally. Revoke this phone in your web account if needed.';
+        issue = t(
+            'Signed out locally. Revoke this phone in your web account if needed.');
         notifyListeners();
       }
     }
@@ -491,30 +632,32 @@ class Phone extends ChangeNotifier
     if (await Permission.microphone.isGranted) return true;
     final ok = await Permission.microphone.request();
     if (!ok.isGranted) {
-      issue = 'Allow microphone access in Settings to make or answer calls.';
+      issue = t('Allow microphone access in Settings to make or answer calls.');
       notifyListeners();
     }
     return ok.isGranted;
   }
 
-  Future<void> dial(String number) async {
-    if (active != null || busy) return;
+  /// True once the call is on its way; [active] follows a moment later.
+  Future<bool> dial(String number) async {
+    if (active != null || busy) return false;
     if (!ready) {
-      issue = 'Your line is offline. Reconnect first.';
+      issue = t('Your line is offline. Reconnect first.');
       notifyListeners();
-      return;
+      return false;
     }
-    if (!RegExp(r'^\+?[0-9*#]{1,32}$').hasMatch(number)) return;
+    if (!dialable.hasMatch(number)) return false;
     busy = true;
     issue = '';
     notifyListeners();
     try {
-      if (!await mic() || !ready || active != null) return;
-      if (!await ua.call('sip:$number@$domain', voiceOnly: true)) {
-        issue = 'Could not start the call.';
-      }
+      if (!await mic() || !ready || active != null) return false;
+      if (await ua.call(_address(number), voiceOnly: true)) return true;
+      issue = t('Could not start the call.');
+      return false;
     } catch (_) {
-      issue = 'Call failed. Check your line and retry.';
+      issue = t('Call failed. Check your line and retry.');
+      return false;
     } finally {
       busy = false;
       notifyListeners();
@@ -530,12 +673,13 @@ class Phone extends ChangeNotifier
       if (await mic() && active == call && ringing && !declined) {
         ringing = false;
         phase = 'Connecting';
+        ring(false);
         nativeLine('active');
         call.answer(ua.buildCallOptions(true));
       }
     } catch (_) {
       if (active == call) {
-        issue = 'Unable to answer. Check microphone access.';
+        issue = t('Unable to answer. Check microphone access.');
         hangup();
       }
     } finally {
@@ -546,7 +690,242 @@ class Phone extends ChangeNotifier
 
   void hangup() {
     declined = true;
+    ring(false);
     active?.hangup(ringing ? {'status_code': 486} : null);
+  }
+
+  void tone(String key) {
+    if (connected == null) return;
+    digits += key;
+    active?.sendDTMF(key);
+    notifyListeners();
+  }
+
+  String _address(String number) => 'sip:$number@$domain';
+  static final dialable = RegExp(r'^\+?[0-9*#]{1,32}$');
+
+  /// Sends the current call to [number] and leaves it. False when refused;
+  /// the call then stays here, on hold.
+  Future<bool> transfer(String number) async {
+    final call = active;
+    if (call == null || transferring || !dialable.hasMatch(number)) {
+      return false;
+    }
+    return _refer(call, number);
+  }
+
+  Future<bool> _refer(sip.Call call, String number, [Json? options]) async {
+    final done = _moved = Completer<bool>();
+    void end(bool ok) {
+      if (!done.isCompleted) done.complete(ok);
+    }
+
+    Timer? unanswered;
+    transferring = true;
+    issue = '';
+    notifyListeners();
+    try {
+      final r = call.session.refer(_address(number), options);
+      if (r == null) return false;
+      r.on(ev.EventReferAccepted(), (ev.EventReferAccepted _) => end(true));
+      r.on(ev.EventReferFailed(), (ev.EventReferFailed _) => end(false));
+      // sip_ua 1.1.0 loses the refusal itself (it fails while building that
+      // event), so a request nobody took within a few seconds was refused.
+      r.on(ev.EventReferRequestSucceeded(),
+          (ev.EventReferRequestSucceeded _) => unanswered?.cancel());
+      unanswered = Timer(const Duration(seconds: 5), () => end(false));
+      final ok = await done.future
+          .timeout(const Duration(seconds: 20), onTimeout: () => false);
+      if (ok) {
+        declined = true;
+        final other = parked;
+        parked = null;
+        if (other != null) other.hangup();
+        active?.hangup();
+        say(t('Transferred to {0}', [nameOf(number)]));
+      } else if (active != null) {
+        issue = t('The transfer was not accepted. The call is still here.');
+      }
+      return ok;
+    } catch (_) {
+      issue = t('The transfer was not accepted. The call is still here.');
+      return false;
+    } finally {
+      unanswered?.cancel();
+      transferring = false;
+      _moved = null;
+      notifyListeners();
+    }
+  }
+
+  /// Keeps the current call on hold and calls [number] to ask first.
+  Future<void> consult(String number) async {
+    final call = active;
+    if (call == null ||
+        connected == null ||
+        parked != null ||
+        !dialable.hasMatch(number)) {
+      return;
+    }
+    if (!held) call.hold();
+    parked = call;
+    parkedRemote = remote;
+    parkedName = remoteName;
+    parkedSince = connected;
+    active = null;
+    connected = null;
+    remote = number;
+    remoteName = '';
+    phase = 'Calling';
+    held = false;
+    muted = false;
+    digits = '';
+    issue = '';
+    notifyListeners();
+    var ok = false;
+    try {
+      ok = await ua.call(_address(number), voiceOnly: true);
+    } catch (_) {}
+    if (!ok && active == null) {
+      issue = t('Could not start the call.');
+      _unpark();
+    }
+  }
+
+  /// Joins the call on hold with the person just asked.
+  Future<bool> completeTransfer() async {
+    final first = parked, second = active;
+    if (first == null || second == null || connected == null || transferring) {
+      return false;
+    }
+    final s = second.session;
+    final from = s.from_tag ?? '', id = second.id ?? '';
+    // sip_ua names an outgoing call by Call-ID plus From tag.
+    final callId = from.isNotEmpty && id.endsWith(from)
+        ? id.substring(0, id.length - from.length)
+        : id;
+    return _refer(
+        first, remote, {'replaces': _Replaces(callId, s.to_tag ?? '', from)});
+  }
+
+  /// Ends the question call and takes the first caller off hold.
+  void backToFirst() {
+    _resume = true;
+    hangup();
+  }
+
+  bool _resume = false;
+  void _unpark() {
+    active = parked;
+    remote = parkedRemote;
+    remoteName = parkedName;
+    connected = parkedSince;
+    parked = null;
+    phase = 'Connected';
+    held = true;
+    muted = false;
+    declined = false;
+    digits = '';
+    if (_resume) active?.unhold();
+    _resume = false;
+    notifyListeners();
+  }
+
+  /// Calls the phone system's echo line and measures the connection.
+  Future<void> testCall() async {
+    if (active != null || busy) return;
+    testing = true;
+    testResult = null;
+    meter = QualityMeter();
+    if (!await dial('9196')) {
+      testing = false;
+      notifyListeners();
+    }
+  }
+
+  static const testSeconds = 10;
+  void _probe() {
+    probe?.cancel();
+    probe = Timer.periodic(const Duration(seconds: 1), (timer) async {
+      final call = active, m = meter;
+      if (!testing || call == null || m == null) {
+        timer.cancel();
+        return;
+      }
+      try {
+        final s = _quality(await call.peerConnection?.getStats() ?? []);
+        if (s != null) m.add(s);
+      } catch (_) {}
+      if (timer.tick >= testSeconds && active == call) {
+        timer.cancel();
+        hangup();
+      }
+    });
+  }
+
+  static QualitySample? _quality(List<rtc.StatsReport> reports) {
+    double? number(Object? v) =>
+        v is num ? v.toDouble() : double.tryParse('$v');
+    double? rtt, jitter, lost, received;
+    String? codec;
+    for (final r in reports) {
+      final v = r.values;
+      final audio = v['kind'] == 'audio' || v['mediaType'] == 'audio';
+      if (r.type == 'inbound-rtp' && audio) {
+        final j = number(v['jitter']);
+        jitter = j == null ? null : j * 1000;
+        lost = number(v['packetsLost']);
+        received = number(v['packetsReceived']);
+      } else if (r.type == 'remote-inbound-rtp') {
+        final x = number(v['roundTripTime']);
+        if (x != null) rtt = x * 1000;
+      } else if (r.type == 'candidate-pair' && rtt == null) {
+        final x = number(v['currentRoundTripTime']);
+        if (x != null && v['state'] == 'succeeded') rtt = x * 1000;
+      } else if (r.type == 'codec') {
+        final m = '${v['mimeType']}';
+        if (m.startsWith('audio/')) codec = m.substring(6);
+      }
+    }
+    if ((received ?? 0) == 0) return null;
+    final total = (lost ?? 0) + received!;
+    return QualitySample(
+        rttMs: rtt ?? 0,
+        jitterMs: jitter ?? 0,
+        lossPct: 100 * (lost ?? 0) / total,
+        codec: codec);
+  }
+
+  void _finishTest() {
+    probe?.cancel();
+    testing = false;
+    final m = meter;
+    meter = null;
+    if (m == null) return;
+    if (!m.hasData) {
+      if (issue.isEmpty) {
+        issue = t('The test call carried no sound. Check the microphone '
+            'permission and your network.');
+      }
+      return;
+    }
+    final s = testResult = m.sample;
+    testScore = m.mos;
+    unawaited(api.fetch('/me/mobile-device/test', {
+      'score': double.parse(testScore.toStringAsFixed(2)),
+      'rtt_ms': s.rttMs.round(),
+      'jitter_ms': double.parse(s.jitterMs.toStringAsFixed(1)),
+      'loss_pct': double.parse(s.lossPct.toStringAsFixed(1)),
+      if (s.codec != null) 'codec': s.codec
+    }).catchError((_) => <String, dynamic>{}));
+  }
+
+  void ring(bool on, [String? tone]) {
+    if (Platform.isIOS) {
+      unawaited(native
+          .invokeMethod<void>(on ? 'ring' : 'quiet', tone ?? prefs.tone)
+          .catchError((_) {}));
+    }
   }
 
   void mute() {
@@ -571,7 +950,7 @@ class Phone extends ChangeNotifier
       speaker = !speaker;
       notifyListeners();
     } catch (_) {
-      issue = 'Audio output could not be changed.';
+      issue = t('Audio output could not be changed.');
       notifyListeners();
     }
   }
@@ -581,13 +960,15 @@ class Phone extends ChangeNotifier
       unawaited(
           const MethodChannel('zenconnect/line').invokeMethod<void>('state', {
         'state': state,
-        'caller': remote,
+        'caller': nameOf(remote, remoteName),
         'missed': state == 'idle' && ringing && !declined
       }).catchError((_) {}));
     }
   }
 
   void finish() {
+    ring(false);
+    if (testing) _finishTest();
     nativeLine('idle');
     if (!canListen) pauseIfNeeded();
     tick?.cancel();
@@ -595,6 +976,8 @@ class Phone extends ChangeNotifier
     connected = null;
     phase = '';
     remote = '';
+    remoteName = '';
+    digits = '';
     ringing = false;
     held = false;
     muted = false;
@@ -637,16 +1020,47 @@ class Phone extends ChangeNotifier
   void callStateChanged(sip.Call c, sip.CallState event) {
     if (!loggedIn) return;
     final state = event.state;
+    final over =
+        state == sip.CallStateEnum.FAILED || state == sip.CallStateEnum.ENDED;
+    if (parked != null && parked!.id == c.id) {
+      if (over) {
+        parked = null;
+        if (_moved != null && !_moved!.isCompleted) {
+          _moved!.complete(true);
+        } else {
+          issue = t('{0} ended the call on hold.',
+              [nameOf(parkedRemote, parkedName)]);
+        }
+        notifyListeners();
+      }
+      return;
+    }
+    if (active == null &&
+        state == sip.CallStateEnum.CALL_INITIATION &&
+        parked != null &&
+        c.direction == sip.Direction.incoming) {
+      c.hangup({'status_code': 486});
+      return;
+    }
     if (active != null && active!.id != c.id) {
       if (state == sip.CallStateEnum.CALL_INITIATION) {
         c.hangup({'status_code': 486});
       }
       return;
     }
-    if (state == sip.CallStateEnum.FAILED || state == sip.CallStateEnum.ENDED) {
+    if (over) {
       if (active == null) return;
+      // The phone system may hang up before it reports the transfer.
+      if (_moved != null && !_moved!.isCompleted && parked == null) {
+        _moved!.complete(true);
+      }
       if (state == sip.CallStateEnum.FAILED && !ringing && !declined) {
-        issue = 'Call ended before connection.';
+        issue = callFailure(event.cause?.status_code);
+      }
+      if (state == sip.CallStateEnum.ENDED) issue = '';
+      if (parked != null) {
+        _unpark();
+        return;
       }
       finish();
       return;
@@ -654,18 +1068,19 @@ class Phone extends ChangeNotifier
     if (state == sip.CallStateEnum.CALL_INITIATION) {
       active = c;
       issue = '';
+      notice = '';
       declined = false;
-      remote = c.remote_identity ?? 'Unknown';
+      digits = '';
+      remote = c.remote_identity ?? '';
+      remoteName = c.remote_display_name ?? '';
       ringing = c.direction == sip.Direction.incoming;
       nativeLine(ringing ? 'incoming' : 'active');
       phase = ringing ? 'Incoming call' : 'Calling';
       tick?.cancel();
-      tick = Timer.periodic(const Duration(seconds: 1), (t) {
-        if (Platform.isIOS && ringing && t.tick.isOdd) {
+      if (ringing) ring(true);
+      tick = Timer.periodic(const Duration(seconds: 1), (timer) {
+        if (Platform.isIOS && ringing && timer.tick.isOdd) {
           HapticFeedback.heavyImpact();
-          if (Platform.isIOS) {
-            SystemSound.play(SystemSoundType.alert);
-          }
         }
         notifyListeners();
       });
@@ -676,7 +1091,15 @@ class Phone extends ChangeNotifier
         state == sip.CallStateEnum.CONFIRMED) {
       ringing = false;
       nativeLine('active');
-      connected ??= DateTime.now();
+      if (connected == null) {
+        connected = DateTime.now();
+        // Muting must keep the sound stream running, or an iPhone may hold
+        // back the keypad tones pressed while muted.
+        unawaited(
+            rtc.Helper.setMicrophoneMuteMode(rtc.MicrophoneMuteMode.inputMixer)
+                .catchError((_) {}));
+        if (testing) _probe();
+      }
       phase = 'Connected';
     }
     if (state == sip.CallStateEnum.HOLD) held = true;
@@ -702,10 +1125,28 @@ class Phone extends ChangeNotifier
     suspend?.cancel();
     if (android) native.setMethodCallHandler(null);
     tick?.cancel();
+    probe?.cancel();
+    _noticeTimer?.cancel();
     refreshTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     ua.removeSipUaHelperListener(this);
     ua.stop();
     super.dispose();
   }
+}
+
+/// Why an outgoing call did not connect, in plain words.
+String callFailure(int? status) => t(switch (status) {
+      486 || 600 => 'The line is busy.',
+      403 || 603 => 'The call was declined.',
+      404 || 484 || 604 => 'That number could not be found.',
+      408 || 480 || 487 => 'No answer.',
+      _ => 'The call could not be connected.'
+    });
+
+/// What sip_ua reads to write "Replaces" when a call on hold is handed over.
+class _Replaces {
+  // ignore: non_constant_identifier_names
+  final String call_id, to_tag, from_tag;
+  _Replaces(this.call_id, this.to_tag, this.from_tag);
 }

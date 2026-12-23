@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { Megaphone, Phone, SkipForward, Timer, UserRound } from "lucide-react";
 import { api, ApiError, errorText } from "@/lib/api";
 import { svc } from "@/lib/svc";
+import { previewFailure } from "@/lib/preview-dial";
 import { cn } from "@/lib/cn";
 import { phone } from "@/lib/format";
 import { Card, CardHeader } from "@/components/ui/card";
@@ -29,17 +30,6 @@ const FIELD_ORDER = ["name", "first_name", "last_name", "company", "account", "e
 /** Campaign names are slugs (renewals_q1); show them as words. */
 const title = (c: PreviewCampaign) => c.name.replace(/_/g, " ").replace(/^./, (x) => x.toUpperCase());
 const label = (k: string) => k.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
-const REFUSED: Record<string, string> = {
-  dnc: "it is on a do-not-call list", no_consent: "there is no consent on record", outside_hours: "it is outside calling hours there",
-  holiday: "it is a public holiday there", daily_cap: "the daily attempt limit is reached",
-};
-// Why the dialer couldn't ring the agent's own phone (the contact goes back to the list).
-const AGENT_SIDE: Record<string, string> = {
-  unregistered: "Your phone isn't connected. Turn on the browser phone or register your desk phone, then try again",
-  unknown_extension: "The phone system doesn't know your extension yet",
-  busy: "Your phone is busy", rejected: "Your phone declined the call",
-  capacity: "The phone system is at capacity. Try again in a moment", timeout: "The phone system didn't answer in time",
-};
 const OUTCOME: Record<string, string> = { no_answer: "No answer", busy: "Busy", machine: "Answering machine", abandoned: "Abandoned", failed: "Failed", skipped: "Skipped" };
 
 export function PreviewDialer({ tid, ext }: { tid: string; ext: string }) {
@@ -88,11 +78,9 @@ export function PreviewDialer({ tid, ext }: { tid: string; ext: string }) {
       } else toast.message("Skipped. The contact goes back to the list.");
     },
     onError: (e) => {
-      const side = e instanceof ApiError ? /^bad request: (\w+)$/.exec(e.detail ?? "")?.[1] : undefined;
-      if (e instanceof ApiError && e.code === "compliance") toast.error(`This number can't be called now: ${REFUSED[e.detail ?? ""] ?? e.detail ?? "compliance rules"}.`);
-      else if (side && AGENT_SIDE[side]) toast.error(`${AGENT_SIDE[side]}. The contact went back to the list.`);
-      else toast.error(errorText(e));
-      if (e instanceof ApiError && (e.status === 409 || e.status === 422)) setCard(null);
+      const { message, keep } = previewFailure(e);
+      toast.error(message);
+      if (!keep) setCard(null);
     },
   });
 

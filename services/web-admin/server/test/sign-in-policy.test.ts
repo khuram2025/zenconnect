@@ -33,7 +33,8 @@ describe("password rules", () => {
 /**
  * Password and session rules (P6-05 third part, migration 113): stricter passwords, no reuse, lock after wrong
  * passwords (and unlock), idle and absolute session lifetimes, sign out everywhere (self, by an administrator, and
- * on a password change), all audited. The defaults change nothing.
+ * on a password change), all audited. A company created in the console starts with NEW_COMPANY_RULES; one without a
+ * row (from before them) keeps the old behaviour.
  */
 suite("Password and session rules (P6-05)", () => {
   let dbi: Awaited<ReturnType<typeof freshDatabase>>;
@@ -72,6 +73,12 @@ suite("Password and session rules (P6-05)", () => {
     vi.useRealTimers();
     await h?.close();
     await dbi?.drop();
+  });
+
+  it("starts a new company with strong rules, and leaves a company without rules as it was", async () => {
+    const g = await admin.get(`/tenants/${acme}/sign-in-policy`);
+    expect(g.body).toMatchObject({ min_length: 10, require_mix: true, block_common: true, lockout_attempts: 10, lockout_minutes: 15 });
+    await dbi.admin.query("DELETE FROM auth_sign_in_policy WHERE tenant_id = $1", [acme]);
   });
 
   it("shows the defaults, and only administrators change the rules", async () => {

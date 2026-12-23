@@ -84,7 +84,7 @@ customer and expect the scan to find only the do-not-call entry, and the other c
 
 Some stores already age data out with their own setting: transcripts and AI results (conv-intel
 `retention_days`, default 90), report data (reporting, 400), recordings (recording policy, 365, legal hold wins)
-and voicemail (057, 30 days, report-only until purge is turned on). Four stores kept everything forever; each
+and voicemail (057, 30 days, report-only until purge is turned on; the text of a message, 156, goes with it). Four stores kept everything forever; each
 company now sets a period for them in `privacy_retention` (days 30-3660, NULL keeps) and a mode:
 
 | Store | Past the period |

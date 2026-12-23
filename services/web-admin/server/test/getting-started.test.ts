@@ -101,5 +101,12 @@ suite("Getting started checklist (P6-10)", () => {
     expect(b.required_done).toBe(b.required);
     expect(b.steps.every((s) => s.done)).toBe(true);
     expect(i.menu.done).toBe(false); // optional, still open
+
+    // A carrier that never confirms the registration but carries calls is connected too.
+    await q("UPDATE sip_trunk_status SET state = 'failed' WHERE tenant_id = $1", [acme]);
+    const trunk = async () => items((await admin.get(`/tenants/${acme}/getting-started`)).body).trunk.detail;
+    expect(await trunk()).toBe("1 line, 0 connected");
+    await q("UPDATE cdrs SET direction = 'inbound', trunk_id = (SELECT id FROM sip_trunks WHERE tenant_id = $1 LIMIT 1) WHERE tenant_id = $1", [acme]);
+    expect(await trunk()).toBe("1 line, 1 connected");
   });
 });
