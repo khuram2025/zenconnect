@@ -48,7 +48,8 @@ try {
     const { inbound, outbound, internal } = policy.directions;
     const { start, pause, stop } = policy.agent_controls;
     const states = await fields.getByRole("switch").evaluateAll((els) => els.map((el) => el.getAttribute("aria-checked") === "true"));
-    assert.deepEqual(states, [inbound, outbound, internal, start, pause, stop]);
+    const limits = policy.mode === "selected" && internal ? [policy.internal_extensions != null] : [];
+    assert.deepEqual(states, [inbound, outbound, internal, ...limits, start, pause, stop]);
   }
   const changedDays = policy.retention_days === 30 ? 31 : 30;
   await days.fill(String(changedDays));
@@ -59,10 +60,11 @@ try {
   assert.equal(writes[0].mode, policy.mode);
   assert.deepEqual(writes[0].directions, policy.directions);
   assert.deepEqual(writes[0].agent_controls, policy.agent_controls);
+  assert.deepEqual(writes[0].internal_extensions ?? null, policy.internal_extensions ?? null);
   assert.ok(!("policy" in writes[0]) && !("is_default" in writes[0]));
   restricted = true;
   await page.reload();
-  await page.getByText(/full recording policy is unavailable/).waitFor();
+  await page.getByRole("alert").filter({ hasText: /full recording policy could not be loaded/i }).waitFor();
   assert.equal(await save.count(), 0);
   assert.deepEqual(errors, []);
   console.log("PASS recording policy fields, intercepted update and restricted view");
