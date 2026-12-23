@@ -19,6 +19,10 @@ phase1m  | core     | proven | 20 |
 phase1n  | core     | proven | 20 |
 phase1o  | core     | proven | 20 |
 
+# Tenant isolation and routing migrations on the disposable database.
+ivr_numbers_db | core | proven | 10 |
+csat_cdr_db    | core | proven | 10 |
+
 # --- calls: SIPp plays the carrier and the phones
 # phase1c without latency and load: they measure delays, which a shared runner cannot promise
 phase1b  | calls    | trial  | 20 |

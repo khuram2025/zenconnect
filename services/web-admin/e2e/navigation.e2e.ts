@@ -35,7 +35,7 @@ const WORKSPACE: Record<string, string[]> = {
 };
 /** Admin settings of the same person. AI agents is set up here; Integrations is not: it is in the workspace. */
 const SETTINGS: Record<string, string[]> = {
-  Administration: ["Overview", "Admin assistant", "Extensions", "SMTP & email", "Users", "Departments and groups", "Desk phones"],
+  Administration: ["Overview", "Admin assistant", "Extensions", "SMTP & email", "Roles & permissions", "Users", "Departments and groups", "Desk phones"],
   Routing: ["Voice & chat", "Call rules and costs", "Dial codes and voicemail", "Queues", "Digital receptionist", "Business hours", "IVRs"],
   Services: ["AI agents", "Messaging channels", "AI models and keys", "Recording and AI", "Audit log"],
 };
