@@ -61,6 +61,24 @@ func (e *env) read(k *recfile.Keys, rel string) ([]byte, error) {
 }
 
 // The whole life of an archive: plain, encrypted in place, moved to a new key, and back to plain.
+// The background worker and its storage checker read the engine configuration
+// for their whole lifetime. Exercise them with a dedicated, fixed configuration.
+func TestEncryptionWorkerPicksUpNewRecording(t *testing.T) {
+	e := setup(t)
+	admin := e.token(e.a.id, e.user(e.a.id, "tenant_admin"), "", "tenant_admin")
+	e.eng.Keys, e.eng.EncryptMode = ring(t, "k1=a"), engine.EncryptOn
+	go e.eng.RunEncryption(e.ctx)
+	rel, audio, _ := e.recorded(e.a, admin)
+	for end := time.Now().Add(5 * time.Second); bytes.Equal(e.onDisk(rel), audio); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("a new recording was not encrypted")
+		}
+	}
+	if b, err := e.read(e.eng.Keys, rel); err != nil || !bytes.Equal(b, audio) {
+		t.Fatal("background encryption did not preserve the audio", err)
+	}
+}
+
 func TestEncryptionAndTheWayBack(t *testing.T) {
 	e := setup(t)
 	A := e.a.id
@@ -137,13 +155,10 @@ func TestEncryptionAndTheWayBack(t *testing.T) {
 		t.Fatalf("after a repeated event: %v", again)
 	}
 
-	// The running loop encrypts a new recording by itself.
-	go e.eng.RunEncryption(e.ctx)
+	// Keep this engine synchronous while changing its key ring and mode below.
 	rel2, audio2, id2 := e.recorded(e.a, admin)
-	for end := time.Now().Add(5 * time.Second); bytes.Equal(e.onDisk(rel2), audio2); time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatal("a new recording was not encrypted")
-		}
+	if n := e.eng.EncryptPending(e.ctx, nil); n != 1 {
+		t.Fatal("encrypted new recordings", n)
 	}
 	verify(id2, "intact")
 
