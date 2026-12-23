@@ -4,13 +4,17 @@ import android.Manifest
 import android.app.NotificationManager
 import android.os.Build
 import android.util.Log
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
@@ -206,22 +210,14 @@ class CollabFlowTest {
         java.io.File(dir, "$name.png").outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
     }
 
-    private fun back() = androidx.test.uiautomator.UiDevice.getInstance(InstrumentationRegistry.getInstrumentation()).pressBack()
-
-    /**
-     * Closes a ModalBottomSheet with the back key. A back press that lands while the sheet is
-     * still animating open is dropped, so wait for idle first and press again every 2 s until
-     * the sheet is gone.
-     */
+    /** Use the sheet's accessibility action. A device-wide Back can go to the IME instead. */
     private fun closeSheet(tag: String) {
+        val sheet = hasTestTag(tag)
+        val dismiss = SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss) and
+            (sheet or hasAnyAncestor(sheet))
         compose.waitForIdle()
-        var lastPress = 0L
-        waitFor("$tag closed") {
-            if (!tagShown(tag)) return@waitFor true
-            val now = System.currentTimeMillis()
-            if (now - lastPress > 2_000) { lastPress = now; back() }
-            false
-        }
+        compose.onNode(dismiss, useUnmergedTree = true).performSemanticsAction(SemanticsActions.Dismiss)
+        waitFor("$tag closed") { !tagShown(tag) }
     }
 
     private fun tagShown(tag: String) = compose.onAllNodes(hasTestTag(tag), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
